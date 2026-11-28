@@ -53,3 +53,9 @@ unwrap_used = "deny"
 expect_used = "deny"
 await_holding_lock = "deny"
 disallowed_methods = "deny"
+
+# The profile that `dist build` builds the release with, as `dist init` writes
+# it (SPEC DEV-12). xtask/tests/release.rs holds the workspace to it.
+[profile.dist]
+inherits = "release"
+lto = "thin"

@@ -31,9 +31,9 @@ pub fn is_result(line: &str) -> bool {
     parsed(line).is_some_and(|value| kind(&value) == Some("result"))
 }
 
-/// The uses of the Bash tool and the subtype of the first `result` line, read
-/// from the lines of a stream in order. A line that is no JSON object is no
-/// event and is passed over.
+/// The uses of the Bash tool, and the subtype of the first `result` line and
+/// whether it is an error, read from the lines of a stream in order. A line
+/// that is no JSON object is no event and is passed over.
 #[derive(Debug, Default, Clone)]
 pub struct Stream {
     /// The ids of the Bash tool's `tool_use` blocks: the CLI writes the
@@ -44,6 +44,8 @@ pub struct Stream {
     unnamed: usize,
     /// The subtype of the first `result` line.
     result: Option<String>,
+    /// The `is_error` of the first `result` line, where it is a boolean.
+    is_error: Option<bool>,
 }
 
 impl Stream {
@@ -79,6 +81,7 @@ impl Stream {
             "result" => {
                 let subtype = value.get("subtype").and_then(Value::as_str).unwrap_or("");
                 self.result = Some(subtype.to_owned());
+                self.is_error = value.get("is_error").and_then(Value::as_bool);
                 self.result.as_deref()
             }
             _ => None,
@@ -95,6 +98,13 @@ impl Stream {
     #[must_use]
     pub fn result(&self) -> Option<&str> {
         self.result.as_deref()
+    }
+
+    /// The `is_error` of the first `result` line, where one was read and it
+    /// holds a boolean (P-37).
+    #[must_use]
+    pub fn is_error(&self) -> Option<bool> {
+        self.is_error
     }
 }
 

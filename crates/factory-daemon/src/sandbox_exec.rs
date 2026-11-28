@@ -707,22 +707,25 @@ pub struct Session {
     /// The subtype of the `result` line that ended the stream, or `None`
     /// where there was none.
     pub result: Option<String>,
+    /// The `is_error` of that line, where it holds a boolean.
+    pub is_error: Option<bool>,
     /// How many uses of the Bash tool the stream holds, as far as that line.
     pub bash_uses: usize,
 }
 
 impl Session {
-    /// Whether the stream ended in a `result` line of subtype `success`.
+    /// Whether the stream ended in a `result` line of subtype `success`
+    /// whose `is_error` is false (CLI-6).
     #[must_use]
     pub fn success(&self) -> bool {
-        self.result.as_deref() == Some("success")
+        self.result.as_deref() == Some("success") && self.is_error == Some(false)
     }
 }
 
 impl Report {
     /// The exit code of the command line, or 128 and the number of the
-    /// signal that ended it; of a session, 0 where it ended in `success` and
-    /// 1 otherwise.
+    /// signal that ended it; of a session, 0 where it ended in `success`
+    /// ([`Session::success`]) and 1 otherwise.
     #[must_use]
     pub fn code(&self) -> i32 {
         use std::os::unix::process::ExitStatusExt as _;
@@ -763,10 +766,13 @@ impl Report {
             }
             Ended::Session(session) => {
                 let ended = match &session.result {
-                    Some(subtype) => {
-                        format!("the session ended in a result of subtype {subtype:?}")
-                    }
                     None => "the stream ended without a result line".to_owned(),
+                    Some(subtype) => format!(
+                        "the session ended in a result of subtype {subtype:?}, is_error {}",
+                        session
+                            .is_error
+                            .map_or_else(|| "missing".to_owned(), |is_error| is_error.to_string())
+                    ),
                 };
                 format!(
                     "sf sandbox exec: {ended}\n  uses of the Bash tool: {}\n",
@@ -843,6 +849,7 @@ impl Report {
             Ended::Command(_) => json["exit_status"] = self.code().into(),
             Ended::Session(session) => {
                 json["result_subtype"] = session.result.clone().into();
+                json["is_error"] = session.is_error.into();
                 json["bash_uses"] = session.bash_uses.into();
             }
         }
@@ -1195,6 +1202,7 @@ async fn session(
     stdout.flush().await.map_err(Error::Output)?;
     let session = Session {
         result: read.result().map(str::to_owned),
+        is_error: read.is_error(),
         bash_uses: read.bash_uses(),
     };
     Ok((started, clock.elapsed(), Ended::Session(session)))

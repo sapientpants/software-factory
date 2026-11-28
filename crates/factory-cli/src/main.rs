@@ -56,9 +56,9 @@ enum SandboxCommand {
     /// time, the size of the target directory, the proxy's denied-request log
     /// and the exit status, with which it exits. With `--model` and
     /// `--agent` it runs one agent session instead, given the prompt as its
-    /// one message, and reports the subtype of the stream's `result` line and
-    /// the uses of the Bash tool; it exits with 0 only where that subtype is
-    /// `success` (CLI-6).
+    /// one message, and reports the subtype and the `is_error` of the
+    /// stream's `result` line and the uses of the Bash tool; it exits with 0
+    /// only where that subtype is `success` and `is_error` is false (CLI-6).
     Exec(Exec),
 }
 

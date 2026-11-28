@@ -555,7 +555,7 @@ touch "$HOME/.claude/.claude.json" && echo transcripts-writable
 echo "settings: $(cat /agent/settings.json)"
 echo "token: ${#CLAUDE_CODE_OAUTH_TOKEN}"
 echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash"}]}}'
-echo '{"type":"result","subtype":"success"}'
+echo '{"type":"result","subtype":"success","is_error":false}'
 while :; do sleep 0.1; done
 "#,
             )
@@ -589,6 +589,7 @@ while :; do sleep 0.1; done
                 report.ended,
                 Ended::Session(Session {
                     result: Some("success".to_owned()),
+                    is_error: Some(false),
                     bash_uses: 1
                 }),
                 "{lines:?}"

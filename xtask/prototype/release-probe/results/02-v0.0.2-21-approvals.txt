@@ -1,0 +1,46 @@
+2026-11-28T19:03:44Z op GET /repos/sapientpants/sf-scratch/actions/runs/46179055308/approvals
+HTTP/2 200 
+date: Sat, 28 Nov 2026 19:03:44 GMT
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: E996:3835D9:C3F32F:15969E2:6B0B2590
+
+[
+  {
+    "user": {
+      "login": "sapientpants",
+      "id": 305936,
+      "node_id": "MDQ6VXNlcjMwNTkzNg==",
+      "avatar_url": "https://avatars.githubusercontent.com/u/305936?v=4",
+      "gravatar_id": "",
+      "url": "https://api.github.com/users/sapientpants",
+      "html_url": "https://github.com/sapientpants",
+      "followers_url": "https://api.github.com/users/sapientpants/followers",
+      "following_url": "https://api.github.com/users/sapientpants/following{/other_user}",
+      "gists_url": "https://api.github.com/users/sapientpants/gists{/gist_id}",
+      "starred_url": "https://api.github.com/users/sapientpants/starred{/owner}{/repo}",
+      "subscriptions_url": "https://api.github.com/users/sapientpants/subscriptions",
+      "organizations_url": "https://api.github.com/users/sapientpants/orgs",
+      "repos_url": "https://api.github.com/users/sapientpants/repos",
+      "events_url": "https://api.github.com/users/sapientpants/events{/privacy}",
+      "received_events_url": "https://api.github.com/users/sapientpants/received_events",
+      "type": "User",
+      "user_view_type": "public",
+      "site_admin": false
+    },
+    "state": "approved",
+    "comment": "",
+    "environments": [
+      {
+        "id": 28868982688,
+        "node_id": "EN_kwDOVzkiD88AAAAGuLm3oA",
+        "name": "release",
+        "url": "https://api.github.com/repos/sapientpants/sf-scratch/environments/release",
+        "html_url": "https://github.com/sapientpants/sf-scratch/deployments/activity_log?environments_filter=release",
+        "created_at": "2026-11-28T19:00:39Z",
+        "updated_at": "2026-11-28T19:00:39Z",
+        "can_admins_bypass": true
+      }
+    ]
+  }
+]
+

@@ -1,0 +1,4 @@
+2026-11-28T19:09:50Z gh attestation verify sf-other-probe-p-35-x86_64-unknown-linux-gnu.tar.gz --repo sapientpants/sf-scratch --signer-workflow sapientpants/sf-scratch/.github/workflows/other.yml --source-ref refs/heads/probe/p-35 --deny-self-hosted-runners
+sha256: 26be8bdd4498d34ab151b88da057a246a1f8a69897e48378b9f9dbda56efeee9
+
+exit=0

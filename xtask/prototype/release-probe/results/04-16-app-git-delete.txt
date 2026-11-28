@@ -1,0 +1,11 @@
+2026-11-28T19:06:02Z app git push --porcelain https://github.com/sapientpants/sf-scratch.git :refs/tags/v0.0.1
+remote: error: GH013: Repository rule violations found for refs/tags/v0.0.1.        
+remote: Review all repository rules at https://github.com/sapientpants/sf-scratch/rules?ref=refs%2Ftags%2Fv0.0.1        
+remote: 
+remote: - Cannot delete this tag        
+remote: 
+error: failed to push some refs to 'https://github.com/sapientpants/sf-scratch.git'
+To https://github.com/sapientpants/sf-scratch.git
+!	:refs/tags/v0.0.1	[remote rejected] (push declined due to repository rule violations)
+Done
+exit=1

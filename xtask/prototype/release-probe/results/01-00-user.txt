@@ -1,0 +1,43 @@
+2026-11-28T19:00:36Z op GET /user
+HTTP/2 200 
+date: Sat, 28 Nov 2026 19:00:36 GMT
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: FAAD:3F6B3:E8E2314:16006434:6B0B24D4
+
+{
+  "login": "sapientpants",
+  "id": 305936,
+  "node_id": "MDQ6VXNlcjMwNTkzNg==",
+  "avatar_url": "https://avatars.githubusercontent.com/u/305936?v=4",
+  "gravatar_id": "",
+  "url": "https://api.github.com/users/sapientpants",
+  "html_url": "https://github.com/sapientpants",
+  "followers_url": "https://api.github.com/users/sapientpants/followers",
+  "following_url": "https://api.github.com/users/sapientpants/following{/other_user}",
+  "gists_url": "https://api.github.com/users/sapientpants/gists{/gist_id}",
+  "starred_url": "https://api.github.com/users/sapientpants/starred{/owner}{/repo}",
+  "subscriptions_url": "https://api.github.com/users/sapientpants/subscriptions",
+  "organizations_url": "https://api.github.com/users/sapientpants/orgs",
+  "repos_url": "https://api.github.com/users/sapientpants/repos",
+  "events_url": "https://api.github.com/users/sapientpants/events{/privacy}",
+  "received_events_url": "https://api.github.com/users/sapientpants/received_events",
+  "type": "User",
+  "user_view_type": "public",
+  "site_admin": false,
+  "name": "sapientpants",
+  "company": null,
+  "blog": "",
+  "location": "Berlin, Germany",
+  "email": null,
+  "hireable": true,
+  "bio": null,
+  "twitter_username": null,
+  "notification_email": null,
+  "public_repos": 28,
+  "public_gists": 1,
+  "followers": 28,
+  "following": 27,
+  "created_at": "2010-06-15T15:42:08Z",
+  "updated_at": "2026-11-20T20:00:14Z"
+}
+

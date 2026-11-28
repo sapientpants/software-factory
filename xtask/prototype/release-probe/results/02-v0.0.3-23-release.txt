@@ -1,0 +1,12 @@
+2026-11-28T19:04:33Z op GET /repos/sapientpants/sf-scratch/releases/tags/v0.0.3
+HTTP/2 404 
+date: Sat, 28 Nov 2026 19:04:33 GMT
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: EA94:2AC790:EF8EF4F:16A197EC:6B0B25C1
+
+{
+  "message": "Not Found",
+  "documentation_url": "https://docs.github.com/rest/releases/releases#get-a-release-by-tag-name",
+  "status": "404"
+}
+

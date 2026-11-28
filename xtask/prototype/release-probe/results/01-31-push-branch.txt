@@ -1,0 +1,9 @@
+2026-11-28T19:00:45Z op git push --porcelain https://github.com/sapientpants/sf-scratch.git f7ee83f55aceeec124b110e058279bccf2f10115:refs/heads/probe/p-35
+remote: 
+remote: Create a pull request for 'probe/p-35' on GitHub by visiting:        
+remote:      https://github.com/sapientpants/sf-scratch/pull/new/probe/p-35        
+remote: 
+To https://github.com/sapientpants/sf-scratch.git
+*	f7ee83f55aceeec124b110e058279bccf2f10115:refs/heads/probe/p-35	[new branch]
+Done
+exit=0

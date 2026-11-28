@@ -1,0 +1,13 @@
+2026-11-28T19:06:01Z app DELETE /repos/sapientpants/sf-scratch/git/refs/tags/v0.0.1
+HTTP/2 422 
+date: Sat, 28 Nov 2026 19:06:01 GMT
+x-accepted-github-permissions: contents=write
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: E7CD:177B:AE51B20:1088CA47:6B0B2619
+
+{
+  "message": "Repository rule violations found\n\nCannot delete this tag\n\n",
+  "documentation_url": "https://docs.github.com/rest/git/refs#delete-a-reference",
+  "status": "422"
+}
+

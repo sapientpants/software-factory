@@ -1,0 +1,14 @@
+2026-11-28T19:05:56Z app PATCH /repos/sapientpants/sf-scratch/git/refs/tags/v0.0.1
+body: {"sha":"17d8464cd28fd71ba3cb0333f13f34d622816867","force":true}
+HTTP/2 422 
+date: Sat, 28 Nov 2026 19:05:56 GMT
+x-accepted-github-permissions: contents=write; contents=write,workflows=write
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: FC01:20F452:F10F531:16C00BA7:6B0B2614
+
+{
+  "message": "Repository rule violations found\n\nCannot update this protected ref.\n\n",
+  "documentation_url": "https://docs.github.com/rest/git/refs#update-a-reference",
+  "status": "422"
+}
+

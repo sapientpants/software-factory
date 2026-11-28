@@ -1,0 +1,101 @@
+2026-11-28T19:01:23Z op GET /repos/sapientpants/sf-scratch/actions/runs/46178941471/jobs
+HTTP/2 200 
+date: Sat, 28 Nov 2026 19:01:23 GMT
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: F1D4:177B:ADB47AB:1079FD74:6B0B2503
+
+{
+  "total_count": 2,
+  "jobs": [
+    {
+      "id": 141083893623,
+      "run_id": 46178941471,
+      "workflow_name": "Release",
+      "head_branch": "v0.0.1",
+      "run_url": "https://api.github.com/repos/sapientpants/sf-scratch/actions/runs/46178941471",
+      "run_attempt": 1,
+      "node_id": "CR_kwDOVzkiD88AAAAg2UFfdw",
+      "head_sha": "f7ee83f55aceeec124b110e058279bccf2f10115",
+      "url": "https://api.github.com/repos/sapientpants/sf-scratch/actions/jobs/141083893623",
+      "html_url": "https://github.com/sapientpants/sf-scratch/actions/runs/46178941471/job/141083893623",
+      "status": "completed",
+      "conclusion": "success",
+      "created_at": "2026-11-28T19:01:13Z",
+      "started_at": "2026-11-28T19:01:15Z",
+      "completed_at": "2026-11-28T19:01:20Z",
+      "name": "build",
+      "steps": [
+        {
+          "name": "Set up job",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 1,
+          "started_at": "2026-11-28T19:01:16Z",
+          "completed_at": "2026-11-28T19:01:17Z"
+        },
+        {
+          "name": "Build the archive and the file with its SHA-256",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 2,
+          "started_at": "2026-11-28T19:01:17Z",
+          "completed_at": "2026-11-28T19:01:17Z"
+        },
+        {
+          "name": "Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 3,
+          "started_at": "2026-11-28T19:01:17Z",
+          "completed_at": "2026-11-28T19:01:18Z"
+        },
+        {
+          "name": "Complete job",
+          "status": "completed",
+          "conclusion": "success",
+          "number": 4,
+          "started_at": "2026-11-28T19:01:18Z",
+          "completed_at": "2026-11-28T19:01:18Z"
+        }
+      ],
+      "check_run_url": "https://api.github.com/repos/sapientpants/sf-scratch/check-runs/141083893623",
+      "labels": [
+        "ubuntu-24.04"
+      ],
+      "runner_id": 1000027982,
+      "runner_name": "GitHub Actions 1000027982",
+      "runner_group_id": 0,
+      "runner_group_name": "GitHub Actions"
+    },
+    {
+      "id": 141083925564,
+      "run_id": 46178941471,
+      "workflow_name": "Release",
+      "head_branch": "v0.0.1",
+      "run_url": "https://api.github.com/repos/sapientpants/sf-scratch/actions/runs/46178941471",
+      "run_attempt": 1,
+      "node_id": "CR_kwDOVzkiD88AAAAg2UHcPA",
+      "head_sha": "f7ee83f55aceeec124b110e058279bccf2f10115",
+      "url": "https://api.github.com/repos/sapientpants/sf-scratch/actions/jobs/141083925564",
+      "html_url": "https://github.com/sapientpants/sf-scratch/actions/runs/46178941471/job/141083925564",
+      "status": "waiting",
+      "conclusion": null,
+      "created_at": "2026-11-28T19:01:20Z",
+      "started_at": "2026-11-28T19:01:20Z",
+      "completed_at": null,
+      "name": "publish",
+      "steps": [
+
+      ],
+      "check_run_url": "https://api.github.com/repos/sapientpants/sf-scratch/check-runs/141083925564",
+      "labels": [
+        "ubuntu-24.04"
+      ],
+      "runner_id": null,
+      "runner_name": null,
+      "runner_group_id": null,
+      "runner_group_name": null
+    }
+  ]
+}
+

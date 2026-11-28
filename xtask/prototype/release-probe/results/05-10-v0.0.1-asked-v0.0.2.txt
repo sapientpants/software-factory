@@ -1,0 +1,6 @@
+2026-11-28T19:09:23Z gh attestation verify sf-v0.0.1-x86_64-unknown-linux-gnu.tar.gz --repo sapientpants/sf-scratch --signer-workflow sapientpants/sf-scratch/.github/workflows/release.yml --source-ref refs/tags/v0.0.2 --deny-self-hosted-runners
+sha256: 86f9a58a93eb7ea88bfb386ec66f635ea4023737f4768e9b9c5c4f3757b30b14
+
+
+Error: expected SourceRepositoryRef to be refs/tags/v0.0.2, got refs/tags/v0.0.1
+exit=1

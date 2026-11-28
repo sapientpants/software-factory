@@ -1,0 +1,10 @@
+2026-11-28T19:11:43Z op GET /repos/sapientpants/sf-scratch/tags?per_page=100
+HTTP/2 200 
+date: Sat, 28 Nov 2026 19:11:43 GMT
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: F9C4:486E0:F22EAB5:16D7EF75:6B0B276F
+
+[
+
+]
+

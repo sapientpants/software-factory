@@ -1,0 +1,19 @@
+2026-11-28T19:06:12Z app PATCH /repos/sapientpants/sf-scratch/git/refs/tags/probe-p35-app-rest
+body: {"sha":"198d8568f5c4d7cabf12d667381e79b7b6fa55e5","force":true}
+HTTP/2 200 
+date: Sat, 28 Nov 2026 19:06:12 GMT
+x-accepted-github-permissions: contents=write; contents=write,workflows=write
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: EA96:F36F9:F5F619F:173B7F8C:6B0B2623
+
+{
+  "ref": "refs/tags/probe-p35-app-rest",
+  "node_id": "REF_kwDOVzkiD7xyZWZzL3RhZ3MvcHJvYmUtcDM1LWFwcC1yZXN0",
+  "url": "https://api.github.com/repos/sapientpants/sf-scratch/git/refs/tags/probe-p35-app-rest",
+  "object": {
+    "sha": "198d8568f5c4d7cabf12d667381e79b7b6fa55e5",
+    "type": "commit",
+    "url": "https://api.github.com/repos/sapientpants/sf-scratch/git/commits/198d8568f5c4d7cabf12d667381e79b7b6fa55e5"
+  }
+}
+

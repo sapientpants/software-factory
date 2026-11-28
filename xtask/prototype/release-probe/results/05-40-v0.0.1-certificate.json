@@ -1,0 +1,36 @@
+[
+  {
+    "certificate": {
+      "certificateIssuer": "CN=sigstore-intermediate,O=sigstore.dev",
+      "subjectAlternativeName": "https://github.com/sapientpants/sf-scratch/.github/workflows/release.yml@refs/tags/v0.0.1",
+      "issuer": "https://token.actions.githubusercontent.com",
+      "githubWorkflowTrigger": "push",
+      "githubWorkflowSHA": "f7ee83f55aceeec124b110e058279bccf2f10115",
+      "githubWorkflowName": "Release",
+      "githubWorkflowRepository": "sapientpants/sf-scratch",
+      "githubWorkflowRef": "refs/tags/v0.0.1",
+      "buildSignerURI": "https://github.com/sapientpants/sf-scratch/.github/workflows/release.yml@refs/tags/v0.0.1",
+      "buildSignerDigest": "f7ee83f55aceeec124b110e058279bccf2f10115",
+      "runnerEnvironment": "github-hosted",
+      "sourceRepositoryURI": "https://github.com/sapientpants/sf-scratch",
+      "sourceRepositoryDigest": "f7ee83f55aceeec124b110e058279bccf2f10115",
+      "sourceRepositoryRef": "refs/tags/v0.0.1",
+      "sourceRepositoryIdentifier": "1463362063",
+      "sourceRepositoryOwnerURI": "https://github.com/sapientpants",
+      "sourceRepositoryOwnerIdentifier": "305936",
+      "buildConfigURI": "https://github.com/sapientpants/sf-scratch/.github/workflows/release.yml@refs/tags/v0.0.1",
+      "buildConfigDigest": "f7ee83f55aceeec124b110e058279bccf2f10115",
+      "buildTrigger": "push",
+      "runInvocationURI": "https://github.com/sapientpants/sf-scratch/actions/runs/46178941471/attempts/1",
+      "sourceRepositoryVisibilityAtSigning": "public"
+    },
+    "statement_subject": [
+      {
+        "name": "sf-v0.0.1-x86_64-unknown-linux-gnu.tar.gz",
+        "digest": {
+          "sha256": "86f9a58a93eb7ea88bfb386ec66f635ea4023737f4768e9b9c5c4f3757b30b14"
+        }
+      }
+    ]
+  }
+]

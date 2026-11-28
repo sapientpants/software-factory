@@ -1,0 +1,12 @@
+2026-11-28T19:05:51Z op GET /repos/sapientpants/sf-scratch/git/ref/tags/v9.0.0
+HTTP/2 404 
+date: Sat, 28 Nov 2026 19:05:51 GMT
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: FC79:1755:C846E79:12F2B377:6B0B260E
+
+{
+  "message": "Not Found",
+  "documentation_url": "https://docs.github.com/rest/git/refs#get-a-reference",
+  "status": "404"
+}
+

@@ -1,0 +1,17 @@
+2026-11-28T19:05:50Z op GET /repos/sapientpants/sf-scratch/git/ref/tags/v0.0.1
+HTTP/2 200 
+date: Sat, 28 Nov 2026 19:05:50 GMT
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: EB99:3E6053:F23DD3C:16E33143:6B0B260D
+
+{
+  "ref": "refs/tags/v0.0.1",
+  "node_id": "REF_kwDOVzkiD7ByZWZzL3RhZ3MvdjAuMC4x",
+  "url": "https://api.github.com/repos/sapientpants/sf-scratch/git/refs/tags/v0.0.1",
+  "object": {
+    "sha": "f7ee83f55aceeec124b110e058279bccf2f10115",
+    "type": "commit",
+    "url": "https://api.github.com/repos/sapientpants/sf-scratch/git/commits/f7ee83f55aceeec124b110e058279bccf2f10115"
+  }
+}
+

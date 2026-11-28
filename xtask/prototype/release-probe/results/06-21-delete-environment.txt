@@ -1,0 +1,7 @@
+2026-11-28T19:11:39Z op DELETE /repos/sapientpants/sf-scratch/environments/release
+HTTP/2 204 
+date: Sat, 28 Nov 2026 19:11:39 GMT
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: F260:2B671B:F20A672:16DEDE31:6B0B276A
+
+

@@ -1,0 +1,7 @@
+2026-11-28T19:11:37Z op DELETE /repos/sapientpants/sf-scratch/rulesets/28303979
+HTTP/2 204 
+date: Sat, 28 Nov 2026 19:11:37 GMT
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: F16B:356174:ED2D084:165F65B4:6B0B2769
+
+

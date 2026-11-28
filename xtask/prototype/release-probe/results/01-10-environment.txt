@@ -1,0 +1,61 @@
+2026-11-28T19:00:39Z op PUT /repos/sapientpants/sf-scratch/environments/release
+body: {"wait_timer":0,"prevent_self_review":false,"reviewers":[{"type":"User","id":305936}],"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
+HTTP/2 200 
+date: Sat, 28 Nov 2026 19:00:39 GMT
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: F586:2B671B:F084C28:16BA30A8:6B0B24D6
+
+{
+  "id": 28868982688,
+  "node_id": "EN_kwDOVzkiD88AAAAGuLm3oA",
+  "name": "release",
+  "url": "https://api.github.com/repos/sapientpants/sf-scratch/environments/release",
+  "html_url": "https://github.com/sapientpants/sf-scratch/deployments/activity_log?environments_filter=release",
+  "created_at": "2026-11-28T19:00:39Z",
+  "updated_at": "2026-11-28T19:00:39Z",
+  "can_admins_bypass": true,
+  "protection_rules": [
+    {
+      "id": 74385273,
+      "node_id": "GA_kwDOVzkiD84Ebwd5",
+      "type": "required_reviewers",
+      "prevent_self_review": false,
+      "reviewers": [
+        {
+          "type": "User",
+          "reviewer": {
+            "login": "sapientpants",
+            "id": 305936,
+            "node_id": "MDQ6VXNlcjMwNTkzNg==",
+            "avatar_url": "https://avatars.githubusercontent.com/u/305936?v=4",
+            "gravatar_id": "",
+            "url": "https://api.github.com/users/sapientpants",
+            "html_url": "https://github.com/sapientpants",
+            "followers_url": "https://api.github.com/users/sapientpants/followers",
+            "following_url": "https://api.github.com/users/sapientpants/following{/other_user}",
+            "gists_url": "https://api.github.com/users/sapientpants/gists{/gist_id}",
+            "starred_url": "https://api.github.com/users/sapientpants/starred{/owner}{/repo}",
+            "subscriptions_url": "https://api.github.com/users/sapientpants/subscriptions",
+            "organizations_url": "https://api.github.com/users/sapientpants/orgs",
+            "repos_url": "https://api.github.com/users/sapientpants/repos",
+            "events_url": "https://api.github.com/users/sapientpants/events{/privacy}",
+            "received_events_url": "https://api.github.com/users/sapientpants/received_events",
+            "type": "User",
+            "user_view_type": "public",
+            "site_admin": false
+          }
+        }
+      ]
+    },
+    {
+      "id": 74385274,
+      "node_id": "GA_kwDOVzkiD84Ebwd6",
+      "type": "branch_policy"
+    }
+  ],
+  "deployment_branch_policy": {
+    "protected_branches": false,
+    "custom_branch_policies": true
+  }
+}
+

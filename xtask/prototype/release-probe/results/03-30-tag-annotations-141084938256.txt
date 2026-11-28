@@ -1,0 +1,33 @@
+2026-11-28T19:05:16Z op GET /repos/sapientpants/sf-scratch/check-runs/141084938256/annotations
+HTTP/2 200 
+date: Sat, 28 Nov 2026 19:05:16 GMT
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: ECFC:F36F9:F5D5AFB:173877D7:6B0B25EC
+
+[
+  {
+    "path": ".github",
+    "blob_href": "https://github.com/sapientpants/sf-scratch/blob/f7ee83f55aceeec124b110e058279bccf2f10115/.github",
+    "start_line": 1,
+    "start_column": null,
+    "end_line": 1,
+    "end_column": null,
+    "annotation_level": "failure",
+    "title": ".github#L1",
+    "message": "Tag \"p35-env\" is not allowed to deploy to release due to environment protection rules.",
+    "raw_details": null
+  },
+  {
+    "path": ".github",
+    "blob_href": "https://github.com/sapientpants/sf-scratch/blob/f7ee83f55aceeec124b110e058279bccf2f10115/.github",
+    "start_line": 1,
+    "start_column": null,
+    "end_line": 1,
+    "end_column": null,
+    "annotation_level": "failure",
+    "title": "",
+    "message": "The deployment was rejected or didn't satisfy other protection rules.",
+    "raw_details": ""
+  }
+]
+

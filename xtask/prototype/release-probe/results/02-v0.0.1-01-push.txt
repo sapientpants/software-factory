@@ -1,0 +1,9 @@
+2026-11-28T19:01:10Z op git push --porcelain https://github.com/sapientpants/sf-scratch.git f7ee83f55aceeec124b110e058279bccf2f10115:refs/tags/v0.0.1
+remote: Bypassed rule violations for refs/tags/v0.0.1:        
+remote: 
+remote: - Cannot create ref due to creations being restricted.        
+remote: 
+To https://github.com/sapientpants/sf-scratch.git
+*	f7ee83f55aceeec124b110e058279bccf2f10115:refs/tags/v0.0.1	[new tag]
+Done
+exit=0

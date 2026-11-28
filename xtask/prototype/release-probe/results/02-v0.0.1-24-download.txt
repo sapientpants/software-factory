@@ -1,0 +1,4 @@
+total 16
+-rw-r--r--@ 1 marc  staff  313 Nov 28 20:02 sf-v0.0.1-x86_64-unknown-linux-gnu.tar.gz
+-rw-r--r--@ 1 marc  staff  108 Nov 28 20:02 sf-v0.0.1-x86_64-unknown-linux-gnu.tar.gz.sha256
+sf-v0.0.1-x86_64-unknown-linux-gnu.tar.gz: OK

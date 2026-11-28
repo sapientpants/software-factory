@@ -1,0 +1,14 @@
+2026-11-28T19:00:40Z op POST /repos/sapientpants/sf-scratch/environments/release/deployment-branch-policies
+body: {"name":"v*","type":"tag"}
+HTTP/2 200 
+date: Sat, 28 Nov 2026 19:00:40 GMT
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: F88B:2282C3:F8E49A9:177BC890:6B0B24D8
+
+{
+  "id": 68658880,
+  "node_id": "MDE2OkdhdGVCcmFuY2hQb2xpY3k2ODY1ODg4MA==",
+  "name": "v*",
+  "type": "tag"
+}
+

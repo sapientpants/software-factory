@@ -1,0 +1,189 @@
+2026-11-28T19:06:39Z op GET /repos/sapientpants/sf-scratch/rulesets/rule-suites?time_period=hour&per_page=100
+HTTP/2 200 
+date: Sat, 28 Nov 2026 19:06:39 GMT
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: EAB3:21F0C0:ECDD6D1:1651C2C8:6B0B263E
+
+[
+  {
+    "id": 5429608355,
+    "actor_id": 305936,
+    "actor_name": "sapientpants",
+    "before_sha": "198d8568f5c4d7cabf12d667381e79b7b6fa55e5",
+    "after_sha": "0000000000000000000000000000000000000000",
+    "ref": "refs/tags/v9.1.1",
+    "repository_id": 1463362063,
+    "repository_name": "sf-scratch",
+    "pushed_at": "2026-11-28T20:06:36+01:00",
+    "result": "bypass"
+  },
+  {
+    "id": 5429607936,
+    "actor_id": 305936,
+    "actor_name": "sapientpants",
+    "before_sha": "17d8464cd28fd71ba3cb0333f13f34d622816867",
+    "after_sha": "198d8568f5c4d7cabf12d667381e79b7b6fa55e5",
+    "ref": "refs/tags/v9.1.1",
+    "repository_id": 1463362063,
+    "repository_name": "sf-scratch",
+    "pushed_at": "2026-11-28T20:06:34+01:00",
+    "result": "bypass"
+  },
+  {
+    "id": 5429607480,
+    "actor_id": 305936,
+    "actor_name": "sapientpants",
+    "before_sha": "0000000000000000000000000000000000000000",
+    "after_sha": "17d8464cd28fd71ba3cb0333f13f34d622816867",
+    "ref": "refs/tags/v9.1.1",
+    "repository_id": 1463362063,
+    "repository_name": "sf-scratch",
+    "pushed_at": "2026-11-28T20:06:31+01:00",
+    "result": "bypass"
+  },
+  {
+    "id": 5429606910,
+    "actor_id": 305936,
+    "actor_name": "sapientpants",
+    "before_sha": "198d8568f5c4d7cabf12d667381e79b7b6fa55e5",
+    "after_sha": "0000000000000000000000000000000000000000",
+    "ref": "refs/tags/v9.1.0",
+    "repository_id": 1463362063,
+    "repository_name": "sf-scratch",
+    "pushed_at": "2026-11-28T20:06:27+01:00",
+    "result": "bypass"
+  },
+  {
+    "id": 5429606554,
+    "actor_id": 305936,
+    "actor_name": "sapientpants",
+    "before_sha": "17d8464cd28fd71ba3cb0333f13f34d622816867",
+    "after_sha": "198d8568f5c4d7cabf12d667381e79b7b6fa55e5",
+    "ref": "refs/tags/v9.1.0",
+    "repository_id": 1463362063,
+    "repository_name": "sf-scratch",
+    "pushed_at": "2026-11-28T20:06:25+01:00",
+    "result": "bypass"
+  },
+  {
+    "id": 5429606157,
+    "actor_id": 305936,
+    "actor_name": "sapientpants",
+    "before_sha": "0000000000000000000000000000000000000000",
+    "after_sha": "17d8464cd28fd71ba3cb0333f13f34d622816867",
+    "ref": "refs/tags/v9.1.0",
+    "repository_id": 1463362063,
+    "repository_name": "sf-scratch",
+    "pushed_at": "2026-11-28T20:06:23+01:00",
+    "result": "bypass"
+  },
+  {
+    "id": 5429603071,
+    "actor_id": 361295021,
+    "actor_name": "sf-scratch-app[bot]",
+    "before_sha": "f7ee83f55aceeec124b110e058279bccf2f10115",
+    "after_sha": "0000000000000000000000000000000000000000",
+    "ref": "refs/tags/v0.0.1",
+    "repository_id": 1463362063,
+    "repository_name": "sf-scratch",
+    "pushed_at": "2026-11-28T20:06:04+01:00",
+    "result": "fail"
+  },
+  {
+    "id": 5429602622,
+    "actor_id": 361295021,
+    "actor_name": "sf-scratch-app[bot]",
+    "before_sha": "f7ee83f55aceeec124b110e058279bccf2f10115",
+    "after_sha": "0000000000000000000000000000000000000000",
+    "ref": "refs/tags/v0.0.1",
+    "repository_id": 1463362063,
+    "repository_name": "sf-scratch",
+    "pushed_at": "2026-11-28T20:06:01+01:00",
+    "result": "fail"
+  },
+  {
+    "id": 5429602347,
+    "actor_id": 361295021,
+    "actor_name": "sf-scratch-app[bot]",
+    "before_sha": "f7ee83f55aceeec124b110e058279bccf2f10115",
+    "after_sha": "17d8464cd28fd71ba3cb0333f13f34d622816867",
+    "ref": "refs/tags/v0.0.1",
+    "repository_id": 1463362063,
+    "repository_name": "sf-scratch",
+    "pushed_at": "2026-11-28T20:05:59+01:00",
+    "result": "fail"
+  },
+  {
+    "id": 5429601947,
+    "actor_id": 361295021,
+    "actor_name": "sf-scratch-app[bot]",
+    "before_sha": "f7ee83f55aceeec124b110e058279bccf2f10115",
+    "after_sha": "17d8464cd28fd71ba3cb0333f13f34d622816867",
+    "ref": "refs/tags/v0.0.1",
+    "repository_id": 1463362063,
+    "repository_name": "sf-scratch",
+    "pushed_at": "2026-11-28T20:05:56+01:00",
+    "result": "fail"
+  },
+  {
+    "id": 5429601640,
+    "actor_id": 361295021,
+    "actor_name": "sf-scratch-app[bot]",
+    "before_sha": "0000000000000000000000000000000000000000",
+    "after_sha": "17d8464cd28fd71ba3cb0333f13f34d622816867",
+    "ref": "refs/tags/v9.0.1",
+    "repository_id": 1463362063,
+    "repository_name": "sf-scratch",
+    "pushed_at": "2026-11-28T20:05:54+01:00",
+    "result": "fail"
+  },
+  {
+    "id": 5429601222,
+    "actor_id": 361295021,
+    "actor_name": "sf-scratch-app[bot]",
+    "before_sha": "0000000000000000000000000000000000000000",
+    "after_sha": "17d8464cd28fd71ba3cb0333f13f34d622816867",
+    "ref": "refs/tags/v9.0.0",
+    "repository_id": 1463362063,
+    "repository_name": "sf-scratch",
+    "pushed_at": "2026-11-28T20:05:51+01:00",
+    "result": "fail"
+  },
+  {
+    "id": 5429582384,
+    "actor_id": 305936,
+    "actor_name": "sapientpants",
+    "before_sha": "0000000000000000000000000000000000000000",
+    "after_sha": "f7ee83f55aceeec124b110e058279bccf2f10115",
+    "ref": "refs/tags/v0.0.3",
+    "repository_id": 1463362063,
+    "repository_name": "sf-scratch",
+    "pushed_at": "2026-11-28T20:03:58+01:00",
+    "result": "bypass"
+  },
+  {
+    "id": 5429566480,
+    "actor_id": 305936,
+    "actor_name": "sapientpants",
+    "before_sha": "0000000000000000000000000000000000000000",
+    "after_sha": "f7ee83f55aceeec124b110e058279bccf2f10115",
+    "ref": "refs/tags/v0.0.2",
+    "repository_id": 1463362063,
+    "repository_name": "sf-scratch",
+    "pushed_at": "2026-11-28T20:02:27+01:00",
+    "result": "bypass"
+  },
+  {
+    "id": 5429554801,
+    "actor_id": 305936,
+    "actor_name": "sapientpants",
+    "before_sha": "0000000000000000000000000000000000000000",
+    "after_sha": "f7ee83f55aceeec124b110e058279bccf2f10115",
+    "ref": "refs/tags/v0.0.1",
+    "repository_id": 1463362063,
+    "repository_name": "sf-scratch",
+    "pushed_at": "2026-11-28T20:01:11+01:00",
+    "result": "bypass"
+  }
+]
+

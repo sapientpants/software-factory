@@ -1,0 +1,14 @@
+2026-11-28T19:05:51Z app POST /repos/sapientpants/sf-scratch/git/refs
+body: {"ref":"refs/tags/v9.0.0","sha":"17d8464cd28fd71ba3cb0333f13f34d622816867"}
+HTTP/2 422 
+date: Sat, 28 Nov 2026 19:05:51 GMT
+x-accepted-github-permissions: contents=write; contents=write,workflows=write
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: F058:1755:C847231:12F2B919:6B0B260F
+
+{
+  "message": "Reference update failed",
+  "documentation_url": "https://docs.github.com/rest/git/refs#create-a-reference",
+  "status": "422"
+}
+

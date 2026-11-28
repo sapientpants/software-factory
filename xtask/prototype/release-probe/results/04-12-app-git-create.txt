@@ -1,0 +1,11 @@
+2026-11-28T19:05:52Z app git push --porcelain https://github.com/sapientpants/sf-scratch.git 17d8464cd28fd71ba3cb0333f13f34d622816867:refs/tags/v9.0.1
+remote: error: GH013: Repository rule violations found for refs/tags/v9.0.1.        
+remote: Review all repository rules at https://github.com/sapientpants/sf-scratch/rules?ref=refs%2Ftags%2Fv9.0.1        
+remote: 
+remote: - Cannot create ref due to creations being restricted.        
+remote: 
+error: failed to push some refs to 'https://github.com/sapientpants/sf-scratch.git'
+To https://github.com/sapientpants/sf-scratch.git
+!	17d8464cd28fd71ba3cb0333f13f34d622816867:refs/tags/v9.0.1	[remote rejected] (push declined due to repository rule violations)
+Done
+exit=1

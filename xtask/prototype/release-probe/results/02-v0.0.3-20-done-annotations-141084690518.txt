@@ -1,0 +1,21 @@
+2026-11-28T19:04:32Z op GET /repos/sapientpants/sf-scratch/check-runs/141084690518/annotations
+HTTP/2 200 
+date: Sat, 28 Nov 2026 19:04:32 GMT
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: F893:177B:AE21466:1084367C:6B0B25C0
+
+[
+  {
+    "path": ".github",
+    "blob_href": "https://github.com/sapientpants/sf-scratch/blob/f7ee83f55aceeec124b110e058279bccf2f10115/.github",
+    "start_line": 1,
+    "start_column": null,
+    "end_line": 1,
+    "end_column": null,
+    "annotation_level": "failure",
+    "title": "",
+    "message": "The deployment was rejected or didn't satisfy other protection rules.",
+    "raw_details": ""
+  }
+]
+

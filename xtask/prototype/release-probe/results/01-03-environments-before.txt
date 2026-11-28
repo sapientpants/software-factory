@@ -1,0 +1,13 @@
+2026-11-28T19:00:37Z op GET /repos/sapientpants/sf-scratch/environments
+HTTP/2 200 
+date: Sat, 28 Nov 2026 19:00:37 GMT
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: EAEE:356174:EBB560A:163BEC0C:6B0B24D5
+
+{
+  "total_count": 0,
+  "environments": [
+
+  ]
+}
+

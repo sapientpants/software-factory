@@ -1,0 +1,47 @@
+2026-11-28T19:04:09Z op GET /repos/sapientpants/sf-scratch/actions/runs/46179190811/pending_deployments
+HTTP/2 200 
+date: Sat, 28 Nov 2026 19:04:09 GMT
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: F306:1755:C80C51F:12ED3A61:6B0B25A9
+
+[
+  {
+    "environment": {
+      "id": 28868982688,
+      "node_id": "EN_kwDOVzkiD88AAAAGuLm3oA",
+      "name": "release",
+      "url": "https://api.github.com/repos/sapientpants/sf-scratch/environments/release",
+      "html_url": "https://github.com/sapientpants/sf-scratch/deployments/activity_log?environments_filter=release"
+    },
+    "wait_timer": 0,
+    "wait_timer_started_at": null,
+    "current_user_can_approve": true,
+    "reviewers": [
+      {
+        "type": "User",
+        "reviewer": {
+          "login": "sapientpants",
+          "id": 305936,
+          "node_id": "MDQ6VXNlcjMwNTkzNg==",
+          "avatar_url": "https://avatars.githubusercontent.com/u/305936?u=4e096f922cf66be08cd39c319c50e5d77a01099e&v=4",
+          "gravatar_id": "",
+          "url": "https://api.github.com/users/sapientpants",
+          "html_url": "https://github.com/sapientpants",
+          "followers_url": "https://api.github.com/users/sapientpants/followers",
+          "following_url": "https://api.github.com/users/sapientpants/following{/other_user}",
+          "gists_url": "https://api.github.com/users/sapientpants/gists{/gist_id}",
+          "starred_url": "https://api.github.com/users/sapientpants/starred{/owner}{/repo}",
+          "subscriptions_url": "https://api.github.com/users/sapientpants/subscriptions",
+          "organizations_url": "https://api.github.com/users/sapientpants/orgs",
+          "repos_url": "https://api.github.com/users/sapientpants/repos",
+          "events_url": "https://api.github.com/users/sapientpants/events{/privacy}",
+          "received_events_url": "https://api.github.com/users/sapientpants/received_events",
+          "type": "User",
+          "user_view_type": "public",
+          "site_admin": false
+        }
+      }
+    ]
+  }
+]
+

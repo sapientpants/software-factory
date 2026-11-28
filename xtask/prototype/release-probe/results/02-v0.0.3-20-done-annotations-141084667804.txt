@@ -1,0 +1,10 @@
+2026-11-28T19:04:32Z op GET /repos/sapientpants/sf-scratch/check-runs/141084667804/annotations
+HTTP/2 200 
+date: Sat, 28 Nov 2026 19:04:31 GMT
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: F23E:2BBC63:EF5DB5E:169B1C94:6B0B25BF
+
+[
+
+]
+

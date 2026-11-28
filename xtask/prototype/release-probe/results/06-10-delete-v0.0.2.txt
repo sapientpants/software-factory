@@ -1,0 +1,7 @@
+2026-11-28T19:11:33Z op DELETE /repos/sapientpants/sf-scratch/git/refs/tags/v0.0.2
+HTTP/2 204 
+date: Sat, 28 Nov 2026 19:11:33 GMT
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: ED23:1786:91B0AF9:DCDA9D6:6B0B2764
+
+

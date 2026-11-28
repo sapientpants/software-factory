@@ -5,7 +5,9 @@
 # The dot directories hold code too: the workflows, the hooks and the
 # settings of the session hooks. git's own directory is no part of the tree.
 ignore-hidden = false
-extend-exclude = ["/.git/"]
+# The responses that probe P-35 recorded, kept as GitHub sent them (prototype
+# branch only).
+extend-exclude = ["/.git/", "/xtask/prototype/release-probe/results/"]
 
 # The records under docs/research/ are left as written. What typos has to
 # accept there is said here, for the records that need it alone. typos matches

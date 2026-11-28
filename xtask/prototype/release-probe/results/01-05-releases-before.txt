@@ -1,0 +1,10 @@
+2026-11-28T19:00:38Z op GET /repos/sapientpants/sf-scratch/releases
+HTTP/2 200 
+date: Sat, 28 Nov 2026 19:00:38 GMT
+x-github-api-version-selected: 2026-03-10
+x-github-request-id: F89F:2282C3:F8E3004:177BA112:6B0B24D6
+
+[
+
+]
+

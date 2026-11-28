@@ -1,6 +1,6 @@
 # Probe P-35: the release workflow, its environment and the tag ruleset
 
-Throwaway code for #139, on the branch `prototype/release-probe`, which is pushed and never merged. It answers probe P-35 (SPEC 23.2) on the scratch repository, `sapientpants/sf-scratch`, before the release workflow of DEV-12 is merged. Every step is the operator's (BOOT-1a, D-16): a session wrote the scripts and runs none of them.
+Throwaway code for #139, on the branch `prototype/release-probe`, which is pushed and never merged. It answers probe P-35 (SPEC 23.2) on the scratch repository (`OWNER` and `REPO` in `lib.sh`), before the release workflow of DEV-12 is merged. Every step is the operator's (BOOT-1a, D-16): a session wrote the scripts and runs none of them.
 
 ## What it observes
 
@@ -17,7 +17,7 @@ Throwaway code for #139, on the branch `prototype/release-probe`, which is pushe
 
 ## Before
 
-- On the Mac: `gh` logged in as `sapientpants` with the scopes `repo` and `workflow`, `git`, `curl`, `jq`, `openssl`, and `shasum`.
+- On the Mac: `gh` logged in as the operator's account, which owns the scratch repository and holds its admin role, with the scopes `repo` and `workflow`, `git`, `curl`, `jq`, `openssl`, and `shasum`.
 - The scratch App's key at `~/Projects/sf-scratch-app/sf-scratch-app.2026-11-25.private-key.pem` (`17-scratch-app`), or its path in `SF_SCRATCH_APP_KEY`. Only `04-app.sh` reads it.
 - The scripts clone the scratch repository into `~/.cache/sf-p35`, or into `SF_P35_WORK`. They write what they observe under `results/` beside them.
 

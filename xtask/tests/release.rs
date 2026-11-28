@@ -91,8 +91,8 @@ fn map(lines: &[Line<'_>]) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Each job by name, with its lines.
-fn jobs<'a>(lines: &'a [Line<'a>]) -> Vec<(String, &'a [Line<'a>])> {
+/// Each job by name, with its lines and the indentation of its keys.
+fn jobs<'a>(lines: &'a [Line<'a>]) -> Vec<(String, &'a [Line<'a>], usize)> {
     let Some(jobs) = block(lines, 0, "jobs") else {
         panic!("the workflow has no jobs");
     };
@@ -101,7 +101,12 @@ fn jobs<'a>(lines: &'a [Line<'a>]) -> Vec<(String, &'a [Line<'a>])> {
         .filter(|line| line.indent == indent)
         .filter_map(|line| {
             let name = unquote(line.text).strip_suffix(':')?.to_owned();
-            Some((name.clone(), block(jobs, indent, &name)?))
+            let job = block(jobs, indent, &name)?;
+            Some((
+                name,
+                job,
+                job.first().map_or(indent + 2, |line| line.indent),
+            ))
         })
         .collect()
 }
@@ -113,7 +118,10 @@ fn environment(job: &[Line<'_>], indent: usize) -> Option<String> {
     })
 }
 
-const WRITES: [&str; 3] = ["contents", "id-token", "attestations"];
+/// The version of the row "Release" of SPEC 19.2.
+const CARGO_AUDITABLE: &str = "0.7.8";
+
+const RELEASE_WRITE_PERMISSIONS: [&str; 3] = ["contents", "id-token", "attestations"];
 
 #[test]
 fn the_workflow_runs_on_a_pushed_tag_v_and_on_no_other_event() {
@@ -165,8 +173,7 @@ fn the_write_permissions_are_held_by_the_jobs_of_the_environment_release_alone()
     let text = workflow();
     let lines = lines(&text);
     let mut holders = Vec::new();
-    for (name, job) in jobs(&lines) {
-        let indent = job.first().map_or(4, |line| line.indent);
+    for (name, job, indent) in jobs(&lines) {
         let permissions = block(job, indent, "permissions")
             .map(map)
             .unwrap_or_default();
@@ -185,13 +192,17 @@ fn the_write_permissions_are_held_by_the_jobs_of_the_environment_release_alone()
             "the job {name} holds {writes:?} outside the environment `release`"
         );
         assert!(
-            writes.iter().all(|scope| WRITES.contains(&scope.as_str())),
+            writes
+                .iter()
+                .all(|scope| RELEASE_WRITE_PERMISSIONS.contains(&scope.as_str())),
             "the job {name} holds {writes:?}, beyond the three of DEV-12"
         );
         holders.push((name, writes.len()));
     }
     assert!(
-        holders.iter().any(|(_, count)| *count == WRITES.len()),
+        holders
+            .iter()
+            .any(|(_, count)| *count == RELEASE_WRITE_PERMISSIONS.len()),
         "no job of the environment `release` holds the three write permissions: {holders:?}"
     );
 }
@@ -200,8 +211,7 @@ fn the_write_permissions_are_held_by_the_jobs_of_the_environment_release_alone()
 fn the_job_that_attests_and_publishes_runs_in_the_environment_release() {
     let text = workflow();
     let lines = lines(&text);
-    for (name, job) in jobs(&lines) {
-        let indent = job.first().map_or(4, |line| line.indent);
+    for (name, job, indent) in jobs(&lines) {
         let attests = job
             .iter()
             .any(|line| line.text.contains("uses: actions/attest@"));
@@ -274,8 +284,7 @@ fn it_uses_no_cache() {
 fn every_job_runs_on_ubuntu_24_04() {
     let text = workflow();
     let lines = lines(&text);
-    for (name, job) in jobs(&lines) {
-        let indent = job.first().map_or(4, |line| line.indent);
+    for (name, job, indent) in jobs(&lines) {
         let runner = scalar(job, indent, "runs-on");
         assert!(
             matches!(
@@ -328,8 +337,10 @@ fn the_programs_that_the_workflow_downloads_are_pinned() {
         "the workflow installs the cargo-auditable that `dist plan` names, which is the latest"
     );
     assert!(
-        text.contains("https://github.com/rust-secure-code/cargo-auditable/releases/download/v"),
-        "the workflow installs no cargo-auditable of a given version"
+        text.contains(&format!(
+            "https://github.com/rust-secure-code/cargo-auditable/releases/download/v{CARGO_AUDITABLE}/cargo-auditable-installer.sh"
+        )),
+        "the workflow does not install cargo-auditable {CARGO_AUDITABLE}"
     );
     assert!(
         !text.contains("/releases/latest/"),

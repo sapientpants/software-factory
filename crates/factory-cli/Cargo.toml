@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 clap.workspace = true
@@ -22,3 +23,8 @@ workspace = true
 [[bin]]
 name = "sf"
 path = "src/main.rs"
+
+# The release (SPEC DEV-12): cargo-dist builds this package although the
+# workspace publishes nothing to crates.io.
+[package.metadata.dist]
+dist = true

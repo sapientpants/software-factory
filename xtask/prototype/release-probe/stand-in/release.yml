@@ -1,0 +1,67 @@
+# Stand-in for the release workflow of SPEC DEV-12, for probe P-35 (#139) on the
+# scratch repository. Throwaway code: it is pushed to `probe/p-35` of
+# `sapientpants/sf-scratch` and never to the factory repository.
+#
+# It keeps what DEV-12 asks of the workflow and builds no `sf`: the archive
+# holds one text file that names the tag, the commit and the run, so that each
+# run's archive has a digest of its own and an attestation that no other run
+# shares. `cargo-dist` did not generate it.
+
+name: Release
+
+# DEV-12: a tag `v*` is pushed, and no other event.
+on:
+  push:
+    tags: ["v*"]
+
+# DEV-12, VAL-6: read the contents at the top level, every action pinned to a
+# full commit SHA. The workflow uses no cache (VAL-7).
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Build the archive and the file with its SHA-256
+        run: |
+          name="sf-$GITHUB_REF_NAME-x86_64-unknown-linux-gnu"
+          mkdir -p "$RUNNER_TEMP/out/$name"
+          printf 'probe P-35\nref=%s\nsha=%s\nworkflow=%s\nrun=%s attempt=%s\n' \
+            "$GITHUB_REF" "$GITHUB_SHA" "$GITHUB_WORKFLOW_REF" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            > "$RUNNER_TEMP/out/$name/README"
+          tar -C "$RUNNER_TEMP/out" -czf "$name.tar.gz" "$name"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          cat "$name.tar.gz.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive
+          path: |
+            sf-*.tar.gz
+            sf-*.tar.gz.sha256
+          if-no-files-found: error
+
+  # DEV-12: the job that holds the write permissions runs in the environment
+  # `release`, and no other job holds them.
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: archive
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: sf-*.tar.gz
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes "Probe P-35: a stand-in release." \
+            sf-*.tar.gz sf-*.tar.gz.sha256

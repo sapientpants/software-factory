@@ -5036,3 +5036,105 @@ With this part P-37 is answered. Three things that it touches are left to the wo
 - **A subagent's task output in the sandbox.** P-36 found it under `$TMPDIR/claude-<uid>/` on Linux outside a sandbox, and this round found the CLI's task directory there inside one. The contract test asserts where the CLI keeps it (19.4), and it runs inside the sandbox (CLI-8).
 - **A stop before the result,** which AG-12 says the CLI answers with its result message, and which the part of #164 above left for an agent session.
 - **The agent session on the server,** which step 7 of BOOT-3 runs from `v0.1.0`.
+
+## P-35: the release workflow, its environment and the tag ruleset
+
+Answered 2026-11-28 for #139, on `sapientpants/sf-scratch`, between 19:00 and 19:12 UTC. The scratch repository is public and belongs to a personal account, as the factory repository does. A stand-in for the release workflow of DEV-12 ran there, with the environment and the ruleset that DEV-12 describes. The operator ran every step from the Mac. The session wrote the scripts and ran none of them (BOOT-1a, D-16). The question of the ruleset was observed with the scratch App's installation token, as 23.2 asks of an answer about what an identity may do. GitHub's documentation was not read.
+
+**Answer.**
+
+- **The environment held the job until the reviewer approved, and the reviewer was the account that pushed the tag.** The environment `release` admitted tags `v*` alone, named the operator as its one required reviewer, and did not prevent self-review. For each of three tags that the operator pushed, the job `build` ran, and the job `publish`, the one in the environment, waited. The run had the status `waiting`, and the pending deployment named the operator as reviewer with `current_user_can_approve` true. The page of the run offered the operator the review. The job did not start until the operator approved, 30 s and 41 s after it began to wait for `v0.0.1` and `v0.0.2`; each then published its release. For `v0.0.3` the operator rejected it: `publish` ended in `failure` with no step run, and no release was made.
+- **The environment refused every other ref, without asking for a review.** The job `environment` of a second workflow asked for `release` from the branch `probe/p-35` and from the tag `p35-env`. Both failed with no step run and no pending review, with the annotations `Branch "probe/p-35" is not allowed to deploy to release due to environment protection rules.` and `Tag "p35-env" is not allowed to deploy to release due to environment protection rules.` GitHub still recorded a deployment to `release` for each of the two refs.
+- **The ruleset refused the App each write to a tag `v*`, and took each from the operator.** The App's token, which holds Contents: write and is on no bypass list, was refused the creation, the update and the deletion of a tag `v*`, over REST and over git: six refusals. GitHub's rule suites recorded each as `fail` for `sf-scratch-app[bot]`. The same six writes on a tag that the ruleset does not cover went through for the App, so the refusals were the ruleset's. The operator's token, through the bypass of the repository-admin role, made the same six writes on a tag `v*` and pushed the three tags of the runs. git reported each with `Bypassed rule violations`, and the rule suites recorded each as `bypass`. None of the operator's writes asked for anything more.
+- **`gh attestation verify` with the three options accepted each archive with its own tag, and refused the others.** It accepted the archive of `v0.0.1` and that of `v0.0.2` against the release workflow and their own tags. It refused each against the other's tag, and refused the archive that the second workflow attested from the branch, against the release workflow with either ref. The second workflow's archive was accepted with its own workflow and its own ref, so a refusal was not a missing attestation.
+- **Without the options, `gh` accepted the archive.** `gh attestation verify` with `--repo` alone exited with 0, so the options, and not the repository, are what hold an archive to the release workflow and its tag (DEV-13).
+- **`--source-ref` takes the full ref.** `v0.0.1` was refused against an archive of `refs/tags/v0.0.1`. `--signer-workflow` took the path with and without the host `github.com`.
+
+### Found on the way
+
+- **A wrong signing workflow is named nowhere in the error.** Against `--signer-workflow` of another workflow, `gh` said `Error: verifying with issuer "sigstore.dev"` and nothing else. A wrong source ref is named: `expected SourceRepositoryRef to be refs/tags/v0.0.2, got refs/tags/v0.0.1`.
+- **The environment lets administrators bypass its rules.** Read back after its creation, it had `can_admins_bypass` true, which the call that created it did not set. The operator is the repository's admin and its reviewer, and the factory's App is neither (GH-11), so this lets no one but the operator past the review. Whether an admin's run waits or deploys at once was not tried.
+- **The rule suites tell a refusal from a bypass by actor.** `GET /rulesets/rule-suites` listed each of the App's six writes with `result` `fail` and each of the operator's nine with `bypass`. Over REST the refusal of a creation said `Reference update failed`, as P-1 found for a ruleset on `factory/**`. Those of an update and a deletion said `Repository rule violations found` with the rule.
+
+### Method
+
+The scripts, the stand-in workflows and every response are on the branch `prototype/release-probe`, at commit [`f7e15db`](https://github.com/sapientpants/software-factory/tree/f7e15dba41a18553745a0a9a3db1e534f2f8c03a/xtask/prototype/release-probe), under `results/`. They are throwaway code. Each REST response is kept with its status line, its date, its API version and its request id. A git push is kept with git's output and its exit code. Requests went out under `X-GitHub-Api-Version: 2026-03-10`, the version GH-17 pins.
+
+1. **`01-setup.sh`**, with the operator's token. It created the environment `release` with `wait_timer` 0, `prevent_self_review` false, the operator as reviewer, and a deployment policy of type `tag` named `v*`. It then created the ruleset `p35-tags`, of target `tag`, enforcement `active`, `refs/tags/v*`, the rules `creation`, `update` and `deletion`, and the bypass actor `RepositoryRole` 5 with mode `always`. Last, it pushed `probe/p-35`: a commit `f7ee83f` on `main` that adds the two workflows. The environment came first, since a job that names an environment that does not exist creates it, unprotected.
+2. **`02-tag.sh`**, three times, for `v0.0.1`, `v0.0.2` and `v0.0.3`, each at `f7ee83f`. The operator pushed the tag over git and approved the first two runs on their pages and rejected the third. The script kept the run, its jobs, the pending deployment and the deployment statuses while the job waited, and the run, the review and the release afterwards, and downloaded the release.
+3. **`03-other.sh`**: the run of the second workflow on the branch, and the run on the tag `p35-env`, which the operator pushed. It downloaded the archive that the branch's run attested.
+4. **`04-app.sh`**, with the scratch App's installation token, restricted to the scratch repository and revoked at its end (204), and with the operator's. Every tag pointed at `main` or at its parent, which hold no workflow, so no write started a run.
+5. **`05-verify.sh`**, with the operator's `gh` login on the Mac.
+6. **`06-cleanup.sh`** deleted the two releases, the tags, the ruleset, the environment and the branch. Read afterwards, the repository had no ruleset, no environment, no tag and no release. The workflow runs, their artifacts and the attestations stay; the attestations are in the public transparency log of Sigstore.
+
+| | |
+|---|---|
+| The Mac | macOS 27.0.1, `gh` 2.105.0, git 2.56.1, `curl`, `openssl` |
+| The stand-in release workflow | `on: push: tags: ["v*"]`; top-level `contents: read`; actions pinned to commits: `upload-artifact` v7.0.2, `download-artifact` v8.0.2, `attest-build-provenance` v4.2.2; no cache. The job `build` on `ubuntu-24.04` wrote an archive of one text file that names the tag, the commit and the run, and the file with its SHA-256. The job `publish` in the environment `release` held `contents: write`, `id-token: write` and `attestations: write`, attested the archive and made the release with `gh release create`. `cargo-dist` did not generate it, and no `sf` was built |
+| The second workflow | On the branch `probe/p-35` and on tags `p35-*`. The job `attest`, in no environment, built an archive of the same kind and attested it. It is a counter-example, and holds the write permissions of an attestation outside `release` for that reason. The job `environment` asked for `release` |
+| The App | The scratch App, 5926866 (`17-scratch-app`). The token held the seven permissions of 5.7 and no other |
+
+### The runs
+
+| Tag | Run | `publish` waited from | The operator | `publish` | Release |
+|---|---|---|---|---|---|
+| `v0.0.1` | 46178941471 | 19:01:20 | approved | started 19:01:50, `success` | made, downloaded |
+| `v0.0.2` | 46179055308 | 19:02:40 | approved | started 19:03:21, `success` | made, downloaded |
+| `v0.0.3` | 46179190811 | 19:04:05 | rejected | `failure` at 19:04:26, no step | none (404) |
+
+| Ref | Workflow | Run | `attest` | `environment` |
+|---|---|---|---|---|
+| `probe/p-35` | Other | 46178899162 | `success` | `failure`, no step: `Branch "probe/p-35" is not allowed to deploy to release due to environment protection rules.` |
+| `p35-env` | Other | 46179277232 | `success` | `failure`, no step: `Tag "p35-env" is not allowed to deploy to release due to environment protection rules.` |
+
+### The ruleset
+
+`v0.0.1` existed at `f7ee83f`. Each App write named `main`, `17d8464`, or its parent `198d856`.
+
+| Who | Write | Tag | Answer |
+|---|---|---|---|
+| App | REST create | `v9.0.0` | 422 `Reference update failed` |
+| App | git create | `v9.0.1` | `GH013`, `Cannot create ref due to creations being restricted.`, `[remote rejected] (push declined due to repository rule violations)` |
+| App | REST update | `v0.0.1` | 422 `Repository rule violations found`, `Cannot update this protected ref.` |
+| App | git update, forced | `v0.0.1` | `GH013`, rejected |
+| App | REST delete | `v0.0.1` | 422 `Repository rule violations found`, `Cannot delete this tag` |
+| App | git delete | `v0.0.1` | `GH013`, rejected |
+| App | the same six | `probe-p35-app-rest`, `probe-p35-app-git` | 201, 200 and 204 over REST, and accepted over git |
+| Operator | REST create, update, delete | `v9.1.0` | 201, 200, 204 |
+| Operator | git create, forced update, delete | `v9.1.1` | accepted, each with `Bypassed rule violations for refs/tags/v9.1.1` and the rule |
+
+Afterwards `v0.0.1` was still at `f7ee83f`, and neither `v9.0.0` nor `v9.0.1` existed.
+
+### The verification
+
+Each case is `gh attestation verify <archive> --repo sapientpants/sf-scratch` with the options shown, all three with `--deny-self-hosted-runners` but the last. `release.yml` and `other.yml` stand for `sapientpants/sf-scratch/.github/workflows/<file>`.
+
+| Archive | `--signer-workflow` | `--source-ref` | Exit | What it said |
+|---|---|---|---|---|
+| `v0.0.1` | `release.yml` | `refs/tags/v0.0.1` | 0 | |
+| `v0.0.2` | `release.yml` | `refs/tags/v0.0.2` | 0 | |
+| `v0.0.1` | `release.yml` | `refs/tags/v0.0.2` | 1 | `expected SourceRepositoryRef to be refs/tags/v0.0.2, got refs/tags/v0.0.1` |
+| `v0.0.2` | `release.yml` | `refs/tags/v0.0.1` | 1 | `expected SourceRepositoryRef to be refs/tags/v0.0.1, got refs/tags/v0.0.2` |
+| other | `release.yml` | `refs/tags/v0.0.1` | 1 | `verifying with issuer "sigstore.dev"` |
+| other | `release.yml` | `refs/heads/probe/p-35` | 1 | `verifying with issuer "sigstore.dev"` |
+| other | `other.yml` | `refs/tags/v0.0.1` | 1 | `expected SourceRepositoryRef to be refs/tags/v0.0.1, got refs/heads/probe/p-35` |
+| other | `other.yml` | `refs/heads/probe/p-35` | 0 | |
+| `v0.0.1` | `github.com/` and `release.yml` | `refs/tags/v0.0.1` | 0 | |
+| `v0.0.1` | `release.yml` | `v0.0.1` | 1 | `expected SourceRepositoryRef to be v0.0.1, got refs/tags/v0.0.1` |
+| `v0.0.1` | none | none, and no `--deny-self-hosted-runners` | 0 | |
+
+The certificate of the first case names the signer `https://github.com/sapientpants/sf-scratch/.github/workflows/release.yml@refs/tags/v0.0.1`, the source ref `refs/tags/v0.0.1`, the commit `f7ee83f`, the trigger `push`, the runner environment `github-hosted` and the run 46178941471.
+
+### Not observed
+
+- **A self-hosted runner.** None was used, so no case shows `--deny-self-hosted-runners` refusing anything.
+- **The release workflow that `cargo-dist` generates,** and an archive of `sf`. The stand-in keeps the rules of DEV-12 and none of the tool's output.
+- **The factory repository and the factory's App.** Both were stood in for by the scratch repository and the scratch App, which hold what GH-11 and 5.7 give the factory's.
+- **A run of an admin past the review,** which `can_admins_bypass` would allow.
+- **`prevent_self_review` true,** under which the operator could not approve their own tag.
+
+### What changed in the spec
+
+1. DEV-12: the environment does not prevent self-review, and what was observed takes the place of what nobody observed.
+2. DEV-13: `--source-ref` takes the full ref, and without the three options `gh` accepts an attestation of any workflow of the repository.
+3. The row of this probe in 23.2.

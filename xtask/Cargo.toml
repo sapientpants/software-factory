@@ -11,6 +11,9 @@ license.workspace = true
 pulldown-cmark.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+toml.workspace = true
+
 # xtask is exempt from the workspace lints (SPEC 19.3).
 [lints.clippy]
 disallowed_methods = "allow"

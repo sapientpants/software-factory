@@ -4979,3 +4979,60 @@ The test binaries `crates/factory-sandbox/tests/sandbox.rs` and `crates/factory-
 
 - **The hosted runners,** with bubblewrap 0.9.0, until the CI workflow has run on this pull request.
 - **An agent session** under the stop sequence, which answers the protocol interrupt or SIGINT with its result message (AG-12), with the rest of the operator's issue (#138).
+
+## P-37, the last part: the agent session and the temporary directory
+
+Answered 2026-11-28 for #138, by three sessions of the agent CLI that the operator started in the development VM with the agent form of `sf sandbox exec` (CLI-6), from a debug build of `main` at `3c5ad4f`. It is the first time that a session of the agent CLI ran in the factory's own sandbox: under its filter, behind its proxy and with `TMPDIR` at `/tmp`. Step 7 of M0's exit check (BOOT-3) was run in the VM in the form that the server will run it, with a development build in place of `v0.1.0`.
+
+**Answer.**
+
+- **A session completes, and step 7 passes.** In an empty directory, with a prompt that asked for one shell command to be run and its output reported, the session used the Bash tool once and ended in a `result` line of subtype `success` with `is_error` false, after 2 turns. `sf sandbox exec` exited with 0 and the proxy's denied-request log was empty. The same held for the other two sessions.
+- **It completes where no name resolves.** The shell command found no `/etc/resolv.conf`, and `getent hosts api.anthropic.com` exited with 2. The CLI handed the name to the proxy through the variables of SEC-10b, and its model requests reached `api.anthropic.com`. The proxy reported no denied request and no unreachable host.
+- **The filter refused `clone3`, and nothing else.** Under `strace -f`, of the calls that the table of SEC-6e names, 3 calls of `clone3` failed with `ENOSYS`, the code of their row. One, with `CLONE_VM|CLONE_VFORK`, is how the C library starts a program, and it was the first process's, which started the CLI with it (SEC-10a): the same pid had made bubblewrap's `unshare` before it became the first process, took the SIGINT from outside the namespace and reaped PID 2. The other two created a thread, in the CLI and in a process below it. The CLI started and the session completed, so the C library fell back to `clone`, as it did for the cold build. No other call of the table failed with the code of its row. No call of `io_uring_setup` failed, so the session made none. The table did not change.
+- **The socket lies under `/tmp`.** `system/init` gave `messaging_socket_path` as `/tmp/cc-socks/2.sock`, and the Bash tool's commands were given `CLAUDE_CODE_MESSAGING_SOCKET` with the same path. The CLI took the directory that `TMPDIR` names, so the condition of SEC-6c held: `/` had mode 0755 and `/tmp` 0700, both the worker's user's. The CLI is PID 2 of the sandbox, below the first process (SEC-10a), which gives the name of the socket.
+- **The CLI's task output lies under `/tmp`.** The output of the Bash tool's command was the regular file `/tmp/claude-502/-work/<session id>/tasks/<task id>.output`, the directory in which P-36 found a subagent's task output on Linux, outside any sandbox.
+- **A subagent's task output was not observed.** The agent form gives a session the Bash tool and no other (CLI-6), so the probe gave the session a shell command that would start a second session, with the Agent tool. The Bash tool's environment did not hold `CLAUDE_CODE_OAUTH_TOKEN`, so the script started none.
+- **The host ended each session within 0.8 s of its result.** It ends the session at its first `result` line by the stop sequence of AG-12. The wall-clock time that `sf` reported lay 0.4 s, 0.8 s and 0.4 s above the `duration_ms` of the result line, so the interrupt that opens the sequence ended the CLI and the SIGTERM after 10 s was not needed. Under `strace` the CLI received a SIGINT from the first process, which had passed it on. A stop before the result was not tried.
+
+### Found on the way
+
+- **A refused session ends in `success`.** In a first round of the same three sessions, the token file held text that was no token. The CLI made its model requests, got `401` twice and gave up. It then wrote a `result` line of subtype `success`, with `is_error` true, `api_error_status` 401 and the text `Failed to authenticate. API Error: 401 Invalid bearer token`, after 0 uses of the Bash tool. `sf sandbox exec` reported the subtype `success` and exited with 0, as CLI-6 then said it would. Step 7 failed only on the count of Bash uses. The agent form now exits with 0 only where `is_error` is false too, and reports it.
+- **The requests of the refused round reached the API too,** with the denied-request log empty: the `401` came with `api_error_origin` `first_party`.
+- **The CLI hands its token to no tool command.** Its Bash tool's commands ran without `CLAUDE_CODE_OAUTH_TOKEN`, although the CLI was started with it. Nothing in this specification relies on that: the CLI itself holds the token, and a worker can read the environment of the CLI's process (SEC-6a).
+- **One `unshare` before the filter.** `unshare(CLONE_NEWUSER)` failed once with `ENOSPC`. The filter answers `unshare` with `EPERM`, so the call came before it was applied. It is bubblewrap's own, made under `--disable-userns` (SEC-6b).
+
+### Method
+
+`~/sf/p138.sh` in the VM, written by the session and run by the operator. It cloned the factory repository from GitHub without a credential at `3c5ad4f` and built `sf` with `cargo build --locked -p factory-cli`. It wrote an operator configuration below a home of its own, with a data directory, level `process`, `[credentials] subscription_token_file` and `[agent] cli`. `sf doctor` passed with it. The operator installed Claude Code 2.1.326 in the VM with its installer, at `~/.local/bin/claude`. They wrote a token that `claude setup-token` gave them on the Mac into a file of mode 0600 outside the repository, from the clipboard. No value of it was printed. Each session was `sf sandbox exec --json --dir <directory> --model claude-opus-5-5 --agent <prompt>`, with the stream on the standard output and the report on the standard error.
+
+1. **`step7`**, in an empty directory. The prompt asked for one shell command to be run with the Bash tool and its output reported, and nothing else. The command printed `id`, `TMPDIR` and `CLAUDE_CODE_MESSAGING_SOCKET`, whether the tool's environment held the token, the mode and owner of `/` and `/tmp` and of everything under `/tmp`, and whether `/etc/resolv.conf` existed and `api.anthropic.com` resolved.
+2. **`trace`**, the same in another empty directory, under `strace -f -qq -Z` from Debian's `strace` 6.13 with `-e trace=` set to the calls of the table of SEC-6e. It printed only the calls of the table that failed, so it printed no buffer. The operator installed `strace` for it and removed it again.
+3. **`subagent`**, in a directory that held a script and a prompt. The session was asked to run the script with a timeout of 600 s. Where the tool's environment held the token, the script would have started a second session with the flags of AG-1 and the tools `Bash` and `Agent`, whose prompt asked for one subagent.
+
+After the sessions the script counted the files of its output that held the value of the token, with `grep -F -f` on the token file, and found none.
+
+| | |
+|---|---|
+| Where | The development VM `sf-dev` of DEV-3, as in the parts of P-37 above: Debian 13, kernel `6.12.115+deb13.1-cloud-arm64`, aarch64, bubblewrap 0.12.0 |
+| Agent CLI | Claude Code 2.1.326, the version that AG-5 names to be tried first |
+| When | 2026-11-28, by the operator |
+| `step7` | Exit 0; 9.737 s; 1 use of the Bash tool; 2 turns; $0.042 as the CLI reports it; no denied request |
+| `trace` | Exit 0; 10.309 s; 1 use of the Bash tool; 45 failed calls of the table, of which 3 calls of `clone3` with `ENOSYS`. The other 42 were 41 calls of `ioctl`, 40 of them on a descriptor that is no terminal (`ENOTTY`) and one `FICLONE` (`EOPNOTSUPP`), and the `unshare` above. The script's own count, 60, took in 15 lines of strace that report a signal |
+| `subagent` | Exit 0; 5.517 s; 1 use of the Bash tool; no second session |
+| Each | `sandbox-exec` below the data directory was empty afterwards |
+
+### What changed in the spec
+
+1. CLI-6: the agent form reports `is_error` and exits with 0 only where it is false; BOOT-3, step 7, with it.
+2. SEC-6c: where the CLI placed its socket and its task output in the sandbox.
+3. SEC-6e: what a session did under the filter.
+4. SEC-10b: that the agent CLI completes without a resolver.
+5. The row of this probe in 23.2.
+
+### Left to other work
+
+With this part P-37 is answered. Three things that it touches are left to the work that observes them.
+
+- **A subagent's task output in the sandbox.** P-36 found it under `$TMPDIR/claude-<uid>/` on Linux outside a sandbox, and this round found the CLI's task directory there inside one. The contract test asserts where the CLI keeps it (19.4), and it runs inside the sandbox (CLI-8).
+- **A stop before the result,** which AG-12 says the CLI answers with its result message, and which the part of #164 above left for an agent session.
+- **The agent session on the server,** which step 7 of BOOT-3 runs from `v0.1.0`.

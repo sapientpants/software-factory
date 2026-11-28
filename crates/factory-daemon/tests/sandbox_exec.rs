@@ -923,6 +923,7 @@ fn a_session_that_ends_in_success_reports_it_and_its_uses_of_the_bash_tool() {
         report.ended,
         Ended::Session(Session {
             result: Some("success".to_owned()),
+            is_error: Some(false),
             bash_uses: 2
         })
     );
@@ -1071,6 +1072,7 @@ fn a_session_that_ends_in_another_subtype_fails() {
         report.ended,
         Ended::Session(Session {
             result: Some("error_max_turns".to_owned()),
+            is_error: Some(true),
             bash_uses: 1
         })
     );
@@ -1079,7 +1081,7 @@ fn a_session_that_ends_in_another_subtype_fails() {
     assert!(
         report
             .text()
-            .starts_with("sf sandbox exec: the session ended in a result of subtype \"error_max_turns\"\n  uses of the Bash tool: 1\n"),
+            .starts_with("sf sandbox exec: the session ended in a result of subtype \"error_max_turns\", is_error true\n  uses of the Bash tool: 1\n"),
         "{}",
         report.text()
     );
@@ -1088,6 +1090,51 @@ fn a_session_that_ends_in_another_subtype_fails() {
     assert_eq!(json["bash_uses"], 1);
     assert!(json.get("exit_status").is_none(), "{json}");
     assert_eq!(scratch.left(), Some(Vec::new()));
+}
+
+#[test]
+fn a_result_of_subtype_success_that_is_an_error_fails() {
+    // Claude Code 2.1.326 ended so where the API refused the token (P-37).
+    let refused = r#"{"type":"result","subtype":"success","is_error":true,"api_error_status":401,"result":"Failed to authenticate. API Error: 401 Invalid bearer token"}"#;
+    // And a result line that does not say whether it is one.
+    let unsaid = r#"{"type":"result","subtype":"success"}"#;
+
+    for (line, is_error) in [(refused, Some(true)), (unsaid, None)] {
+        let scratch = Scratch::new("agent-is-error");
+        let cli = agent_cli(&scratch, &[BASH_USE, line], false);
+
+        let (report, _) = exec(
+            &agent_config(&scratch, &cli),
+            &agent_request(&scratch.work()),
+            &OnTheHost::new(),
+            None,
+        );
+        let report = report.unwrap();
+
+        assert_eq!(
+            report.ended,
+            Ended::Session(Session {
+                result: Some("success".to_owned()),
+                is_error,
+                bash_uses: 1
+            })
+        );
+        assert_eq!(report.code(), 1, "{line}");
+        assert_eq!(report.exit_code(), std::process::ExitCode::FAILURE);
+        let json: serde_json::Value = serde_json::from_str(&report.json()).unwrap();
+        assert_eq!(json["result_subtype"], "success");
+        assert_eq!(json["is_error"], serde_json::json!(is_error));
+        assert!(
+            report
+                .text()
+                .starts_with(&format!(
+                    "sf sandbox exec: the session ended in a result of subtype \"success\", is_error {}\n",
+                    is_error.map_or_else(|| "missing".to_owned(), |is_error| is_error.to_string())
+                )),
+            "{}",
+            report.text()
+        );
+    }
 }
 
 #[test]
@@ -1107,6 +1154,7 @@ fn a_stream_without_a_result_line_fails() {
         report.ended,
         Ended::Session(Session {
             result: None,
+            is_error: None,
             bash_uses: 1
         })
     );
@@ -1142,6 +1190,7 @@ fn a_stop_before_the_result_ends_the_session_without_one() {
         report.unwrap().ended,
         Ended::Session(Session {
             result: None,
+            is_error: None,
             bash_uses: 1
         })
     );
@@ -1225,6 +1274,7 @@ fn a_cli_that_takes_no_message_ends_the_session_without_a_result() {
         report.unwrap().ended,
         Ended::Session(Session {
             result: None,
+            is_error: None,
             bash_uses: 0
         })
     );

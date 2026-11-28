@@ -82,6 +82,28 @@ fn the_first_result_line_ends_the_reading() {
 }
 
 #[test]
+fn the_first_result_line_says_whether_it_is_an_error() {
+    // What Claude Code 2.1.326 wrote where the API refused the token (P-37).
+    let refused = r#"{"type":"result","subtype":"success","is_error":true,"api_error_status":401,"result":"Failed to authenticate. API Error: 401 Invalid bearer token"}"#;
+    let mut stream = Stream::default();
+    assert_eq!(stream.is_error(), None);
+
+    assert_eq!(stream.read(refused), Some("success"));
+    stream.read(r#"{"type":"result","subtype":"success","is_error":false}"#);
+
+    assert_eq!(stream.is_error(), Some(true));
+
+    let mut stream = Stream::default();
+    stream.read(r#"{"type":"result","subtype":"success","is_error":false}"#);
+    assert_eq!(stream.is_error(), Some(false));
+
+    // A result line that does not say is read as no answer.
+    let mut stream = Stream::default();
+    stream.read(r#"{"type":"result","subtype":"success","is_error":"no"}"#);
+    assert_eq!(stream.is_error(), None);
+}
+
+#[test]
 fn a_result_line_without_a_subtype_has_an_empty_one() {
     let mut stream = Stream::default();
 

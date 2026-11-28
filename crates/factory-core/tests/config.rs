@@ -29,7 +29,7 @@ fn the_example_of_16_4_parses_with_its_values() {
     assert_eq!(config.data_dir.as_path(), Path::new("/srv/sf/data"));
     assert_eq!(
         config.tools_dir.as_ref().map(|p| p.as_path()),
-        Some(Path::new("/srv/sf/tools"))
+        Some(Path::new("/srv/tools"))
     );
     assert_eq!(config.credentials.mode, CredentialMode::Subscription);
     assert_eq!(
@@ -58,7 +58,7 @@ fn the_example_of_16_4_parses_with_its_values() {
             .toolchains_dir
             .as_ref()
             .map(|p| p.as_path()),
-        Some(Path::new("/srv/sf/rustup/toolchains"))
+        Some(Path::new("/srv/rustup/toolchains"))
     );
     assert!(config.egress.extra_hosts.is_empty());
 

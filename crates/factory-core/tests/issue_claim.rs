@@ -4,9 +4,10 @@
 //! in the answer (19.4).
 
 use factory_core::issue::{
-    BODY_CAP, ClaimRule, Failed, FailedLine, Method, Reason, Repeated, SectionName, claim_rules,
+    ClaimRule, Failed, FailedLine, Method, Reason, Repeated, SectionName, claim_rules,
     pull_request_title,
 };
+use factory_core::snapshot::BODY_CAP;
 
 #[test]
 fn a_title_without_a_reference_is_its_own_pull_request_title() {

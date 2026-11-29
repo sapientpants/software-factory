@@ -13,6 +13,6 @@ mod section;
 /// The white space that a line of WI-1 and WI-3 may hold around its parts.
 const BLANK: [char; 2] = [' ', '\t'];
 
-pub use claim::{BODY_CAP, ClaimRule, Claimable, claim_rules, pull_request_title};
+pub use claim::{ClaimRule, Claimable, claim_rules, pull_request_title};
 pub use criterion::{Criterion, Failed, FailedLine, IdFault, Method, Reason, criteria};
 pub use section::{NO_RESPONSE, Repeated, Section, SectionName, Sections, parse, sections};

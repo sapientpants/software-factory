@@ -219,6 +219,7 @@ version = "0.1.0"
 dependencies = [
  "icu_casemap",
  "icu_normalizer",
+ "icu_properties",
  "proptest",
  "schemars",
  "serde",

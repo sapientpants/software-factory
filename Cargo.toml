@@ -20,6 +20,9 @@ pulldown-cmark = { version = "=0.13.6", default-features = false }
 # Exact pins, for the fold of VAL-5d (SPEC 19.2).
 icu_casemap = "=2.4.0"
 icu_normalizer = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
+# Exact pin, for the escaped set of GH-5c and the characters that SEC-4
+# removes (SPEC 19.2).
+icu_properties = { version = "=2.4.0", default-features = false, features = ["compiled_data"] }
 # The config row (SPEC 19.2): toml without `display`, since nothing here
 # writes TOML.
 serde = { version = "1", features = ["derive"] }

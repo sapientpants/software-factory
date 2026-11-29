@@ -364,10 +364,12 @@ fn a_file_that_a_tool_reads_beside_its_own_is_known_by_its_path() {
 /// the tests of the matcher of path patterns, whose tables hold examples
 /// of VAL-5b and VAL-5d and pairs of probe P-29 that name Cargo files, and
 /// the tests of the form of a path, whose table holds the examples of GH-5c,
-/// a link at `.cargo` among them.
+/// a link at `.cargo` among them, and the tests of the integrity rules,
+/// whose tables hold the examples of VAL-5e, VAL-5f and VAL-3b.
 const LEFT_OUT: &[&str] = &[
     "crates/factory-core/src/ecosystem/rust.rs",
     "crates/factory-core/tests/ecosystem_rust.rs",
+    "crates/factory-core/tests/integrity.rs",
     "crates/factory-core/tests/path_form.rs",
     "crates/factory-core/tests/path_pattern.rs",
 ];

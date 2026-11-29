@@ -6,8 +6,9 @@
 //! returns data. Where the answer lies on the host's disk, as for the
 //! toolchain, it returns what to look for, and `factory-daemon` looks (WS-7,
 //! 19.1). What this build holds of the interface is the toolchain, the
-//! environment for build output and the registry's hosts; the other concerns of 9.5 join it in the
-//! change that builds each.
+//! environment for build output, the registry's hosts and the paths of the
+//! integrity check that the ecosystem names (11.3, VAL-5e, VAL-5j); the other
+//! concerns of 9.5 join it in the change that builds each.
 
 mod rust;
 
@@ -43,6 +44,20 @@ pub trait Ecosystem {
     /// The hosts of the package registry, which join the egress allowlist
     /// of every sandbox instance (SEC-11).
     fn registry_hosts(&self) -> &'static [&'static str];
+
+    /// The patterns of the built-in protected-path list that name a file
+    /// under which the toolchain or a check tool reads its configuration
+    /// (VAL-5j). They join the patterns of the list that every ecosystem
+    /// shares ([`crate::integrity::PROTECTED`]).
+    fn protected_patterns(&self) -> &'static [&'static str];
+
+    /// The patterns of the built-in deny list that name build output (11.3).
+    /// They join the patterns that every ecosystem shares
+    /// ([`crate::integrity::DENIED`]).
+    fn denied_patterns(&self) -> &'static [&'static str];
+
+    /// The patterns that name a build script by its name alone (VAL-5e).
+    fn build_script_patterns(&self) -> &'static [&'static str];
 }
 
 /// The host triple of the architecture that `sf` was built for (WS-7, 4.4).

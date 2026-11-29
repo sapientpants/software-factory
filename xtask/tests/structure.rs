@@ -359,12 +359,14 @@ fn a_file_that_a_tool_reads_beside_its_own_is_known_by_its_path() {
     }
 }
 
-/// The files of the `rust` implementation of `Ecosystem`, the one place in
-/// the `factory-*` crates that may name a Cargo file or a cargo command
-/// (SPEC 9.5).
-const RUST_ECOSYSTEM: &[&str] = &[
+/// The files of the `factory-*` crates that may name a Cargo file or a cargo
+/// command (SPEC 9.5): the two of the `rust` implementation of `Ecosystem`,
+/// and the tests of the matcher of path patterns, whose tables hold examples
+/// of VAL-5b and VAL-5d and pairs of probe P-29 that name Cargo files.
+const LEFT_OUT: &[&str] = &[
     "crates/factory-core/src/ecosystem/rust.rs",
     "crates/factory-core/tests/ecosystem_rust.rs",
+    "crates/factory-core/tests/path_pattern.rs",
 ];
 
 /// The names that are specific to Cargo and rustup, as SPEC 9.5 lists them.
@@ -391,7 +393,7 @@ fn cargo_name_in(text: &str) -> Option<&'static str> {
 }
 
 #[test]
-fn only_the_rust_ecosystem_names_a_cargo_file_or_a_cargo_command() {
+fn only_the_files_left_out_name_a_cargo_file_or_a_cargo_command() {
     let found: Vec<String> = tree()
         .iter()
         .filter(|path| {
@@ -399,7 +401,7 @@ fn only_the_rust_ecosystem_names_a_cargo_file_or_a_cargo_command() {
                 && path.extension().is_some_and(|extension| extension == "rs")
         })
         .filter(|path| {
-            !RUST_ECOSYSTEM
+            !LEFT_OUT
                 .iter()
                 .any(|allowed| path.as_path() == Path::new(allowed))
         })
@@ -414,14 +416,14 @@ fn only_the_rust_ecosystem_names_a_cargo_file_or_a_cargo_command() {
         .collect();
     assert!(
         found.is_empty(),
-        "files outside the rust implementation of Ecosystem that name a Cargo file or a cargo command (SPEC 9.5): {found:?}"
+        "files that the search does not leave out and that name a Cargo file or a cargo command (SPEC 9.5): {found:?}"
     );
 }
 
 #[test]
-fn the_rust_ecosystem_lies_where_the_search_leaves_it_out() {
+fn the_files_left_out_are_files_of_the_tree() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    for file in RUST_ECOSYSTEM {
+    for file in LEFT_OUT {
         assert!(root.join(file).is_file(), "{file} is no file");
     }
 }

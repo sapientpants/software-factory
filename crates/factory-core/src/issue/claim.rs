@@ -5,10 +5,7 @@
 use super::criterion::{Criterion, Failed, criteria};
 use super::section::{Repeated, SectionName, Sections, parse};
 use crate::outbound::{skip_token, without_references};
-
-/// The cap of the body, in bytes of UTF-8 after the sanitisation of SEC-4:
-/// 32 KiB *(tunable)*. A body is within it when it is no larger.
-pub const BODY_CAP: usize = 32 * 1024;
+use crate::snapshot::BODY_CAP;
 
 /// The title of a pull request, which the host generates from the issue
 /// title after the sanitisation of SEC-4: the title with every reference of

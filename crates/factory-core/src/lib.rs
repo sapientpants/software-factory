@@ -5,3 +5,4 @@ pub mod config;
 pub mod ecosystem;
 pub mod engine;
 pub mod fold;
+pub mod path_pattern;

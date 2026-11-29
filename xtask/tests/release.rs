@@ -6,7 +6,8 @@
 //! generating over the edits; this test is what notices when a regenerated
 //! file lost them. No YAML crate is used (19.2): the test reads the few blocks
 //! it needs by their indentation, which is all a workflow file of this shape
-//! needs.
+//! needs. It also holds the workspace `Cargo.toml` to the profile that `dist`
+//! builds with.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -24,12 +25,16 @@ fn workflow() -> String {
     fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
-fn dist_config() -> toml::Table {
-    let path = root().join("dist-workspace.toml");
+fn toml_file(name: &str) -> toml::Table {
+    let path = root().join(name);
     let text =
         fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     text.parse()
         .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+fn dist_config() -> toml::Table {
+    toml_file("dist-workspace.toml")
 }
 
 /// A line of the workflow with its indentation, without comment lines and
@@ -346,6 +351,20 @@ fn the_programs_that_the_workflow_downloads_are_pinned() {
         !text.contains("/releases/latest/"),
         "the workflow downloads a latest release"
     );
+}
+
+#[test]
+fn the_workspace_defines_the_profile_that_dist_builds_with() {
+    // `dist build` passes `--profile dist` to cargo, and a workspace without
+    // the profile builds no `sf` (#179).
+    let manifest = toml_file("Cargo.toml");
+    let profile = manifest
+        .get("profile")
+        .and_then(|profiles| profiles.get("dist"))
+        .unwrap_or_else(|| panic!("Cargo.toml defines no [profile.dist]"));
+    let key = |key: &str| profile.get(key).and_then(toml::Value::as_str);
+    assert_eq!(key("inherits"), Some("release"), "[profile.dist] inherits");
+    assert_eq!(key("lto"), Some("thin"), "[profile.dist] lto");
 }
 
 #[test]

@@ -8,19 +8,17 @@
 //! [`json_schema`] generates the JSON Schema of the file for editor support
 //! (CFG-2).
 
+use crate::toml_file::{self, Failure, SchemaVersion, at_position};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema as schema};
-use serde::de::{self, Deserializer, IgnoredAny, Unexpected, Visitor};
+use serde::de::{self, Deserializer, Unexpected, Visitor};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU64;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
-use toml::de::{DeTable, DeValue};
 
-/// The one `schema_version` that this build knows (CFG-2).
-pub const SCHEMA_VERSION: i64 = 1;
+pub use crate::toml_file::{Position, SCHEMA_VERSION};
 
 /// The operator configuration of version 1, every key of 16.4.
 ///
@@ -270,7 +268,7 @@ pub struct Repository {
 }
 
 /// One required CI check (VAL-8).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RequiredCheck {
     /// The check-run name, as the API returns it.
@@ -326,7 +324,7 @@ pub struct Limit(NonZeroU64);
 
 impl Limit {
     /// A limit of the build's defaults, which is never zero.
-    const fn new(value: u64) -> Self {
+    pub(crate) const fn new(value: u64) -> Self {
         match NonZeroU64::new(value) {
             Some(value) => Self(value),
             None => panic!("a default limit is zero"),
@@ -478,47 +476,10 @@ impl Amount {
     }
 }
 
-/// `schema_version`, which [`OperatorConfig::parse`] checks before it reads
-/// the rest of the file, so that a file of a later version is refused for
-/// its version and not for a key it holds (CFG-2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SchemaVersion;
-
-impl<'de> Deserialize<'de> for SchemaVersion {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        IgnoredAny::deserialize(deserializer).map(|_| Self)
-    }
-}
-
-impl JsonSchema for SchemaVersion {
-    fn schema_name() -> Cow<'static, str> {
-        "SchemaVersion".into()
-    }
-
-    fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        schema!({ "type": "integer", "const": SCHEMA_VERSION })
-    }
-}
-
 /// The JSON Schema of the operator configuration of version 1 (CFG-2).
 #[must_use]
 pub fn json_schema() -> Schema {
     schemars::schema_for!(OperatorConfig)
-}
-
-/// Where in the file an error lies, counted from 1.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Position {
-    /// The line.
-    pub line: usize,
-    /// The column, in characters.
-    pub column: usize,
-}
-
-impl fmt::Display for Position {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "line {}, column {}", self.line, self.column)
-    }
 }
 
 /// Why a file is not a valid operator configuration of version 1.
@@ -562,12 +523,6 @@ impl ConfigError {
     }
 }
 
-fn at_position(at: Option<Position>) -> String {
-    at.map(|at| format!(" at {at}")).unwrap_or_default()
-}
-
-const MISSING: &str = "is missing, and the file may not leave it out";
-
 impl OperatorConfig {
     /// Parses an operator configuration of version 1 from the bytes of its
     /// file (16.4). The file is invalid where it is not TOML, where its
@@ -591,157 +546,16 @@ impl OperatorConfig {
     /// # Ok::<(), factory_core::config::ConfigError>(())
     /// ```
     pub fn parse(bytes: &[u8]) -> Result<Self, ConfigError> {
-        let source = std::str::from_utf8(bytes).map_err(|error| ConfigError::NotUtf8 {
-            offset: error.valid_up_to(),
-        })?;
-        let root = DeTable::parse(source).map_err(|error| ConfigError::Syntax {
-            message: error.message().to_owned(),
-            at: error.span().map(|span| position(source, span.start)),
-        })?;
-        check_version(source, root.get_ref())?;
-        Self::deserialize(toml::de::Deserializer::from(root.clone()))
-            .map_err(|error| key_error(source, root.get_ref(), &error))
+        toml_file::parse(bytes, "the operator configuration").map_err(ConfigError::from)
     }
 }
 
-fn check_version(source: &str, root: &DeTable<'_>) -> Result<(), ConfigError> {
-    let key = |problem: String, at| ConfigError::Key {
-        key: "schema_version".to_owned(),
-        problem,
-        at,
-    };
-    let Some(version) = root.get("schema_version") else {
-        return Err(key(MISSING.to_owned(), None));
-    };
-    let span = version.span();
-    let problem = match version.get_ref() {
-        DeValue::Integer(integer) => {
-            if i64::from_str_radix(integer.as_str(), integer.radix()) == Ok(SCHEMA_VERSION) {
-                return Ok(());
-            }
-            format!(
-                "is {}, a version that this build does not know; it knows {SCHEMA_VERSION}",
-                source.get(span.clone()).unwrap_or_default()
-            )
+impl From<Failure> for ConfigError {
+    fn from(failure: Failure) -> Self {
+        match failure {
+            Failure::NotUtf8 { offset } => Self::NotUtf8 { offset },
+            Failure::Syntax { message, at } => Self::Syntax { message, at },
+            Failure::Key { key, problem, at } => Self::Key { key, problem, at },
         }
-        _ => format!("is not a whole number; this build knows version {SCHEMA_VERSION}"),
-    };
-    Err(key(problem, Some(position(source, span.start))))
-}
-
-/// Turns an error of the typed read into one that names its key, found by
-/// the span of the error in the parsed file.
-fn key_error(source: &str, root: &DeTable<'_>, error: &toml::de::Error) -> ConfigError {
-    let message = error.message();
-    // A key missing from the top of the file comes with an empty span.
-    let span = error.span().filter(|span| !span.is_empty());
-    let mut path = Vec::new();
-    if let Some(span) = &span {
-        locate_in_table(root, span, &mut path);
-    }
-    let problem = if let Some(field) = message
-        .strip_prefix("missing field `")
-        .and_then(|rest| rest.strip_suffix('`'))
-    {
-        path.push(Segment::Key(field.to_owned()));
-        MISSING.to_owned()
-    } else if message.starts_with("unknown field `") {
-        format!("is no key of version {SCHEMA_VERSION} of the operator configuration")
-    } else {
-        message.to_owned()
-    };
-    ConfigError::Key {
-        key: dotted(&path),
-        problem,
-        at: span.map(|span| position(source, span.start)),
-    }
-}
-
-/// One step of a key's path: a key of a table or the entry of an array.
-enum Segment {
-    Key(String),
-    Index(usize),
-}
-
-/// Pushes onto `path` the deepest key under `table` whose key or value holds
-/// `span`, and says whether it found one.
-fn locate_in_table(table: &DeTable<'_>, span: &Range<usize>, path: &mut Vec<Segment>) -> bool {
-    for (key, value) in table {
-        path.push(Segment::Key(key.get_ref().to_string()));
-        if locate_in_value(value.get_ref(), span, path)
-            || holds(&key.span(), span)
-            || holds(&value.span(), span)
-        {
-            return true;
-        }
-        path.pop();
-    }
-    false
-}
-
-fn locate_in_value(value: &DeValue<'_>, span: &Range<usize>, path: &mut Vec<Segment>) -> bool {
-    match value {
-        DeValue::Table(table) => locate_in_table(table, span, path),
-        DeValue::Array(array) => {
-            for (index, item) in array.iter().enumerate() {
-                path.push(Segment::Index(index));
-                if locate_in_value(item.get_ref(), span, path) || holds(&item.span(), span) {
-                    return true;
-                }
-                path.pop();
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-fn holds(outer: &Range<usize>, inner: &Range<usize>) -> bool {
-    outer.start <= inner.start && inner.end <= outer.end
-}
-
-/// Writes a path as TOML writes a dotted key, a key quoted where it is not
-/// bare, with `[i]` for the entry of an array.
-fn dotted(path: &[Segment]) -> String {
-    let mut out = String::new();
-    for segment in path {
-        match segment {
-            Segment::Key(key) => {
-                if !out.is_empty() {
-                    out.push('.');
-                }
-                let bare = !key.is_empty()
-                    && key
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
-                if bare {
-                    out.push_str(key);
-                } else {
-                    out.push('"');
-                    for c in key.chars() {
-                        if matches!(c, '"' | '\\') {
-                            out.push('\\');
-                        }
-                        out.push(c);
-                    }
-                    out.push('"');
-                }
-            }
-            Segment::Index(index) => out.push_str(&format!("[{index}]")),
-        }
-    }
-    out
-}
-
-/// The line and column, from 1, of the byte at `offset`.
-fn position(source: &str, offset: usize) -> Position {
-    let before = source.get(..offset).unwrap_or(source);
-    Position {
-        line: before.matches('\n').count() + 1,
-        column: before
-            .rsplit('\n')
-            .next()
-            .map_or(0, |line| line.chars().count())
-            + 1,
     }
 }

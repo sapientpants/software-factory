@@ -1,0 +1,448 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Repository policy, version 1 (SPEC 16.2)",
+  "description": "A policy of version 1, every key of 16.2.\n\nA key that the policy may leave out holds what the table of 16.2 says for\nit: `None`, an empty list or a default of the specification.",
+  "type": "object",
+  "properties": {
+    "ci": {
+      "description": "The CI wait and the checks that the policy adds (VAL-8).",
+      "$ref": "#/$defs/Ci",
+      "default": {
+        "extra_required_checks": [],
+        "timeout_secs": 3600
+      }
+    },
+    "ecosystem": {
+      "description": "The ecosystem of the repository (9.5).",
+      "$ref": "#/$defs/EcosystemName"
+    },
+    "instructions": {
+      "description": "The patterns that admit a file to the instruction set (AG-2a).",
+      "$ref": "#/$defs/Instructions",
+      "default": {
+        "directories": [
+          "/docs/**"
+        ]
+      }
+    },
+    "limits": {
+      "description": "The round caps, the size budget and the tool-call deadline.",
+      "$ref": "#/$defs/Limits",
+      "default": {
+        "ci_rounds": 2,
+        "max_changed_lines": 600,
+        "plan_rounds": 2,
+        "review_rounds": 2,
+        "tool_call_timeout_secs": 1800,
+        "verify_rounds": 3
+      }
+    },
+    "merge": {
+      "description": "The merge settings (12.3, D-9).",
+      "$ref": "#/$defs/Merge",
+      "default": {
+        "strategy": "factory_serial",
+        "update_when_behind": "on_conflict"
+      }
+    },
+    "models": {
+      "description": "The model and effort of each stage that runs a session (BUD-3).",
+      "$ref": "#/$defs/Models",
+      "default": {}
+    },
+    "paths": {
+      "description": "The lists of path patterns of the integrity stage (11.3, VAL-5).",
+      "$ref": "#/$defs/Paths",
+      "default": {
+        "generated": [],
+        "lockfiles": [],
+        "protected_extra": []
+      }
+    },
+    "schema_version": {
+      "description": "The version of the file; this build knows 1 alone (CFG-2).",
+      "$ref": "#/$defs/SchemaVersion"
+    },
+    "setup": {
+      "description": "The setup commands (WS-4).",
+      "$ref": "#/$defs/Setup",
+      "default": {
+        "commands": [],
+        "timeout_secs": 600
+      }
+    },
+    "stages": {
+      "description": "The optional stages (7.1, CFG-1).",
+      "$ref": "#/$defs/Stages",
+      "default": {}
+    },
+    "tools": {
+      "description": "The check tools, each at one exact version, in order of name (WS-7a).",
+      "type": "object",
+      "additionalProperties": {
+        "description": "One exact version: no range and no \"latest\"",
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9.+-]*$"
+      },
+      "default": {},
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9-]*$"
+      }
+    },
+    "verify": {
+      "description": "The verify commands (11.2).",
+      "$ref": "#/$defs/Verify"
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "ecosystem",
+    "verify"
+  ],
+  "$defs": {
+    "Ci": {
+      "description": "`[ci]` (8.2, VAL-8).",
+      "type": "object",
+      "properties": {
+        "extra_required_checks": {
+          "description": "The checks that join the operator's list of the repository; the base\nlist is operator configuration (VAL-8).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RequiredCheck"
+          }
+        },
+        "timeout_secs": {
+          "description": "Seconds from the push of the head that the `ci` wait lasts.",
+          "$ref": "#/$defs/Limit",
+          "default": 3600
+        }
+      },
+      "additionalProperties": false
+    },
+    "CommandLine": {
+      "type": "string",
+      "pattern": "\\S"
+    },
+    "EcosystemName": {
+      "description": "`ecosystem`. Version 1 knows one (9.5).",
+      "oneOf": [
+        {
+          "description": "The `rust` implementation of `Ecosystem`.",
+          "type": "string",
+          "const": "rust"
+        }
+      ]
+    },
+    "Instructions": {
+      "description": "`[instructions]` (AG-2a).",
+      "type": "object",
+      "properties": {
+        "directories": {
+          "description": "A match admits a file that an instruction reference names (AG-2a,\nAG-2b).",
+          "type": "array",
+          "default": [
+            "/docs/**"
+          ],
+          "items": {
+            "$ref": "#/$defs/PathPattern"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Limit": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "Limits": {
+      "description": "`[limits]`: the round caps of 7.3, the size budget of 11.3 and the\ntool-call deadline of 8.2, whose numbers are the defaults.",
+      "type": "object",
+      "properties": {
+        "ci_rounds": {
+          "description": "CI rounds.",
+          "$ref": "#/$defs/Limit",
+          "default": 2
+        },
+        "max_changed_lines": {
+          "description": "Changed lines of a diff, lockfiles and generated files excluded.",
+          "$ref": "#/$defs/Limit",
+          "default": 600
+        },
+        "plan_rounds": {
+          "description": "Plan rounds.",
+          "$ref": "#/$defs/Limit",
+          "default": 2
+        },
+        "review_rounds": {
+          "description": "Review rounds.",
+          "$ref": "#/$defs/Limit",
+          "default": 2
+        },
+        "tool_call_timeout_secs": {
+          "description": "Seconds that one tool call of a session may stay outstanding (AG-8).",
+          "$ref": "#/$defs/Limit",
+          "default": 1800
+        },
+        "verify_rounds": {
+          "description": "Verify rounds.",
+          "$ref": "#/$defs/Limit",
+          "default": 3
+        }
+      },
+      "additionalProperties": false
+    },
+    "Merge": {
+      "description": "`[merge]` (12.3).",
+      "type": "object",
+      "properties": {
+        "strategy": {
+          "description": "Who merges.",
+          "$ref": "#/$defs/MergeStrategy",
+          "default": "factory_serial"
+        },
+        "update_when_behind": {
+          "description": "When a branch is brought up to date before a merge (D-9).",
+          "$ref": "#/$defs/UpdateWhenBehind",
+          "default": "on_conflict"
+        }
+      },
+      "additionalProperties": false
+    },
+    "MergeStrategy": {
+      "description": "`[merge] strategy`. `native_queue` is not scheduled and is no value of\nversion 1 (12.3).",
+      "oneOf": [
+        {
+          "description": "The human merges, and the factory observes the merge (7.7).",
+          "type": "string",
+          "const": "human"
+        },
+        {
+          "description": "The factory's merge coordinator, the default from M2.",
+          "type": "string",
+          "const": "factory_serial"
+        }
+      ]
+    },
+    "Model": {
+      "description": "The model of one stage.",
+      "type": "object",
+      "properties": {
+        "effort": {
+          "description": "The effort, as the agent CLI is given it.",
+          "type": "string"
+        },
+        "id": {
+          "description": "The model id, which the price table of the operator configuration\nprices (BUD-3).",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "effort"
+      ]
+    },
+    "Models": {
+      "description": "`[models]`: the stages that run a session, each with its model (BUD-3).",
+      "type": "object",
+      "properties": {
+        "implement": {
+          "description": "`implement`. Without it no `implement` session starts.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Model"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "plan": {
+          "description": "`plan` (M2).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Model"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "review": {
+          "description": "`review` (M2).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Model"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "PathPattern": {
+      "description": "A path pattern of VAL-5c: `*`, `**` and `?`; any depth unless it starts with `/`",
+      "type": "string",
+      "minLength": 1,
+      "not": {
+        "pattern": "[\\[\\]{}\\\\]|/$"
+      }
+    },
+    "Paths": {
+      "description": "`[paths]`: path patterns, each matched as VAL-5b says.",
+      "type": "object",
+      "properties": {
+        "generated": {
+          "description": "Generated files, which the size budget exempts (VAL-5).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PathPattern"
+          }
+        },
+        "lockfiles": {
+          "description": "Lockfiles, which the size budget exempts (VAL-5).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PathPattern"
+          }
+        },
+        "protected_extra": {
+          "description": "Protected paths beside the built-in list (11.3, CFG-1).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PathPattern"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "PlanStage": {
+      "enum": [
+        "auto",
+        false
+      ]
+    },
+    "RequiredCheck": {
+      "description": "One required CI check (VAL-8).",
+      "type": "object",
+      "properties": {
+        "app_id": {
+          "description": "The App that runs the check.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "name": {
+          "description": "The check-run name, as the API returns it.",
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "app_id"
+      ]
+    },
+    "SchemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "Setup": {
+      "description": "`[setup]` (WS-4).",
+      "type": "object",
+      "properties": {
+        "commands": {
+          "description": "The command lines, run in order at the start of each activity that\nbuilds.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/CommandLine"
+          }
+        },
+        "timeout_secs": {
+          "description": "The timeout of the setup step, in seconds (WS-4).",
+          "$ref": "#/$defs/Limit",
+          "default": 600
+        }
+      },
+      "additionalProperties": false
+    },
+    "Stages": {
+      "description": "`[stages]`. Nothing of M1 reads it: the milestone that builds a stage\nsays what a key left out means for it (BOOT-6).",
+      "type": "object",
+      "properties": {
+        "author_tests": {
+          "description": "`author_tests` (M3).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "plan": {
+          "description": "`plan`: `\"auto\"`, by tier and risk, or `false`, which never removes\nthe plan gate (7.4, CFG-1).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PlanStage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "review": {
+          "description": "`review` (M2).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "UpdateWhenBehind": {
+      "description": "`[merge] update_when_behind` (D-9).",
+      "oneOf": [
+        {
+          "description": "Only where the test-merge conflicts.",
+          "type": "string",
+          "const": "on_conflict"
+        },
+        {
+          "description": "Whenever the branch is behind.",
+          "type": "string",
+          "const": "always"
+        }
+      ]
+    },
+    "Verify": {
+      "description": "`[verify]` (11.2).",
+      "type": "object",
+      "properties": {
+        "commands": {
+          "description": "The command lines, at least one, run in order on the candidate export.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CommandLine"
+          },
+          "minItems": 1
+        },
+        "timeout_secs": {
+          "description": "The command timeout of verify, in seconds (8.2).",
+          "$ref": "#/$defs/Limit",
+          "default": 1800
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "commands"
+      ]
+    }
+  }
+}

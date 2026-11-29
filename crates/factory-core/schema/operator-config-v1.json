@@ -331,6 +331,7 @@
         "required_checks": {
           "description": "The required CI checks of the repository (VAL-8).",
           "type": "array",
+          "default": [],
           "items": {
             "$ref": "#/$defs/RequiredCheck"
           }

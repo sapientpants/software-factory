@@ -10,6 +10,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use factory_core::config::CredentialMode;
+use factory_core::literal_scan::MIN_VALUE_BYTES;
 
 /// The configuration directory below the session's home: the CLI's
 /// user-level configuration where no variable names another (AG-4).
@@ -32,9 +33,6 @@ pub const SETTINGS_FILE: &str = "settings.json";
 
 /// The name of the host's `--mcp-config` file (AG-1, AG-3a).
 pub const MCP_FILE: &str = "mcp.json";
-
-/// The least length of the token, in bytes *(tunable)* (SEC-13).
-pub const MIN_TOKEN_BYTES: usize = 32;
 
 /// Creates the configuration directory below `home`, with each entry that
 /// the CLI reads as configuration, empty (AG-4). It gives the paths of those
@@ -219,7 +217,8 @@ impl Token {
     /// # Errors
     ///
     /// Where the file cannot be read, is no UTF-8, or its value is shorter
-    /// than [`MIN_TOKEN_BYTES`]. No error holds the value.
+    /// than [`MIN_VALUE_BYTES`], the shortest value that the literal-token
+    /// scan accepts. No error holds the value.
     pub fn read(file: &Path) -> Result<Self, TokenError> {
         let bytes = std::fs::read(file).map_err(|source| TokenError::Read {
             file: file.to_owned(),
@@ -229,7 +228,7 @@ impl Token {
             file: file.to_owned(),
         })?;
         let value = text.trim_end();
-        if value.len() < MIN_TOKEN_BYTES {
+        if value.len() < MIN_VALUE_BYTES {
             return Err(TokenError::Short {
                 file: file.to_owned(),
                 bytes: value.len(),
@@ -268,9 +267,9 @@ pub enum TokenError {
         /// The file.
         file: PathBuf,
     },
-    /// The value is shorter than [`MIN_TOKEN_BYTES`].
+    /// The value is shorter than [`MIN_VALUE_BYTES`].
     #[error(
-        "the subscription token in {} is {bytes} bytes, shorter than {MIN_TOKEN_BYTES} bytes (SEC-13)",
+        "the subscription token in {} is {bytes} bytes, shorter than {MIN_VALUE_BYTES} bytes (SEC-13)",
         .file.display()
     )]
     Short {

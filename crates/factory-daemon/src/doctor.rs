@@ -161,7 +161,8 @@ const CREDENTIALS: &str = "credential files";
 
 /// One check for each credential file that `config` names: it exists, is a
 /// regular file and has mode 0600 (13.5). The length of the token's value is
-/// a check of M1a (CLI-1).
+/// a check of M1a (CLI-1), against the same least length as the read of the
+/// token file, [`factory_core::literal_scan::MIN_VALUE_BYTES`] (SEC-13).
 #[must_use]
 pub fn credentials(config: &OperatorConfig) -> Vec<Check> {
     let token = config

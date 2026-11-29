@@ -361,11 +361,14 @@ fn a_file_that_a_tool_reads_beside_its_own_is_known_by_its_path() {
 
 /// The files of the `factory-*` crates that may name a Cargo file or a cargo
 /// command (SPEC 9.5): the two of the `rust` implementation of `Ecosystem`,
-/// and the tests of the matcher of path patterns, whose tables hold examples
-/// of VAL-5b and VAL-5d and pairs of probe P-29 that name Cargo files.
+/// the tests of the matcher of path patterns, whose tables hold examples
+/// of VAL-5b and VAL-5d and pairs of probe P-29 that name Cargo files, and
+/// the tests of the form of a path, whose table holds the examples of GH-5c,
+/// a link at `.cargo` among them.
 const LEFT_OUT: &[&str] = &[
     "crates/factory-core/src/ecosystem/rust.rs",
     "crates/factory-core/tests/ecosystem_rust.rs",
+    "crates/factory-core/tests/path_form.rs",
     "crates/factory-core/tests/path_pattern.rs",
 ];
 

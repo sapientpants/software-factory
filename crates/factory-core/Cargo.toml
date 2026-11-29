@@ -10,6 +10,7 @@ license.workspace = true
 [dependencies]
 icu_casemap.workspace = true
 icu_normalizer.workspace = true
+icu_properties.workspace = true
 schemars.workspace = true
 serde.workspace = true
 thiserror.workspace = true

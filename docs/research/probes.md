@@ -5192,3 +5192,68 @@ The Mac's verification ran while step 2 was still running; the install came afte
 2. 4.4: what the server held after the exit check.
 3. DEV-12: what the second run of the workflow did.
 4. DEV-13: that `v0.1.0` was verified and installed as it says.
+
+## P-42: what a new `claude setup-token` does to the token before it
+
+Answered 2026-11-29 for #144, by the operator on the Mac with their own login and a browser, and by one session on the server. No session of the factory was needed for the question, and none was started on the Mac. The session wrote the script, `p42.sh`, and ran none of its steps; the operator brought back its log and the report of the server's command. No value of a token was printed, logged or brought back.
+
+**Answer.**
+
+- **A new token does not end the one before it.** Token A completed a session before token B existed, at once after B was made, and 16, 22 and 25 minutes after it. B completed each time beside it.
+- **Nor does it end an older one.** The token in the server's token file, made before A, completed a session through the agent form of `sf sandbox exec` after A and B were made and after the logout below.
+- **No way to end a token was found.** The operator looked in the settings of claude.ai, signed in with the account of the plan, and found no list of the tokens that `claude setup-token` had made, and nothing that revokes one. `claude auth logout` on the Mac ended neither A nor B: both completed after it.
+- **How long one stays valid.** One year, by the documentation, which names no other end: "generate a one-year OAuth token with `claude setup-token`" (`code.claude.com/docs/en/authentication`, read on 2026-11-29). Neither that page nor the CLI reference says what a new token does to an old one, how a token is revoked, or what happens when it expires. The longest observation was 25 minutes: the try of the next day, which the script proposed, was not run.
+- **What a token holds.** A and B were 108 bytes each, of ASCII letters of both cases, digits, `-` and `_`. Neither held a place where the encoder of GH-5a puts a zero-width space: no `@`, no `#`, no `GH-` before a digit, no path of an issue, no `&` and no delimiter of an HTML comment. Two tokens are no rule of what every token holds.
+
+### The tries
+
+Each try was one headless session on one token, with the prompt `Reply with the single word OK.`, read back from its stream.
+
+| When (UTC) | Step | Control | A | B |
+|---|---|---|---|---|
+| 03:30:57, 03:31:25, 03:35:29 | `first`, three times: the first two stopped before A was made (below) | refused, `401` | | |
+| 03:35:36 | A made | | | |
+| 03:35:46 | `first` | | completed | |
+| 03:36:03 | B made | | | |
+| 03:36:12 | `second` | | completed | completed |
+| 03:51:40 | `again` | | completed | completed |
+| 03:58:31 | `end`, after the search of claude.ai | | completed | completed |
+| after 03:59:13, before 04:00:53 | `claude auth logout`, by hand; its time was not logged | | | |
+| 04:00:55 | `again` | | completed | completed |
+| after 04:00:55, not logged | The server's token, through `sf sandbox exec` | | | |
+
+A completed session ended in a `result` line of subtype `success` with `is_error` false, after one turn, in 0.8 s to 0.9 s. The refused one ended in subtype `success` with `is_error` true, `api_error_status` 401 and the text `Failed to authenticate. API Error: 401 Invalid bearer token`, as the refused session of P-37 did. Neither wrote to the standard error. On the server the report of `sf sandbox exec` was `"result_subtype":"success"`, `"is_error":false`, with no denied request, in 2.3 s, and `sf` exited with 0.
+
+### Method
+
+`p42.sh` ran on the Mac in the operator's terminal, in steps. It kept everything in a directory of mode 0700 outside the repository, each token in a file of mode 0600.
+
+1. **The control.** A made-up value of 100 letters and digits, from `/dev/urandom`. It had to be refused before anything else ran, so that a completed try showed the token it was given at work, and not the Mac's own login.
+2. **A token made.** The script ran `claude setup-token` on the terminal, unlogged; the operator signed in in the browser, copied the token, and the script took it from the clipboard into its file, with the white space removed, and emptied the clipboard. It then logged the token's length, its classes of characters and its punctuation, the places of GH-5a that it holds, and whether it differs from each token before it.
+3. **A try.** `claude -p` with `--output-format stream-json --verbose --max-turns 1 --model claude-haiku-5-5 --setting-sources user --strict-mcp-config`, under `env -i` with `HOME` and `PATH` alone, a new, empty `CLAUDE_CONFIG_DIR` as the working directory, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. A shell read the token from its file into `CLAUDE_CODE_OAUTH_TOKEN` and started the CLI, so no command line held it. The script logged the `system/init` line's version, `apiKeySource` and model, and the `result` line, with its text only where `is_error` was true. `apiKeySource` was `none` in every try, the control's included, so it does not name the token in use.
+4. **The end.** The operator was asked what claude.ai offers, and whether to try `claude auth logout`. They tried it by hand, after the script's `end` step, and logged in again afterwards.
+
+In the steps `again` and `end` the script looked for the value of each token in every other file of its directory, with `grep -F -f`, and found none each time. Its last step, `clean`, looks once more and removes the token files; A and B stay valid after it. On the server the operator ran, as the factory's user, `sf sandbox exec --json --dir <new directory> --model claude-opus-5-5 --agent 'Reply with the single word OK.'` from the installed `v0.1.0`, with the configuration of 4.4.
+
+| | |
+|---|---|
+| The Mac | macOS 27.0.1, Claude Code 2.1.326, jq 1.8.2 |
+| The server | `sf` 0.1.0 at `/opt/sf/current`, Claude Code 2.1.326 (4.4) |
+| The account | The operator's Claude Max plan, the one of D-2 |
+
+### Found on the way
+
+- **`claude setup-token` needs the terminal it was started on.** The first run went through Claude Code's `!`, where there is no terminal, and `/dev/tty` could not be opened. In the second the script gave the command `/dev/tty` as its input and output, and Claude Code 2.1.326 failed before it printed anything, with `EINVAL: invalid argument, kqueue` from Bun 1.4.4. Given the terminal that the script was started on, it ran.
+
+### Not observed
+
+- **A token at the end of its year,** and what the CLI does with an expired one.
+- **A way to end a token outside claude.ai's settings,** such as Anthropic's support. Nobody asked.
+- **What an end would look like in the stream.** No token was ended, so it is not known whether an ended token is refused as the control was.
+
+### What changed in the spec
+
+1. SEC-13: a hit keeps the token, and the operator cancels the run and approves the issue again; a value in the issue stays valid; the bullet "Not observed" is gone, since the row of this probe states what was; the bullet "Left open" names what remains; and the places of GH-5a that the two tokens hold. The table of ORCH-11 follows.
+2. The row of this probe in 23.2.
+3. The weak point of `subscription` mode in 23.3.
+4. Decision D-56 in 23.1.

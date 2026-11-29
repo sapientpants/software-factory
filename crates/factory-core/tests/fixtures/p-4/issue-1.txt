@@ -1,0 +1,72 @@
+### Outcome
+
+
+
+  Two blank lines came before this line, which starts with two spaces and ends with two.  
+This line ends with three spaces.   
+This line ends with a carriage return and a line feed.
+The field ends with three blank lines.
+
+
+
+
+### Spec refs
+
+_No response_
+
+### Context
+
+A level-3 heading that is also a field of the form:
+
+### Acceptance criteria
+
+- AC-9 (manual): WHEN this line is read as a criterion THE SYSTEM SHALL be wrong.
+
+### Outcome
+
+A second outcome.
+
+### A heading the form does not have
+
+#### A level-4 heading
+
+# A level-1 heading
+
+A setext heading
+----------------
+
+```markdown
+### Stop conditions
+
+inside a fence
+```
+
+<!-- an HTML comment -->
+<details><summary>HTML</summary>inside details</details>
+
+### Acceptance criteria
+
+- AC-1 (test): WHEN the body holds two headings with one text THE SYSTEM SHALL do one documented thing.
+* AC-2 (property): WHEN a list uses another marker THE SYSTEM SHALL still read it.
+1. AC-3 (review): WHEN a list is numbered THE SYSTEM SHALL still read it.
+- [ ] AC-4 (manual): WHEN an item is a task THE SYSTEM SHALL still read it.
+
+[NEEDS CLARIFICATION: which heading wins?]
+
+### Out of scope
+
+   
+
+  
+
+### Stop conditions
+
+Unicode: café, “quotes”, 日本語, 🙂
+	a line that starts with a tab
+### outcome
+### Outcome ###
+    ### Outcome
+ ### Outcome
+###Outcome
+Outcome
+-------

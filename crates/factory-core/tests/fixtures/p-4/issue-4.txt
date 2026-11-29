@@ -1,0 +1,30 @@
+### Outcome
+
+   sdfsdf
+
+### Spec refs
+
+_No response_
+
+### Context
+
+line 1
+line 2
+
+### Acceptance criteria
+
+- AC-1 (review): WHEN a fence is made of tildes THE SYSTEM SHALL treat it as a fence.
+
+~~~
+### Outcome
+~~~
+
+### Out of scope
+
+```
+This fence is never closed.
+
+### Stop conditions
+
+The last field ends with two spaces and two line feeds.  
+

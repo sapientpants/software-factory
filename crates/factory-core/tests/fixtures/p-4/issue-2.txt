@@ -1,0 +1,23 @@
+### Outcome
+
+The typo in the README is fixed.
+
+### Spec refs
+
+_No response_
+
+### Context
+
+_No response_
+
+### Acceptance criteria
+
+- AC-1 (review): WHEN the README is read THE SYSTEM SHALL spell `factory` correctly.
+
+### Out of scope
+
+_No response_
+
+### Stop conditions
+
+_No response_

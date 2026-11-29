@@ -6,6 +6,7 @@ pub mod ecosystem;
 pub mod engine;
 pub mod fold;
 pub mod integrity;
+pub mod issue;
 pub mod literal_scan;
 pub mod outbound;
 pub mod path_form;

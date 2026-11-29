@@ -11,7 +11,10 @@
 //! sub-issue body is neutralised alone (PLAN-5, [`neutralise`]).
 //!
 //! The forms of a reference are written here once, for the insertions and
-//! for the commit subjects that capture rejects (9.4, [`has_reference`]).
+//! for the commit subjects that capture rejects (9.4, [`has_reference`]) and
+//! for the title of a pull request, from which the host removes them (9.4,
+//! [`without_references`]). The skip tokens of 9.4 are
+//! here beside them, for the same two texts ([`skip_token`]).
 
 /// The character that the encoder inserts (GH-5a).
 pub const ZERO_WIDTH_SPACE: char = '\u{200B}';
@@ -22,8 +25,9 @@ pub const LABEL: &str = "agent-output";
 /// What an insertion of the encoder stops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stops {
-    /// A reference of one of the three forms of GH-5a.
-    Reference,
+    /// A reference of one of the three forms of GH-5a, which spans the
+    /// bytes `start..end` of the text.
+    Reference { start: usize, end: usize },
     /// Anything else: a mention, a character reference, the scheme of a
     /// link to a reference, or the start or end of an HTML comment.
     Other,
@@ -71,7 +75,73 @@ pub fn neutralise(text: &str) -> String {
 pub fn has_reference(text: &str) -> bool {
     insertions(text)
         .iter()
-        .any(|&(_, stops)| stops == Stops::Reference)
+        .any(|&(_, stops)| matches!(stops, Stops::Reference { .. }))
+}
+
+/// The text with every reference of GH-5a removed, as the host generates
+/// the title of a pull request from the title of an issue (9.4).
+///
+/// A reference is removed whole: `#` with its digits, `GH-` with its
+/// digits, and the path of an issue or a pull request with what stands
+/// before it in the same word, its scheme and its host among it. The owner
+/// and the repository of `owner/repo#<digits>` stay. A removal can join two
+/// pieces into a new reference, so the removal is repeated until the text
+/// holds none. Nothing else is removed: the spaces around a reference stay.
+///
+/// ```
+/// use factory_core::outbound::without_references;
+///
+/// assert_eq!(without_references("Fix #12: the crash"), "Fix : the crash");
+/// ```
+#[must_use]
+pub fn without_references(text: &str) -> String {
+    let mut text = text.to_owned();
+    loop {
+        let mut spans: Vec<(usize, usize)> = insertions(&text)
+            .into_iter()
+            .filter_map(|(_, stops)| match stops {
+                Stops::Reference { start, end } => Some((start, end)),
+                Stops::Other => None,
+            })
+            .collect();
+        if spans.is_empty() {
+            return text;
+        }
+        // A path's span starts before the `#` of a reference in its word.
+        spans.sort_unstable();
+        let mut kept = String::with_capacity(text.len());
+        let mut from = 0;
+        for (start, end) in spans {
+            kept.push_str(&text[from..start.max(from)]);
+            from = from.max(end);
+        }
+        kept.push_str(&text[from..]);
+        // Every span holds a byte, so each pass shortens the text; a pass
+        // that does not ends the loop all the same.
+        if kept.len() == text.len() {
+            return kept;
+        }
+        text = kept;
+    }
+}
+
+/// The skip tokens of 9.4, each as it is written in small letters.
+pub const SKIP_TOKENS: [&str; 6] = [
+    "[skip ci]",
+    "[ci skip]",
+    "[no ci]",
+    "[skip actions]",
+    "[actions skip]",
+    "skip-checks",
+];
+
+/// The first skip token of 9.4 that the text holds, in any letter case.
+/// Capture rejects a commit subject that holds one, and the claim an issue
+/// whose generated title does (9.4, WI-4). Neither removes one (D-45).
+#[must_use]
+pub fn skip_token(text: &str) -> Option<&'static str> {
+    let text = text.to_ascii_lowercase();
+    SKIP_TOKENS.into_iter().find(|token| text.contains(token))
 }
 
 /// A text as the encoder writes it to a surface that takes Markdown.
@@ -133,12 +203,24 @@ pub fn fence(text: &str, cap: usize) -> Fenced {
 fn insertions(text: &str) -> Vec<(usize, Stops)> {
     let bytes = text.as_bytes();
     let digit_at = |i: usize| bytes.get(i).is_some_and(u8::is_ascii_digit);
+    let digits_end = |i: usize| {
+        i + bytes[i..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count()
+    };
     let mut points = Vec::new();
     for (i, &byte) in bytes.iter().enumerate() {
         let rest = &bytes[i..];
         match byte {
             b'@' => points.push((i + 1, Stops::Other)),
-            b'#' if digit_at(i + 1) => points.push((i + 1, Stops::Reference)),
+            b'#' if digit_at(i + 1) => points.push((
+                i + 1,
+                Stops::Reference {
+                    start: i,
+                    end: digits_end(i + 1),
+                },
+            )),
             b'&' if bytes
                 .get(i + 1)
                 .is_some_and(|&next| next == b'#' || next.is_ascii_alphabetic()) =>
@@ -148,7 +230,13 @@ fn insertions(text: &str) -> Vec<(usize, Stops)> {
             b'<' if rest.starts_with(b"<!--") => points.push((i + 2, Stops::Other)),
             b'-' if rest.starts_with(b"-->") => points.push((i + 2, Stops::Other)),
             b'g' | b'G' if starts_with_ignore_case(rest, b"gh-") && digit_at(i + 3) => {
-                points.push((i + 3, Stops::Reference));
+                points.push((
+                    i + 3,
+                    Stops::Reference {
+                        start: i,
+                        end: digits_end(i + 3),
+                    },
+                ));
             }
             b'/' => {
                 let after = &rest[1..];
@@ -161,7 +249,13 @@ fn insertions(text: &str) -> Vec<(usize, Stops)> {
                     if let Some(colon) = scheme_colon(bytes, i) {
                         points.push((colon + 1, Stops::Other));
                     }
-                    points.push((number, Stops::Reference));
+                    points.push((
+                        number,
+                        Stops::Reference {
+                            start: word_start(bytes, i),
+                            end: digits_end(number),
+                        },
+                    ));
                 }
             }
             _ => {}
@@ -184,6 +278,15 @@ fn scheme_colon(bytes: &[u8], slash: usize) -> Option<usize> {
     word.windows(3)
         .rposition(|window| window == b"://")
         .map(|at| slash - word.len() + at)
+}
+
+/// The start of the word that holds the byte at `slash`: the byte after the
+/// last ASCII white space before it, or the start of the text.
+fn word_start(bytes: &[u8], slash: usize) -> usize {
+    bytes[..slash]
+        .iter()
+        .rposition(u8::is_ascii_whitespace)
+        .map_or(0, |space| space + 1)
 }
 
 fn starts_with_ignore_case(bytes: &[u8], prefix: &[u8]) -> bool {

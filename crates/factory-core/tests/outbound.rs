@@ -5,7 +5,9 @@
 //! text that the encoder makes; each that left one live is a text that the
 //! encoder changes (`docs/research/probes.md`, P-15).
 
-use factory_core::outbound::{Fenced, fence, has_reference, neutralise};
+use factory_core::outbound::{
+    Fenced, fence, has_reference, neutralise, skip_token, without_references,
+};
 
 /// The zero-width space that GH-5a inserts.
 const Z: &str = "\u{200B}";
@@ -186,4 +188,38 @@ fn the_cap_counts_the_zero_width_spaces_that_the_encoder_inserts() {
     let cut = fence("@a\nb", overhead + "@a\n".len());
     assert_eq!(cut.text, "```agent-output\n```\n");
     assert_eq!(cut.dropped_lines, 2);
+}
+
+// The removal of 9.4 and D-57, and the skip tokens of 9.4.
+
+#[test]
+fn every_reference_is_removed_whole() {
+    let cases = [
+        ("Fix #12 now", "Fix  now"),
+        ("Fix owner/repo#12", "Fix owner/repo"),
+        ("Fix gh-7 and GH-8", "Fix  and "),
+        ("See https://github.com/o/r/issues/3 too", "See  too"),
+        ("See o/r/pull/3", "See "),
+        ("##12", "#"),
+        ("#1#2", ""),
+        ("x a#1/issues/2 y", "x  y"),
+    ];
+    for (title, generated) in cases {
+        assert_eq!(without_references(title), generated, "{title}");
+    }
+}
+
+#[test]
+fn a_reference_that_the_removal_joins_is_removed_too() {
+    // `G#1H-5` loses `#1` and becomes `GH-5`, which is a reference.
+    assert_eq!(without_references("G#1H-5 x"), " x");
+}
+
+#[test]
+fn a_skip_token_is_found_in_any_letter_case_and_is_not_removed() {
+    assert_eq!(skip_token("docs: [Skip CI] typo"), Some("[skip ci]"));
+    assert_eq!(skip_token("SKIP-CHECKS"), Some("skip-checks"));
+    assert_eq!(skip_token("[actions skip]"), Some("[actions skip]"));
+    assert_eq!(skip_token("[skip ci"), None);
+    assert_eq!(without_references("[skip ci] x"), "[skip ci] x");
 }

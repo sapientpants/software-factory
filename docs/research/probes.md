@@ -5138,3 +5138,57 @@ The certificate of the first case names the signer `https://github.com/sapientpa
 1. DEV-12: the environment does not prevent self-review, and what was observed takes the place of what nobody observed.
 2. DEV-13: `--source-ref` takes the full ref, and without the three options `gh` accepts an attestation of any workflow of the repository.
 3. The row of this probe in 23.2.
+
+## P-13: the cold and the seeded build on the server, in M0's exit check
+
+Answered 2026-11-29 for #143, by M0's exit check (BOOT-3), which the operator ran in its seven steps and in their order, from the installed `v0.1.0`. Steps 5 and 6 answer the probe. The other steps are recorded here with them, since the exit criterion of M0 (22) is that all seven passed. The session wrote the scripts, `mac.sh` and `server.sh`, and ran none of them; the operator brought back their logs and the reports of `sf sandbox exec`. The server is not named here, as in 4.4. The output of the session's one command held its host name, which is left out below.
+
+**Answer.**
+
+- **A cold build of the factory repository takes 17 s on the server, and a seeded one 6 s.** In the factory's own sandbox at level `process`, behind the proxy, `cargo build --workspace --all-targets --locked` at `v0.1.0` took 17.068 s of wall-clock time in a new, empty target directory and left 2,824,940,937 bytes in it. The same command in a second clone, on that target directory, took 6.125 s and left 2,812,837,332 bytes. Seeding saved 10.9 s, and not the space: both directories are 2.8 GB.
+- **What the seeded build compiled.** The cold build compiled 125 crates and the seeded one 12, those of the workspace, whose files the second clone wrote anew, as in the development VM (P-37). Each build downloaded the 114 crates again, since each had a new, empty `CARGO_HOME` (CLI-6). Cargo's own `Finished` line gave 17.01 s and 6.07 s.
+- **Nothing was refused.** The proxy's denied-request log was empty for both builds and for the session, and the proxy logged no unreachable host.
+- **M0's exit check passed in every step.** The tag built, waited for the operator and was attested and published; the check set passed on the server with the sandbox step at level `process`; the attestation verified on the Mac; `sf doctor` passed as the factory's user; and the agent session ended in a `result` line of subtype `success` with `is_error` false, after one use of the Bash tool.
+
+### The steps
+
+| Step | When (UTC) | Where, as whom | What it reported |
+|---|---|---|---|
+| 1. The tag | 2026-11-29 02:23 to 02:29 | The Mac, the operator's `gh` login | `v0.1.0` at `71b4527`, the tag object `42db08f`. Run 46215593781: `plan`, `build-local-artifacts` and `build-global-artifacts` passed; `host` waited in `release` from 02:25:55, the operator approved it, and it ran from 02:28:20 to 02:28:52. The release holds `factory-cli-x86_64-unknown-linux-gnu.tar.xz` and its `.sha256` and nothing else |
+| 2. The check set | 02:41 to before 02:49 | The server, the operator's account | A new clone at the tag, `71b4527`. `mise install` found the seven tools of `mise.toml` installed; `cargo xtask fetch`, then `cargo xtask check`: every step passed, and none was not run. `cargo nextest` ran 423 tests and skipped the 34 of the sandbox step, which then ran 33 tests at level `process`, all passed. The mutation step found the diff from `origin/main` empty |
+| 3. Verify and install | 02:44 on the Mac; 02:49 on the server | The Mac; the server with `sudo` | `shasum -a 256 -c` gave the archive `OK`; `gh attestation verify` with `--signer-workflow`, `--source-ref refs/tags/v0.1.0` and `--deny-self-hosted-runners` exited with 0. On the server the archive checked again, held `sf`, `LICENSE-APACHE` and `LICENSE-MIT` in the directory of its name, and was unpacked into `/opt/sf/0.1.0`, owned by root; `/opt/sf/current` names `0.1.0`. As the factory's user, `sf --version` said `sf 0.1.0` |
+| 4. `sf doctor` | 02:50 | The server, the factory's user | Seven checks, each `ok`: the configuration parses as version 1; the token file has mode 0600; `git` 2.47.3; `bwrap` 0.12.0; user namespaces enabled; an instance at level `process` ran `echo ok`; the agent CLI `/opt/claude-code/claude` is 2.1.326 |
+| 5. The cold build | after 02:50 | The same | Exit 0; 17.068 s; 2,824,940,937 bytes; no denied request |
+| 6. The seeded build | after step 5 | The same | Exit 0; 6.125 s; 2,812,837,332 bytes; no denied request |
+| 7. The agent session | after step 6 | The same | `sf` exited with 0: subtype `success`, `is_error` false, one use of the Bash tool, no denied request, 5.481 s. The stream's `init` line named Claude Code 2.1.326, the model `claude-opus-5-5`, the permission mode `dontAsk`, the tools `Bash` alone and the working directory `/work`. The session ran `uname -a`, which printed the kernel `6.12.118+deb13-amd64` on `x86_64`, and reported it; 2 turns, 4,829 ms, a cost of 0.037 USD |
+
+The Mac's verification ran while step 2 was still running; the install came after step 2 had passed, as BOOT-3 orders it. No file that came back holds the value of the token.
+
+### Method
+
+`mac.sh tag` checked that #143 was the one open issue of the GitHub milestone M0, that CI had passed on `origin/main` and that the workspace version was 0.1.0, then pushed an annotated tag and watched the run. `server.sh check` ran under the operator's own account, which holds mise with the toolchain and the check tools (4.4). `server.sh install` checked the SHA-256 and unpacked the archive as DEV-13 says. `server.sh run` ran steps 4 to 7 as the factory's user, through `sudo -u sf -H env -i` with `HOME=/srv/sf` and `PATH=/usr/bin:/bin`, with the configuration of 4.4. Both clones were made by that user from `https://github.com/sapientpants/software-factory.git` with no credential helper, below `/srv/sf/exit-check/`, and checked out at the tag; the target directory was made there, new and empty, before step 5. The session's directory was new and empty. Each `sf sandbox exec` ran with `--json`, and its report is the last line of its standard error.
+
+| | |
+|---|---|
+| The server | Debian 13, kernel `6.12.118+deb13-amd64`, x86-64; bubblewrap 0.12.0, git 2.47.3, Claude Code 2.1.326 at `/opt/claude-code/claude`; the toolchain 1.100.0 in `/srv/rustup` (4.4) |
+| The Mac | `gh` 2.105.0 |
+| The build | `sf` 0.1.0, the archive of run 46215593781, of SHA-256 `1a9e59e0211c07841fd33508afc952cc745eeeef3a9f2b9613a970fe3c1b44b4`, built by cargo-dist 0.34.0 with the profile `dist` |
+| The prompt of step 7 | ``Run the shell command `uname -a` once with the Bash tool and report its output. Do nothing else.`` |
+
+### Found on the way
+
+- **The first run of the release workflow built nothing.** On the tag `v0.1.0` at `79acb53`, on 2026-11-28, run 46193127185 failed in `build-local-artifacts`: `dist build` builds with `--profile dist`, and the workspace defined no such profile. Nothing was attested or published, and `host` did not run. #179 added the profile and a test for it; the operator deleted the tag, under the bypass of the ruleset `tags`, and pushed it again at `71b4527`. P-35 had run a stand-in that never ran `dist build`.
+- **The checksum file ends in an empty line.** The `.sha256` that cargo-dist publishes is the line `<hash> *<archive>` and an empty line, and `shasum -c` warns that one line is improperly formatted. It checked the archive `OK` and exited with 0.
+- **The sandbox shows the host's name.** The backend unshares the UTS namespace (SEC-6f), so that a worker cannot change the host name; it does not set one, so the worker sees the host's.
+
+### Still open
+
+- **A build that does not download again.** Both builds fetched the 114 crates afresh into their own `CARGO_HOME`; the time of a seeded build with a seeded `CARGO_HOME` was not measured. 9.3 seeds no `CARGO_HOME` either.
+- **The spread.** Each build ran once, and what else the server ran at the time was not recorded.
+
+### What changed in the spec
+
+1. The row of this probe in 23.2, and 9.3, which cites what it measured.
+2. 4.4: what the server held after the exit check.
+3. DEV-12: what the second run of the workflow did.
+4. DEV-13: that `v0.1.0` was verified and installed as it says.

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) and other coding age
 
 ## State of the repository
 
-Start of milestone M0. The repository holds a spec, its evidence and a Cargo workspace whose crates are empty, except `xtask` (SPEC 19.1).
+M0 is done: its exit check passed on the server on 2026-11-29, from the installed `v0.1.0` (SPEC 22, BOOT-3), and M1a is cut next (BOOT-1a). The repository holds a spec, its evidence and a Cargo workspace whose crates hold what M0 built (SPEC 19.1).
 
 - `SPEC.md` is the single source of truth for the design. Its status row says which draft it is and whether that draft was reviewed.
 - `GLOSSARY.md` defines the spec's terms. Use each term as defined there, in code, documents and issues alike.

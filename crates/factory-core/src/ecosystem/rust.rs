@@ -108,6 +108,39 @@ impl Ecosystem for Rust {
     fn registry_hosts(&self) -> &'static [&'static str] {
         &["index.crates.io", "static.crates.io"]
     }
+
+    /// The names under which probe P-43 found cargo, rustup, clippy,
+    /// rustfmt, `cargo nextest`, `cargo deny` and `cargo mutants` to read
+    /// their configuration unasked (VAL-5j, 11.3).
+    fn protected_patterns(&self) -> &'static [&'static str] {
+        &[
+            "deny.toml",
+            "clippy.toml",
+            "rust-toolchain.toml",
+            ".cargo/**",
+            ".clippy.toml",
+            "rust-toolchain",
+            ".deny.toml",
+            "deny.exceptions.toml",
+            ".deny.exceptions.toml",
+            "rustfmt.toml",
+            ".rustfmt.toml",
+            "nextest.toml",
+        ]
+    }
+
+    /// Committed build output (11.3).
+    fn denied_patterns(&self) -> &'static [&'static str] {
+        &["target/**"]
+    }
+
+    /// Cargo takes `build.rs` in the root of a package for its build script
+    /// (VAL-5e). The pattern matches at any depth, with no look at whether a
+    /// manifest lies beside the file. The file that `package.build` names is
+    /// read from the manifests, in M1b (22).
+    fn build_script_patterns(&self) -> &'static [&'static str] {
+        &["build.rs"]
+    }
 }
 
 /// The file: the table `[toolchain]` and nothing else.

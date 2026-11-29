@@ -44,24 +44,10 @@ impl CheckTool {
     ///
     /// The name, or else the version, where it is of another form.
     pub fn new(name: &str, version: &str) -> Result<Self, CheckToolError> {
-        let name_ok = name
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_lowercase())
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-');
-        if !name_ok {
+        if !is_name(name) {
             return Err(CheckToolError::Name(name.to_owned()));
         }
-        let version_ok = version
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphanumeric())
-            && version
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'));
-        if !version_ok {
+        if !is_version(version) {
             return Err(CheckToolError::Version {
                 name: name.to_owned(),
                 version: version.to_owned(),
@@ -90,4 +76,27 @@ impl fmt::Display for CheckTool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {}", self.name, self.version)
     }
+}
+
+/// Whether `name` is made of lowercase letters, digits and hyphens and begins
+/// with a letter (WS-7a).
+pub(crate) fn is_name(name: &str) -> bool {
+    name.bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_lowercase())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+/// Whether `version` is made of letters, digits, dots, hyphens and `+` and
+/// begins with a letter or a digit (WS-7a).
+pub(crate) fn is_version(version: &str) -> bool {
+    version
+        .bytes()
+        .next()
+        .is_some_and(|byte| byte.is_ascii_alphanumeric())
+        && version
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+'))
 }

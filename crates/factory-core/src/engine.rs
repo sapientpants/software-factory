@@ -1,4 +1,4 @@
-//! The pure engine of SPEC 8.1, as the skeleton that M0 builds (22).
+//! The pure engine of SPEC 8.1, in the two modes that it is driven in (22).
 //!
 //! [`step`] is `step(State, Event) -> (State, Vec<Effect>)` (ORCH-1). It reads
 //! no clock, makes no id at random and performs no I/O: the time and the run
@@ -8,18 +8,33 @@
 //! the `<run>/<seq>` of the comment marker of 8.5 is. The maps of [`State`]
 //! are ordered, so the effects of a step come in one order on every run.
 //!
-//! The skeleton drives the stages `claim`, `plan`, `implement`, `capture`,
-//! `verify`, `publish`, `ci`, `review`, `ready`, `human_review`, `merge` and
-//! `done` of 7.3, with the round caps of 7.3, the approval of PR-2 and the
-//! cancel and merge rows of 7.7. [`Stage`] names every stage of 7.3 and 7.4,
-//! and the engine enters only those it drives. The writes of `claim`,
-//! `publish`, `ready` and `merge` are awaited before the run leaves the stage
-//! (ORCH-7). Those of `done`, of a cancel, of an escalation and the label of a
-//! human round are not yet: their results are dropped. A result is applied
-//! once (ORCH-3): a result whose effect id the run no longer awaits, or an end
-//! of an activity that is not the run's live one, leaves the state as it is.
+//! The awaited writes of a stage are asked for one at a time, in the order in
+//! which they are to be made, and the next only once the one before has its
+//! result (ORCH-7). The run leaves a writing stage only when every write of it
+//! has its result. A result is applied once (ORCH-3): a result whose effect id
+//! the run does not await, or an end of an activity that is not the run's live
+//! one, leaves the state as it is.
+//!
+//! **[`Mode::Foreground`]** is the engine that `sf run` drives through M1
+//! (8.8). The pipeline is `claim → implement → capture → integrity → verify →
+//! publish → ci`, and it ends at `ci` (ORCH-12). The engine starts no round,
+//! restarts no stage and escalates nothing. A failure that the full pipeline
+//! answers with a round or a restart of `implement` returns the run to
+//! `implement` and leaves it at rest (ORCH-10). One that the full pipeline
+//! answers in any other way stops the run in its stage (ORCH-11). The run goes
+//! on only at [`Event::Resume`], the start of the next `sf run`, which carries
+//! what that `sf run` read of GitHub (ORCH-8, ORCH-9). [`Run::rest`] says why
+//! a run is at rest, which `sf run` reports.
+//!
+//! **[`Mode::Daemon`]** is the skeleton of M0, which M2 builds on: the stages
+//! of 7.3 through `merge` and `done`, with the round caps of 7.3, the restart
+//! of a stage and Poison of 8.6, the escalations of 7.5, the approval of PR-2
+//! and the cancel and merge rows of 7.7, each through an event of its own. The
+//! writes of `done`, of a cancel, of an escalation and the label of a human
+//! round are not awaited: their results are dropped. [`Event::Resume`] is
+//! ignored in it: the recovery of 8.4 and the reconcile loop of 7.7 are M2's.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// A point in time, in milliseconds since the Unix epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -88,37 +103,37 @@ pub struct ReviewId(pub u64);
 pub enum Stage {
     /// `claim` (8.2).
     Claim,
-    /// `plan`.
+    /// `plan`. Not entered in [`Mode::Foreground`].
     Plan,
-    /// The plan gate (7.4). Not entered by the skeleton.
+    /// The plan gate (7.4). Not entered.
     PlanGate,
-    /// `author_tests` (M3). Not entered by the skeleton.
+    /// `author_tests` (M3). Not entered.
     AuthorTests,
     /// `implement`.
     Implement,
     /// `capture` (9.4).
     Capture,
-    /// `integrity` (11.3). Not entered by the skeleton.
+    /// `integrity` (11.3).
     Integrity,
     /// `verify` (11.2).
     Verify,
     /// `publish`.
     Publish,
-    /// `ci` (11.4).
+    /// `ci` (11.4). In [`Mode::Foreground`] the run rests here (ORCH-12).
     Ci,
-    /// `review` (11.5).
+    /// `review` (11.5). Not entered in [`Mode::Foreground`].
     Review,
-    /// `ready`.
+    /// `ready`. Not entered in [`Mode::Foreground`].
     Ready,
-    /// `human_review` (12.2).
+    /// `human_review` (12.2). Not entered in [`Mode::Foreground`].
     HumanReview,
-    /// `merge` (12.3).
+    /// `merge` (12.3). Not entered in [`Mode::Foreground`].
     Merge,
     /// `done`.
     Done,
-    /// `decompose` (7.4). Not entered by the skeleton.
+    /// `decompose` (7.4). Not entered.
     Decompose,
-    /// `await_children` (7.4). Not entered by the skeleton.
+    /// `await_children` (7.4). Not entered.
     AwaitChildren,
 }
 
@@ -179,7 +194,7 @@ pub enum PublicState {
 /// The round counters of a run (7.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Rounds {
-    /// Plan rounds (PLAN-3). The skeleton moves none.
+    /// Plan rounds (PLAN-3). Neither mode moves one.
     pub plan: u32,
     /// Verify rounds: capture, integrity and verify.
     pub verify: u32,
@@ -189,11 +204,12 @@ pub struct Rounds {
     pub review: u32,
     /// Human rounds.
     pub human: u32,
-    /// Merge-conflict rounds (12.4). The skeleton moves none.
+    /// Merge-conflict rounds (12.4). Neither mode moves one.
     pub merge_conflict: u32,
 }
 
-/// The round caps of 7.3 *(tunable)*. Exceeding a cap escalates.
+/// The round caps of 7.3 *(tunable)*. Exceeding a cap escalates, in
+/// [`Mode::Daemon`] alone: through M1 no cap is enforced (ORCH-10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RoundCaps {
     /// Plan rounds.
@@ -275,13 +291,25 @@ pub enum MergeStrategy {
     FactorySerial,
 }
 
-/// What the engine is given besides events: values of the policy.
+/// Which engine drives the runs (22).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// One foreground run, `sf run`, through M1 (8.8, ORCH-6 to ORCH-12).
+    Foreground,
+    /// The daemon of M2, as far as M0's skeleton built it.
+    Daemon,
+}
+
+/// What the engine is given besides events: values of the policy, and the
+/// mode it runs in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineConfig {
     /// The round caps.
     pub caps: RoundCaps,
     /// The merge strategy.
     pub merge_strategy: MergeStrategy,
+    /// The engine that drives the runs.
+    pub mode: Mode,
 }
 
 /// The kind of a GitHub account.
@@ -352,24 +380,54 @@ pub enum WriteOutcome {
     Succeeded,
     /// A Deterministic failure (8.6).
     Failed,
+    /// The create of the ref found a ref that this run did not make (8.2,
+    /// step 3). Of any other write it is read as [`Self::Failed`].
+    ForeignRef,
+    /// The push found a foreign commit on the work branch (8.5). Of any
+    /// other write it is read as [`Self::Failed`].
+    ForeignCommit,
+    /// The literal-token scan found the value in a text of the write, which
+    /// was not made (SEC-13).
+    Hit,
 }
 
 /// How a stage execution ended (ORCH-4). What each means depends on the
 /// stage; an outcome that the stage cannot have leaves the state as it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActivityOutcome {
-    /// `plan` returned a plan, `implement` a result, `verify` passed, or
-    /// `review` returned no blocking finding.
+    /// `plan` returned a plan, `implement` a result, `integrity` passed,
+    /// `verify` passed, or `review` returned no blocking finding.
     Succeeded,
     /// `capture` built the candidate with this SHA.
     Captured(Sha),
-    /// `capture` rejected a path, `verify` failed, or `review` returned a
-    /// blocking finding.
+    /// `capture` made the tree that the workspace was last created or
+    /// captured from: the session changed nothing (ORCH-6).
+    Unchanged,
+    /// `integrity` flagged the candidate, which goes on (VAL-3).
+    Flagged,
+    /// `capture` rejected a path or the subject, `integrity` failed,
+    /// `verify` failed, or `review` returned a blocking finding.
     GateFailed,
+    /// The literal-token scan found the value in the candidate (SEC-13).
+    Hit,
+    /// `integrity` failed for a workflow change in a `type:ci` issue
+    /// (11.3).
+    WorkflowChange,
     /// An agent stopped with status `needs_human` (7.5).
     NeedsHuman,
-    /// An agent failure (8.6), or a capture or verify that could not run.
+    /// An agent failure (8.6): status `failed`, no result or a result that
+    /// the schema rejects; or a capture, integrity or verify that could not
+    /// run.
     Failed,
+    /// An agent session passed its idle or tool-call deadline (8.2).
+    Stalled,
+    /// A loop was detected in an agent session (8.7).
+    Looped,
+    /// An agent session reached a session limit, used usage credits or met
+    /// the plan's limit (BUD-7 to BUD-9).
+    LimitReached,
+    /// A setup command of the activity failed (WS-4).
+    SetupFailed,
 }
 
 /// Why a run is cancelled (7.7).
@@ -379,6 +437,37 @@ pub enum CancelCause {
     IssueClosed,
     /// A human applied `state:triage`.
     TriageApplied,
+}
+
+/// A row of 7.7 that a read of GitHub found true, in the order of that
+/// table, which is the order in which they are evaluated (ORCH-9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Observation {
+    /// The run's pull request is merged.
+    Merged,
+    /// The issue is closed and the pull request is not merged.
+    IssueClosed,
+    /// `state:triage` was applied by a human.
+    TriageApplied,
+    /// `state:needs-human` was applied by a human.
+    NeedsHumanApplied,
+    /// `state:ready` was applied while the run is `in-progress` or
+    /// `in-review`.
+    ReadyApplied,
+    /// `factory:hold` is applied.
+    HoldApplied,
+    /// `factory:restart` is applied.
+    RestartApplied,
+    /// `tier:*`, `risk:*` or `type:*` changed after the claim.
+    LabelsChanged,
+    /// The title or the body changed since the claim. Through M1a it stops
+    /// the run in every stage, since a run of M1a ends before `ready`; after
+    /// `ready` it is noted in the status comment, which M1b builds (ORCH-9).
+    TitleOrBodyChanged,
+    /// The pull request was closed by a human without merging.
+    PullRequestClosed,
+    /// The branch head differs from every SHA that the factory pushed.
+    ForeignCommit,
 }
 
 /// An event that the engine steps on (ORCH-1, ORCH-4).
@@ -416,10 +505,21 @@ pub enum Event {
         outcome: ActivityOutcome,
     },
     /// A stage execution was killed after a restart and marked abandoned
-    /// (ORCH-3).
+    /// (ORCH-3), or reaped at the start of `sf run` (ORCH-8). A capture that
+    /// ran into its timeout is one too (9.4).
     ActivityAbandoned {
         /// The activity.
         activity: ActivityId,
+    },
+    /// `sf run` starts on a run that exists: after it reaped what was live,
+    /// with what it read of GitHub (ORCH-8, ORCH-9). The run goes on at the
+    /// start of its recorded stage, unless a row ends it or stops it.
+    /// Ignored in [`Mode::Daemon`].
+    Resume {
+        /// The run.
+        run: RunId,
+        /// The rows of 7.7 that the read found true, in any order.
+        observed: Vec<Observation>,
     },
     /// The required checks on a head concluded.
     ChecksConcluded {
@@ -468,6 +568,12 @@ pub enum Write {
     },
     /// Set this `state:*` label and remove the others.
     SetState(PublicState),
+    /// Remove `state:ready`, which was applied while the run is active, and
+    /// ignore it (7.7).
+    RemoveReady,
+    /// Remove the `state:*` label that the run had set, and leave every
+    /// other label (ORCH-9, on a cancel).
+    RemoveState,
     /// Create the status comment (5.4).
     CreateStatusComment,
     /// Update the status comment; the final one when the run ends.
@@ -516,6 +622,112 @@ pub enum Effect {
     },
 }
 
+/// What returned a run to `implement`: a row of the table of ORCH-10 that
+/// M1a has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Return {
+    /// Capture rejected a path or the subject (9.4). The verify counter
+    /// moves.
+    CaptureRejected,
+    /// Capture made the tree that the workspace was last created or
+    /// captured from. No counter moves.
+    Unchanged,
+    /// Integrity `fail` (11.3). The verify counter moves.
+    IntegrityFailed,
+    /// Verify failed (11.2). The verify counter moves.
+    VerifyFailed,
+    /// An agent failure (8.6). No counter moves.
+    AgentFailed,
+    /// A stall (8.2). No counter moves.
+    Stalled,
+    /// A loop in the session (8.7). No counter moves.
+    Looped,
+    /// A session limit, usage credits in use, or the plan's limit (BUD-7 to
+    /// BUD-9). No counter moves.
+    LimitReached,
+}
+
+impl Return {
+    /// The gate whose counter the return moves, if any.
+    #[must_use]
+    pub const fn gate(self) -> Option<Gate> {
+        match self {
+            Self::CaptureRejected | Self::IntegrityFailed | Self::VerifyFailed => {
+                Some(Gate::Verify)
+            }
+            Self::Unchanged
+            | Self::AgentFailed
+            | Self::Stalled
+            | Self::Looped
+            | Self::LimitReached => None,
+        }
+    }
+}
+
+/// The feedback that a return to `implement` wrote into `handoff/feedback/`
+/// (ORCH-10, step 1). The file is named by the stage execution whose outcome
+/// it describes, which the `runs` row so names (step 3), and the handoff
+/// block of the next session takes it (10.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Feedback {
+    /// The stage execution whose outcome the feedback describes.
+    pub activity: ActivityId,
+    /// What returned the run.
+    pub cause: Return,
+}
+
+/// What stopped a run in its stage: a case of the table of ORCH-11 that M1a
+/// has, or a hit (SEC-13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// A write failed with a Deterministic failure (8.6).
+    WriteFailed,
+    /// A setup command failed (WS-4).
+    SetupFailed,
+    /// A capture, integrity or verify could not run (8.6).
+    CouldNotRun,
+    /// A stage execution was abandoned: a capture ran into its timeout, or
+    /// `sf run` reaped what a killed one left (ORCH-8).
+    Abandoned,
+    /// A result with the status `needs_human` (7.5).
+    NeedsHuman,
+    /// A human applied `state:needs-human`.
+    NeedsHumanApplied,
+    /// `factory:hold` is applied.
+    Hold,
+    /// `factory:restart` is applied.
+    Restart,
+    /// The title, the body, or a `tier:*`, `risk:*` or `type:*` label changed
+    /// since the claim.
+    SpecChanged,
+    /// The pull request was closed by a human without merging.
+    PullRequestClosed,
+    /// A foreign commit is on the work branch.
+    ForeignCommit,
+    /// An integrity `fail` for a workflow change in a `type:ci` issue.
+    WorkflowChange,
+    /// A hit of the literal-token scan (SEC-13).
+    Hit,
+    /// The create of the ref met a ref that this run did not make. The run
+    /// is closed as `cancelled` (ORCH-11).
+    ForeignRef,
+}
+
+/// Why a run of [`Mode::Foreground`] is at rest, which `sf run` reports
+/// before it exits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rest {
+    /// The claim is complete, and the run waits at `implement` for the
+    /// [`Event::Resume`] of `sf run`.
+    Claimed,
+    /// The run returned to `implement` (ORCH-10).
+    Returned,
+    /// The run stopped in its stage (ORCH-11).
+    Stopped(Stop),
+    /// The run published and rests at `ci` (ORCH-12).
+    Published,
+}
+
 /// The state of one run: what its `runs` row holds (ORCH-2, ORCH-6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
@@ -535,6 +747,8 @@ pub struct Run {
     pub status: RunStatus,
     /// The category, while the run is in `needs-human`.
     pub escalation: Option<EscalationCategory>,
+    /// Why the run is at rest, in [`Mode::Foreground`].
+    pub rest: Option<Rest>,
     /// The round counters.
     pub rounds: Rounds,
     /// Restarts of the current stage after an agent failure (8.6).
@@ -543,10 +757,27 @@ pub struct Run {
     pub abandoned: u32,
     /// The live stage execution (INV-6).
     pub activity: Option<ActivityId>,
-    /// The writes of the current stage that have no result yet.
-    pub awaiting: BTreeSet<EffectId>,
+    /// The write of the current stage that has been asked for and has no
+    /// result yet.
+    pub awaiting: Option<EffectId>,
+    /// The write that [`Self::awaiting`] names, which its result is read
+    /// against.
+    pub awaited: Option<Write>,
+    /// The writes of the current stage still to be asked for, in order.
+    pub queued: VecDeque<Write>,
+    /// Whether a cancel is under way, whose writes have not all had their
+    /// results (ORCH-7).
+    pub cancelling: bool,
     /// The candidate of the current round (ORCH-6).
     pub candidate: Option<Sha>,
+    /// The feedback of the last return to `implement` (ORCH-10).
+    pub feedback: Option<Feedback>,
+    /// Whether the literal-token scan found the value in a candidate or in
+    /// a text for GitHub (SEC-13). Such a run starts no stage again.
+    pub hit: bool,
+    /// Whether the integrity check flagged the candidate of the current
+    /// round, which the pull request then shows (VAL-3).
+    pub flagged: bool,
     /// The head that the factory last pushed.
     pub head: Option<Sha>,
     /// Every SHA that the factory pushed.
@@ -602,70 +833,64 @@ impl State {
 pub fn step(mut state: State, event: Event) -> (State, Vec<Effect>) {
     let mut effects = Vec::new();
     let config = state.config;
+    let run_of = |event: &Event| match event {
+        Event::Claim { .. } => None,
+        Event::WriteCompleted { effect, .. } => Some(effect.run),
+        Event::ActivityStarted { activity }
+        | Event::ActivityEnded { activity, .. }
+        | Event::ActivityAbandoned { activity } => Some(activity.run),
+        Event::Resume { run, .. }
+        | Event::ChecksConcluded { run, .. }
+        | Event::ReviewSubmitted { run, .. }
+        | Event::PullRequestMerged { run }
+        | Event::CancelObserved { run, .. } => Some(*run),
+    };
+    if let Event::Claim {
+        run,
+        issue,
+        base_sha,
+        at,
+    } = event
+    {
+        if !state.runs.contains_key(&run) && state.active_run(issue).is_none() {
+            let run = claim(run, issue, base_sha, at, config, &mut effects);
+            state.runs.insert(run.id, run);
+        }
+        return (state, effects);
+    }
+    let Some(run) = run_of(&event).and_then(|run| state.runs.get_mut(&run)) else {
+        return (state, effects);
+    };
+    let mut step = Step {
+        run,
+        config,
+        effects: &mut effects,
+    };
     match event {
-        Event::Claim {
-            run,
-            issue,
-            base_sha,
-            at,
-        } => {
-            if !state.runs.contains_key(&run) && state.active_run(issue).is_none() {
-                let run = claim(run, issue, base_sha, at, config, &mut effects);
-                state.runs.insert(run.id, run);
-            }
-        }
-        Event::WriteCompleted { effect, outcome } => {
-            if let Some(run) = state.runs.get_mut(&effect.run) {
-                Step::new(run, config, &mut effects).write_completed(effect, outcome);
-            }
-        }
-        Event::ActivityStarted { .. } => {}
-        Event::ActivityEnded { activity, outcome } => {
-            if let Some(run) = state.runs.get_mut(&activity.run) {
-                Step::new(run, config, &mut effects).activity_ended(activity, outcome);
-            }
-        }
-        Event::ActivityAbandoned { activity } => {
-            if let Some(run) = state.runs.get_mut(&activity.run) {
-                Step::new(run, config, &mut effects).activity_abandoned(activity);
-            }
-        }
+        Event::Claim { .. } | Event::ActivityStarted { .. } => {}
+        Event::WriteCompleted { effect, outcome } => step.write_completed(effect, outcome),
+        Event::ActivityEnded { activity, outcome } => step.activity_ended(activity, outcome),
+        Event::ActivityAbandoned { activity } => step.activity_abandoned(activity),
+        Event::Resume { observed, .. } => step.resume(observed),
         Event::ChecksConcluded {
-            run,
-            head,
-            conclusion,
-        } => {
-            if let Some(run) = state.runs.get_mut(&run) {
-                Step::new(run, config, &mut effects).checks_concluded(&head, conclusion);
-            }
-        }
+            head, conclusion, ..
+        } => step.checks_concluded(&head, conclusion),
         Event::ReviewSubmitted {
-            run,
             review,
             reviewer,
             commit,
             verdict,
-        } => {
-            if let Some(run) = state.runs.get_mut(&run) {
-                Step::new(run, config, &mut effects)
-                    .review_submitted(review, &reviewer, commit, verdict);
-            }
-        }
-        Event::PullRequestMerged { run } => {
-            if let Some(run) = state.runs.get_mut(&run) {
-                Step::new(run, config, &mut effects).pull_request_merged();
-            }
-        }
-        Event::CancelObserved { run, .. } => {
-            if let Some(run) = state.runs.get_mut(&run) {
-                Step::new(run, config, &mut effects).cancel();
-            }
-        }
+            ..
+        } => step.review_submitted(review, &reviewer, commit, verdict),
+        Event::PullRequestMerged { .. } => step.pull_request_merged(),
+        Event::CancelObserved { .. } => step.cancel(),
     }
     (state, effects)
 }
 
-/// The run of a claim, with the writes of `claim` (8.2) awaited.
+/// The run of a claim, with the writes of `claim` (8.2) queued: the ref, the
+/// label and, in [`Mode::Daemon`], the status comment, which through M1 is
+/// M1b's (ORCH-7).
 fn claim(
     id: RunId,
     issue: IssueKey,
@@ -678,17 +903,24 @@ fn claim(
         id,
         issue,
         claimed_at: at,
-        base_sha: base_sha.clone(),
+        base_sha,
         attempt: 1,
         stage: Stage::Claim,
         status: RunStatus::Active,
         escalation: None,
+        rest: None,
         rounds: Rounds::default(),
         restarts: 0,
         abandoned: 0,
         activity: None,
-        awaiting: BTreeSet::new(),
+        awaiting: None,
+        awaited: None,
+        queued: VecDeque::new(),
+        cancelling: false,
         candidate: None,
+        feedback: None,
+        hit: false,
+        flagged: false,
         head: None,
         pushed: BTreeSet::new(),
         pull_request: false,
@@ -696,10 +928,12 @@ fn claim(
         reviews: BTreeSet::new(),
         next_seq: 0,
     };
-    let mut step = Step::new(&mut run, config, effects);
-    step.await_write(Write::CreateBranch { base_sha });
-    step.await_write(Write::SetState(PublicState::InProgress));
-    step.await_write(Write::CreateStatusComment);
+    Step {
+        run: &mut run,
+        config,
+        effects,
+    }
+    .enter(Stage::Claim);
     run
 }
 
@@ -710,13 +944,10 @@ struct Step<'a> {
     effects: &'a mut Vec<Effect>,
 }
 
-impl<'a> Step<'a> {
-    fn new(run: &'a mut Run, config: EngineConfig, effects: &'a mut Vec<Effect>) -> Self {
-        Self {
-            run,
-            config,
-            effects,
-        }
+impl Step<'_> {
+    /// Whether the engine is the foreground run of 8.8.
+    fn foreground(&self) -> bool {
+        self.config.mode == Mode::Foreground
     }
 
     /// Whether the run takes the events of its pipeline: it is active and
@@ -731,7 +962,7 @@ impl<'a> Step<'a> {
         seq
     }
 
-    /// Requests a write whose result the stage does not wait for.
+    /// Requests a write whose result nothing waits for.
     fn write(&mut self, write: Write) -> EffectId {
         let id = EffectId {
             run: self.run.id,
@@ -741,10 +972,28 @@ impl<'a> Step<'a> {
         id
     }
 
-    /// Requests a write that the stage waits for.
+    /// Queues a write that the stage waits for; it is asked for once every
+    /// write queued before it has its result.
     fn await_write(&mut self, write: Write) {
-        let id = self.write(write);
-        self.run.awaiting.insert(id);
+        self.run.queued.push_back(write);
+        self.next_write();
+    }
+
+    /// Asks for the next queued write, where none is awaited.
+    fn next_write(&mut self) {
+        if self.run.awaiting.is_none()
+            && let Some(write) = self.run.queued.pop_front()
+        {
+            self.run.awaiting = Some(self.write(write.clone()));
+            self.run.awaited = Some(write);
+        }
+    }
+
+    /// Drops every write of the stage that has no result.
+    fn clear_writes(&mut self) {
+        self.run.awaiting = None;
+        self.run.awaited = None;
+        self.run.queued.clear();
     }
 
     fn start_activity(&mut self) {
@@ -771,15 +1020,27 @@ impl<'a> Step<'a> {
         self.run.restarts = 0;
         self.run.abandoned = 0;
         match stage {
-            Stage::Plan | Stage::Implement | Stage::Capture | Stage::Verify | Stage::Review => {
-                self.start_activity();
+            Stage::Claim => {
+                let base_sha = self.run.base_sha.clone();
+                self.await_write(Write::CreateBranch { base_sha });
+                self.await_write(Write::SetState(PublicState::InProgress));
+                if !self.foreground() {
+                    self.await_write(Write::CreateStatusComment);
+                }
             }
+            Stage::Plan
+            | Stage::Implement
+            | Stage::Capture
+            | Stage::Integrity
+            | Stage::Verify
+            | Stage::Review => self.start_activity(),
             Stage::Publish => {
                 if let Some(candidate) = self.run.candidate.clone() {
                     self.await_write(Write::Push { candidate });
                 }
                 self.await_write(Write::UpsertPullRequest);
             }
+            Stage::Ci if self.foreground() => self.run.rest = Some(Rest::Published),
             Stage::Ready => {
                 self.await_write(Write::MarkReady);
                 self.await_write(Write::SetState(PublicState::InReview));
@@ -791,7 +1052,9 @@ impl<'a> Step<'a> {
             }
             Stage::Done => {
                 self.run.status = RunStatus::Done;
-                self.write(Write::UpdateStatusComment);
+                if !self.foreground() {
+                    self.write(Write::UpdateStatusComment);
+                }
             }
             _ => {}
         }
@@ -799,7 +1062,18 @@ impl<'a> Step<'a> {
 
     /// Leaves a stage whose writes all have their results.
     fn stage_written(&mut self) {
+        if self.run.cancelling {
+            self.run.cancelling = false;
+            self.run.status = RunStatus::Cancelled;
+            return;
+        }
         match self.run.stage {
+            Stage::Claim if self.foreground() => {
+                // M1 has no plan stage (22), and the session starts at the
+                // next step of `sf run` (ORCH-8).
+                self.run.stage = Stage::Implement;
+                self.run.rest = Some(Rest::Claimed);
+            }
             Stage::Claim => self.enter(Stage::Plan),
             Stage::Publish => {
                 if let Some(candidate) = self.run.candidate.clone() {
@@ -817,19 +1091,59 @@ impl<'a> Step<'a> {
         }
     }
 
-    /// Escalates (7.5): the run stays active, in its recorded stage.
+    /// Escalates (7.5): the run stays active, in its recorded stage. Only
+    /// [`Mode::Daemon`] escalates.
     ///
-    /// The skeleton escalates only where no activity is live: at the end of
-    /// one, or at a result that a wait stage or a writing stage receives.
+    /// It escalates only where no activity is live: at the end of one, or at
+    /// a result that a wait stage or a writing stage receives.
     fn escalate(&mut self, category: EscalationCategory) {
-        self.run.awaiting.clear();
+        self.clear_writes();
         self.run.escalation = Some(category);
         self.write(Write::SetState(PublicState::NeedsHuman));
         self.write(Write::PostEscalation(category));
     }
 
-    /// A failed gate: a round, or an escalation where the round would exceed
-    /// the cap (7.3).
+    /// Stops the run in its stage (ORCH-11). Only [`Mode::Foreground`]
+    /// stops.
+    fn stop(&mut self, stop: Stop) {
+        self.clear_writes();
+        self.run.rest = Some(Rest::Stopped(stop));
+    }
+
+    /// A failure that [`Mode::Foreground`] answers with a stop and
+    /// [`Mode::Daemon`] with an escalation.
+    fn stop_or_escalate(&mut self, stop: Stop, category: EscalationCategory) {
+        if self.foreground() {
+            self.stop(stop);
+        } else {
+            self.escalate(category);
+        }
+    }
+
+    /// A return to `implement` of the table of ORCH-10, from the stage
+    /// execution `activity`.
+    fn return_to_implement(&mut self, activity: ActivityId, cause: Return) {
+        self.run.feedback = Some(Feedback { activity, cause });
+        if self.foreground() {
+            if let Some(gate) = cause.gate() {
+                *gate.counter(&mut self.run.rounds) += 1;
+            }
+            self.run.candidate = None;
+            self.run.stage = Stage::Implement;
+            self.run.restarts = 0;
+            self.run.abandoned = 0;
+            self.run.rest = Some(Rest::Returned);
+            return;
+        }
+        match cause.gate() {
+            Some(gate) => self.fail_gate(gate),
+            // A round that ends with the tree of the round before (8.7).
+            None => self.escalate(EscalationCategory::Verification),
+        }
+    }
+
+    /// A failed gate in [`Mode::Daemon`]: a round, or an escalation where the
+    /// round would exceed the cap (7.3).
     fn fail_gate(&mut self, gate: Gate) {
         let cap = gate.cap(&self.config.caps);
         let counter = gate.counter(&mut self.run.rounds);
@@ -845,14 +1159,42 @@ impl<'a> Step<'a> {
         self.enter(Stage::Implement);
     }
 
+    /// The restart of an agent stage in [`Mode::Daemon`]: once with a fresh
+    /// session, then an escalation (8.6).
+    fn restart_or_escalate(&mut self, category: EscalationCategory) {
+        if self.run.restarts == 0 {
+            self.run.restarts = 1;
+            self.start_activity();
+        } else {
+            self.escalate(category);
+        }
+    }
+
     fn write_completed(&mut self, effect: EffectId, outcome: WriteOutcome) {
-        if !self.in_pipeline() || !self.run.awaiting.remove(&effect) {
+        if !self.in_pipeline() || self.run.awaiting != Some(effect) {
             return;
         }
+        self.run.awaiting = None;
+        let write = self.run.awaited.take();
         match outcome {
-            WriteOutcome::Failed => self.escalate(EscalationCategory::Infrastructure),
+            WriteOutcome::ForeignRef if matches!(write, Some(Write::CreateBranch { .. })) => {
+                // The run is closed as `cancelled` (8.2, step 3).
+                self.stop_or_escalate(Stop::ForeignRef, EscalationCategory::PolicyDenial);
+                self.run.status = RunStatus::Cancelled;
+            }
+            WriteOutcome::ForeignCommit if matches!(write, Some(Write::Push { .. })) => {
+                self.stop_or_escalate(Stop::ForeignCommit, EscalationCategory::PolicyDenial);
+            }
+            WriteOutcome::Hit => {
+                self.run.hit = true;
+                self.stop_or_escalate(Stop::Hit, EscalationCategory::PolicyDenial);
+            }
+            WriteOutcome::Failed | WriteOutcome::ForeignRef | WriteOutcome::ForeignCommit => {
+                self.stop_or_escalate(Stop::WriteFailed, EscalationCategory::Infrastructure);
+            }
             WriteOutcome::Succeeded => {
-                if self.run.awaiting.is_empty() {
+                self.next_write();
+                if self.run.awaiting.is_none() {
                     self.stage_written();
                 }
             }
@@ -865,39 +1207,73 @@ impl<'a> Step<'a> {
         }
         let stage = self.run.stage;
         let agent = matches!(stage, Stage::Plan | Stage::Implement | Stage::Review);
+        if stage == Stage::Implement
+            && self.foreground()
+            && let Some(cause) = session_return(&outcome)
+        {
+            self.end_and_return(activity, cause);
+            return;
+        }
         match (stage, outcome) {
             (Stage::Plan, ActivityOutcome::Succeeded) => self.end_and_enter(Stage::Implement),
             (Stage::Implement, ActivityOutcome::Succeeded) => self.end_and_enter(Stage::Capture),
             (Stage::Capture, ActivityOutcome::Captured(candidate)) => {
                 self.run.candidate = Some(candidate);
+                self.run.flagged = false;
+                self.end_and_enter(Stage::Integrity);
+            }
+            (Stage::Capture, ActivityOutcome::Unchanged) => {
+                self.end_and_return(activity, Return::Unchanged);
+            }
+            (Stage::Capture, ActivityOutcome::GateFailed) => {
+                self.end_and_return(activity, Return::CaptureRejected);
+            }
+            (Stage::Integrity, ActivityOutcome::Succeeded) => self.end_and_enter(Stage::Verify),
+            (Stage::Integrity, ActivityOutcome::Flagged) => {
+                self.run.flagged = true;
                 self.end_and_enter(Stage::Verify);
             }
-            (Stage::Verify, ActivityOutcome::Succeeded) => self.end_and_enter(Stage::Publish),
-            (Stage::Review, ActivityOutcome::Succeeded) => self.end_and_enter(Stage::Ready),
-            (Stage::Capture | Stage::Verify, ActivityOutcome::GateFailed) => {
-                self.run.activity = None;
-                self.fail_gate(Gate::Verify);
+            (Stage::Integrity, ActivityOutcome::GateFailed) => {
+                self.end_and_return(activity, Return::IntegrityFailed);
             }
+            (Stage::Integrity, ActivityOutcome::Hit) => {
+                self.run.hit = true;
+                self.end_and_stop(Stop::Hit, EscalationCategory::PolicyDenial);
+            }
+            (Stage::Integrity, ActivityOutcome::WorkflowChange) => {
+                self.end_and_stop(Stop::WorkflowChange, EscalationCategory::PolicyDenial);
+            }
+            (Stage::Verify, ActivityOutcome::Succeeded) => self.end_and_enter(Stage::Publish),
+            (Stage::Verify, ActivityOutcome::GateFailed) => {
+                self.end_and_return(activity, Return::VerifyFailed);
+            }
+            (Stage::Review, ActivityOutcome::Succeeded) => self.end_and_enter(Stage::Ready),
             (Stage::Review, ActivityOutcome::GateFailed) => {
                 self.run.activity = None;
                 self.fail_gate(Gate::Review);
             }
             (_, ActivityOutcome::NeedsHuman) if agent => {
-                self.run.activity = None;
-                self.escalate(EscalationCategory::Clarification);
+                self.end_and_stop(Stop::NeedsHuman, EscalationCategory::Clarification);
             }
             (_, ActivityOutcome::Failed) if agent => {
                 self.run.activity = None;
-                if self.run.restarts == 0 {
-                    self.run.restarts = 1;
-                    self.start_activity();
-                } else {
-                    self.escalate(EscalationCategory::Verification);
-                }
+                self.restart_or_escalate(EscalationCategory::Verification);
             }
-            (Stage::Capture | Stage::Verify, ActivityOutcome::Failed) => {
+            (_, ActivityOutcome::Stalled | ActivityOutcome::Looped) if agent => {
                 self.run.activity = None;
-                self.escalate(EscalationCategory::Infrastructure);
+                self.restart_or_escalate(EscalationCategory::Infrastructure);
+            }
+            (_, ActivityOutcome::LimitReached) if agent => {
+                self.run.activity = None;
+                self.escalate(EscalationCategory::Budget);
+            }
+            // Only a stage that runs an activity gets here: a host stage, for
+            // these two, or an agent stage, for the second.
+            (_, ActivityOutcome::Failed) => {
+                self.end_and_stop(Stop::CouldNotRun, EscalationCategory::Infrastructure);
+            }
+            (_, ActivityOutcome::SetupFailed) => {
+                self.end_and_stop(Stop::SetupFailed, EscalationCategory::Infrastructure);
             }
             _ => {}
         }
@@ -908,12 +1284,31 @@ impl<'a> Step<'a> {
         self.enter(stage);
     }
 
-    /// Poison (8.6): the third abandoned activity of a stage escalates.
+    /// Ends the live activity and returns the run to `implement`.
+    fn end_and_return(&mut self, activity: ActivityId, cause: Return) {
+        self.run.activity = None;
+        self.return_to_implement(activity, cause);
+    }
+
+    /// Ends the live activity and stops the run, or escalates it.
+    fn end_and_stop(&mut self, stop: Stop, category: EscalationCategory) {
+        self.run.activity = None;
+        self.stop_or_escalate(stop, category);
+    }
+
+    /// An abandoned stage execution. In [`Mode::Foreground`] the run stops,
+    /// and the next `sf run` starts the stage over, which counts toward no
+    /// Poison (ORCH-8). In [`Mode::Daemon`] the stage restarts, and the third
+    /// abandoned activity of a stage escalates (8.6).
     fn activity_abandoned(&mut self, activity: ActivityId) {
         if !self.in_pipeline() || self.run.activity != Some(activity) {
             return;
         }
         self.run.activity = None;
+        if self.foreground() {
+            self.stop(Stop::Abandoned);
+            return;
+        }
         self.run.abandoned += 1;
         if self.run.abandoned >= 3 {
             self.escalate(EscalationCategory::Infrastructure);
@@ -922,8 +1317,72 @@ impl<'a> Step<'a> {
         }
     }
 
+    /// The start of `sf run` on this run (ORCH-8, step 3). A write that the
+    /// last `sf run` asked for and has no result is dropped: the stage starts
+    /// over, and the replay rule of each key finds what is there already
+    /// (ORCH-7). A run in `claim` completes the claim first and reads no row:
+    /// its labels are in the middle of step 4 of 8.2, and the next start,
+    /// once the claim is complete, carries the read. Otherwise the rows of
+    /// 7.7 that the read of ORCH-9 found are evaluated in the order of the
+    /// table up to the first that ends the run or stops it; then, unless the
+    /// run ended, a cancel under way goes on, a hit stops the run again, the
+    /// row that stopped it stops it, or its recorded stage starts.
+    fn resume(&mut self, mut observed: Vec<Observation>) {
+        if !self.foreground() || self.run.is_terminal() || self.run.activity.is_some() {
+            return;
+        }
+        self.clear_writes();
+        if self.run.stage == Stage::Claim {
+            observed.clear();
+        }
+        observed.sort_unstable();
+        observed.dedup();
+        let mut stopped = None;
+        for observation in observed {
+            match observation {
+                Observation::Merged if self.run.pull_request => {
+                    self.pull_request_merged();
+                    return;
+                }
+                Observation::IssueClosed | Observation::TriageApplied => {
+                    self.cancel();
+                    return;
+                }
+                Observation::ReadyApplied => {
+                    self.write(Write::RemoveReady);
+                }
+                Observation::PullRequestClosed if self.run.pull_request => {
+                    stopped = Some(Stop::PullRequestClosed);
+                }
+                // Rows about a pull request, where the run has none.
+                Observation::Merged | Observation::PullRequestClosed => {}
+                Observation::NeedsHumanApplied => stopped = Some(Stop::NeedsHumanApplied),
+                Observation::HoldApplied => stopped = Some(Stop::Hold),
+                Observation::RestartApplied => stopped = Some(Stop::Restart),
+                Observation::LabelsChanged | Observation::TitleOrBodyChanged => {
+                    stopped = Some(Stop::SpecChanged);
+                }
+                Observation::ForeignCommit => stopped = Some(Stop::ForeignCommit),
+            }
+            if stopped.is_some() {
+                break;
+            }
+        }
+        if self.run.cancelling {
+            self.cancel();
+        } else if self.run.hit {
+            self.stop(Stop::Hit);
+        } else if let Some(stop) = stopped {
+            self.stop(stop);
+        } else {
+            self.run.rest = None;
+            self.enter(self.run.stage);
+        }
+    }
+
     fn checks_concluded(&mut self, head: &Sha, conclusion: CiConclusion) {
-        if !self.in_pipeline()
+        if self.foreground()
+            || !self.in_pipeline()
             || self.run.stage != Stage::Ci
             || self.run.head.as_ref() != Some(head)
         {
@@ -942,7 +1401,8 @@ impl<'a> Step<'a> {
         commit: Sha,
         verdict: ReviewVerdict,
     ) {
-        if !self.in_pipeline()
+        if self.foreground()
+            || !self.in_pipeline()
             || self.run.stage != Stage::HumanReview
             || !self.run.reviews.insert(review)
             || !reviewer.is_authorised()
@@ -971,21 +1431,47 @@ impl<'a> Step<'a> {
             return;
         }
         self.interrupt_activity();
-        self.run.awaiting.clear();
+        self.clear_writes();
+        self.run.cancelling = false;
         self.run.escalation = None;
+        self.run.rest = None;
         self.enter(Stage::Done);
     }
 
     /// The cancel rows of 7.7, which 7.5 also evaluates in `needs-human`.
+    /// Through M1 the cancel closes the pull request and takes the state
+    /// label that the run had set, and the run is cancelled once both have
+    /// their results (ORCH-7, ORCH-9).
     fn cancel(&mut self) {
         if self.run.is_terminal() {
             return;
         }
         self.interrupt_activity();
-        self.run.awaiting.clear();
-        self.run.status = RunStatus::Cancelled;
-        if self.run.pull_request {
-            self.write(Write::ClosePullRequest);
+        self.clear_writes();
+        if !self.foreground() {
+            self.run.status = RunStatus::Cancelled;
+            if self.run.pull_request {
+                self.write(Write::ClosePullRequest);
+            }
+            return;
         }
+        self.run.rest = None;
+        self.run.cancelling = true;
+        if self.run.pull_request {
+            self.await_write(Write::ClosePullRequest);
+        }
+        self.await_write(Write::RemoveState);
+    }
+}
+
+/// The return of ORCH-10 for an outcome of an implementer session that
+/// returned no result to capture, if it is one.
+fn session_return(outcome: &ActivityOutcome) -> Option<Return> {
+    match outcome {
+        ActivityOutcome::Failed => Some(Return::AgentFailed),
+        ActivityOutcome::Stalled => Some(Return::Stalled),
+        ActivityOutcome::Looped => Some(Return::Looped),
+        ActivityOutcome::LimitReached => Some(Return::LimitReached),
+        _ => None,
     }
 }

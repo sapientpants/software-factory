@@ -1,11 +1,13 @@
-//! The engine skeleton of SPEC 8.1, by example: each transition that it
-//! makes, and each event that it leaves without effect (19.4).
+//! The engine of SPEC 8.1 in `Mode::Daemon`, the skeleton of M0 that M2
+//! builds on, by example: each transition that it makes, and each event that
+//! it leaves without effect (19.4). `engine_foreground.rs` holds the engine
+//! that `sf run` drives (8.8).
 
 use factory_core::engine::{
     ActivityId, ActivityOutcome, Actor, ActorKind, CancelCause, CiConclusion, Effect, EffectId,
-    EngineConfig, EscalationCategory, Event, IssueKey, MergeStrategy, PublicState, RepoId,
-    ReviewId, ReviewVerdict, RoundCaps, Run, RunId, RunStatus, Sha, Stage, State, Timestamp, Write,
-    WriteOutcome, step,
+    EngineConfig, EscalationCategory, Event, IssueKey, MergeStrategy, Mode, Observation,
+    PublicState, RepoId, ReviewId, ReviewVerdict, RoundCaps, Run, RunId, RunStatus, Sha, Stage,
+    State, Timestamp, Write, WriteOutcome, step,
 };
 
 const RUN: RunId = RunId(7);
@@ -39,6 +41,7 @@ impl Harness {
             state: State::new(EngineConfig {
                 caps: RoundCaps::default(),
                 merge_strategy,
+                mode: Mode::Daemon,
             }),
             last: Vec::new(),
             reviews: 0,
@@ -80,19 +83,30 @@ impl Harness {
         })
     }
 
-    /// Completes every awaited write with success, in order.
+    /// Completes every awaited write with success, in order, and returns
+    /// the effects that came after the first.
     fn complete_writes(&mut self) -> Vec<Effect> {
         let mut effects = Vec::new();
-        for effect in self.run().awaiting.clone() {
+        for _ in 0..10 {
+            let Some(effect) = self.run().awaiting else {
+                return effects;
+            };
             effects.extend(
                 self.send(Event::WriteCompleted {
                     effect,
                     outcome: WriteOutcome::Succeeded,
                 })
-                .to_vec(),
+                .to_vec()
+                .into_iter()
+                .filter(|effect| !self.awaited(effect)),
             );
         }
-        effects
+        panic!("the writes of the stage do not end");
+    }
+
+    /// Whether the effect is the write that the run now awaits.
+    fn awaited(&self, effect: &Effect) -> bool {
+        matches!(effect, Effect::Write { id, .. } if self.run().awaiting == Some(*id))
     }
 
     fn activity(&self) -> ActivityId {
@@ -141,6 +155,7 @@ impl Harness {
         self.end(ActivityOutcome::Succeeded);
         self.end(ActivityOutcome::Captured(sha(candidate)));
         self.end(ActivityOutcome::Succeeded);
+        self.end(ActivityOutcome::Succeeded);
         self.complete_writes();
         assert_eq!(self.run().stage, Stage::Ci);
     }
@@ -166,7 +181,8 @@ impl Harness {
         assert_eq!(self.run().escalation, Some(category));
         assert_eq!(self.run().status, RunStatus::Active);
         assert_eq!(self.run().activity, None);
-        assert!(self.run().awaiting.is_empty());
+        assert_eq!(self.run().awaiting, None);
+        assert!(self.run().queued.is_empty());
         assert_eq!(
             writes(&self.last),
             [
@@ -236,27 +252,17 @@ fn an_authorised_actor_is_a_user_with_write_permission() {
 }
 
 #[test]
-fn a_claim_creates_the_run_and_awaits_its_three_writes() {
+fn a_claim_creates_the_run_and_asks_for_its_three_writes_in_turn() {
     let mut h = Harness::new(MergeStrategy::Human);
     let effects = h.claim().to_vec();
     assert_eq!(
         effects,
-        [
-            Effect::Write {
-                id: EffectId { run: RUN, seq: 0 },
-                write: Write::CreateBranch {
-                    base_sha: sha("base")
-                }
-            },
-            Effect::Write {
-                id: EffectId { run: RUN, seq: 1 },
-                write: Write::SetState(PublicState::InProgress)
-            },
-            Effect::Write {
-                id: EffectId { run: RUN, seq: 2 },
-                write: Write::CreateStatusComment
-            },
-        ]
+        [Effect::Write {
+            id: EffectId { run: RUN, seq: 0 },
+            write: Write::CreateBranch {
+                base_sha: sha("base")
+            }
+        }]
     );
     let run = h.run();
     assert_eq!(run.issue, ISSUE);
@@ -265,8 +271,14 @@ fn a_claim_creates_the_run_and_awaits_its_three_writes() {
     assert_eq!(run.attempt, 1);
     assert_eq!(run.stage, Stage::Claim);
     assert_eq!(run.status, RunStatus::Active);
-    assert_eq!(run.awaiting.len(), 3);
-    assert_eq!(run.next_seq, 3);
+    assert_eq!(run.awaiting, Some(EffectId { run: RUN, seq: 0 }));
+    assert_eq!(
+        run.queued,
+        [
+            Write::SetState(PublicState::InProgress),
+            Write::CreateStatusComment
+        ]
+    );
     assert_eq!(h.state.active_run(ISSUE).map(|run| run.id), Some(RUN));
 }
 
@@ -274,25 +286,31 @@ fn a_claim_creates_the_run_and_awaits_its_three_writes() {
 fn the_claim_ends_when_its_last_write_succeeds() {
     let mut h = Harness::new(MergeStrategy::Human);
     h.claim();
-    let ids: Vec<EffectId> = h.run().awaiting.iter().copied().collect();
-    for id in &ids[..2] {
-        assert!(
-            h.send(Event::WriteCompleted {
-                effect: *id,
-                outcome: WriteOutcome::Succeeded
-            })
-            .is_empty()
-        );
-        assert_eq!(h.run().stage, Stage::Claim);
-    }
-    let effects = h
-        .send(Event::WriteCompleted {
-            effect: ids[2],
+    let complete = |h: &mut Harness| {
+        let effect = h.run().awaiting.expect("an awaited write");
+        h.send(Event::WriteCompleted {
+            effect,
             outcome: WriteOutcome::Succeeded,
         })
-        .to_vec();
+        .to_vec()
+    };
     assert_eq!(
-        effects,
+        complete(&mut h),
+        [Effect::Write {
+            id: EffectId { run: RUN, seq: 1 },
+            write: Write::SetState(PublicState::InProgress)
+        }]
+    );
+    assert_eq!(
+        complete(&mut h),
+        [Effect::Write {
+            id: EffectId { run: RUN, seq: 2 },
+            write: Write::CreateStatusComment
+        }]
+    );
+    assert_eq!(h.run().stage, Stage::Claim);
+    assert_eq!(
+        complete(&mut h),
         [Effect::StartActivity {
             id: ActivityId { run: RUN, seq: 3 },
             stage: Stage::Plan
@@ -373,31 +391,33 @@ fn the_pipeline_runs_to_human_review_and_the_human_merges() {
     assert_eq!(started(h.end(ActivityOutcome::Succeeded)), [Stage::Capture]);
     assert_eq!(
         started(h.end(ActivityOutcome::Captured(sha("c1")))),
-        [Stage::Verify]
+        [Stage::Integrity]
     );
     assert_eq!(h.run().candidate, Some(sha("c1")));
+    assert_eq!(started(h.end(ActivityOutcome::Flagged)), [Stage::Verify]);
     let publish = h.end(ActivityOutcome::Succeeded).to_vec();
     assert_eq!(
         writes(&publish),
-        [
-            Write::Push {
-                candidate: sha("c1")
-            },
-            Write::UpsertPullRequest
-        ]
+        [Write::Push {
+            candidate: sha("c1")
+        }]
     );
+    assert_eq!(h.run().queued, [Write::UpsertPullRequest]);
     assert_eq!(h.run().stage, Stage::Publish);
     assert!(h.complete_writes().is_empty());
     assert_eq!(h.run().stage, Stage::Ci);
+    assert_eq!(
+        h.run().rest,
+        None,
+        "the daemon waits at ci, and rests nowhere"
+    );
     assert_eq!(h.run().head, Some(sha("c1")));
     assert!(h.run().pushed.contains(&sha("c1")));
     assert!(h.run().pull_request);
     assert_eq!(started(h.checks(CiConclusion::Green)), [Stage::Review]);
     let ready = h.end(ActivityOutcome::Succeeded).to_vec();
-    assert_eq!(
-        writes(&ready),
-        [Write::MarkReady, Write::SetState(PublicState::InReview)]
-    );
+    assert_eq!(writes(&ready), [Write::MarkReady]);
+    assert_eq!(h.run().queued, [Write::SetState(PublicState::InReview)]);
     assert_eq!(h.run().stage, Stage::Ready);
     assert!(h.complete_writes().is_empty());
     assert_eq!(h.run().stage, Stage::HumanReview);
@@ -513,6 +533,7 @@ fn verify_rounds_are_capped_at_three() {
             assert_eq!(started(&effects), [Stage::Implement]);
         } else {
             h.end(ActivityOutcome::Captured(sha("c")));
+            h.end(ActivityOutcome::Succeeded);
             assert_eq!(h.run().stage, Stage::Verify);
             let effects = h.end(ActivityOutcome::GateFailed).to_vec();
             assert_eq!(started(&effects), [Stage::Implement]);
@@ -522,6 +543,7 @@ fn verify_rounds_are_capped_at_three() {
     }
     h.end(ActivityOutcome::Succeeded);
     h.end(ActivityOutcome::Captured(sha("c")));
+    h.end(ActivityOutcome::Succeeded);
     h.end(ActivityOutcome::GateFailed);
     h.assert_escalated(EscalationCategory::Verification);
     assert_eq!(h.run().rounds.verify, 3);
@@ -643,13 +665,16 @@ fn needs_human_from_an_agent_escalates_with_clarification() {
 }
 
 #[test]
-fn a_capture_or_verify_that_cannot_run_escalates_with_infrastructure() {
-    for stage in [Stage::Capture, Stage::Verify] {
+fn a_capture_integrity_or_verify_that_cannot_run_escalates_with_infrastructure() {
+    for stage in [Stage::Capture, Stage::Integrity, Stage::Verify] {
         let mut h = Harness::planning(MergeStrategy::Human);
         h.end(ActivityOutcome::Succeeded);
         h.end(ActivityOutcome::Succeeded);
-        if stage == Stage::Verify {
+        if stage != Stage::Capture {
             h.end(ActivityOutcome::Captured(sha("c1")));
+        }
+        if stage == Stage::Verify {
+            h.end(ActivityOutcome::Succeeded);
         }
         assert_eq!(h.run().stage, stage);
         h.end(ActivityOutcome::Failed);
@@ -702,7 +727,7 @@ fn the_third_abandoned_activity_of_a_stage_escalates() {
 fn a_failed_write_escalates_with_infrastructure() {
     let mut h = Harness::new(MergeStrategy::Human);
     h.claim();
-    let first = *h.run().awaiting.first().expect("a write");
+    let first = h.run().awaiting.expect("a write");
     h.send(Event::WriteCompleted {
         effect: first,
         outcome: WriteOutcome::Failed,
@@ -775,9 +800,11 @@ fn a_merge_clears_the_awaited_writes_of_the_stage() {
     h.end(ActivityOutcome::Succeeded);
     h.end(ActivityOutcome::Captured(sha("c2")));
     h.end(ActivityOutcome::Succeeded);
+    h.end(ActivityOutcome::Succeeded);
     assert_eq!(h.run().stage, Stage::Publish);
     h.send(Event::PullRequestMerged { run: RUN });
-    assert!(h.run().awaiting.is_empty());
+    assert_eq!(h.run().awaiting, None);
+    assert!(h.run().queued.is_empty());
     assert_eq!(h.run().status, RunStatus::Done);
 }
 
@@ -818,7 +845,7 @@ fn a_cancel_before_a_pull_request_closes_none() {
         .is_empty()
     );
     assert_eq!(h.run().status, RunStatus::Cancelled);
-    assert!(h.run().awaiting.is_empty());
+    assert_eq!(h.run().awaiting, None);
 }
 
 #[test]
@@ -921,5 +948,93 @@ fn checks_on_a_head_that_is_not_the_runs_are_ignored() {
         run: RUN,
         head: sha("c0"),
         conclusion: CiConclusion::Red,
+    });
+}
+
+#[test]
+fn an_integrity_fail_is_a_verify_round_and_a_flag_goes_on() {
+    let mut h = Harness::planning(MergeStrategy::Human);
+    h.end(ActivityOutcome::Succeeded);
+    h.end(ActivityOutcome::Succeeded);
+    h.end(ActivityOutcome::Captured(sha("c1")));
+    assert_eq!(h.run().stage, Stage::Integrity);
+    assert_eq!(
+        started(h.end(ActivityOutcome::GateFailed)),
+        [Stage::Implement]
+    );
+    assert_eq!(h.run().rounds.verify, 1);
+    assert_eq!(h.run().candidate, None);
+    h.end(ActivityOutcome::Succeeded);
+    h.end(ActivityOutcome::Captured(sha("c2")));
+    assert_eq!(started(h.end(ActivityOutcome::Flagged)), [Stage::Verify]);
+}
+
+#[test]
+fn a_hit_or_a_workflow_change_escalates_with_policy_denial() {
+    for outcome in [ActivityOutcome::Hit, ActivityOutcome::WorkflowChange] {
+        let mut h = Harness::planning(MergeStrategy::Human);
+        h.end(ActivityOutcome::Succeeded);
+        h.end(ActivityOutcome::Succeeded);
+        h.end(ActivityOutcome::Captured(sha("c1")));
+        let hit = outcome == ActivityOutcome::Hit;
+        h.end(outcome);
+        h.assert_escalated(EscalationCategory::PolicyDenial);
+        assert_eq!(h.run().hit, hit);
+    }
+}
+
+#[test]
+fn a_session_that_changed_nothing_escalates_with_verification() {
+    let mut h = Harness::planning(MergeStrategy::Human);
+    h.end(ActivityOutcome::Succeeded);
+    h.end(ActivityOutcome::Succeeded);
+    h.end(ActivityOutcome::Unchanged);
+    h.assert_escalated(EscalationCategory::Verification);
+}
+
+#[test]
+fn a_stall_or_a_loop_restarts_once_and_a_limit_escalates_with_budget() {
+    for outcome in [ActivityOutcome::Stalled, ActivityOutcome::Looped] {
+        let mut h = Harness::planning(MergeStrategy::Human);
+        assert_eq!(started(h.end(outcome.clone())), [Stage::Plan]);
+        h.end(outcome);
+        h.assert_escalated(EscalationCategory::Infrastructure);
+    }
+    let mut h = Harness::planning(MergeStrategy::Human);
+    h.end(ActivityOutcome::LimitReached);
+    h.assert_escalated(EscalationCategory::Budget);
+    let mut h = Harness::planning(MergeStrategy::Human);
+    h.end(ActivityOutcome::SetupFailed);
+    h.assert_escalated(EscalationCategory::Infrastructure);
+}
+
+#[test]
+fn a_foreign_ref_cancels_the_claim_and_escalates_with_policy_denial() {
+    let mut h = Harness::new(MergeStrategy::Human);
+    h.claim();
+    let effects = h
+        .send(Event::WriteCompleted {
+            effect: EffectId { run: RUN, seq: 0 },
+            outcome: WriteOutcome::ForeignRef,
+        })
+        .to_vec();
+    assert_eq!(
+        writes(&effects),
+        [
+            Write::SetState(PublicState::NeedsHuman),
+            Write::PostEscalation(EscalationCategory::PolicyDenial)
+        ]
+    );
+    assert_eq!(h.run().status, RunStatus::Cancelled);
+    assert!(h.run().queued.is_empty());
+}
+
+#[test]
+fn the_start_of_sf_run_is_no_event_of_the_daemon() {
+    let mut h = Harness::planning(MergeStrategy::Human);
+    h.end(ActivityOutcome::NeedsHuman);
+    h.ignored(Event::Resume {
+        run: RUN,
+        observed: vec![Observation::IssueClosed],
     });
 }

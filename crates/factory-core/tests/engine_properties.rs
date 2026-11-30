@@ -1,7 +1,12 @@
 //! Property tests of the engine over event sequences, for the invariants of
 //! SPEC 3.1 that the row "Engine" of 19.4 lists: one active run per issue,
 //! round caps respected, no merge effect without a valid approval, and a
-//! duplicated or re-delivered result event leaves the state unchanged.
+//! duplicated or re-delivered result event leaves the state unchanged. The
+//! sequences run in both modes. The caps hold in `Mode::Daemon`; in
+//! `Mode::Foreground` no cap is enforced, and the properties of 8.8 hold
+//! instead: the engine starts no round and escalates nothing, a run that a
+//! hit stopped starts no stage, a run at `ci` asks for no stage, and a
+//! return moves one counter once (ORCH-10 to ORCH-12, SEC-13).
 //!
 //! A sequence is generated as abstract actions, and a driver makes each one
 //! a concrete event against what the engine has asked for so far: it
@@ -12,8 +17,9 @@
 
 use factory_core::engine::{
     ActivityId, ActivityOutcome, Actor, ActorKind, CancelCause, CiConclusion, Effect, EffectId,
-    EngineConfig, Event, IssueKey, MergeStrategy, RepoId, ReviewId, ReviewVerdict, RoundCaps,
-    RunId, Sha, Stage, State, Timestamp, Write, WriteOutcome, step,
+    EngineConfig, Event, IssueKey, MergeStrategy, Mode, Observation, RepoId, Rest, ReviewId,
+    ReviewVerdict, RoundCaps, RunId, RunStatus, Sha, Stage, State, Stop, Timestamp, Write,
+    WriteOutcome, step,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -25,7 +31,7 @@ enum Action {
     /// Claim one of three issues, with a new run id.
     Claim(u8),
     /// Complete one of the writes that have no result yet.
-    Complete(Index, bool),
+    Complete(Index, Written),
     /// End one of the live activities.
     End(Index, Outcome),
     /// Abandon one of the live activities.
@@ -40,6 +46,17 @@ enum Action {
     Cancel(Index),
     /// Deliver a result event that was delivered before, again.
     Redeliver(Index),
+    /// Start `sf run` on a run, with the rows that its read found.
+    Resume(Index, Vec<Observation>),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Written {
+    Succeeded,
+    Failed,
+    ForeignRef,
+    ForeignCommit,
+    Hit,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -49,9 +66,37 @@ enum Outcome {
     GateFailed,
     NeedsHuman,
     Failed,
+    /// One of the outcomes that no stage of M0 had.
+    Other(u8),
     /// The success of another stage, which this one cannot have.
     Mismatched,
 }
+
+/// The outcomes that `Outcome::Other` picks from.
+const OTHERS: [ActivityOutcome; 8] = [
+    ActivityOutcome::Unchanged,
+    ActivityOutcome::Flagged,
+    ActivityOutcome::Hit,
+    ActivityOutcome::WorkflowChange,
+    ActivityOutcome::Stalled,
+    ActivityOutcome::Looped,
+    ActivityOutcome::LimitReached,
+    ActivityOutcome::SetupFailed,
+];
+
+const OBSERVATIONS: [Observation; 11] = [
+    Observation::Merged,
+    Observation::IssueClosed,
+    Observation::TriageApplied,
+    Observation::NeedsHumanApplied,
+    Observation::ReadyApplied,
+    Observation::HoldApplied,
+    Observation::RestartApplied,
+    Observation::LabelsChanged,
+    Observation::TitleOrBodyChanged,
+    Observation::PullRequestClosed,
+    Observation::ForeignCommit,
+];
 
 #[derive(Debug, Clone)]
 struct ReviewChoice {
@@ -68,7 +113,20 @@ fn action() -> impl Strategy<Value = Action> {
         4 => Just(Outcome::GateFailed),
         1 => Just(Outcome::NeedsHuman),
         1 => Just(Outcome::Failed),
+        3 => (0u8..8).prop_map(Outcome::Other),
         1 => Just(Outcome::Mismatched),
+    ];
+    let written = prop_oneof![
+        96 => Just(Written::Succeeded),
+        2 => Just(Written::Failed),
+        1 => Just(Written::ForeignRef),
+        1 => Just(Written::ForeignCommit),
+        1 => Just(Written::Hit),
+    ];
+    // Most reads find nothing; a few find one row or more.
+    let observed = prop_oneof![
+        6 => Just(Vec::new()),
+        1 => prop::collection::vec(prop::sample::select(OBSERVATIONS.to_vec()), 1..4),
     ];
     let verdict = prop_oneof![
         Just(ReviewVerdict::Approved),
@@ -94,7 +152,7 @@ fn action() -> impl Strategy<Value = Action> {
         );
     prop_oneof![
         4 => (0u8..3).prop_map(Action::Claim),
-        48 => (any::<Index>(), prop::bool::weighted(0.99)).prop_map(|(i, ok)| Action::Complete(i, ok)),
+        48 => (any::<Index>(), written).prop_map(|(i, w)| Action::Complete(i, w)),
         48 => (any::<Index>(), outcome).prop_map(|(i, o)| Action::End(i, o)),
         2 => any::<Index>().prop_map(Action::Abandon),
         12 => (any::<Index>(), prop::bool::weighted(0.7), prop::bool::weighted(0.9))
@@ -103,6 +161,7 @@ fn action() -> impl Strategy<Value = Action> {
         1 => any::<Index>().prop_map(Action::Merged),
         1 => any::<Index>().prop_map(Action::Cancel),
         8 => any::<Index>().prop_map(Action::Redeliver),
+        12 => (any::<Index>(), observed).prop_map(|(i, o)| Action::Resume(i, o)),
     ]
 }
 
@@ -131,11 +190,12 @@ struct Driver {
 }
 
 impl Driver {
-    fn new(merge_strategy: MergeStrategy) -> Self {
+    fn new(merge_strategy: MergeStrategy, mode: Mode) -> Self {
         Self {
             state: State::new(EngineConfig {
                 caps: RoundCaps::default(),
                 merge_strategy,
+                mode,
             }),
             next_run: 1,
             next_candidate: 0,
@@ -182,23 +242,26 @@ impl Driver {
                     at: Timestamp(0),
                 }
             }
-            Action::Complete(index, ok) => {
+            Action::Complete(index, written) => {
                 if self.writes.is_empty() {
                     return None;
                 }
                 let (effect, write) = self.writes.remove(index.index(self.writes.len()));
-                if *ok && let Write::Push { candidate } = write {
+                let outcome = match written {
+                    Written::Succeeded => WriteOutcome::Succeeded,
+                    Written::Failed => WriteOutcome::Failed,
+                    Written::ForeignRef => WriteOutcome::ForeignRef,
+                    Written::ForeignCommit => WriteOutcome::ForeignCommit,
+                    Written::Hit => WriteOutcome::Hit,
+                };
+                if outcome == WriteOutcome::Succeeded
+                    && let Write::Push { candidate } = write
+                    && self.state.runs[&effect.run].awaiting == Some(effect)
+                {
                     self.pushes.entry(effect.run).or_default().push(candidate);
                     self.approved.remove(&effect.run);
                 }
-                Event::WriteCompleted {
-                    effect,
-                    outcome: if *ok {
-                        WriteOutcome::Succeeded
-                    } else {
-                        WriteOutcome::Failed
-                    },
-                }
+                Event::WriteCompleted { effect, outcome }
             }
             Action::End(index, outcome) => {
                 if self.activities.is_empty() {
@@ -213,6 +276,7 @@ impl Driver {
                     Outcome::GateFailed => ActivityOutcome::GateFailed,
                     Outcome::NeedsHuman => ActivityOutcome::NeedsHuman,
                     Outcome::Failed => ActivityOutcome::Failed,
+                    Outcome::Other(pick) => OTHERS[usize::from(*pick)].clone(),
                 };
                 Event::ActivityEnded { activity, outcome }
             }
@@ -267,6 +331,10 @@ impl Driver {
                 }
                 self.delivered[index.index(self.delivered.len())].clone()
             }
+            Action::Resume(index, observed) => Event::Resume {
+                run: self.pick_run(index)?,
+                observed: observed.clone(),
+            },
         })
     }
 
@@ -346,8 +414,90 @@ impl Driver {
                 }
             }
         }
+        if self.state.config.mode == Mode::Foreground {
+            Self::check_foreground(&before, &state, &event, &effects)?;
+        }
         self.state = state;
         self.check_state()
+    }
+
+    /// The properties of one foreground run (8.8) over one step.
+    fn check_foreground(
+        before: &State,
+        after: &State,
+        event: &Event,
+        effects: &[Effect],
+    ) -> Result<(), TestCaseError> {
+        for effect in effects {
+            match effect {
+                Effect::StartActivity { id, stage } => {
+                    let run = &before.runs[&id.run];
+                    // A run that a hit stopped starts no stage (SEC-13).
+                    prop_assert!(!run.hit, "a stage started after a hit");
+                    // A run at `ci` asks for nothing more (ORCH-12).
+                    prop_assert!(run.stage != Stage::Ci, "a stage started at ci");
+                    prop_assert!(
+                        matches!(
+                            stage,
+                            Stage::Implement | Stage::Capture | Stage::Integrity | Stage::Verify
+                        ),
+                        "{:?} is no stage of M1a",
+                        stage
+                    );
+                    // The engine starts no round and restarts no stage: a
+                    // stage starts at the operator's command, or as the next
+                    // of the stage that passed (ORCH-10).
+                    if !matches!(event, Event::Resume { .. }) {
+                        prop_assert!(
+                            *stage != Stage::Implement && *stage != run.stage,
+                            "{:?} started by itself on {:?}",
+                            stage,
+                            event
+                        );
+                    }
+                }
+                Effect::Write { write, .. } => prop_assert!(
+                    !matches!(
+                        write,
+                        Write::CreateStatusComment
+                            | Write::UpdateStatusComment
+                            | Write::PostEscalation(_)
+                            | Write::MarkReady
+                            | Write::Merge { .. }
+                    ),
+                    "{:?} is no write of M1a",
+                    write
+                ),
+                Effect::InterruptActivity { .. } => {}
+            }
+        }
+        for (id, run) in &after.runs {
+            prop_assert_eq!(run.escalation, None, "an escalation through M1");
+            prop_assert_eq!(run.restarts, 0);
+            prop_assert_eq!(run.abandoned, 0, "Poison through M1");
+            // A run at rest has nothing live, and a run that returned is at
+            // `implement` without a candidate, with its feedback named.
+            if run.rest.is_some() {
+                prop_assert_eq!(run.activity, None);
+                prop_assert_eq!(run.awaiting, None);
+            }
+            if run.rest == Some(Rest::Returned) {
+                prop_assert_eq!(run.stage, Stage::Implement);
+                prop_assert_eq!(run.candidate.as_ref(), None);
+                prop_assert!(run.feedback.is_some());
+            }
+            if run.hit && !run.is_terminal() && !run.cancelling {
+                prop_assert_eq!(run.rest, Some(Rest::Stopped(Stop::Hit)));
+            }
+            // A return moves the counter of its gate once.
+            let earlier = before.runs.get(id).map_or(0, |run| run.rounds.verify);
+            prop_assert!(run.rounds.verify <= earlier + 1);
+            prop_assert_eq!(
+                (run.rounds.ci, run.rounds.review, run.rounds.human),
+                (0, 0, 0)
+            );
+        }
+        Ok(())
     }
 
     /// No merge effect without a valid approval (PR-2, PR-4): the head is the
@@ -372,6 +522,7 @@ impl Driver {
 
     fn check_state(&self) -> Result<(), TestCaseError> {
         let caps = self.state.config.caps;
+        let daemon = self.state.config.mode == Mode::Daemon;
         let mut active = BTreeSet::new();
         for run in self.state.runs.values() {
             // INV-6: at most one non-terminal run per issue.
@@ -382,13 +533,15 @@ impl Driver {
                     run.issue
                 );
             }
-            // The round caps of 7.3.
-            prop_assert!(run.rounds.verify <= caps.verify);
-            prop_assert!(run.rounds.ci <= caps.ci);
-            prop_assert!(run.rounds.review <= caps.review);
-            prop_assert!(run.rounds.human <= caps.human);
-            prop_assert!(run.rounds.plan <= caps.plan);
-            prop_assert!(run.rounds.merge_conflict <= caps.merge_conflict);
+            // The round caps of 7.3, which through M1 are not enforced.
+            if daemon {
+                prop_assert!(run.rounds.verify <= caps.verify);
+                prop_assert!(run.rounds.ci <= caps.ci);
+                prop_assert!(run.rounds.review <= caps.review);
+                prop_assert!(run.rounds.human <= caps.human);
+                prop_assert!(run.rounds.plan <= caps.plan);
+                prop_assert!(run.rounds.merge_conflict <= caps.merge_conflict);
+            }
             // The live activity is the one the effects say.
             prop_assert_eq!(run.activity, self.live.get(&run.id).copied());
             // An approval is on the head (PR-2).
@@ -408,6 +561,10 @@ fn strategy() -> impl Strategy<Value = MergeStrategy> {
     ]
 }
 
+fn mode() -> impl Strategy<Value = Mode> {
+    prop_oneof![Just(Mode::Foreground), Just(Mode::Daemon)]
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
@@ -416,9 +573,10 @@ proptest! {
     #[test]
     fn the_invariants_hold_over_event_sequences(
         merge_strategy in strategy(),
+        mode in mode(),
         actions in prop::collection::vec(action(), 1..300),
     ) {
-        let mut driver = Driver::new(merge_strategy);
+        let mut driver = Driver::new(merge_strategy, mode);
         for action in &actions {
             driver.apply(action)?;
         }
@@ -429,10 +587,11 @@ proptest! {
     #[test]
     fn a_result_delivered_again_later_changes_nothing(
         merge_strategy in strategy(),
+        mode in mode(),
         actions in prop::collection::vec(action(), 1..200),
         picks in prop::collection::vec(any::<Index>(), 1..20),
     ) {
-        let mut driver = Driver::new(merge_strategy);
+        let mut driver = Driver::new(merge_strategy, mode);
         for action in &actions {
             driver.apply(action)?;
         }
@@ -457,7 +616,7 @@ fn generated_sequences_reach_a_merge() {
             .new_tree(&mut runner)
             .expect("a sequence")
             .current();
-        let mut driver = Driver::new(MergeStrategy::FactorySerial);
+        let mut driver = Driver::new(MergeStrategy::FactorySerial, Mode::Daemon);
         for action in &actions {
             driver.apply(action).expect("the properties hold");
         }
@@ -472,5 +631,45 @@ fn generated_sequences_reach_a_merge() {
     assert!(
         merges >= 20,
         "{merges} runs merged in 200 generated sequences"
+    );
+}
+
+/// The generated foreground sequences reach `ci`, return to `implement`,
+/// stop and record a hit: without them the properties of 8.8 would hold for
+/// want of a case.
+#[test]
+fn generated_foreground_sequences_reach_each_rest() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
+
+    let mut runner = TestRunner::deterministic();
+    let sequences = prop::collection::vec(action(), 300);
+    let (mut published, mut returned, mut stopped, mut hits, mut cancelled) = (0, 0, 0, 0, 0);
+    for _ in 0..200 {
+        let actions = sequences
+            .new_tree(&mut runner)
+            .expect("a sequence")
+            .current();
+        let mut driver = Driver::new(MergeStrategy::Human, Mode::Foreground);
+        for action in &actions {
+            driver.apply(action).expect("the properties hold");
+            for run in driver.state.runs.values() {
+                match run.rest {
+                    Some(Rest::Returned) => returned += 1,
+                    Some(Rest::Stopped(_)) => stopped += 1,
+                    _ => {}
+                }
+            }
+        }
+        for run in driver.state.runs.values() {
+            published += usize::from(run.pull_request);
+            hits += usize::from(run.hit);
+            cancelled += usize::from(run.status == RunStatus::Cancelled);
+        }
+    }
+    assert!(
+        published >= 20 && returned >= 20 && stopped >= 20 && hits >= 5 && cancelled >= 5,
+        "{published} published, {returned} returned, {stopped} stopped, {hits} hits, \
+         {cancelled} cancelled"
     );
 }

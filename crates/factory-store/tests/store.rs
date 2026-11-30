@@ -1,0 +1,672 @@
+//! The journal of M1 (SPEC ORCH-6, 18.1) through the `Store` API.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use factory_core::engine::{
+    ActivityId, ActivityOutcome, IssueKey, RepoId, Rounds, RunId, RunStatus, Sha, Stage, Timestamp,
+};
+use factory_store::{
+    ActivityEnd, ActivityState, ActivityWrite, Candidate, NewActivity, NewEvent, ProcessRecord,
+    RunRow, RunWrite, STORE_FILE, SpendKind, SpendRecord, SqliteStore, Store, StoreError,
+    StoredSnapshot, Transition, Usage,
+};
+
+/// A fresh directory for one test, removed when the value is dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(test: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("sf-store-{}-{test}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path)
+            .unwrap_or_else(|error| panic!("create the scratch directory: {error}"));
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The names of the tables of the store, read with SQLite itself.
+fn tables(dir: &Path) -> rusqlite::Result<Vec<String>> {
+    let db = rusqlite::Connection::open(dir.join(STORE_FILE))?;
+    let mut statement = db.prepare(
+        "SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )?;
+    statement.query_map([], |row| row.get(0))?.collect()
+}
+
+#[test]
+fn opening_creates_the_four_tables_of_m1a_in_wal_mode() {
+    let scratch = Scratch::new("tables");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    drop(store);
+
+    assert_eq!(
+        tables(scratch.path()).unwrap(),
+        ["activities", "events", "runs", "spend"]
+    );
+    let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
+    let mode: String = db
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    let version: u32 = db
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
+}
+
+#[test]
+fn opening_again_keeps_the_schema() {
+    let scratch = Scratch::new("reopen");
+    drop(SqliteStore::open(scratch.path()).unwrap());
+    drop(SqliteStore::open(scratch.path()).unwrap());
+
+    assert_eq!(
+        tables(scratch.path()).unwrap(),
+        ["activities", "events", "runs", "spend"]
+    );
+}
+
+const ISSUE: IssueKey = IssueKey {
+    repo: RepoId(77),
+    number: 193,
+};
+
+fn claimed(id: u128) -> RunRow {
+    RunRow {
+        id: RunId(id),
+        issue: ISSUE,
+        claimed_at: Timestamp(1_000),
+        stage: Stage::Claim,
+        status: RunStatus::Active,
+        attempt: 1,
+        rounds: Rounds::default(),
+        deadline: None,
+        branch: None,
+        pull_request: None,
+        status_comment: None,
+        snapshot: StoredSnapshot {
+            bytes: b"{\"title\":\"The store\"}".to_vec(),
+            snapshot_sha256: "a".repeat(64),
+            title_body_sha256: "b".repeat(64),
+        },
+        base_sha: Sha("1".repeat(40)),
+        policy_sha: Sha("1".repeat(40)),
+        ref_attempted: false,
+        candidate: None,
+        captured_tree: None,
+        pushed_head: None,
+        feedback: None,
+        hit: None,
+        spend: Usage::default(),
+    }
+}
+
+fn event(run: u128, kind: &str) -> NewEvent {
+    NewEvent {
+        run: RunId(run),
+        at: Timestamp(2_000),
+        kind: kind.to_owned(),
+        detail: "{}".to_owned(),
+    }
+}
+
+fn claim(store: &SqliteStore, row: RunRow) -> Result<(), StoreError> {
+    let id = row.id.0;
+    store.commit(Transition::event(event(id, "claim")).with_run(RunWrite::Insert(row)))
+}
+
+fn session(run: u128, seq: u64) -> NewActivity {
+    NewActivity {
+        id: ActivityId {
+            run: RunId(run),
+            seq,
+        },
+        kind: Stage::Implement,
+        sandbox: "{\"level\":\"process\"}".to_owned(),
+        process: Some(ProcessRecord {
+            pid: 4242,
+            pgid: 4241,
+            start_time: 99,
+        }),
+        model: Some("claude-opus-5-5".to_owned()),
+        started_at: Timestamp(3_000),
+    }
+}
+
+fn usage(input: u64, output: u64, micro_usd: u64) -> Usage {
+    Usage {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: input * 10,
+        cache_write_tokens: input / 2,
+        micro_usd,
+    }
+}
+
+#[test]
+fn a_second_opener_of_the_data_directory_is_refused_with_a_report() {
+    let scratch = Scratch::new("lock");
+    let first = SqliteStore::open(scratch.path()).unwrap();
+
+    let error = SqliteStore::open(scratch.path()).unwrap_err();
+    assert!(matches!(error, StoreError::Locked { .. }), "{error:?}");
+    let report = error.to_string();
+    assert!(
+        report.contains("another sf process holds the store lock"),
+        "{report}"
+    );
+    assert!(
+        report.contains(&scratch.path().display().to_string()),
+        "{report}"
+    );
+
+    drop(first);
+    SqliteStore::open(scratch.path()).unwrap();
+}
+
+#[test]
+fn a_claimed_run_reads_back_as_it_was_written() {
+    let scratch = Scratch::new("claim");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    let row = claimed(1);
+
+    claim(&store, row.clone()).unwrap();
+
+    assert_eq!(store.run(RunId(1)).unwrap(), Some(row.clone()));
+    assert_eq!(store.active_run(ISSUE).unwrap(), Some(row));
+    assert_eq!(store.run(RunId(2)).unwrap(), None);
+}
+
+#[test]
+fn every_value_of_orch_6_survives_a_reopen() {
+    let scratch = Scratch::new("values");
+    let mut row = claimed(1);
+    {
+        let store = SqliteStore::open(scratch.path()).unwrap();
+        claim(&store, row.clone()).unwrap();
+        row.stage = Stage::Publish;
+        row.attempt = 2;
+        row.rounds.verify = 3;
+        row.deadline = Some(Timestamp(9_000));
+        row.branch = Some("factory/issue-193".to_owned());
+        row.pull_request = Some(225);
+        row.status_comment = Some(u64::from(u32::MAX) + 1);
+        row.ref_attempted = true;
+        row.candidate = Some(Candidate {
+            sha: Sha("c".repeat(40)),
+            tree: Sha("d".repeat(40)),
+        });
+        row.captured_tree = Some(Sha("d".repeat(40)));
+        row.pushed_head = Some(Sha("e".repeat(40)));
+        row.feedback = Some("implement-7.md".to_owned());
+        row.hit = Some("src/lib.rs, line 3".to_owned());
+        store
+            .commit(Transition::event(event(1, "advance")).with_run(RunWrite::Update(row.clone())))
+            .unwrap();
+    }
+
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    assert_eq!(store.run(RunId(1)).unwrap(), Some(row));
+}
+
+#[test]
+fn a_second_non_terminal_run_of_an_issue_is_refused() {
+    let scratch = Scratch::new("unique");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+
+    let error = claim(&store, claimed(2)).unwrap_err();
+    assert!(
+        matches!(error, StoreError::ActiveRunExists { issue } if issue == ISSUE),
+        "{error:?}"
+    );
+    assert_eq!(store.run(RunId(2)).unwrap(), None);
+
+    let other_issue = RunRow {
+        issue: IssueKey {
+            repo: RepoId(78),
+            number: 193,
+        },
+        ..claimed(3)
+    };
+    claim(&store, other_issue).unwrap();
+}
+
+#[test]
+fn a_terminal_run_leaves_the_issue_free_for_the_next() {
+    let scratch = Scratch::new("terminal");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    let cancelled = RunRow {
+        status: RunStatus::Cancelled,
+        ..claimed(1)
+    };
+    store
+        .commit(Transition::event(event(1, "cancel")).with_run(RunWrite::Update(cancelled)))
+        .unwrap();
+
+    claim(&store, claimed(2)).unwrap();
+    assert_eq!(
+        store.active_run(ISSUE).unwrap().map(|row| row.id),
+        Some(RunId(2))
+    );
+
+    let revived = RunRow {
+        stage: Stage::Implement,
+        ..claimed(1)
+    };
+    let error = store
+        .commit(Transition::event(event(1, "revive")).with_run(RunWrite::Update(revived)))
+        .unwrap_err();
+    assert!(
+        matches!(error, StoreError::ActiveRunExists { .. }),
+        "{error:?}"
+    );
+}
+
+/// The number of rows of `events`, read with SQLite itself: the store has no
+/// call that reads an event (ORCH-2).
+fn event_count(dir: &Path) -> rusqlite::Result<u64> {
+    let db = rusqlite::Connection::open(dir.join(STORE_FILE))?;
+    db.query_row("SELECT count(*) FROM events", [], |row| row.get(0))
+}
+
+#[test]
+fn the_event_and_the_run_row_are_committed_together_or_not_at_all() {
+    let scratch = Scratch::new("atomic");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    let before = store.run(RunId(1)).unwrap();
+
+    // The update of the row succeeds, and the activity that follows it in the
+    // same transition fails: neither the event nor the row is changed.
+    let advanced = RunRow {
+        stage: Stage::Capture,
+        ..claimed(1)
+    };
+    let error = store
+        .commit(
+            Transition::event(event(1, "advance"))
+                .with_run(RunWrite::Update(advanced))
+                .with_activity(ActivityWrite::Abandon {
+                    id: ActivityId {
+                        run: RunId(1),
+                        seq: 9,
+                    },
+                    at: Timestamp(5_000),
+                }),
+        )
+        .unwrap_err();
+    assert!(matches!(error, StoreError::ActivityNotLive(_)), "{error:?}");
+    assert_eq!(store.run(RunId(1)).unwrap(), before);
+    drop(store);
+    assert_eq!(event_count(scratch.path()).unwrap(), 1);
+
+    // A claim that the unique index refuses appends no event either.
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(2)).unwrap_err();
+    drop(store);
+    assert_eq!(event_count(scratch.path()).unwrap(), 1);
+}
+
+#[test]
+fn an_event_of_a_run_with_no_row_is_refused() {
+    let scratch = Scratch::new("orphan");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+
+    let error = store
+        .commit(Transition::event(event(5, "stray")))
+        .unwrap_err();
+    assert!(
+        matches!(error, StoreError::RunMissing(RunId(5))),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_record_of_another_run_is_refused() {
+    let scratch = Scratch::new("other-run");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+
+    let error = store
+        .commit(
+            Transition::event(event(1, "start")).with_activity(ActivityWrite::Start(session(2, 1))),
+        )
+        .unwrap_err();
+    assert!(matches!(error, StoreError::OtherRun(RunId(1))), "{error:?}");
+}
+
+#[test]
+fn an_activity_is_live_until_it_takes_its_outcome_usage_and_digest() {
+    let scratch = Scratch::new("activity");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    let start = session(1, 4);
+    let id = start.id;
+
+    store
+        .commit(
+            Transition::event(event(1, "activity_started"))
+                .with_activity(ActivityWrite::Start(start)),
+        )
+        .unwrap();
+    let live = store.activity(id).unwrap().unwrap();
+    assert_eq!(live.state, ActivityState::Live);
+    assert_eq!(live.kind, Stage::Implement);
+    assert_eq!(live.process.map(|process| process.pid), Some(4242));
+    assert_eq!(store.live_activities().unwrap(), [live]);
+
+    let end = ActivityEnd {
+        at: Timestamp(8_000),
+        outcome: ActivityOutcome::Succeeded,
+        usage: usage(100, 20, 3_500),
+        chain_digest: Some("f".repeat(64)),
+    };
+    store
+        .commit(
+            Transition::event(event(1, "activity_ended")).with_activity(ActivityWrite::End {
+                id,
+                end: end.clone(),
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        store.activity(id).unwrap().unwrap().state,
+        ActivityState::Ended(end.clone())
+    );
+    assert_eq!(store.live_activities().unwrap(), []);
+
+    let error = store
+        .commit(Transition::event(event(1, "again")).with_activity(ActivityWrite::End { id, end }))
+        .unwrap_err();
+    assert!(matches!(error, StoreError::ActivityNotLive(_)), "{error:?}");
+}
+
+#[test]
+fn a_live_activity_that_a_killed_run_left_is_found_and_abandoned() {
+    let scratch = Scratch::new("reap");
+    let id = session(1, 2).id;
+    {
+        let store = SqliteStore::open(scratch.path()).unwrap();
+        claim(&store, claimed(1)).unwrap();
+        store
+            .commit(
+                Transition::event(event(1, "activity_started"))
+                    .with_activity(ActivityWrite::Start(session(1, 2))),
+            )
+            .unwrap();
+    }
+
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    let live = store.live_activities().unwrap();
+    assert_eq!(live.iter().map(|row| row.id).collect::<Vec<_>>(), [id]);
+    store
+        .commit(
+            Transition::event(event(1, "activity_abandoned")).with_activity(
+                ActivityWrite::Abandon {
+                    id,
+                    at: Timestamp(6_000),
+                },
+            ),
+        )
+        .unwrap();
+    assert_eq!(
+        store.activity(id).unwrap().unwrap().state,
+        ActivityState::Abandoned {
+            at: Timestamp(6_000)
+        }
+    );
+    assert_eq!(store.live_activities().unwrap(), []);
+}
+
+#[test]
+fn each_record_of_usage_is_a_spend_row_and_the_run_row_holds_the_sums() {
+    let scratch = Scratch::new("spend");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    let activity = session(1, 1).id;
+    store
+        .commit(
+            Transition::event(event(1, "activity_started"))
+                .with_activity(ActivityWrite::Start(session(1, 1))),
+        )
+        .unwrap();
+    let records = vec![
+        SpendRecord {
+            activity,
+            at: Timestamp(4_000),
+            model: "claude-opus-5-5".to_owned(),
+            kind: SpendKind::Call,
+            usage: usage(100, 10, 1_000),
+        },
+        SpendRecord {
+            activity,
+            at: Timestamp(4_001),
+            model: "claude-opus-5-5".to_owned(),
+            kind: SpendKind::Call,
+            usage: usage(200, 20, 2_000),
+        },
+    ];
+    store
+        .commit(Transition::event(event(1, "usage_batch")).with_spend(records.clone()))
+        .unwrap();
+    let remainder = SpendRecord {
+        activity,
+        at: Timestamp(4_002),
+        model: "claude-haiku-5-5".to_owned(),
+        kind: SpendKind::SubagentRemainder,
+        usage: usage(40, 0, 500),
+    };
+    store
+        .commit(Transition::event(event(1, "usage_batch")).with_spend(vec![remainder.clone()]))
+        .unwrap();
+
+    let mut all = records;
+    all.push(remainder);
+    assert_eq!(store.spend(RunId(1)).unwrap(), all);
+    let sums = Usage {
+        input_tokens: 340,
+        output_tokens: 30,
+        cache_read_tokens: 3_400,
+        cache_write_tokens: 170,
+        micro_usd: 3_500,
+    };
+    assert_eq!(store.run(RunId(1)).unwrap().unwrap().spend, sums);
+
+    // An update of the row from the engine leaves the sums as they are.
+    let advanced = RunRow {
+        stage: Stage::Capture,
+        ..claimed(1)
+    };
+    store
+        .commit(Transition::event(event(1, "advance")).with_run(RunWrite::Update(advanced)))
+        .unwrap();
+    assert_eq!(store.run(RunId(1)).unwrap().unwrap().spend, sums);
+}
+
+#[test]
+fn the_spend_of_an_issue_sums_its_runs_the_cancelled_ones_among_them() {
+    let scratch = Scratch::new("issue-spend");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    for (run, micro_usd) in [(1, 1_000), (2, 250)] {
+        claim(&store, claimed(run)).unwrap();
+        let activity = session(run, 1);
+        let id = activity.id;
+        store
+            .commit(
+                Transition::event(event(run, "activity_started"))
+                    .with_activity(ActivityWrite::Start(activity)),
+            )
+            .unwrap();
+        store
+            .commit(
+                Transition::event(event(run, "usage_batch")).with_spend(vec![SpendRecord {
+                    activity: id,
+                    at: Timestamp(4_000),
+                    model: "claude-opus-5-5".to_owned(),
+                    kind: SpendKind::Call,
+                    usage: usage(10, 1, micro_usd),
+                }]),
+            )
+            .unwrap();
+        let cancelled = RunRow {
+            status: RunStatus::Cancelled,
+            ..claimed(run)
+        };
+        store
+            .commit(Transition::event(event(run, "cancel")).with_run(RunWrite::Update(cancelled)))
+            .unwrap();
+    }
+
+    assert_eq!(store.issue_spend(ISSUE).unwrap().micro_usd, 1_250);
+    assert_eq!(store.issue_spend(ISSUE).unwrap().input_tokens, 20);
+}
+
+#[test]
+fn run_state_is_read_from_the_row_and_never_from_events() {
+    let scratch = Scratch::new("no-replay");
+    let row = RunRow {
+        stage: Stage::Verify,
+        ..claimed(1)
+    };
+    {
+        let store = SqliteStore::open(scratch.path()).unwrap();
+        claim(&store, claimed(1)).unwrap();
+        store
+            .commit(Transition::event(event(1, "advance")).with_run(RunWrite::Update(row.clone())))
+            .unwrap();
+    }
+    {
+        // Empty the audit journal behind the store's back.
+        let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
+        db.execute_batch("DROP TRIGGER events_no_delete; DELETE FROM events;")
+            .unwrap();
+    }
+
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    assert_eq!(store.run(RunId(1)).unwrap(), Some(row.clone()));
+    assert_eq!(store.active_run(ISSUE).unwrap(), Some(row));
+}
+
+#[test]
+fn events_are_append_only() {
+    let scratch = Scratch::new("append-only");
+    drop({
+        let store = SqliteStore::open(scratch.path()).unwrap();
+        claim(&store, claimed(1)).unwrap();
+        store
+    });
+
+    let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
+    assert!(db.execute("UPDATE events SET kind = 'forged'", []).is_err());
+    assert!(db.execute("DELETE FROM events", []).is_err());
+}
+
+#[test]
+fn a_row_of_an_unknown_state_version_is_reported() {
+    let scratch = Scratch::new("version");
+    drop({
+        let store = SqliteStore::open(scratch.path()).unwrap();
+        claim(&store, claimed(1)).unwrap();
+        store
+    });
+    {
+        let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
+        db.execute("UPDATE runs SET state_version = 99", [])
+            .unwrap();
+    }
+
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    let error = store.run(RunId(1)).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StoreError::UnknownStateVersion {
+                run: RunId(1),
+                issue: ISSUE,
+                version: 99
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_store_migrated_by_a_newer_release_is_refused() {
+    let scratch = Scratch::new("newer");
+    drop(SqliteStore::open(scratch.path()).unwrap());
+    {
+        let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
+        db.pragma_update(None, "user_version", 2).unwrap();
+    }
+
+    let error = SqliteStore::open(scratch.path()).unwrap_err();
+    assert!(
+        matches!(error, StoreError::NewerSchema { found: 2, known: 1 }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_dropped_store_is_closed_before_its_lock_is_released() {
+    let scratch = Scratch::new("close");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    assert!(scratch.path().join(format!("{STORE_FILE}-wal")).exists());
+
+    drop(store);
+
+    // The last connection to close checkpoints the WAL and removes it.
+    assert!(!scratch.path().join(format!("{STORE_FILE}-wal")).exists());
+}
+
+#[test]
+fn a_run_id_claimed_twice_is_not_taken_for_a_second_active_run() {
+    let scratch = Scratch::new("same-id");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    let cancelled = RunRow {
+        status: RunStatus::Cancelled,
+        ..claimed(1)
+    };
+    store
+        .commit(Transition::event(event(1, "cancel")).with_run(RunWrite::Update(cancelled)))
+        .unwrap();
+
+    let error = claim(&store, claimed(1)).unwrap_err();
+    assert!(matches!(error, StoreError::Sqlite(_)), "{error:?}");
+}
+
+#[test]
+fn an_update_that_names_another_issue_finds_no_row() {
+    let scratch = Scratch::new("other-issue");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    let moved = RunRow {
+        issue: IssueKey {
+            repo: RepoId(77),
+            number: 194,
+        },
+        ..claimed(1)
+    };
+
+    let error = store
+        .commit(Transition::event(event(1, "move")).with_run(RunWrite::Update(moved)))
+        .unwrap_err();
+    assert!(
+        matches!(error, StoreError::RunMissing(RunId(1))),
+        "{error:?}"
+    );
+}

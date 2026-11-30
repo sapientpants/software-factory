@@ -7,5 +7,10 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[dependencies]
+factory-core = { path = "../factory-core" }
+rusqlite.workspace = true
+thiserror.workspace = true
+
 [lints]
 workspace = true

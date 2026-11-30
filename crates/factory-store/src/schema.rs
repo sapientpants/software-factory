@@ -1,0 +1,156 @@
+//! The migrations of the store: forward-only, hand-rolled on `PRAGMA
+//! user_version` (SPEC 18.1).
+//!
+//! Migration `n` takes the store from version `n - 1` to `n`, in one
+//! transaction with the new version. M1a creates four tables of 18.1:
+//! `runs`, `events`, `activities` and `spend` (ORCH-6). `outbox`, `etags` and
+//! `probes` arrive each with a migration of its own.
+
+use rusqlite::{Connection, TransactionBehavior};
+
+use crate::StoreError;
+
+/// The migrations, in order; the store's version is the count it has run.
+const MIGRATIONS: &[&str] = &[M1];
+
+/// The four tables of M1a (ORCH-6).
+///
+/// Every table names the repository, so that one daemon serves several
+/// (18.1). A run id is its 16 bytes, big-endian. The partial unique index on
+/// `runs` is the authoritative local claim: one non-terminal run of an issue
+/// of a repository (8.2). The `runs` row holds the sums of `spend` (ORCH-6).
+/// `events` is append-only, so its triggers refuse an update and a delete.
+const M1: &str = "
+CREATE TABLE runs (
+    run_id BLOB PRIMARY KEY NOT NULL CHECK (length(run_id) = 16),
+    repo_id INTEGER NOT NULL,
+    issue INTEGER NOT NULL,
+    state_version INTEGER NOT NULL,
+    claimed_at INTEGER NOT NULL,
+    stage TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active', 'done', 'cancelled')),
+    attempt INTEGER NOT NULL,
+    rounds_plan INTEGER NOT NULL,
+    rounds_verify INTEGER NOT NULL,
+    rounds_ci INTEGER NOT NULL,
+    rounds_review INTEGER NOT NULL,
+    rounds_human INTEGER NOT NULL,
+    rounds_merge_conflict INTEGER NOT NULL,
+    deadline INTEGER,
+    branch TEXT,
+    pull_request INTEGER,
+    status_comment INTEGER,
+    snapshot BLOB NOT NULL,
+    snapshot_sha256 TEXT NOT NULL,
+    title_body_sha256 TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    policy_sha TEXT NOT NULL,
+    ref_attempted INTEGER NOT NULL CHECK (ref_attempted IN (0, 1)),
+    candidate_sha TEXT,
+    candidate_tree TEXT,
+    captured_tree TEXT,
+    pushed_head TEXT,
+    feedback TEXT,
+    hit TEXT,
+    spend_input_tokens INTEGER NOT NULL DEFAULT 0,
+    spend_output_tokens INTEGER NOT NULL DEFAULT 0,
+    spend_cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    spend_cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    spend_micro_usd INTEGER NOT NULL DEFAULT 0,
+    CHECK ((candidate_sha IS NULL) = (candidate_tree IS NULL))
+) STRICT;
+
+CREATE UNIQUE INDEX runs_one_active ON runs (repo_id, issue) WHERE status = 'active';
+
+CREATE TABLE events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id BLOB NOT NULL REFERENCES runs (run_id),
+    repo_id INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    detail TEXT NOT NULL
+) STRICT;
+
+CREATE INDEX events_run ON events (run_id, seq);
+
+CREATE TRIGGER events_no_update BEFORE UPDATE ON events
+BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+
+CREATE TRIGGER events_no_delete BEFORE DELETE ON events
+BEGIN SELECT RAISE(ABORT, 'events are append-only'); END;
+
+CREATE TABLE activities (
+    run_id BLOB NOT NULL REFERENCES runs (run_id),
+    seq INTEGER NOT NULL,
+    repo_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    sandbox TEXT NOT NULL,
+    pid INTEGER,
+    pgid INTEGER,
+    process_start INTEGER,
+    started_at INTEGER NOT NULL,
+    model TEXT,
+    state TEXT NOT NULL CHECK (state IN ('live', 'ended', 'abandoned')),
+    ended_at INTEGER,
+    outcome TEXT,
+    chain_digest TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    micro_usd INTEGER,
+    PRIMARY KEY (run_id, seq),
+    CHECK ((pid IS NULL) = (pgid IS NULL) AND (pid IS NULL) = (process_start IS NULL)),
+    CHECK ((state = 'live') = (ended_at IS NULL)),
+    CHECK ((state = 'ended') = (outcome IS NOT NULL))
+) STRICT;
+
+CREATE INDEX activities_live ON activities (state) WHERE state = 'live';
+
+CREATE TABLE spend (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id BLOB NOT NULL,
+    activity_seq INTEGER NOT NULL,
+    repo_id INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    model TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('call', 'subagent_remainder')),
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    cache_read_tokens INTEGER NOT NULL,
+    cache_write_tokens INTEGER NOT NULL,
+    micro_usd INTEGER NOT NULL,
+    FOREIGN KEY (run_id, activity_seq) REFERENCES activities (run_id, seq)
+) STRICT;
+
+CREATE INDEX spend_run ON spend (run_id);
+";
+
+/// Sets the connection up and runs every migration the store has not run.
+///
+/// # Errors
+///
+/// [`StoreError::NewerSchema`] where the store was migrated by a newer
+/// release, and [`StoreError::Sqlite`] where SQLite fails.
+pub(crate) fn prepare(db: &mut Connection) -> Result<(), StoreError> {
+    let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(StoreError::NotWal(mode));
+    }
+    db.pragma_update(None, "foreign_keys", true)?;
+    db.pragma_update(None, "synchronous", "FULL")?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: usize = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version > MIGRATIONS.len() {
+        return Err(StoreError::NewerSchema {
+            found: version,
+            known: MIGRATIONS.len(),
+        });
+    }
+    for migration in &MIGRATIONS[version..] {
+        tx.execute_batch(migration)?;
+    }
+    tx.pragma_update(None, "user_version", MIGRATIONS.len())?;
+    tx.commit()?;
+    Ok(())
+}

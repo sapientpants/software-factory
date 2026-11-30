@@ -1,0 +1,125 @@
+//! The feedback that the host writes into `handoff/feedback/` for the next
+//! implementer session (SPEC 10.4, AG-10, ORCH-10, BUD-7).
+
+use factory_core::implementer::{Deadline, Exit, Feedback, GateFeedback, Limit};
+
+fn output(lines: usize) -> String {
+    (1..=lines).map(|n| format!("line {n}\n")).collect()
+}
+
+#[test]
+fn gate_feedback_gives_the_command_the_exit_code_the_tail_and_the_log() {
+    let gate = GateFeedback::new(
+        "make test",
+        Exit::Code(101),
+        &output(250),
+        Some("Run the failing test alone with `make test ONLY=it_works`."),
+        "handoff/logs/verify-2.log",
+    );
+    let text = Feedback::Gate(gate).render();
+    assert!(text.contains("`make test` exited with code 101"), "{text}");
+    assert!(text.contains("250 lines"), "{text}");
+    assert!(text.contains("line 151\n"), "{text}");
+    assert!(text.contains("line 250\n"), "{text}");
+    assert!(!text.contains("line 150\n"), "{text}");
+    assert!(
+        text.contains("Run the failing test alone with `make test ONLY=it_works`."),
+        "{text}"
+    );
+    assert!(text.contains("handoff/logs/verify-2.log"), "{text}");
+}
+
+#[test]
+fn a_short_output_is_given_whole_and_a_signal_is_named() {
+    let gate = GateFeedback::new("make", Exit::Signal(9), "one\ntwo", None, "log");
+    assert_eq!(gate.tail(), "one\ntwo");
+    let text = Feedback::Gate(gate).render();
+    assert!(text.contains("`make` was ended by signal 9"), "{text}");
+    assert!(!text.contains("Hint"), "{text}");
+}
+
+#[test]
+fn the_tail_counts_lines_by_line_feed_and_keeps_their_endings() {
+    let gate = GateFeedback::new("x", Exit::Code(1), &output(100), None, "log");
+    assert_eq!(gate.tail(), output(100));
+    let gate = GateFeedback::new("x", Exit::Code(1), &output(101), None, "log");
+    assert!(gate.tail().starts_with("line 2\n"));
+}
+
+/// A fence of the output that the output cannot close.
+#[test]
+fn output_that_holds_a_fence_cannot_close_its_own() {
+    let gate = GateFeedback::new("x", Exit::Code(1), "````\nafter", None, "log");
+    let text = Feedback::Gate(gate).render();
+    assert!(text.contains("`````text\n````\nafter\n`````"), "{text}");
+}
+
+#[test]
+fn each_limit_and_deadline_is_named() {
+    let cases = [
+        (Feedback::Limit(Limit::Turns), "turns"),
+        (Feedback::Limit(Limit::WallClock), "wall clock"),
+        (Feedback::Limit(Limit::Spend), "spend"),
+        (Feedback::Limit(Limit::UsageCredits), "usage credits"),
+        (Feedback::Limit(Limit::PlanWindow), "plan"),
+        (Feedback::Stall(Deadline::Idle), "idle"),
+        (Feedback::Stall(Deadline::ToolCall), "tool call"),
+    ];
+    for (feedback, word) in cases {
+        let text = feedback.render();
+        assert!(text.contains(word), "{word}: {text}");
+        assert!(text.contains("cut short"), "{word}: {text}");
+    }
+}
+
+#[test]
+fn an_agent_failure_and_a_loop_carry_their_text() {
+    let text = Feedback::AgentFailure {
+        summary: "the criteria leave out AC-3".into(),
+    }
+    .render();
+    assert!(text.contains("the criteria leave out AC-3"), "{text}");
+    let text = Feedback::Loop {
+        note: "`Read src/a.rs` three times".into(),
+    }
+    .render();
+    assert!(text.contains("`Read src/a.rs` three times"), "{text}");
+}
+
+#[test]
+fn the_summary_says_whether_the_output_is_given_whole() {
+    let long = Feedback::Gate(GateFeedback::new(
+        "x",
+        Exit::Code(1),
+        &output(101),
+        None,
+        "log",
+    ));
+    assert!(
+        long.render()
+            .contains("101 lines, and the last 100 are below")
+    );
+    let whole = Feedback::Gate(GateFeedback::new(
+        "x",
+        Exit::Code(1),
+        &output(100),
+        None,
+        "log",
+    ));
+    assert!(whole.render().contains("100 lines, and all are below"));
+}
+
+#[test]
+fn the_fence_closes_on_the_line_after_the_output() {
+    let text = Feedback::Gate(GateFeedback::new(
+        "x",
+        Exit::Code(1),
+        &output(2),
+        None,
+        "log",
+    ))
+    .render();
+    assert!(text.contains("```text\nline 1\nline 2\n```\n"), "{text}");
+    let text = Feedback::Gate(GateFeedback::new("x", Exit::Code(1), "", None, "log")).render();
+    assert!(text.contains("```text\n```\n"), "{text}");
+}

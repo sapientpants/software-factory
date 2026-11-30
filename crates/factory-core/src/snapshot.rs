@@ -202,7 +202,7 @@ fn snapshot_hash(title: &str, body: &str, comments: &[SnapshotComment], left_out
 /// text as its length in bytes so written and then its bytes, and a tag as
 /// one byte.
 #[derive(Default)]
-struct Framed(Sha256);
+pub(crate) struct Framed(Sha256);
 
 impl Framed {
     fn tag(&mut self, tag: u8) {
@@ -213,12 +213,12 @@ impl Framed {
         self.0.update((number as u64).to_be_bytes());
     }
 
-    fn text(&mut self, text: &str) {
+    pub(crate) fn text(&mut self, text: &str) {
         self.number(text.len());
         self.0.update(text.as_bytes());
     }
 
-    fn finish(self) -> String {
+    pub(crate) fn finish(self) -> String {
         use std::fmt::Write as _;
         self.0
             .finalize()

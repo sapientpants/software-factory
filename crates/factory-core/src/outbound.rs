@@ -296,6 +296,6 @@ fn starts_with_ignore_case(bytes: &[u8], prefix: &[u8]) -> bool {
 }
 
 /// The length of the longest run of backticks in the text.
-fn longest_backtick_run(text: &str) -> usize {
+pub(crate) fn longest_backtick_run(text: &str) -> usize {
     text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
 }

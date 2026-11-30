@@ -43,6 +43,14 @@ pub struct Criterion<'a> {
     pub statement: &'a str,
 }
 
+impl Criterion<'_> {
+    /// The id as a line writes it: `AC-` and the number.
+    #[must_use]
+    pub fn written_id(&self) -> String {
+        format!("AC-{}", self.id)
+    }
+}
+
 /// What is wrong with the number of an id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdFault {

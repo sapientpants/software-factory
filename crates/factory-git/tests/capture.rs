@@ -3,9 +3,10 @@
 //! cases that probe P-7 added. A canary script that hostile configuration
 //! and hooks name leaves a file behind if anything from a workspace runs.
 //!
-//! In M0 the staging git runs outside any sandbox; the capture stage of M1a
-//! runs it in one sandbox instance (9.4). The tables of probe P-40 for WS-12
-//! and WS-13 are M1a's (19.4): this suite holds one case of each rule.
+//! The staging git runs in the sandbox instance of the capture (9.4), which
+//! [`OnTheHost`] stands in for here: the sandbox tests run it in an instance
+//! of the bubblewrap backend (DEV-2a). The tables of probe P-40 for WS-12
+//! and WS-13 are in `p40.rs`; this suite holds one case of each rule.
 
 mod common;
 
@@ -17,10 +18,10 @@ use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{Scratch, Upstream, cli, git, git_dir, has_object, main, oid, program};
+use common::{OnTheHost, Scratch, Upstream, cli, git, git_dir, has_object, main, oid, program};
 use factory_git::{
     Candidate, CaptureDirs, Captured, Error, Git as _, Identity, Limits, Oid, Rejection, Remote,
-    TreePath, Trees,
+    SubjectFault, TreePath, Trees,
 };
 use factory_proc::Command;
 
@@ -35,6 +36,9 @@ const BASE: &[(&str, &[u8])] = &[
     ("build/keep.log", b"tracked although *.log is ignored\n"),
     ("docs/guide.md", b"guide\n"),
 ];
+
+/// A subject that the rule of 9.4 admits.
+const SUBJECT: &str = "fix: a candidate";
 
 /// Limits small enough that a test writes no large file.
 const LIMITS: Limits = Limits {
@@ -126,19 +130,25 @@ impl Run {
         (self.scratch.join("q"), self.scratch.join("i"))
     }
 
-    fn trees(&self) -> Trees<'_> {
-        Trees {
-            previous: &self.base_tree,
-            base: &self.base_tree,
-        }
-    }
-
     /// Captures the workspace from the base, with [`LIMITS`].
     async fn capture(&self) -> Result<Captured, Error> {
         self.capture_with(LIMITS).await
     }
 
     async fn capture_with(&self, limits: Limits) -> Result<Captured, Error> {
+        self.capture_from(&self.base_tree, SUBJECT, limits, &OnTheHost::default())
+            .await
+    }
+
+    /// Captures the workspace from `previous`, with `subject` and `limits`,
+    /// the staging step in `instance`.
+    async fn capture_from(
+        &self,
+        previous: &Oid,
+        subject: &str,
+        limits: Limits,
+        instance: &OnTheHost,
+    ) -> Result<Captured, Error> {
         let (quarantine, ingest) = self.dirs();
         cli()
             .capture(
@@ -148,8 +158,13 @@ impl Run {
                     quarantine: &quarantine,
                     ingest: &ingest,
                 },
-                self.trees(),
+                Trees {
+                    previous,
+                    base: &self.base_tree,
+                },
+                subject,
                 limits,
+                instance,
             )
             .await
     }
@@ -858,22 +873,10 @@ fn a_capture_builds_on_the_previous_candidate() {
         write(&run.p("src/new.rs"), b"first round\n");
         let first = run.tree().await;
         write(&run.p("src/new.rs"), b"second round\n");
-        let (quarantine, ingest) = run.dirs();
+        let (_, ingest) = run.dirs();
 
-        let second = cli()
-            .capture(
-                CaptureDirs {
-                    workspace: &run.workspace,
-                    host_git: &run.host,
-                    quarantine: &quarantine,
-                    ingest: &ingest,
-                },
-                Trees {
-                    previous: &first,
-                    base: &run.base_tree,
-                },
-                LIMITS,
-            )
+        let second = run
+            .capture_from(&first, SUBJECT, LIMITS, &OnTheHost::default())
             .await
             .unwrap();
 
@@ -1064,17 +1067,159 @@ fn a_file_that_the_staging_git_cannot_read_fails_the_capture() {
 }
 
 #[test]
-fn a_staging_step_over_its_time_is_an_error() {
+fn a_staging_step_over_its_time_is_an_error_once_its_instance_is_killed() {
     common::within(async {
         let run = Run::standard("timeout").await;
+        let instance = OnTheHost::default();
         let result = run
-            .capture_with(Limits {
-                staging: Duration::ZERO,
-                ..LIMITS
-            })
+            .capture_from(
+                &run.base_tree,
+                SUBJECT,
+                Limits {
+                    staging: Duration::ZERO,
+                    ..LIMITS
+                },
+                &instance,
+            )
             .await;
         assert!(matches!(result, Err(Error::TimedOut(_))), "{result:?}");
+        assert_eq!(*instance.kills.lock().unwrap(), 1);
     });
+}
+
+#[test]
+fn every_command_of_the_staging_step_runs_in_the_instance_and_no_other() {
+    common::within(async {
+        let run = Run::standard("instance").await;
+        write(&run.p("src/new.rs"), b"new\n");
+        fs::remove_file(run.p("docs/guide.md")).unwrap();
+        let instance = OnTheHost::default();
+        let captured = run
+            .capture_from(&run.base_tree, SUBJECT, LIMITS, &instance)
+            .await
+            .unwrap();
+        assert!(matches!(captured, Captured::Tree(_)), "{captured:?}");
+
+        // The staging git's commands, in their order, each with the
+        // quarantine and the workspace, the settings of WS-8 and its
+        // environment, in `/`; the host made the quarantine and ran ingest.
+        let (quarantine, _) = run.dirs();
+        let git_dir = format!("--git-dir={}", quarantine.display());
+        let specs = instance.specs.lock().unwrap();
+        let subcommands: Vec<String> = specs
+            .iter()
+            .map(|spec| {
+                assert_eq!(spec.program, program());
+                assert_eq!(spec.dir, Path::new("/"));
+                let args: Vec<String> = spec
+                    .args
+                    .iter()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect();
+                assert!(args.contains(&git_dir), "{args:?}");
+                assert!(
+                    args.contains(&"safe.bareRepository=explicit".to_owned()),
+                    "{args:?}"
+                );
+                assert!(
+                    spec.env
+                        .iter()
+                        .any(|(key, value)| key == "GIT_CONFIG_NOSYSTEM" && value == "1"),
+                    "{:?}",
+                    spec.env
+                );
+                args.iter()
+                    .find(|arg| !arg.starts_with('-') && !arg.contains('='))
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect();
+        assert_eq!(
+            subcommands,
+            [
+                "read-tree",
+                "update-index",
+                "diff-files",
+                "ls-files",
+                "update-index",
+                "update-index",
+                "diff-files",
+                "ls-files",
+                "write-tree",
+                "pack-objects",
+            ]
+        );
+    });
+}
+
+#[test]
+fn a_subject_that_the_rule_of_9_4_refuses_builds_nothing() {
+    common::within(async {
+        let run = Run::standard("subject").await;
+        write(&run.p("src/new.rs"), b"new\n");
+        let at_limit = "x".repeat(72);
+        let over = "x".repeat(73);
+        // Characters and not bytes: 72 of two bytes each.
+        let wide = "\u{E9}".repeat(72);
+        for (subject, fault) in [
+            (over.as_str(), Some(SubjectFault::TooLong(73))),
+            (at_limit.as_str(), None),
+            (wide.as_str(), None),
+            ("fix: a\nsecond line", Some(SubjectFault::Control)),
+            ("fix: a\ttab", Some(SubjectFault::Control)),
+            ("fix: a\u{7F}", Some(SubjectFault::Control)),
+            (
+                "fix: it [Skip CI]",
+                Some(SubjectFault::SkipToken("[skip ci]")),
+            ),
+            (
+                "fix: skip-checks",
+                Some(SubjectFault::SkipToken("skip-checks")),
+            ),
+            ("fix: the crash of #12", Some(SubjectFault::Reference)),
+            ("fix: gh-12", Some(SubjectFault::Reference)),
+            ("fix: o/r/pull/3", Some(SubjectFault::Reference)),
+            ("fix: handle empty input", None),
+            ("Fixes the parser", None),
+        ] {
+            let instance = OnTheHost::default();
+            let packs = run.packs();
+            let captured = run
+                .capture_from(&run.base_tree, subject, LIMITS, &instance)
+                .await
+                .unwrap();
+            match fault {
+                Some(fault) => {
+                    assert_eq!(
+                        captured,
+                        Captured::Rejected(vec![Rejection::Subject(fault)]),
+                        "{subject:?}"
+                    );
+                    // Nothing ran, and host.git is as it was.
+                    assert!(instance.specs.lock().unwrap().is_empty(), "{subject:?}");
+                    assert_eq!(run.packs(), packs);
+                }
+                None => assert!(matches!(captured, Captured::Tree(_)), "{subject:?}"),
+            }
+        }
+    });
+}
+
+#[test]
+fn the_limits_of_a_capture_are_those_of_the_operator_configuration() {
+    let config = factory_core::config::OperatorConfig::parse(
+        b"schema_version = 1\ndata_dir = \"/d\"\n[sandbox]\nlevel = \"hardened\"\n\
+          [limits.capture]\nfile_bytes = 1000\ncandidate_bytes = 2000\ntimeout_secs = 7\n",
+    )
+    .unwrap();
+    assert_eq!(
+        Limits::from(&config.limits.capture),
+        Limits {
+            file_bytes: 1000,
+            candidate_bytes: 2000,
+            staging: Duration::from_secs(7),
+        }
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1561,13 +1706,22 @@ fn an_export_is_a_new_directory_and_never_one_that_exists() {
         fs::create_dir(&export).unwrap();
         assert!(cli().export(&run.host, &commit, &export).await.is_err());
 
-        // A second export, after a stand-in for verify wrote to the first,
-        // holds the candidate's bytes and nothing else (WS-14).
-        let first = run.scratch.join("e1");
+        // A verify that starts again after its commands changed the export
+        // runs on the candidate's bytes, in a directory that holds nothing
+        // else (WS-14): the stand-in for verify rewrites two files, takes the
+        // executable bit from a third and adds a fourth, as in probe P-40.
+        // The restart is a new stage execution, whose `<seq>` names a new
+        // directory; the directory of the first is never exported into again.
+        let first = run.scratch.join("exec/1/export");
+        fs::create_dir_all(run.scratch.join("exec/1")).unwrap();
         cli().export(&run.host, &commit, &first).await.unwrap();
         write(&first.join("src/lib.rs"), b"rewritten\n");
+        write(&first.join("README.md"), b"rewritten\n");
+        chmod(&first.join("scripts/run.sh"), 0o644);
         write(&first.join("planted.rs"), b"mod planted;\n");
-        let second = run.scratch.join("e2");
+        assert!(cli().export(&run.host, &commit, &first).await.is_err());
+        let second = run.scratch.join("exec/2/export");
+        fs::create_dir_all(run.scratch.join("exec/2")).unwrap();
         cli().export(&run.host, &commit, &second).await.unwrap();
         let expected: BTreeMap<Vec<u8>, (Vec<u8>, bool)> = BASE
             .iter()
@@ -1579,7 +1733,12 @@ fn an_export_is_a_new_directory_and_never_one_that_exists() {
             })
             .collect();
         assert_eq!(contents(&second), expected);
-        assert!(!run.scratch.join("e2.index").exists());
+        // Nothing of the export's temporary index is left beside it.
+        let beside: Vec<_> = fs::read_dir(run.scratch.join("exec/2"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(beside, [OsString::from("export")]);
     });
 }
 

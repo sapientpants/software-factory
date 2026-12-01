@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use factory_agent::driver::{
     AgentDriver as _, Capabilities, Limits, Logs, Outcome, Role, SessionSpec,
 };
+use factory_agent::event::{AgentEvent, Reader};
 use factory_agent::session::SessionId;
 use factory_core::policy::Model;
 use factory_proc::{Command, DRAIN, Line, Process, StopTimes, StoppedBy};
@@ -332,5 +333,56 @@ fn its_driver_runs_the_binary_as_a_session() {
         assert_eq!(outcome.outcome, Outcome::Completed(json!({})));
         assert_eq!(scratch.pids(), 1);
         assert_eq!(instance.live().unwrap(), Vec::<i32>::new());
+    });
+}
+
+#[test]
+fn it_repeats_its_tool_calls_in_a_loop_of_the_period() {
+    within(async {
+        let scratch = Scratch::new("loop", "!loop 2\n");
+        let mut command = Command::new(PROGRAM);
+        command.args([scratch.file("script"), scratch.file("pids")]);
+        let mut process = command.spawn(tokio::io::sink()).await.unwrap();
+        let mut reader = Reader::default();
+        let mut calls = Vec::new();
+        for n in 0..4 {
+            let Some(Line::Text(call)) = next(&mut process).await else {
+                panic!("no call {n}");
+            };
+            let [
+                AgentEvent::ToolCall {
+                    id, name, input, ..
+                },
+            ] = &reader.read(&call)[..]
+            else {
+                panic!("{call}");
+            };
+            calls.push((id.clone(), name.clone(), input.clone()));
+            let Some(Line::Text(result)) = next(&mut process).await else {
+                panic!("no result {n}");
+            };
+            let [AgentEvent::ToolResult { id: answered, .. }] = &reader.read(&result)[..] else {
+                panic!("{result}");
+            };
+            assert_eq!(answered, id);
+        }
+        // Each call is one of its own, and the arguments repeat.
+        assert!(calls[0].0 != calls[2].0);
+        assert!(calls[0].2 != calls[1].2);
+        assert_eq!((&calls[0].1, &calls[0].2), (&calls[2].1, &calls[2].2));
+        assert_eq!((&calls[1].1, &calls[1].2), (&calls[3].1, &calls[3].2));
+        process.stop(SHORT, |_| false).await.unwrap();
+    });
+}
+
+#[test]
+fn it_pauses_before_its_next_line() {
+    within(async {
+        let scratch = Scratch::new("pause", "before\n!pause 300\nafter\n!exit 0\n");
+        let mut process = scratch.start().await;
+        assert_eq!(next(&mut process).await, Some(text("before")));
+        let before = Instant::now();
+        assert_eq!(next(&mut process).await, Some(text("after")));
+        assert!(before.elapsed() >= Duration::from_millis(200));
     });
 }

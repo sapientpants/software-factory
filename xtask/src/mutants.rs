@@ -157,7 +157,8 @@ fn diff(root: &Path, base: &str) -> Result<Vec<u8>, String> {
 /// and fails where a mutant survives. An empty diff runs nothing, and the step
 /// says that it had nothing to mutate. `mutants.out` is written below
 /// `target`, the build output, and not in the work tree. The mutated copies
-/// are built without `CARGO_TARGET_DIR`, each in a build output of its own.
+/// are built without `CARGO_TARGET_DIR`, each in a build output of its own,
+/// and lie in `target/mutants.tmp`, which `TMPDIR` names to `cargo mutants`.
 ///
 /// The tests of each mutant include the sandbox tests of 19.4, which nextest
 /// sees as ignored unless [`check::SANDBOX_TESTS`] is set: without them every
@@ -194,8 +195,18 @@ pub fn mutate(cargo: &str, file: &Path, target: &Path, worker: bool) -> Result<(
     // The copies that `cargo mutants` builds share no build output with the
     // check: with the check's `CARGO_TARGET_DIR` a mutated build would take
     // the place of the check's own (DEV-2a).
+    // `cargo mutants` copies the tree and builds each copy below `TMPDIR`. In
+    // the development VM `/tmp` is a tmpfs of a few gigabytes, which the
+    // copy and its build output filled (DEV-2a), so the copies lie in the
+    // build output, on disk.
+    let copies = target.join("mutants.tmp");
+    std::fs::create_dir_all(&copies)
+        .map_err(|error| format!("cannot create {}: {error}", copies.display()))?;
     let mut command = Command::new(cargo);
-    command.args(&step).env_remove("CARGO_TARGET_DIR");
+    command
+        .args(&step)
+        .env_remove("CARGO_TARGET_DIR")
+        .env("TMPDIR", &copies);
     if worker {
         command.env_remove(check::SANDBOX_TESTS.0);
     } else {
@@ -308,8 +319,10 @@ mod tests {
             std::fs::write(
                 &cargo,
                 format!(
-                    "#!/bin/sh\necho \"$* with SF_SANDBOX_TESTS=$SF_SANDBOX_TESTS\" >> '{runs}'\nexit {exit}\n",
-                    runs = self.0.join("runs").display()
+                    "#!/bin/sh\necho \"$* with SF_SANDBOX_TESTS=$SF_SANDBOX_TESTS\" >> '{runs}'\n\
+                     test -d \"$TMPDIR\" && echo \"$TMPDIR\" > '{tmpdir}'\nexit {exit}\n",
+                    runs = self.0.join("runs").display(),
+                    tmpdir = self.0.join("tmpdir").display()
                 ),
             )
             .expect("write the stand-in cargo");
@@ -529,6 +542,11 @@ mod tests {
                 )
                 .as_str()
             )
+        );
+        // The copies lie in the build output, which exists, and not in /tmp.
+        assert_eq!(
+            std::fs::read_to_string(scratch.0.join("tmpdir")).ok(),
+            Some(format!("{}\n", target.join("mutants.tmp").display()))
         );
     }
 

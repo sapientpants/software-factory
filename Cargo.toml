@@ -52,6 +52,22 @@ seccompiler = "=0.5.0"
 # The store row (SPEC 19.2): SQLite compiled in, default features off, and
 # unsigned integers that fail above `i64::MAX` rather than wrap.
 rusqlite = { version = "=0.43.0", default-features = false, features = ["bundled", "fallible_uint"] }
+# The GitHub row (SPEC 19.2): exact pin, default features off, so that its
+# retry is not built (GH-14).
+octocrab = { version = "=0.54.9", default-features = false, features = ["default-client", "rustls", "rustls-ring", "timeout"] }
+# The App row (SPEC 19.2): the JSON Web Token of GH-12 is signed with `ring`,
+# which rustls brings in already, and its parts are encoded with the `base64`
+# that octocrab brings in. Both pre-1.0, so pinned exactly.
+ring = "=0.17.14"
+base64 = "=0.22.1"
+# The HTTP row (SPEC 19.2): the types of a request and the collection of a
+# body, both in the tree through octocrab already.
+http = "1"
+http-body-util = "=0.1.5"
+# The testing row (SPEC 19.2). `rsa` generates the made-up key of a test, so
+# that no key is in the repository; nothing outside `factory-testkit` uses it.
+wiremock = "=0.6.5"
+rsa = "=0.10.0"
 # The CLI row (SPEC 19.2).
 clap = { version = "4", features = ["derive"] }
 # The testing row gives no version (SPEC 19.2). Without the default features,
@@ -70,3 +86,10 @@ disallowed_methods = "deny"
 [profile.dist]
 inherits = "release"
 lto = "thin"
+
+# The made-up App key of a test is generated with `rsa` (19.4); optimised, its
+# bignum crates take a fraction of the seconds they take in a debug build.
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+[profile.dev.package.crypto-primes]
+opt-level = 3

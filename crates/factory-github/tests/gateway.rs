@@ -1,0 +1,384 @@
+//! The gateway's edge cases against `wiremock` (19.4): the retries of GH-14
+//! and 8.6, the serial queue of GH-13 and the API version of GH-17. The
+//! waits take no real time: the gateway's timer is a [`FakeTimer`].
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "the helpers of the tests, which clippy does not see as test code (19.3)"
+)]
+
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use factory_github::gateway::{
+    self, API_VERSION, Auth, Backoff, Error, Failure, Gateway, Request, SECONDARY_WAIT,
+};
+use factory_testkit::timer::FakeTimer;
+use http::StatusCode;
+use serde_json::json;
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// A gateway to `server`, with a timer whose jitter is always `jitter`.
+fn gateway(server: &MockServer, jitter: f64) -> (Gateway, Arc<FakeTimer>) {
+    let timer = Arc::new(FakeTimer::new(jitter));
+    let gateway = Gateway::new(&server.uri(), timer.clone(), Backoff::DEFAULT).unwrap();
+    (gateway, timer)
+}
+
+fn read(path: &str) -> Request {
+    Request::get(path, Auth::Bearer("t".to_owned()))
+}
+
+fn write(path: &str) -> Request {
+    Request::post(path, Auth::Bearer("t".to_owned()), json!({ "a": 1 }))
+}
+
+/// A response that answers the first `times` requests, and then gives way
+/// to the next mock mounted.
+async fn first(server: &MockServer, times: u64, response: ResponseTemplate) {
+    Mock::given(path("/x"))
+        .respond_with(response)
+        .up_to_n_times(times)
+        .with_priority(1)
+        .mount(server)
+        .await;
+}
+
+async fn then_ok(server: &MockServer) {
+    Mock::given(path("/x"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+        .with_priority(2)
+        .mount(server)
+        .await;
+}
+
+async fn count(server: &MockServer) -> usize {
+    server.received_requests().await.unwrap().len()
+}
+
+#[tokio::test]
+async fn every_request_names_the_pinned_api_version() {
+    let server = MockServer::start().await;
+    Mock::given(header("x-github-api-version", API_VERSION))
+        .and(header("accept", "application/vnd.github+json"))
+        .and(header("authorization", "Bearer t"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let (gateway, _) = gateway(&server, 0.5);
+    assert_eq!(gateway.send(&read("/x")).await.unwrap().status, 200);
+    assert_eq!(gateway.send(&write("/x")).await.unwrap().status, 200);
+    assert_eq!(API_VERSION, "2026-03-10");
+}
+
+#[tokio::test]
+async fn a_5xx_is_retried_after_a_backoff_with_jitter() {
+    let server = MockServer::start().await;
+    first(&server, 2, ResponseTemplate::new(502)).await;
+    then_ok(&server).await;
+    let (gateway, timer) = gateway(&server, 0.5);
+    let response = gateway.send(&read("/x")).await.unwrap();
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(count(&server).await, 3);
+    // Half the backoff and half of the other half: 1 s, then 2 s, at 0.75.
+    assert_eq!(
+        timer.sleeps(),
+        [Duration::from_millis(750), Duration::from_millis(1500)]
+    );
+}
+
+#[tokio::test]
+async fn a_retried_mutation_keeps_the_spacing_of_the_queue() {
+    let server = MockServer::start().await;
+    first(&server, 1, ResponseTemplate::new(500)).await;
+    then_ok(&server).await;
+    let (gateway, timer) = gateway(&server, 0.0);
+    assert_eq!(gateway.send(&write("/x")).await.unwrap().status, 200);
+    // A backoff of 0.5 s, then the rest of the second since the first send.
+    assert_eq!(
+        timer.sleeps(),
+        [Duration::from_millis(500), Duration::from_millis(500)]
+    );
+}
+
+#[tokio::test]
+async fn a_transient_failure_ends_after_the_last_attempt_with_its_class() {
+    let server = MockServer::start().await;
+    Mock::given(path("/x"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let (gateway, timer) = gateway(&server, 1.0);
+    let error = gateway.send(&read("/x")).await.unwrap_err();
+    assert!(
+        matches!(error, Error::Exhausted { attempts: 6, .. }),
+        "{error}"
+    );
+    assert_eq!(error.failure(), Failure::Transient);
+    assert_eq!(count(&server).await, 6);
+    let seconds: Vec<u64> = timer.sleeps().iter().map(Duration::as_secs).collect();
+    assert_eq!(seconds, [1, 2, 4, 8, 16]);
+}
+
+#[test]
+fn the_backoff_is_capped_at_five_minutes() {
+    let backoff = Backoff::DEFAULT;
+    assert_eq!(backoff.delay(1), Duration::from_secs(1));
+    assert_eq!(backoff.delay(9), Duration::from_secs(256));
+    assert_eq!(backoff.delay(10), Duration::from_secs(300));
+    assert_eq!(backoff.delay(200), Duration::from_secs(300));
+}
+
+#[tokio::test]
+async fn a_primary_rate_limit_waits_until_its_reset() {
+    let server = MockServer::start().await;
+    let reset = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 1_800;
+    first(
+        &server,
+        1,
+        ResponseTemplate::new(403)
+            .insert_header("x-ratelimit-remaining", "0")
+            .insert_header("x-ratelimit-reset", reset.to_string().as_str())
+            .set_body_json(json!({ "message": "API rate limit exceeded for installation ID 1." })),
+    )
+    .await;
+    then_ok(&server).await;
+    let (gateway, timer) = gateway(&server, 0.0);
+    assert_eq!(gateway.send(&read("/x")).await.unwrap().status, 200);
+    let sleeps = timer.sleeps();
+    assert_eq!(sleeps.len(), 1);
+    // The fake's wall clock started a moment before `reset` was read.
+    assert!((1_799..=1_801).contains(&sleeps[0].as_secs()), "{sleeps:?}");
+}
+
+#[tokio::test]
+async fn a_secondary_rate_limit_waits_for_its_retry_after() {
+    let server = MockServer::start().await;
+    first(
+        &server,
+        1,
+        ResponseTemplate::new(403)
+            .insert_header("retry-after", "60")
+            .set_body_json(json!({ "message": "You have exceeded a secondary rate limit." })),
+    )
+    .await;
+    then_ok(&server).await;
+    let (gateway, timer) = gateway(&server, 0.0);
+    assert_eq!(gateway.send(&read("/x")).await.unwrap().status, 200);
+    assert_eq!(timer.sleeps(), [Duration::from_secs(60)]);
+}
+
+#[tokio::test]
+async fn a_secondary_rate_limit_without_a_time_waits_a_minute_at_least() {
+    let server = MockServer::start().await;
+    first(
+        &server,
+        1,
+        ResponseTemplate::new(403)
+            .set_body_json(json!({ "message": "You have exceeded a secondary rate limit." })),
+    )
+    .await;
+    first(&server, 1, ResponseTemplate::new(429)).await;
+    then_ok(&server).await;
+    let (gateway, timer) = gateway(&server, 0.0);
+    assert_eq!(gateway.send(&read("/x")).await.unwrap().status, 200);
+    assert_eq!(timer.sleeps(), [SECONDARY_WAIT, SECONDARY_WAIT]);
+}
+
+#[tokio::test]
+async fn a_rate_limit_after_the_last_attempt_says_until_when() {
+    let server = MockServer::start().await;
+    Mock::given(path("/x"))
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "7"))
+        .mount(&server)
+        .await;
+    let timer = Arc::new(FakeTimer::new(0.0));
+    let backoff = Backoff {
+        attempts: 2,
+        ..Backoff::DEFAULT
+    };
+    let gateway = Gateway::new(&server.uri(), timer.clone(), backoff).unwrap();
+    let error = gateway.send(&read("/x")).await.unwrap_err();
+    let Failure::RateLimited { until } = error.failure() else {
+        panic!("{error:?}");
+    };
+    use factory_github::timer::Timer as _;
+    assert_eq!(until, timer.wall() + Duration::from_secs(7));
+}
+
+#[tokio::test]
+async fn a_401_is_retried_by_nothing() {
+    let server = MockServer::start().await;
+    Mock::given(path("/x"))
+        .respond_with(
+            ResponseTemplate::new(401).set_body_json(json!({ "message": "Bad credentials" })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (gateway, timer) = gateway(&server, 0.5);
+    let response = gateway.send(&write("/x")).await.unwrap();
+    assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+    let error = response.json::<serde_json::Value>().unwrap_err();
+    assert_eq!(error.failure(), Failure::Permanent);
+    assert!(error.to_string().contains("Bad credentials"), "{error}");
+    assert!(timer.sleeps().is_empty());
+}
+
+#[tokio::test]
+async fn a_403_that_is_no_rate_limit_is_retried_by_nothing() {
+    let server = MockServer::start().await;
+    Mock::given(path("/x"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(json!({ "message": "Resource not accessible by integration" })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (gateway, timer) = gateway(&server, 0.5);
+    assert_eq!(gateway.send(&read("/x")).await.unwrap().status, 403);
+    assert!(timer.sleeps().is_empty());
+}
+
+#[tokio::test]
+async fn the_client_does_not_send_a_failed_post_again() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let status = gateway::send_once(&server.uri(), &write("/x"))
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn mutations_are_spaced_a_second_apart_and_reads_are_not() {
+    let server = MockServer::start().await;
+    then_ok(&server).await;
+    let (gateway, timer) = gateway(&server, 0.5);
+    gateway.send(&write("/x")).await.unwrap();
+    gateway.send(&read("/x")).await.unwrap();
+    gateway.send(&read("/x")).await.unwrap();
+    gateway.send(&write("/x")).await.unwrap();
+    assert_eq!(timer.sleeps(), [gateway::MUTATION_SPACING]);
+    // A second after the last send the next one goes at once.
+    timer.advance(gateway::MUTATION_SPACING);
+    gateway.send(&write("/x")).await.unwrap();
+    assert_eq!(timer.sleeps(), [gateway::MUTATION_SPACING]);
+}
+
+#[tokio::test]
+async fn a_rate_limit_as_long_as_the_longest_wait_is_waited_for() {
+    let server = MockServer::start().await;
+    first(
+        &server,
+        1,
+        ResponseTemplate::new(429).insert_header("retry-after", "60"),
+    )
+    .await;
+    then_ok(&server).await;
+    let timer = Arc::new(FakeTimer::new(0.0));
+    let backoff = Backoff {
+        longest_wait: Duration::from_secs(60),
+        ..Backoff::DEFAULT
+    };
+    let gateway = Gateway::new(&server.uri(), timer.clone(), backoff).unwrap();
+    assert_eq!(gateway.send(&read("/x")).await.unwrap().status, 200);
+    assert_eq!(timer.sleeps(), [Duration::from_secs(60)]);
+}
+
+#[tokio::test]
+async fn a_credential_and_a_gateway_print_nothing_of_a_secret() {
+    assert_eq!(
+        format!("{:?}", Auth::Bearer("ghs_secret".to_owned())),
+        "Bearer(<secret>)"
+    );
+    assert_eq!(format!("{:?}", Auth::None), "None");
+    let gateway = Gateway::new(
+        "http://127.0.0.1:9",
+        Arc::new(FakeTimer::new(0.0)),
+        Backoff::DEFAULT,
+    )
+    .unwrap();
+    let shown = format!("{gateway:?}");
+    assert!(shown.starts_with("Gateway { backoff: Backoff {"), "{shown}");
+}
+
+#[test]
+fn the_system_timer_gives_a_jitter_in_the_unit_interval() {
+    use factory_github::timer::{SystemTimer, Timer as _};
+    let timer = SystemTimer::default();
+    let draws: Vec<f64> = (0..2_000).map(|_| timer.jitter()).collect();
+    assert!(draws.iter().all(|draw| (0.0..1.0).contains(draw)));
+    let mean = draws.iter().sum::<f64>() / 2_000.0;
+    assert!((0.4..0.6).contains(&mean), "{mean}");
+    assert!(draws.windows(2).any(|pair| pair[0] != pair[1]));
+}
+
+#[tokio::test]
+async fn mutations_are_sent_one_at_a_time_and_none_is_dropped() {
+    let server = MockServer::start().await;
+    Mock::given(path("/x"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(200)))
+        .mount(&server)
+        .await;
+    let (gateway, _) = gateway(&server, 0.5);
+    let request = write("/x");
+    let started = Instant::now();
+    let (a, b, c) = tokio::join!(
+        gateway.send(&request),
+        gateway.send(&request),
+        gateway.send(&request),
+    );
+    assert!(a.is_ok() && b.is_ok() && c.is_ok());
+    assert_eq!(count(&server).await, 3);
+    assert!(started.elapsed() >= Duration::from_millis(600));
+}
+
+#[tokio::test]
+async fn reads_are_not_held_by_the_queue() {
+    let server = MockServer::start().await;
+    Mock::given(path("/x"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(300)))
+        .mount(&server)
+        .await;
+    let (gateway, _) = gateway(&server, 0.5);
+    let request = read("/x");
+    let started = Instant::now();
+    let (a, b) = tokio::join!(gateway.send(&request), gateway.send(&request));
+    assert!(a.is_ok() && b.is_ok());
+    assert!(started.elapsed() < Duration::from_millis(550));
+}
+
+#[tokio::test]
+async fn a_rate_limit_longer_than_the_longest_wait_ends_the_request_at_once() {
+    let server = MockServer::start().await;
+    Mock::given(path("/x"))
+        .respond_with(ResponseTemplate::new(403).insert_header("retry-after", "3600"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let timer = Arc::new(FakeTimer::new(0.0));
+    let backoff = Backoff {
+        longest_wait: Duration::from_secs(60),
+        ..Backoff::DEFAULT
+    };
+    let gateway = Gateway::new(&server.uri(), timer.clone(), backoff).unwrap();
+    let error = gateway.send(&read("/x")).await.unwrap_err();
+    assert!(
+        matches!(error, Error::Exhausted { attempts: 1, .. }),
+        "{error}"
+    );
+    assert!(matches!(error.failure(), Failure::RateLimited { .. }));
+    assert!(timer.sleeps().is_empty());
+}

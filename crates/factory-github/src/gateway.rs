@@ -1,0 +1,527 @@
+//! The GitHub gateway of 5.8, as M1a builds it (22, D-39): every request
+//! passes through it, a mutation through its one serial queue (GH-13), it
+//! alone retries (GH-14, 8.6), and it pins the API version (GH-17). The
+//! bounded reads and the ETag cache of GH-14, the priorities of GH-15 and the
+//! content budget of GH-16 are M2's.
+//!
+//! The HTTP client is octocrab's, built without its retry and without
+//! following a redirect, and with no credential of its own: the gateway
+//! sends the `Authorization` header of each request.
+//!
+//! - **The queue (GH-13).** Every request that is not a `GET` or a `HEAD` is
+//!   a mutation. Mutations are sent one at a time, in the order they came,
+//!   with at least [`MUTATION_SPACING`] between two sends, a retry included.
+//!   Nothing in the queue is dropped. A mutation waits for the one before it
+//!   to end, its retries included.
+//! - **The retries (GH-14, 8.6).** A network error and a 5xx are transient:
+//!   they are sent again after an exponential backoff with jitter, capped at
+//!   [`Backoff::cap`]. A rate limit is followed by its headers: a
+//!   `retry-after` is waited for, an `x-ratelimit-remaining` of 0 waits until
+//!   `x-ratelimit-reset`, and a 403 or a 429 that names a secondary rate limit
+//!   without either waits for a minute at least, and longer by the backoff.
+//!   A request is sent [`Backoff::attempts`] times at most. An attempt that
+//!   gets no connection within [`CONNECT_TIMEOUT`], or no answer within
+//!   [`READ_TIMEOUT`], is a network error. Any other status,
+//!   a 401 among them, is the response: nothing sends it again.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use http::{Method, StatusCode};
+use http_body_util::BodyExt as _;
+use octocrab::Octocrab;
+use serde::de::DeserializeOwned;
+use tokio::sync::Mutex;
+use tokio::time::Instant;
+
+use crate::timer::Timer;
+
+/// The REST API that the factory talks to.
+pub const API: &str = "https://api.github.com";
+
+/// The API version that every request names (GH-17).
+pub const API_VERSION: &str = "2026-03-10";
+
+/// The header that names it.
+pub const API_VERSION_HEADER: &str = "x-github-api-version";
+
+/// The media type that every request accepts.
+pub const MEDIA_TYPE: &str = "application/vnd.github+json";
+
+/// How long an attempt waits for a connection; a longer wait is a network
+/// error (GH-14) *(tunable)*.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long an attempt waits for GitHub to answer, or to take what it
+/// sends; a longer wait is a network error (GH-14) *(tunable)*.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The least time between two mutations (GH-13).
+pub const MUTATION_SPACING: Duration = Duration::from_secs(1);
+
+/// The least wait at a secondary rate limit that names no time, as GitHub's
+/// documentation asks.
+pub const SECONDARY_WAIT: Duration = Duration::from_secs(60);
+
+/// The class of a failure (19.2, 8.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// A network error or a 5xx, still there after the last attempt.
+    Transient,
+    /// No retry helps: a 401, a 403, a 422, a response that cannot be read.
+    Permanent,
+    /// A rate limit, still there after the last attempt, until the time
+    /// that GitHub named or the gateway waited for.
+    RateLimited {
+        /// When the limit is expected to end.
+        until: SystemTime,
+    },
+}
+
+/// What a request through the gateway can fail with.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum Error {
+    /// The response is a status that is not retried, and the caller has no
+    /// use for it.
+    #[error("{method} {path} returned {status}: {message}")]
+    Status {
+        /// The method of the request.
+        method: Method,
+        /// The path of the request.
+        path: String,
+        /// The status of the response.
+        status: StatusCode,
+        /// GitHub's `message`, or the body where it has none.
+        message: String,
+    },
+    /// The request was sent as often as the gateway sends one.
+    #[error("{method} {path} was sent {attempts} times; the last attempt: {last}")]
+    Exhausted {
+        /// The method of the request.
+        method: Method,
+        /// The path of the request.
+        path: String,
+        /// How often it was sent.
+        attempts: u32,
+        /// What the last attempt met.
+        last: String,
+        /// Its class.
+        failure: Failure,
+    },
+    /// The request could not be built, or the response not read.
+    #[error("{0}")]
+    Invalid(String),
+}
+
+impl Error {
+    /// The class of the failure (8.6).
+    #[must_use]
+    pub fn failure(&self) -> Failure {
+        match self {
+            Self::Status { .. } | Self::Invalid(_) => Failure::Permanent,
+            Self::Exhausted { failure, .. } => *failure,
+        }
+    }
+}
+
+/// The exponential backoff of GH-14 and its attempts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Backoff {
+    /// The wait before the second attempt, doubled before each further one.
+    pub base: Duration,
+    /// The longest wait of the backoff (8.6). A rate limit's own time is
+    /// waited for even where it is longer.
+    pub cap: Duration,
+    /// How often a request is sent at most, the first time included.
+    pub attempts: u32,
+    /// The longest wait that the gateway makes for a rate limit. A limit
+    /// that names a longer one ends the request at once, with its class.
+    pub longest_wait: Duration,
+}
+
+impl Backoff {
+    /// The backoff of 8.6: 1 s doubled, capped at 5 minutes, six attempts
+    /// *(tunable)*, and the whole wait that a rate limit names (GH-14).
+    pub const DEFAULT: Self = Self {
+        base: Duration::from_secs(1),
+        cap: Duration::from_secs(300),
+        attempts: 6,
+        longest_wait: Duration::MAX,
+    };
+
+    /// The wait after the attempt `attempt`, from 1, before jitter.
+    #[must_use]
+    pub fn delay(&self, attempt: u32) -> Duration {
+        let factor = 1_u32
+            .checked_shl(attempt.saturating_sub(1))
+            .unwrap_or(u32::MAX);
+        self.base.saturating_mul(factor).min(self.cap)
+    }
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// The credential of one request.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Auth {
+    /// No credential.
+    None,
+    /// `Authorization: Bearer <value>`: a JSON Web Token of the App or an
+    /// installation token (GH-12).
+    Bearer(String),
+}
+
+impl fmt::Debug for Auth {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => formatter.write_str("None"),
+            Self::Bearer(_) => formatter.write_str("Bearer(<secret>)"),
+        }
+    }
+}
+
+/// One request of the REST API.
+#[derive(Debug, Clone)]
+pub struct Request {
+    /// The method.
+    pub method: Method,
+    /// The path and query, from `/`.
+    pub path: String,
+    /// The credential.
+    pub auth: Auth,
+    /// The JSON body, where there is one.
+    pub body: Option<serde_json::Value>,
+}
+
+impl Request {
+    /// A `GET` of `path`.
+    #[must_use]
+    pub fn get(path: impl Into<String>, auth: Auth) -> Self {
+        Self {
+            method: Method::GET,
+            path: path.into(),
+            auth,
+            body: None,
+        }
+    }
+
+    /// A `POST` of `body` to `path`.
+    #[must_use]
+    pub fn post(path: impl Into<String>, auth: Auth, body: serde_json::Value) -> Self {
+        Self {
+            method: Method::POST,
+            path: path.into(),
+            auth,
+            body: Some(body),
+        }
+    }
+
+    /// Whether the request goes through the serial queue (GH-13).
+    #[must_use]
+    pub fn is_mutation(&self) -> bool {
+        self.method != Method::GET && self.method != Method::HEAD
+    }
+}
+
+/// A response that the gateway does not retry.
+#[derive(Debug, Clone)]
+pub struct Response {
+    /// The method of the request.
+    pub method: Method,
+    /// The path of the request.
+    pub path: String,
+    /// The status.
+    pub status: StatusCode,
+    /// The headers.
+    pub headers: HeaderMap,
+    /// The body.
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    /// The body read as JSON into `T`, where the status is a success.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Status`] for a status that is no success, and
+    /// [`Error::Invalid`] for a body that is no `T`.
+    pub fn json<T: DeserializeOwned>(&self) -> Result<T, Error> {
+        if !self.status.is_success() {
+            return Err(Error::Status {
+                method: self.method.clone(),
+                path: self.path.clone(),
+                status: self.status,
+                message: message(&self.body),
+            });
+        }
+        serde_json::from_slice(&self.body).map_err(|error| {
+            Error::Invalid(format!(
+                "{} {} returned a body that is not read: {error}",
+                self.method, self.path
+            ))
+        })
+    }
+}
+
+/// GitHub's `message` in an error body, or the body as text.
+fn message(body: &[u8]) -> String {
+    #[derive(serde::Deserialize)]
+    struct Message {
+        message: String,
+    }
+    serde_json::from_slice::<Message>(body)
+        .map(|body| body.message)
+        .unwrap_or_else(|_| String::from_utf8_lossy(body).into_owned())
+}
+
+/// The gateway of 5.8.
+pub struct Gateway {
+    client: Octocrab,
+    timer: Arc<dyn Timer>,
+    backoff: Backoff,
+    /// The serial queue of GH-13: held by a mutation from before its first
+    /// send to after its last, with the time of the last send.
+    queue: Mutex<Option<Instant>>,
+}
+
+impl fmt::Debug for Gateway {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Gateway")
+            .field("backoff", &self.backoff)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What an attempt came to.
+enum Outcome {
+    /// A response that is not retried.
+    Done(Response),
+    /// An attempt to retry after the wait, of the class, for the reason.
+    Retry(Duration, Failure, String),
+}
+
+impl Gateway {
+    /// A gateway to the REST API at `base`, [`API`] outside a test.
+    ///
+    /// # Errors
+    ///
+    /// Where `base` is no URI, or the client cannot be built.
+    pub fn new(base: &str, timer: Arc<dyn Timer>, backoff: Backoff) -> Result<Self, Error> {
+        Ok(Self {
+            client: client(base)?,
+            timer,
+            backoff,
+            queue: Mutex::new(None),
+        })
+    }
+
+    /// The timer of the gateway.
+    #[must_use]
+    pub fn timer(&self) -> &dyn Timer {
+        self.timer.as_ref()
+    }
+
+    /// Sends `request`, a mutation through the serial queue, and retries it
+    /// as GH-14 says.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Exhausted`] where the last attempt still met a transient
+    /// failure or a rate limit, and [`Error::Invalid`] where the request
+    /// cannot be built.
+    pub async fn send(&self, request: &Request) -> Result<Response, Error> {
+        if request.is_mutation() {
+            let mut last = self.queue.lock().await;
+            self.attempts(request, Some(&mut last)).await
+        } else {
+            self.attempts(request, None).await
+        }
+    }
+
+    async fn attempts(
+        &self,
+        request: &Request,
+        mut queue: Option<&mut Option<Instant>>,
+    ) -> Result<Response, Error> {
+        let attempts = self.backoff.attempts.max(1);
+        let mut ended = (0, Failure::Transient, String::new());
+        for attempt in 1..=attempts {
+            if let Some(last) = queue.as_deref_mut() {
+                if let Some(sent) = *last {
+                    let next = sent + MUTATION_SPACING;
+                    let now = self.timer.now();
+                    if next > now {
+                        self.timer.sleep(next - now).await;
+                    }
+                }
+                *last = Some(self.timer.now());
+            }
+            let (wait, failure, last) = match self.once(request, attempt).await? {
+                Outcome::Done(response) => return Ok(response),
+                Outcome::Retry(wait, failure, last) => (wait, failure, last),
+            };
+            ended = (attempt, failure, last);
+            if attempt == attempts || wait > self.backoff.longest_wait {
+                break;
+            }
+            self.timer.sleep(wait).await;
+        }
+        let (attempts, failure, last) = ended;
+        Err(Error::Exhausted {
+            method: request.method.clone(),
+            path: request.path.clone(),
+            attempts,
+            last,
+            failure,
+        })
+    }
+
+    /// One attempt.
+    async fn once(&self, request: &Request, attempt: u32) -> Result<Outcome, Error> {
+        let built = build(request)?;
+        let response = match self.client.execute(built).await {
+            Ok(response) => response,
+            Err(error) => {
+                return Ok(Outcome::Retry(
+                    self.jittered(attempt),
+                    Failure::Transient,
+                    format!("a network error: {error}"),
+                ));
+            }
+        };
+        let (parts, body) = response.into_parts();
+        let body = match body.collect().await {
+            Ok(body) => body.to_bytes().to_vec(),
+            Err(error) => {
+                return Ok(Outcome::Retry(
+                    self.jittered(attempt),
+                    Failure::Transient,
+                    format!("a network error in the body: {error}"),
+                ));
+            }
+        };
+        let response = Response {
+            method: request.method.clone(),
+            path: request.path.clone(),
+            status: parts.status,
+            headers: parts.headers,
+            body,
+        };
+        Ok(self.classify(response, attempt))
+    }
+
+    /// What a response comes to (8.6, GH-14).
+    fn classify(&self, response: Response, attempt: u32) -> Outcome {
+        let status = response.status;
+        if status.is_server_error() {
+            return Outcome::Retry(
+                self.jittered(attempt),
+                Failure::Transient,
+                format!("{status}: {}", message(&response.body)),
+            );
+        }
+        if status != StatusCode::FORBIDDEN && status != StatusCode::TOO_MANY_REQUESTS {
+            return Outcome::Done(response);
+        }
+        let headers = &response.headers;
+        let now = self.timer.wall();
+        let wait = if let Some(seconds) = number(headers, "retry-after") {
+            Duration::from_secs(seconds)
+        } else if number(headers, "x-ratelimit-remaining") == Some(0)
+            && let Some(reset) = number(headers, "x-ratelimit-reset")
+        {
+            let reset = UNIX_EPOCH + Duration::from_secs(reset);
+            reset.duration_since(now).unwrap_or(Duration::ZERO)
+        } else if status == StatusCode::TOO_MANY_REQUESTS
+            || message(&response.body)
+                .to_ascii_lowercase()
+                .contains("rate limit")
+        {
+            self.jittered(attempt).max(SECONDARY_WAIT)
+        } else {
+            return Outcome::Done(response);
+        };
+        Outcome::Retry(
+            wait,
+            Failure::RateLimited { until: now + wait },
+            format!("{status}: {}", message(&response.body)),
+        )
+    }
+
+    /// The backoff after `attempt`, with equal jitter: half of it and a
+    /// random part of the other half.
+    fn jittered(&self, attempt: u32) -> Duration {
+        let delay = self.backoff.delay(attempt);
+        delay / 2 + (delay / 2).mul_f64(self.timer.jitter().clamp(0.0, 1.0))
+    }
+}
+
+/// A header that holds a whole number.
+fn number(headers: &HeaderMap, name: &str) -> Option<u64> {
+    headers.get(name)?.to_str().ok()?.trim().parse().ok()
+}
+
+/// The octocrab client to `base`: no credential, no retry, no redirect.
+fn client(base: &str) -> Result<Octocrab, Error> {
+    Octocrab::builder()
+        .base_uri(base)
+        .map_err(|error| Error::Invalid(format!("{base} is no base URI: {error}")))?
+        .set_connect_timeout(Some(CONNECT_TIMEOUT))
+        .set_read_timeout(Some(READ_TIMEOUT))
+        .set_write_timeout(Some(READ_TIMEOUT))
+        .build()
+        .map_err(|error| Error::Invalid(format!("the HTTP client cannot be built: {error}")))
+}
+
+/// The request that octocrab sends, with the version of GH-17.
+fn build(request: &Request) -> Result<http::Request<Vec<u8>>, Error> {
+    let invalid = |error: String| {
+        Error::Invalid(format!(
+            "{} {} cannot be built: {error}",
+            request.method, request.path
+        ))
+    };
+    let mut builder = http::Request::builder()
+        .method(request.method.clone())
+        .uri(request.path.as_str())
+        .header(ACCEPT, MEDIA_TYPE)
+        .header(API_VERSION_HEADER, API_VERSION);
+    if let Auth::Bearer(token) = &request.auth {
+        let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| invalid("the credential is no header value".to_owned()))?;
+        value.set_sensitive(true);
+        builder = builder.header(AUTHORIZATION, value);
+    }
+    let body = match &request.body {
+        Some(body) => {
+            builder = builder.header(CONTENT_TYPE, "application/json");
+            serde_json::to_vec(body).map_err(|error| invalid(error.to_string()))?
+        }
+        None => Vec::new(),
+    };
+    builder
+        .body(body)
+        .map_err(|error| invalid(error.to_string()))
+}
+
+/// The client of [`Gateway`] alone, for the test of 19.2 that a failed
+/// `POST` is not sent again by it.
+///
+/// # Errors
+///
+/// As [`Gateway::new`].
+#[doc(hidden)]
+pub async fn send_once(base: &str, request: &Request) -> Result<StatusCode, Error> {
+    let response = client(base)?
+        .execute(build(request)?)
+        .await
+        .map_err(|error| Error::Invalid(error.to_string()))?;
+    Ok(response.status())
+}

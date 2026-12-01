@@ -13,5 +13,7 @@ maximum-db-staleness = "P7D"
 # The licences that the crates of the dependency graph carry today. A crate
 # under another one fails the check, and the change that brings it in adds it
 # here. `Unicode-3.0` came with the ICU4X crates of the fold (VAL-5d), whose
-# tables are Unicode's data.
-allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
+# tables are Unicode's data. `ISC` and `BSD-3-Clause` came with the TLS of
+# octocrab's client and the signature of the App's token (GH-12): `ring`,
+# `rustls-webpki` and `untrusted` carry the first, `subtle` the second.
+allow = ["MIT", "Apache-2.0", "Unicode-3.0", "ISC", "BSD-3-Clause"]

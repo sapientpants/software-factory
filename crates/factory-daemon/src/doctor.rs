@@ -1,5 +1,5 @@
 //! `sf doctor` (CLI-1): reports on the installation with the checks of the
-//! M0 row of CLI-1, and with none of a later row.
+//! M0 row of CLI-1 and, of the M1a row, the App's permissions (GH-11b).
 //!
 //! - The operator configuration parses as version 1 (CFG-2, 16.4), and where
 //!   it does not, the check names the key and what is wrong with it (CFG-6).
@@ -12,6 +12,11 @@
 //!   (13.3), as `sf sandbox exec` creates one (CLI-6).
 //! - The agent CLI that the configuration names is present, and which
 //!   version it is (10.3).
+//! - The App of `[github]` authenticates, and its permissions, and those of
+//!   its installation on each repository of the allowlist, are those of the
+//!   table of 5.7 and no other (GH-11, GH-11b). Without `[github]` the check
+//!   says that a command which needs GitHub refuses (16.4), and passes: the
+//!   server holds no key before M1b (GH-11b).
 //!
 //! A check that needs the configuration is not made where the configuration
 //! is invalid, and says so. Each program is asked for its version on the
@@ -22,10 +27,16 @@ use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use factory_core::config::OperatorConfig;
 use factory_core::ecosystem::{HostTriple, Rust};
+use factory_github::app::{App, Repository};
+use factory_github::gateway::{self, Backoff, Gateway};
+use factory_github::key::AppKey;
+use factory_github::permissions;
+use factory_github::timer::{SystemTimer, Timer};
 use factory_net::proxy::{self, Connect};
 use factory_proc::{Command, Line, StopTimes};
 
@@ -390,6 +401,104 @@ async fn read_agent_cli(config: &OperatorConfig) -> Result<String, String> {
     Ok(format!("{} is {line:?}", path.display()))
 }
 
+/// The name of the App check.
+const GITHUB: &str = "GitHub App";
+
+/// How often the App check sends a request at most: fewer than a run's, so
+/// that `sf doctor` answers within minutes where GitHub does not
+/// *(tunable)*.
+pub const GITHUB_ATTEMPTS: u32 = 3;
+
+/// The longest wait of the App check for a rate limit; a longer one is
+/// reported with the time it ends *(tunable)*.
+pub const GITHUB_LONGEST_WAIT: Duration = Duration::from_secs(60);
+
+/// The App checks (CLI-1, GH-11b): the App of `[github]` against the table
+/// of 5.7, as `GET /app` reports its permissions, and its installation on
+/// each repository of the allowlist, as `GET /repos/{o}/{r}/installation`
+/// reports them, at the REST API `api`, through a gateway with `timer`.
+/// Each permission that is missing and each that is beyond the table is
+/// named. Without `[github]` the one check says that a command which needs
+/// GitHub refuses (16.4), and passes.
+pub async fn github_app(config: &OperatorConfig, api: &str, timer: Arc<dyn Timer>) -> Vec<Check> {
+    let Some(github) = &config.github else {
+        return vec![Check::pass(
+            GITHUB,
+            "the operator configuration names no `[github]`, so a command that needs GitHub \
+             refuses (16.4)"
+                .to_owned(),
+        )];
+    };
+    let app = match read_app(github.app_id, github.private_key_file.as_path(), api, timer) {
+        Ok(app) => app,
+        Err(text) => return vec![Check::fail(GITHUB, text)],
+    };
+    let mut checks = vec![Check::outcome(GITHUB, app_permissions(&app).await)];
+    for repository in &config.repositories {
+        checks.push(Check::outcome(
+            format!("{GITHUB} on {}", repository.name),
+            installation_permissions(&app, &repository.name).await,
+        ));
+    }
+    checks
+}
+
+fn read_app(id: u64, key: &Path, api: &str, timer: Arc<dyn Timer>) -> Result<App, String> {
+    let bytes =
+        std::fs::read(key).map_err(|error| format!("cannot read {}: {error}", key.display()))?;
+    let key = AppKey::from_pem(&bytes)
+        .map_err(|error| format!("{} holds no key of an App: {error}", key.display()))?;
+    let backoff = Backoff {
+        attempts: GITHUB_ATTEMPTS,
+        longest_wait: GITHUB_LONGEST_WAIT,
+        ..Backoff::DEFAULT
+    };
+    let gateway = Gateway::new(api, timer, backoff).map_err(|error| error.to_string())?;
+    Ok(App::new(id, key, Arc::new(gateway)))
+}
+
+async fn app_permissions(app: &App) -> Result<String, String> {
+    let info = app
+        .info()
+        .await
+        .map_err(|error| format!("App {} does not authenticate: {error}", app.id()))?;
+    if info.id != app.id() {
+        return Err(format!(
+            "the key authenticates as App {}, not as App {} of `[github] app_id`",
+            info.id,
+            app.id()
+        ));
+    }
+    let comparison = permissions::compare(&info.permissions);
+    against_the_table(&comparison, format!("App {} (`{}`)", info.id, info.slug))
+}
+
+/// The outcome of a comparison with the table of 5.7, for `whose`
+/// permissions.
+fn against_the_table(
+    comparison: &permissions::Comparison,
+    whose: String,
+) -> Result<String, String> {
+    let text = format!("{whose}: {comparison}");
+    if comparison.is_exact() {
+        Ok(text)
+    } else {
+        Err(text)
+    }
+}
+
+async fn installation_permissions(app: &App, name: &str) -> Result<String, String> {
+    let repository = Repository::parse(name)
+        .ok_or_else(|| format!("`{name}` is no repository of the form `owner/repo`"))?;
+    let installation = app
+        .installation(&repository)
+        .await
+        .map_err(|error| format!("the installation cannot be read: {error}"))?
+        .ok_or_else(|| format!("App {} is not installed on {repository}", app.id()))?;
+    let comparison = permissions::compare(&installation.permissions);
+    against_the_table(&comparison, format!("installation {}", installation.id))
+}
+
 /// The name of the sandbox check.
 const SANDBOX: &str = "sandbox";
 
@@ -474,8 +583,9 @@ impl Drop for Work {
     }
 }
 
-/// Every check of the M0 row of CLI-1, with the operator configuration of
-/// this user and the programs that the `PATH` finds.
+/// Every check of the M0 row of CLI-1 and the App check of its M1a row,
+/// with the operator configuration of this user, the programs that the
+/// `PATH` finds and GitHub's REST API.
 async fn checks() -> Report {
     let interrupts = Interrupts::install();
     let mut checks = Vec::new();
@@ -501,10 +611,12 @@ async fn checks() -> Report {
     let Some(config) = config else {
         checks.push(Check::fail(SANDBOX, not_made.to_owned()));
         checks.push(Check::fail(AGENT, not_made.to_owned()));
+        checks.push(Check::fail(GITHUB, not_made.to_owned()));
         return Report { checks };
     };
     checks.push(configured_sandbox(&config, interrupts).await);
     checks.push(agent_cli(&config).await);
+    checks.extend(github_app(&config, gateway::API, Arc::new(SystemTimer::default())).await);
     Report { checks }
 }
 

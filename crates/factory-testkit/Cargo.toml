@@ -7,5 +7,19 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[dependencies]
+base64.workspace = true
+factory-github = { path = "../factory-github" }
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util.workspace = true
+ring.workspace = true
+rsa.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+http.workspace = true
+
 [lints]
 workspace = true

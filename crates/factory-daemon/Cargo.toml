@@ -11,6 +11,8 @@ license.workspace = true
 # The session of the agent form of `sf sandbox exec` (CLI-6).
 factory-agent = { path = "../factory-agent" }
 factory-core = { path = "../factory-core" }
+# The App check of `sf doctor` (CLI-1, GH-11b).
+factory-github = { path = "../factory-github" }
 factory-net = { path = "../factory-net" }
 factory-proc = { path = "../factory-proc" }
 # The traits and the sandbox policy on every target; the bubblewrap backend
@@ -23,6 +25,7 @@ tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi
 tokio-util.workspace = true
 
 [dev-dependencies]
+factory-testkit = { path = "../factory-testkit" }
 tokio = { workspace = true, features = ["net"] }
 
 [lints]

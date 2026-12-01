@@ -274,3 +274,233 @@ fn the_report_passes_where_every_check_passes() {
     assert_eq!(json["checks"][1]["text"], "wrong");
     assert!(doctor::Report { checks: vec![pass] }.ok());
 }
+
+mod github_app {
+    //! The App check of the M1a row of CLI-1 against `fake-github` (GH-11b),
+    //! with a made-up key, so that no key is in the repository.
+
+    use std::sync::Arc;
+
+    use factory_daemon::doctor;
+    use factory_github::permissions::TABLE;
+    use factory_testkit::app_key::MadeUpKey;
+    use factory_testkit::fake_github::{FakeGitHub, Refusal};
+    use factory_testkit::timer::FakeTimer;
+
+    use super::{MINIMAL, Scratch, block_on};
+
+    const APP: u64 = 5_926_866;
+    const SCRATCH: &str = "sapientpants/sf-scratch";
+
+    fn table() -> Vec<(&'static str, &'static str)> {
+        TABLE
+            .iter()
+            .map(|(key, level)| (*key, level.as_str()))
+            .collect()
+    }
+
+    /// The checks for an App that asks for `app` and whose installation on
+    /// the scratch repository grants `installed`, with `repositories` in the
+    /// allowlist.
+    fn checks(
+        test: &str,
+        app: &[(&str, &str)],
+        installed: &[(&str, &str)],
+        repositories: &[&str],
+    ) -> Vec<doctor::Check> {
+        let scratch = Scratch::new(test);
+        let key = MadeUpKey::generate();
+        let file = scratch.write("app-key.pem", &key.private_pem, 0o600);
+        let fake = FakeGitHub::start().unwrap();
+        fake.add_app(APP, "sf-scratch-app", &key, app);
+        fake.install(APP, &[SCRATCH], installed);
+        let mut text = format!("{MINIMAL}[github]\napp_id = {APP}\nprivate_key_file = {file:?}\n");
+        for repository in repositories {
+            text.push_str(&format!("[[repository]]\nname = \"{repository}\"\n"));
+        }
+        let config = doctor::config(&scratch.write("config.toml", &text, 0o644))
+            .1
+            .unwrap();
+        block_on(doctor::github_app(
+            &config,
+            fake.url(),
+            Arc::new(FakeTimer::new(0.5)),
+        ))
+    }
+
+    #[test]
+    fn the_permissions_of_the_table_and_no_other_pass() {
+        let checks = checks("app-exact", &table(), &table(), &[SCRATCH]);
+        assert_eq!(checks.len(), 2, "{checks:?}");
+        assert!(checks.iter().all(|check| check.ok), "{checks:?}");
+        assert_eq!(checks[0].name, "GitHub App");
+        assert_eq!(
+            checks[0].text,
+            "App 5926866 (`sf-scratch-app`): the permissions of 5.7 and no other"
+        );
+        assert_eq!(checks[1].name, "GitHub App on sapientpants/sf-scratch");
+    }
+
+    #[test]
+    fn a_permission_that_is_missing_and_one_beyond_the_table_fail() {
+        let mut app = table();
+        app.retain(|(key, _)| *key != "statuses");
+        app.push(("workflows", "write"));
+        let checks = checks("app-wrong", &app, &table(), &[]);
+        assert_eq!(checks.len(), 1);
+        assert!(!checks[0].ok);
+        assert_eq!(
+            checks[0].text,
+            "App 5926866 (`sf-scratch-app`): `statuses: read` is missing; \
+             `workflows: write` is beyond 5.7, and GH-11 forbids it"
+        );
+    }
+
+    #[test]
+    fn an_installation_that_grants_other_permissions_fails() {
+        let mut installed = table();
+        installed.retain(|(key, _)| *key != "checks");
+        let checks = checks("app-installation", &table(), &installed, &[SCRATCH]);
+        assert!(checks[0].ok, "{checks:?}");
+        assert!(!checks[1].ok);
+        assert!(
+            checks[1].text.ends_with(": `checks: write` is missing"),
+            "{}",
+            checks[1].text
+        );
+    }
+
+    #[test]
+    fn a_repository_that_the_app_is_not_installed_on_fails() {
+        let checks = checks(
+            "app-not-installed",
+            &table(),
+            &table(),
+            &["sapientpants/software-factory"],
+        );
+        assert!(!checks[1].ok);
+        assert_eq!(
+            checks[1].text,
+            "App 5926866 is not installed on sapientpants/software-factory"
+        );
+    }
+
+    #[test]
+    fn a_key_of_another_app_does_not_authenticate() {
+        let scratch = Scratch::new("app-other-key");
+        let other = MadeUpKey::generate();
+        let file = scratch.write("app-key.pem", &other.private_pem, 0o600);
+        let fake = FakeGitHub::start().unwrap();
+        fake.add_app(APP, "sf-scratch-app", &MadeUpKey::generate(), &table());
+        let text = format!("{MINIMAL}[github]\napp_id = {APP}\nprivate_key_file = {file:?}\n");
+        let config = doctor::config(&scratch.write("config.toml", &text, 0o644))
+            .1
+            .unwrap();
+        let checks = block_on(doctor::github_app(
+            &config,
+            fake.url(),
+            Arc::new(FakeTimer::new(0.5)),
+        ));
+        assert!(!checks[0].ok);
+        assert!(
+            checks[0].text.contains("401") && checks[0].text.contains("could not be decoded"),
+            "{}",
+            checks[0].text
+        );
+        // A 401 is retried by nothing (8.6).
+        assert_eq!(fake.requests().len(), 1);
+    }
+
+    #[test]
+    fn a_file_that_holds_no_key_fails_and_names_the_file() {
+        let scratch = Scratch::new("app-no-key");
+        let file = scratch.write("app-key.pem", "no key", 0o600);
+        let text = format!("{MINIMAL}[github]\napp_id = {APP}\nprivate_key_file = {file:?}\n");
+        let config = doctor::config(&scratch.write("config.toml", &text, 0o644))
+            .1
+            .unwrap();
+        let checks = block_on(doctor::github_app(
+            &config,
+            "http://127.0.0.1:9",
+            Arc::new(FakeTimer::new(0.5)),
+        ));
+        assert!(!checks[0].ok);
+        assert!(checks[0].text.contains("app-key.pem"), "{}", checks[0].text);
+    }
+
+    #[test]
+    fn without_github_a_command_that_needs_github_refuses() {
+        let scratch = Scratch::new("app-none");
+        let config = doctor::config(&scratch.write("config.toml", MINIMAL, 0o644))
+            .1
+            .unwrap();
+        let checks = block_on(doctor::github_app(
+            &config,
+            "http://127.0.0.1:9",
+            Arc::new(FakeTimer::new(0.5)),
+        ));
+        assert_eq!(checks.len(), 1);
+        assert!(checks[0].ok);
+        assert_eq!(
+            checks[0].text,
+            "the operator configuration names no `[github]`, so a command that needs GitHub \
+             refuses (16.4)"
+        );
+    }
+
+    /// The checks of an App whose files and permissions are in order, with
+    /// the fake's next `times` requests refused with `refusal`, and the
+    /// number of requests that the fake received.
+    fn refused(test: &str, times: usize, refusal: &Refusal) -> (Vec<doctor::Check>, usize) {
+        let scratch = Scratch::new(test);
+        let key = MadeUpKey::generate();
+        let file = scratch.write("app-key.pem", &key.private_pem, 0o600);
+        let fake = FakeGitHub::start().unwrap();
+        fake.add_app(APP, "sf-scratch-app", &key, &table());
+        fake.refuse_next(times, refusal);
+        let text = format!("{MINIMAL}[github]\napp_id = {APP}\nprivate_key_file = {file:?}\n");
+        let config = doctor::config(&scratch.write("config.toml", &text, 0o644))
+            .1
+            .unwrap();
+        let checks = block_on(doctor::github_app(
+            &config,
+            fake.url(),
+            Arc::new(FakeTimer::new(0.5)),
+        ));
+        (checks, fake.requests().len())
+    }
+
+    #[test]
+    fn a_5xx_is_sent_three_times_at_most() {
+        let (checks, sent) = refused("app-5xx", 10, &Refusal::new(502, &[], "Bad Gateway"));
+        assert!(!checks[0].ok);
+        assert!(checks[0].text.contains("3 times"), "{}", checks[0].text);
+        assert_eq!(sent, doctor::GITHUB_ATTEMPTS as usize);
+
+        // Two refusals leave the third attempt its own answer.
+        let (checks, sent) = refused("app-5xx-twice", 2, &Refusal::new(502, &[], "Bad Gateway"));
+        assert!(checks[0].ok, "{checks:?}");
+        assert_eq!(sent, 3);
+    }
+
+    #[test]
+    fn a_rate_limit_longer_than_a_minute_is_reported_and_not_waited_for() {
+        let limit = Refusal::new(
+            403,
+            &[("retry-after", "3600")],
+            "You have exceeded a secondary rate limit.",
+        );
+        let (checks, sent) = refused("app-limit-long", 1, &limit);
+        assert!(!checks[0].ok);
+        assert_eq!(sent, 1);
+
+        let short = Refusal::new(
+            403,
+            &[("retry-after", "60")],
+            "You have exceeded a secondary rate limit.",
+        );
+        let (checks, sent) = refused("app-limit-short", 1, &short);
+        assert!(checks[0].ok, "{checks:?}");
+        assert_eq!(sent, 2);
+    }
+}

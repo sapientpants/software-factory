@@ -199,9 +199,14 @@ pub fn mutate(cargo: &str, file: &Path, target: &Path, worker: bool) -> Result<(
     // the development VM `/tmp` is a tmpfs of a few gigabytes, which the
     // copy and its build output filled (DEV-2a), so the copies lie in the
     // build output, on disk.
+    // The path is canonical: in CI the build output is `xtask/../target`, and
+    // the tests that compare paths below `TMPDIR` failed in the copy with a
+    // `..` in it (observed on 2026-12-01).
     let copies = target.join("mutants.tmp");
     std::fs::create_dir_all(&copies)
         .map_err(|error| format!("cannot create {}: {error}", copies.display()))?;
+    let copies = std::fs::canonicalize(&copies)
+        .map_err(|error| format!("cannot resolve {}: {error}", copies.display()))?;
     let mut command = Command::new(cargo);
     command
         .args(&step)
@@ -544,10 +549,31 @@ mod tests {
             )
         );
         // The copies lie in the build output, which exists, and not in /tmp.
+        let copies = std::fs::canonicalize(target.join("mutants.tmp")).expect("resolve");
         assert_eq!(
             std::fs::read_to_string(scratch.0.join("tmpdir")).ok(),
-            Some(format!("{}\n", target.join("mutants.tmp").display()))
+            Some(format!("{}\n", copies.display()))
         );
+    }
+
+    #[test]
+    fn the_directory_of_the_copies_is_named_without_a_dot_dot() {
+        let scratch = Scratch::new("dot-dot");
+        let cargo = scratch.cargo(0);
+        let file = scratch.0.join("mutants.diff");
+        std::fs::write(&file, "diff --git a/x b/x\n").expect("write the diff");
+        std::fs::create_dir_all(scratch.0.join("xtask")).expect("create xtask");
+        // The build output as CI names it, `xtask/../target`.
+        let target = scratch.0.join("xtask").join("..").join("target");
+
+        let outcome = mutate(&cargo, &file, &target, false);
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        let named = std::fs::read_to_string(scratch.0.join("tmpdir")).expect("read TMPDIR");
+        assert!(!named.contains(".."), "{named}");
+        let copies =
+            std::fs::canonicalize(scratch.0.join("target").join("mutants.tmp")).expect("resolve");
+        assert_eq!(named, format!("{}\n", copies.display()));
     }
 
     #[test]

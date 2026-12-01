@@ -4,6 +4,7 @@ pub mod doctor;
 pub mod host;
 pub mod sandbox_exec;
 pub mod sandbox_init;
+pub mod session;
 pub mod supervise;
 
 /// The processes of `factory-proc`, for `factory-cli` and its tests, which

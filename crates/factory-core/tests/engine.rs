@@ -9,6 +9,8 @@ use factory_core::engine::{
     PublicState, RepoId, ReviewId, ReviewVerdict, RoundCaps, Run, RunId, RunStatus, Sha, Stage,
     State, Timestamp, Write, WriteOutcome, step,
 };
+use factory_core::implementer::Limit;
+use factory_core::usage::UsageBatch;
 
 const RUN: RunId = RunId(7);
 const ISSUE: IssueKey = IssueKey {
@@ -118,7 +120,11 @@ impl Harness {
 
     fn end(&mut self, outcome: ActivityOutcome) -> &[Effect] {
         let activity = self.activity();
-        self.send(Event::ActivityEnded { activity, outcome })
+        self.send(Event::ActivityEnded {
+            activity,
+            outcome,
+            chain_digest: None,
+        })
     }
 
     fn checks(&mut self, conclusion: CiConclusion) -> &[Effect] {
@@ -690,13 +696,21 @@ fn an_outcome_that_the_stage_cannot_have_is_ignored() {
         ActivityOutcome::Captured(sha("c")),
         ActivityOutcome::GateFailed,
     ] {
-        h.ignored(Event::ActivityEnded { activity, outcome });
+        h.ignored(Event::ActivityEnded {
+            activity,
+            outcome,
+            chain_digest: None,
+        });
     }
     h.end(ActivityOutcome::Succeeded);
     h.end(ActivityOutcome::Succeeded);
     let activity = h.activity();
     for outcome in [ActivityOutcome::Succeeded, ActivityOutcome::NeedsHuman] {
-        h.ignored(Event::ActivityEnded { activity, outcome });
+        h.ignored(Event::ActivityEnded {
+            activity,
+            outcome,
+            chain_digest: None,
+        });
     }
 }
 
@@ -887,6 +901,7 @@ fn stale_and_unknown_events_are_ignored() {
     h.ignored(Event::ActivityEnded {
         activity: old,
         outcome: ActivityOutcome::Succeeded,
+        chain_digest: None,
     });
     h.ignored(Event::ActivityAbandoned { activity: old });
     h.ignored(Event::ActivityStarted {
@@ -913,6 +928,7 @@ fn stale_and_unknown_events_are_ignored() {
         Event::ActivityEnded {
             activity: ActivityId { run: ghost, seq: 0 },
             outcome: ActivityOutcome::Succeeded,
+            chain_digest: None,
         },
         Event::ActivityAbandoned {
             activity: ActivityId { run: ghost, seq: 0 },
@@ -1037,4 +1053,24 @@ fn the_start_of_sf_run_is_no_event_of_the_daemon() {
         run: RUN,
         observed: vec![Observation::IssueClosed],
     });
+}
+
+#[test]
+fn what_a_session_reports_before_its_end_changes_no_state() {
+    let mut h = Harness::planning(MergeStrategy::Human);
+    let activity = h.activity();
+    for event in [
+        Event::UsageBatch {
+            activity,
+            batch: UsageBatch::default(),
+        },
+        Event::LimitReached {
+            activity,
+            limit: Limit::Turns,
+        },
+        Event::LoopDetected { activity },
+        Event::Stalled { activity },
+    ] {
+        h.ignored(event);
+    }
 }

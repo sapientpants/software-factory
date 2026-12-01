@@ -13,6 +13,10 @@
 //! - `!ignore-interrupt` ignores SIGINT from there on.
 //! - `!long <bytes>` writes a line of that many bytes.
 //! - `!flood` writes lines without end.
+//! - `!loop <period>` writes tool calls without end, each with its result.
+//!   A call has an id of its own, and the name and the arguments of the call
+//!   that many before it.
+//! - `!pause <milliseconds>` waits before the next line.
 //! - `!garbage` writes a line that is no UTF-8.
 //! - `!grandchild` starts a process in a session of its own (`setsid`), which
 //!   holds stdout and outlives the fake agent.
@@ -35,6 +39,7 @@ use factory_proc::StopTimes;
 use factory_sandbox::{BoxFuture, ExecSpec, SandboxInstance};
 use nix::sys::signal::{SigHandler, SigSet, Signal, signal};
 use nix::unistd::{ForkResult, fork, setsid};
+use serde_json::json;
 
 /// How long a process that hangs lives, so that a test that fails leaves
 /// none for good.
@@ -134,6 +139,11 @@ fn run(script: &Path, pids: &Path) -> std::io::Result<ExitCode> {
             "!flood" => loop {
                 stdout.write_all(b"flood\n")?;
             },
+            "!loop" => tool_calls(&mut stdout, number()?)?,
+            "!pause" => {
+                let pause = number()?.try_into().map_err(std::io::Error::other)?;
+                std::thread::sleep(Duration::from_millis(pause));
+            }
             "!garbage" => stdout.write_all(b"\xff\xfe\n")?,
             "!grandchild" => grandchild(pids)?,
             "!stderr" => eprintln!("{argument}"),
@@ -149,6 +159,30 @@ fn run(script: &Path, pids: &Path) -> std::io::Result<ExitCode> {
     }
     stdin.read_to_end(&mut Vec::new())?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Writes the tool calls of `!loop`, each in the shapes of P-26.
+fn tool_calls(stdout: &mut impl std::io::Write, period: usize) -> std::io::Result<()> {
+    for call in 0_usize.. {
+        let id = format!("toolu_{call}");
+        let step = call
+            .checked_rem(period)
+            .ok_or_else(|| std::io::Error::other("a loop has a period"))?;
+        let block = json!({
+            "type": "tool_use", "id": id, "name": "Bash",
+            "input": {"command": format!("step {step}")},
+        });
+        let result = json!({"type": "tool_result", "tool_use_id": id, "content": ""});
+        for (kind, block) in [("assistant", block), ("user", result)] {
+            writeln!(
+                stdout,
+                "{}",
+                json!({"type": kind, "message": {"content": [block]}})
+            )?;
+        }
+        stdout.flush()?;
+    }
+    Ok(())
 }
 
 /// Starts a process in a session of its own that does nothing, and returns

@@ -10,9 +10,11 @@
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use factory_agent::driver::Limits;
 use factory_agent::session::{
-    self, CONFIG_DIR, Invocation, MCP_FILE, SETTINGS_FILE, SessionId, Token, TokenError,
+    self, CONFIG_DIR, Caps, Invocation, MCP_FILE, SETTINGS_FILE, SessionId, Token, TokenError,
 };
 use factory_core::config::CredentialMode;
 
@@ -95,8 +97,10 @@ fn the_invocation_is_that_of_ag_1_in_subscription_mode() {
         settings: Path::new("/agent/settings.json"),
         mcp_config: Path::new("/agent/mcp.json"),
         json_schema: None,
-        max_turns: 10,
-        max_budget_usd: 1.0,
+        caps: Caps {
+            turns: 10,
+            usd: 1.0,
+        },
         system_prompt_file: None,
     };
 
@@ -128,8 +132,14 @@ fn a_schema_and_a_system_prompt_file_join_the_invocation_where_given() {
         settings: Path::new("/s"),
         mcp_config: Path::new("/m"),
         json_schema: Some(r#"{"type":"object"}"#),
-        max_turns: 200,
-        max_budget_usd: 20.5,
+        caps: Limits {
+            turns: 200,
+            usd: 20.5,
+            wall_clock: Duration::ZERO,
+            idle: Duration::ZERO,
+            tool_call: Duration::ZERO,
+        }
+        .caps(),
         system_prompt_file: Some(Path::new("/p.md")),
     };
 

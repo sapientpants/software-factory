@@ -36,6 +36,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::implementer::Limit;
+use crate::usage::UsageBatch;
+
 /// A point in time, in milliseconds since the Unix epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Timestamp(pub u64);
@@ -497,12 +500,41 @@ pub enum Event {
         /// The activity.
         activity: ActivityId,
     },
+    /// What an agent session used since its last batch (ORCH-4). This event
+    /// and the three after it are recorded and change no state: the end of
+    /// the session moves the run.
+    UsageBatch {
+        /// The activity.
+        activity: ActivityId,
+        /// What it used.
+        batch: UsageBatch,
+    },
+    /// An agent session reached a limit (BUD-7 to BUD-9).
+    LimitReached {
+        /// The activity.
+        activity: ActivityId,
+        /// The limit.
+        limit: Limit,
+    },
+    /// A loop was detected in an agent session (8.7).
+    LoopDetected {
+        /// The activity.
+        activity: ActivityId,
+    },
+    /// An agent session passed its idle or its tool-call deadline (8.2).
+    Stalled {
+        /// The activity.
+        activity: ActivityId,
+    },
     /// A stage execution ended.
     ActivityEnded {
         /// The activity.
         activity: ActivityId,
         /// How it ended.
         outcome: ActivityOutcome,
+        /// The digest of the chain of `events.jsonl` (AG-6), of an agent
+        /// session.
+        chain_digest: Option<String>,
     },
     /// A stage execution was killed after a restart and marked abandoned
     /// (ORCH-3), or reaped at the start of `sf run` (ORCH-8). A capture that
@@ -837,6 +869,10 @@ pub fn step(mut state: State, event: Event) -> (State, Vec<Effect>) {
         Event::Claim { .. } => None,
         Event::WriteCompleted { effect, .. } => Some(effect.run),
         Event::ActivityStarted { activity }
+        | Event::UsageBatch { activity, .. }
+        | Event::LimitReached { activity, .. }
+        | Event::LoopDetected { activity }
+        | Event::Stalled { activity }
         | Event::ActivityEnded { activity, .. }
         | Event::ActivityAbandoned { activity } => Some(activity.run),
         Event::Resume { run, .. }
@@ -867,9 +903,16 @@ pub fn step(mut state: State, event: Event) -> (State, Vec<Effect>) {
         effects: &mut effects,
     };
     match event {
-        Event::Claim { .. } | Event::ActivityStarted { .. } => {}
+        Event::Claim { .. }
+        | Event::ActivityStarted { .. }
+        | Event::UsageBatch { .. }
+        | Event::LimitReached { .. }
+        | Event::LoopDetected { .. }
+        | Event::Stalled { .. } => {}
         Event::WriteCompleted { effect, outcome } => step.write_completed(effect, outcome),
-        Event::ActivityEnded { activity, outcome } => step.activity_ended(activity, outcome),
+        Event::ActivityEnded {
+            activity, outcome, ..
+        } => step.activity_ended(activity, outcome),
         Event::ActivityAbandoned { activity } => step.activity_abandoned(activity),
         Event::Resume { observed, .. } => step.resume(observed),
         Event::ChecksConcluded {

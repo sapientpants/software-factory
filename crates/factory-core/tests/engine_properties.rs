@@ -278,7 +278,11 @@ impl Driver {
                     Outcome::Failed => ActivityOutcome::Failed,
                     Outcome::Other(pick) => OTHERS[usize::from(*pick)].clone(),
                 };
-                Event::ActivityEnded { activity, outcome }
+                Event::ActivityEnded {
+                    activity,
+                    outcome,
+                    chain_digest: None,
+                }
             }
             Action::Abandon(index) => {
                 if self.activities.is_empty() {

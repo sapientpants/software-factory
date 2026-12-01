@@ -118,6 +118,16 @@ impl fmt::Debug for SessionId {
     }
 }
 
+/// The CLI's own caps. Those of a stage's session are its limits, without
+/// the headroom of BUD-1 (AG-14), and `Limits::caps` gives them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Caps {
+    /// `--max-turns`.
+    pub turns: u32,
+    /// `--max-budget-usd`.
+    pub usd: f64,
+}
+
 /// One invocation of the CLI (AG-1). Flag names are those of Claude Code
 /// 2.1.311, and `--forward-subagent-text` was observed on 2.1.323 (P-26).
 #[derive(Debug, Clone)]
@@ -138,10 +148,8 @@ pub struct Invocation<'a> {
     pub mcp_config: &'a Path,
     /// The result schema, inline, where the session has one.
     pub json_schema: Option<&'a str>,
-    /// The CLI's own cap of turns (AG-14).
-    pub max_turns: u32,
-    /// The CLI's own cap of dollars (AG-14).
-    pub max_budget_usd: f64,
+    /// The CLI's own caps.
+    pub caps: Caps,
     /// The system prompt file, as the worker sees it, where the session has
     /// one (10.4).
     pub system_prompt_file: Option<&'a Path>,
@@ -191,9 +199,9 @@ impl Invocation<'_> {
         }
         args.extend([
             "--max-turns".into(),
-            self.max_turns.to_string().into(),
+            self.caps.turns.to_string().into(),
             "--max-budget-usd".into(),
-            self.max_budget_usd.to_string().into(),
+            self.caps.usd.to_string().into(),
         ]);
         if let Some(file) = self.system_prompt_file {
             args.extend(["--append-system-prompt-file".into(), file.into()]);

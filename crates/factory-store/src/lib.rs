@@ -27,23 +27,13 @@ use factory_core::engine::{
     ActivityId, ActivityOutcome, IssueKey, Rounds, RunId, RunStatus, Sha, Stage, Timestamp,
 };
 
+pub use factory_core::usage::{SpendKind, Usage};
 pub use sqlite::{STORE_FILE, SqliteStore};
 
 /// The version of the form in which this release writes a `runs` row
 /// (18.1). A row of another version is reported as
 /// [`StoreError::UnknownStateVersion`].
 pub const STATE_VERSION: u32 = 1;
-
-/// The usage of model calls (BUD-4): tokens of each kind, and the dollars in
-/// millionths of a dollar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Usage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cache_read_tokens: u64,
-    pub cache_write_tokens: u64,
-    pub micro_usd: u64,
-}
 
 /// The snapshot of the issue as the run row holds it (8.2, SEC-4): its
 /// encoded bytes, which the store does not read, and its two hashes.
@@ -180,16 +170,6 @@ pub enum ActivityWrite {
     End { id: ActivityId, end: ActivityEnd },
     /// The live row is marked abandoned (ORCH-8).
     Abandon { id: ActivityId, at: Timestamp },
-}
-
-/// What a `spend` row records (BUD-4, BUD-10).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SpendKind {
-    /// One model call of a main loop.
-    Call,
-    /// What a session's subagents spent on one model: the session's totals
-    /// less its main-loop calls.
-    SubagentRemainder,
 }
 
 /// A record of usage, written from a `UsageBatch` (ORCH-4).

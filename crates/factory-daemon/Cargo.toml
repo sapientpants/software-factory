@@ -21,7 +21,7 @@ factory-sandbox = { path = "../factory-sandbox" }
 # The report of `sf sandbox exec --json` (SPEC 17, CLI-6).
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "signal", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util.workspace = true
 
 [dev-dependencies]
@@ -37,4 +37,10 @@ workspace = true
 # first process that its tests start.
 [[test]]
 name = "sandbox"
+harness = false
+
+# A harness of its own: the binary is also the fake agent that its tests
+# start.
+[[test]]
+name = "session"
 harness = false

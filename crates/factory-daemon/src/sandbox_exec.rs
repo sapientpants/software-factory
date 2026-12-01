@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use factory_agent::driver::MAX_LINE;
-use factory_agent::session::{self, Invocation, SessionId, Token};
+use factory_agent::session::{self, Caps, Invocation, SessionId, Token};
 use factory_agent::stream::{self, Stream};
 pub use factory_core::check_tool::CheckTool;
 use factory_core::config::{CredentialMode, OperatorConfig, SandboxLevel};
@@ -605,8 +605,10 @@ fn agent_args(config: &OperatorConfig, model: &str) -> Result<Vec<OsString>, Err
         settings: &settings,
         mcp_config: &mcp_config,
         json_schema: None,
-        max_turns: MAX_TURNS,
-        max_budget_usd: MAX_BUDGET_USD,
+        caps: Caps {
+            turns: MAX_TURNS,
+            usd: MAX_BUDGET_USD,
+        },
         system_prompt_file: None,
     }
     .args())

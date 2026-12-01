@@ -17,3 +17,4 @@ pub mod path_pattern;
 pub mod policy;
 pub mod snapshot;
 mod toml_file;
+pub mod usage;

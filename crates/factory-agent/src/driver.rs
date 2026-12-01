@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::event::{AgentEvent, Reader, ResultMessage};
 use crate::record::Record;
-use crate::session::SessionId;
+use crate::session::{Caps, SessionId};
 use crate::stream::user_message;
 
 /// The longest line of a stream, in bytes: a longer one fails the session
@@ -75,6 +75,18 @@ pub struct Limits {
     pub idle: Duration,
     /// The time of one tool call.
     pub tool_call: Duration,
+}
+
+impl Limits {
+    /// The caps that the CLI is given: the limits themselves, so that the
+    /// control plane stops a session first, at its threshold (AG-14, BUD-1).
+    #[must_use]
+    pub const fn caps(&self) -> Caps {
+        Caps {
+            turns: self.turns,
+            usd: self.usd,
+        }
+    }
 }
 
 /// The files of the run directory that a session is recorded in, on the
@@ -139,21 +151,28 @@ pub enum Cap {
 }
 
 /// Why a session has no structured result.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its text is the failure summary of the handoff (ORCH-10).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Failure {
     /// Its output ended without a `result` line.
+    #[error("its output ended without a `result` line")]
     NoResult,
     /// Its final `result` line is no success: the subtype is another than
     /// `success`, or `is_error` is not false.
+    #[error("its `result` line is an error, of subtype `{subtype}`")]
     Error {
         /// The line's subtype.
         subtype: String,
     },
     /// Its final `result` line is a success without a structured result.
+    #[error("its `result` line has no structured result")]
     NoStructuredOutput,
     /// It wrote a line over [`MAX_LINE`].
+    #[error("it wrote a line over {MAX_LINE} bytes")]
     LineTooLong,
     /// It wrote a line that is no UTF-8, whose bytes are not kept.
+    #[error("it wrote a line that is no UTF-8")]
     NotUtf8,
 }
 

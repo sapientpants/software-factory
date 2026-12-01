@@ -102,7 +102,11 @@ impl Harness {
 
     fn end(&mut self, outcome: ActivityOutcome) -> &[Effect] {
         let activity = self.activity();
-        self.send(Event::ActivityEnded { activity, outcome })
+        self.send(Event::ActivityEnded {
+            activity,
+            outcome,
+            chain_digest: None,
+        })
     }
 
     /// A harness whose run is claimed and whose session is live.
@@ -637,6 +641,7 @@ fn a_result_applied_once_is_ignored_after() {
     h.ignored(Event::ActivityEnded {
         activity,
         outcome: ActivityOutcome::Failed,
+        chain_digest: None,
     });
     h.ignored(Event::WriteCompleted {
         effect: EffectId { run: RUN, seq: 0 },

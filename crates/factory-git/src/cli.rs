@@ -7,13 +7,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use factory_proc::{Command, Line};
+use factory_sandbox::{ExecSpec, SandboxInstance};
 use std::process::ExitStatus;
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::capture::{Candidate, CaptureDirs, Captured, Limits, Rejection, Trees};
+use crate::diff::Change;
 use crate::names::{Branch, Oid, Remote, absolute};
 use crate::{Error, Git};
+use factory_core::integrity::Entry;
 
 /// The empty tree, the attribute source of every command that moves content
 /// between a tree and a directory (WS-11).
@@ -151,58 +154,100 @@ impl GitCli {
         for setting in SETTINGS {
             command.arg("-c").arg(setting);
         }
-        command.args(args).current_dir("/").raw_stdout();
+        command.args(args).current_dir("/");
         for (key, value) in ENVIRONMENT {
             command.env(key, value);
         }
         for (key, value) in env {
             command.env(key, value);
         }
-        if stdin.is_some() {
-            command.stdin_piped();
-        }
-        let name = describe(args);
-        let (reader, writer) = tokio::io::duplex(8192);
-        let output = async move {
-            let mut process = command.spawn(writer).await?;
-            let pipe = process.take_stdin();
-            let feed = async move {
-                if let (Some(mut pipe), Some(bytes)) = (pipe, stdin) {
-                    // A command may exit before it reads all of stdin: its
-                    // status says what came of it.
-                    let _ = pipe.write_all(bytes).await;
-                }
-            };
-            let read = async {
-                let mut stdout = Vec::new();
-                let mut overflow = false;
-                while let Some(line) = process.next_line().await? {
-                    if let Line::Bytes(chunk) = line {
-                        // The first `cap` bytes are kept, and the rest read
-                        // and discarded.
-                        let room = cap.saturating_sub(stdout.len());
-                        if chunk.len() > room {
-                            overflow = true;
-                        }
-                        stdout.extend_from_slice(chunk.get(..room).unwrap_or(&chunk));
-                    }
-                }
-                let status = process.wait().await?;
-                Ok::<_, Error>((stdout, overflow, status))
-            };
-            let ((), read) = tokio::join!(feed, read);
-            read
-        };
-        let (output, stderr) = tokio::join!(output, capture(reader));
-        let (stdout, overflow, status) = output?;
-        Ok(Output {
-            command: name,
-            status,
-            stdout,
-            overflow,
-            stderr,
-        })
+        raw(command, describe(args), stdin, cap).await
     }
+
+    /// The command of `git` with `args`, as [`GitCli::raw`] runs it on the
+    /// host, for a sandbox instance to run: the program, the common settings
+    /// and `args`, the environment of every command, and `/` as its
+    /// directory (WS-8).
+    pub(crate) fn spec(&self, args: &[&OsStr]) -> ExecSpec {
+        let mut all: Vec<OsString> = Vec::with_capacity(SETTINGS.len() * 2 + args.len());
+        for setting in SETTINGS {
+            all.extend(["-c".into(), setting.into()]);
+        }
+        all.extend(args.iter().map(|arg| arg.to_os_string()));
+        let mut spec = ExecSpec::new(&self.program, all, "/");
+        for (key, value) in ENVIRONMENT {
+            spec = spec.with_env(key, value);
+        }
+        spec
+    }
+
+    /// Runs `git` with `args` in `instance`, as [`GitCli::raw`] runs it on
+    /// the host.
+    pub(crate) async fn raw_in(
+        &self,
+        instance: &dyn SandboxInstance,
+        args: &[&OsStr],
+        stdin: Option<&[u8]>,
+        cap: usize,
+    ) -> Result<Output, Error> {
+        let command = instance.command(&self.spec(args))?;
+        raw(command, describe(args), stdin, cap).await
+    }
+}
+
+/// Runs `command`, named `name` in an error, with `stdin` written to its
+/// stdin and its stdout read as bytes, at most `cap` of them. It fails only
+/// where the process cannot be started or read: the caller reads the status.
+async fn raw(
+    mut command: Command,
+    name: String,
+    stdin: Option<&[u8]>,
+    cap: usize,
+) -> Result<Output, Error> {
+    command.raw_stdout();
+    if stdin.is_some() {
+        command.stdin_piped();
+    }
+    let (reader, writer) = tokio::io::duplex(8192);
+    let output = async move {
+        let mut process = command.spawn(writer).await?;
+        let pipe = process.take_stdin();
+        let feed = async move {
+            if let (Some(mut pipe), Some(bytes)) = (pipe, stdin) {
+                // A command may exit before it reads all of stdin: its
+                // status says what came of it.
+                let _ = pipe.write_all(bytes).await;
+            }
+        };
+        let read = async {
+            let mut stdout = Vec::new();
+            let mut overflow = false;
+            while let Some(line) = process.next_line().await? {
+                if let Line::Bytes(chunk) = line {
+                    // The first `cap` bytes are kept, and the rest read
+                    // and discarded.
+                    let room = cap.saturating_sub(stdout.len());
+                    if chunk.len() > room {
+                        overflow = true;
+                    }
+                    stdout.extend_from_slice(chunk.get(..room).unwrap_or(&chunk));
+                }
+            }
+            let status = process.wait().await?;
+            Ok::<_, Error>((stdout, overflow, status))
+        };
+        let ((), read) = tokio::join!(feed, read);
+        read
+    };
+    let (output, stderr) = tokio::join!(output, capture(reader));
+    let (stdout, overflow, status) = output?;
+    Ok(Output {
+        command: name,
+        status,
+        stdout,
+        overflow,
+        stderr,
+    })
 }
 
 impl Git for GitCli {
@@ -348,9 +393,11 @@ impl Git for GitCli {
         &self,
         dirs: CaptureDirs<'_>,
         trees: Trees<'_>,
+        subject: &str,
         limits: Limits,
+        instance: &dyn SandboxInstance,
     ) -> Result<Captured, Error> {
-        GitCli::capture(self, dirs, trees, limits).await
+        GitCli::capture(self, dirs, trees, subject, limits, instance).await
     }
 
     async fn ingest(
@@ -371,6 +418,19 @@ impl Git for GitCli {
         candidate: &Candidate<'_>,
     ) -> Result<Oid, Error> {
         GitCli::commit_candidate(self, host_git, candidate).await
+    }
+
+    async fn diff(&self, host_git: &Path, from: &Oid, to: &Oid) -> Result<Vec<Change>, Error> {
+        GitCli::diff(self, host_git, from, to).await
+    }
+
+    async fn integrity_entries(
+        &self,
+        host_git: &Path,
+        base: &Oid,
+        candidate: &Oid,
+    ) -> Result<Vec<Entry>, Error> {
+        GitCli::integrity_entries(self, host_git, base, candidate).await
     }
 
     async fn export(&self, host_git: &Path, candidate: &Oid, export: &Path) -> Result<(), Error> {

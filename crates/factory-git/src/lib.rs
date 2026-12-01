@@ -9,6 +9,7 @@
 
 mod capture;
 mod cli;
+mod diff;
 mod dotgit;
 mod names;
 mod tree;
@@ -17,8 +18,14 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
-pub use capture::{Candidate, CaptureDirs, Captured, Identity, Limits, Rejection, TreePath, Trees};
+pub use capture::{
+    Candidate, CaptureDirs, Captured, Identity, Limits, Rejection, SUBJECT_CHARS, SubjectFault,
+    TreePath, Trees, subject_fault,
+};
 pub use cli::GitCli;
+pub use diff::{Change, Mode, Side};
+pub use factory_core::integrity::Entry;
+pub use factory_sandbox::SandboxInstance;
 pub use names::{Branch, Oid, Remote};
 
 /// The git operations of the host (9.2, WS-8).
@@ -93,17 +100,22 @@ pub trait Git: Send + Sync {
         commit: &Oid,
     ) -> impl Future<Output = Result<Oid, Error>> + Send;
 
-    /// Builds a candidate's tree from the workspace by steps 1 to 3 of 9.4:
-    /// the scan, the staging in a `quarantine/` made anew, and the ingest of
-    /// its pack into `host.git` through `ingest/`. The change set is counted
-    /// from `trees.previous`, and WS-12 and WS-13 read `trees.base`. A
-    /// rejection leaves `host.git` as it was; a staging step over
-    /// `limits.staging` is [`Error::TimedOut`].
+    /// Builds a candidate's tree from the workspace by steps 1 to 3 of 9.4,
+    /// once `subject` passes the subject rule of 9.4: the scan, the staging
+    /// in a `quarantine/` made anew, its commands in `instance`, and the
+    /// ingest of its pack into `host.git` through `ingest/`. `instance` is
+    /// the sandbox instance of the capture's stage execution, which shows
+    /// what [`CaptureDirs::mounts`] names. The change set is counted from
+    /// `trees.previous`, and WS-12 and WS-13 read `trees.base`. A rejection
+    /// leaves `host.git` as it was; a staging step over `limits.staging` is
+    /// [`Error::TimedOut`], once every process of `instance` is killed.
     fn capture(
         &self,
         dirs: CaptureDirs<'_>,
         trees: Trees<'_>,
+        subject: &str,
         limits: Limits,
+        instance: &dyn SandboxInstance,
     ) -> impl Future<Output = Result<Captured, Error>> + Send;
 
     /// Step 3 of 9.4 alone: indexes `pack` into `ingest` with `host_git`'s
@@ -128,6 +140,27 @@ pub trait Git: Send + Sync {
         host_git: &Path,
         candidate: &Candidate<'_>,
     ) -> impl Future<Output = Result<Oid, Error>> + Send;
+
+    /// The paths in which `to` differs from `from`, two commits or trees of
+    /// `host_git`, in the byte order of the paths: the diff of VAL-5a, which
+    /// detects no rename, also where the configuration of `host_git` asks
+    /// for it.
+    fn diff(
+        &self,
+        host_git: &Path,
+        from: &Oid,
+        to: &Oid,
+    ) -> impl Future<Output = Result<Vec<Change>, Error>> + Send;
+
+    /// The entries of `base..candidate` that the path rules of 11.3 read:
+    /// the paths of [`Git::diff`], each side a file or a symbolic link with
+    /// its target (VAL-5f).
+    fn integrity_entries(
+        &self,
+        host_git: &Path,
+        base: &Oid,
+        candidate: &Oid,
+    ) -> impl Future<Output = Result<Vec<Entry>, Error>> + Send;
 
     /// The export of 9.4: checks `candidate` of `host_git` out into
     /// `export`, which this creates and which must not exist, with no filter
@@ -189,4 +222,8 @@ pub enum Error {
     /// Text that is no remote.
     #[error("{0:?} is no https URL")]
     Remote(String),
+    /// The sandbox instance of the staging step could not run a command
+    /// or kill what it started (9.4).
+    #[error(transparent)]
+    Sandbox(#[from] factory_sandbox::Error),
 }

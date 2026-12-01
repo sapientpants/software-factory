@@ -7,10 +7,12 @@ use std::ffi::OsStr;
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use factory_git::{Branch, GitCli, Oid};
 use factory_proc::{Command, Line};
+use factory_sandbox::{BoxFuture, ExecSpec, Level, SandboxInstance, SandboxRecord};
 
 /// The longest that a test may take.
 pub const LIMIT: Duration = Duration::from_secs(60);
@@ -30,7 +32,12 @@ pub struct Scratch(PathBuf);
 
 impl Scratch {
     pub fn new(test: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("sf-git-{}-{test}", std::process::id()));
+        Self::below(&std::env::temp_dir(), test)
+    }
+
+    /// A fresh directory for one test below `dir`.
+    pub fn below(dir: &Path, test: &str) -> Self {
+        let path = dir.join(format!("sf-git-{}-{test}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap_or_else(|error| panic!("create {path:?}: {error}"));
         Self(
@@ -47,6 +54,50 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// An instance that runs each command on the host as its spec says, with
+/// the spec's environment alone: the stand-in for the sandbox instance of a
+/// capture in the plain test run. The sandbox tests run the staging step in
+/// an instance of the bubblewrap backend (DEV-2a).
+#[derive(Default)]
+pub struct OnTheHost {
+    /// The spec of every command that the instance was asked for.
+    pub specs: Mutex<Vec<ExecSpec>>,
+    /// How many times every process of the instance was killed.
+    pub kills: Mutex<usize>,
+}
+
+impl SandboxInstance for OnTheHost {
+    fn record(&self) -> SandboxRecord {
+        SandboxRecord {
+            run: factory_core::engine::RunId(0),
+            level: Level::None,
+            tmp: PathBuf::from("/nonexistent"),
+        }
+    }
+
+    fn command(&self, spec: &ExecSpec) -> Result<Command, factory_sandbox::Error> {
+        self.specs
+            .lock()
+            .unwrap_or_else(|error| panic!("{error}"))
+            .push(spec.clone());
+        let mut command = Command::new(&spec.program);
+        command.args(&spec.args).current_dir(&spec.dir);
+        for (key, value) in &spec.env {
+            command.env(key, value);
+        }
+        Ok(command)
+    }
+
+    fn kill_all(&self) -> BoxFuture<'_, Result<(), factory_sandbox::Error>> {
+        *self.kills.lock().unwrap_or_else(|error| panic!("{error}")) += 1;
+        Box::pin(async { Ok(()) })
+    }
+
+    fn destroy(self: Box<Self>) -> BoxFuture<'static, Result<(), factory_sandbox::Error>> {
+        Box::pin(async { Ok(()) })
     }
 }
 
@@ -249,4 +300,156 @@ impl Upstream {
 /// The commit `oid` as an [`Oid`].
 pub fn oid(oid: &str) -> Oid {
     Oid::parse(oid).unwrap_or_else(|error| panic!("{error}"))
+}
+
+/// Runs `script` with `/bin/sh -c`, with `args` as `$0` and on, and the
+/// environment of [`git`], and returns stdout's lines: for a command that
+/// reads a file on its stdin.
+pub async fn sh(script: &str, args: &[&OsStr]) -> Vec<String> {
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(script)
+        .args(args)
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", "/nonexistent")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    let mut process = command
+        .spawn(tokio::io::sink())
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    let mut lines = Vec::new();
+    while let Some(line) = process
+        .next_line()
+        .await
+        .unwrap_or_else(|error| panic!("{error}"))
+    {
+        match line {
+            Line::Text(text) => lines.push(text),
+            other => panic!("{script}: {other:?}"),
+        }
+    }
+    let status = process
+        .wait()
+        .await
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(status.success(), "{script}: {status}");
+    lines
+}
+
+/// Writes trees with real `git` into a bare repository, straight from their
+/// entries, so that no file system has to hold their paths: two paths of
+/// one fold, or a layout of a repository, on the Mac as on Linux. The index
+/// it builds them in compares no letter case and composes nothing.
+pub struct Forge {
+    dir: PathBuf,
+}
+
+impl Forge {
+    /// The forge of the bare repository `dir`, which exists.
+    pub fn of(dir: &Path) -> Self {
+        Self {
+            dir: dir.to_owned(),
+        }
+    }
+
+    /// A forge with a bare repository of its own at `dir`, with the objects
+    /// of `host_git` behind it: what a staging git hands back is made there.
+    pub async fn beside(dir: &Path, host_git: &Path) -> Self {
+        git(&[
+            "init".as_ref(),
+            "-q".as_ref(),
+            "--bare".as_ref(),
+            "--template=".as_ref(),
+            dir.as_os_str(),
+        ])
+        .await;
+        fs::write(
+            dir.join("objects/info/alternates"),
+            format!("{}\n", host_git.join("objects").display()),
+        )
+        .unwrap_or_else(|error| panic!("{error}"));
+        Self::of(dir)
+    }
+
+    /// The blob of `bytes`, written to the repository.
+    pub async fn blob(&self, bytes: &[u8]) -> String {
+        let file = self.dir.join("forge-blob");
+        fs::write(&file, bytes).unwrap_or_else(|error| panic!("{error}"));
+        git(&[
+            git_dir(&self.dir).as_os_str(),
+            "hash-object".as_ref(),
+            "-w".as_ref(),
+            "--no-filters".as_ref(),
+            file.as_os_str(),
+        ])
+        .await
+        .remove(0)
+    }
+
+    /// The tree of `entries`, each a mode, a path and the bytes of its blob,
+    /// with the trees that hold them.
+    pub async fn tree(&self, entries: &[(&str, &str, &[u8])]) -> Oid {
+        let mut info = String::new();
+        for (mode, path, bytes) in entries {
+            let blob = self.blob(bytes).await;
+            info.push_str(&format!("{mode} {blob}\t{path}\n"));
+        }
+        let input = self.dir.join("forge-index-info");
+        fs::write(&input, info).unwrap_or_else(|error| panic!("{error}"));
+        let index = self.dir.join("forge-index");
+        let _ = fs::remove_file(&index);
+        let tree = sh(
+            "GIT_INDEX_FILE=\"$2\" && export GIT_INDEX_FILE && \
+             \"$0\" --git-dir=\"$1\" -c core.ignoreCase=false -c core.precomposeUnicode=false \
+             update-index --add --index-info < \"$3\" && \
+             \"$0\" --git-dir=\"$1\" write-tree",
+            &[
+                program().as_os_str(),
+                self.dir.as_os_str(),
+                index.as_os_str(),
+                input.as_os_str(),
+            ],
+        )
+        .await
+        .remove(0);
+        oid(&tree)
+    }
+
+    /// A pack of every object that `tree` reaches and the repository holds
+    /// of its own, not through its alternate: what the staging git emits.
+    pub async fn pack(&self, tree: &Oid) -> Vec<u8> {
+        let input = self.dir.join("forge-revs");
+        fs::write(&input, format!("{tree}\n")).unwrap_or_else(|error| panic!("{error}"));
+        let base = self.dir.join("forge-pack");
+        let name = sh(
+            "\"$0\" --git-dir=\"$1\" pack-objects -q --revs --local \"$2\" < \"$3\"",
+            &[
+                program().as_os_str(),
+                self.dir.as_os_str(),
+                base.as_os_str(),
+                input.as_os_str(),
+            ],
+        )
+        .await
+        .remove(0);
+        fs::read(self.dir.join(format!("forge-pack-{name}.pack")))
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// The commit of `tree` with `parents`, as the upstream's identity.
+    pub async fn commit(&self, tree: &Oid, parents: &[&Oid]) -> Oid {
+        let mut args: Vec<std::ffi::OsString> = vec![
+            git_dir(&self.dir),
+            "commit-tree".into(),
+            tree.as_str().into(),
+        ];
+        for parent in parents {
+            args.extend(["-p".into(), parent.as_str().into()]);
+        }
+        args.extend(["-m".into(), "forged".into()]);
+        let args: Vec<&OsStr> = args.iter().map(std::ffi::OsString::as_os_str).collect();
+        oid(&git(&args).await.remove(0))
+    }
 }

@@ -10,6 +10,8 @@ license.workspace = true
 [dependencies]
 factory-core = { path = "../factory-core" }
 factory-proc = { path = "../factory-proc" }
+# The sandbox instance that the staging step of capture runs in (SPEC 9.4).
+factory-sandbox = { path = "../factory-sandbox" }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"] }
 
@@ -18,3 +20,11 @@ tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 
 [lints]
 workspace = true
+
+# The sandbox tests of SPEC 19.4 for capture, at level `process`. A harness
+# of its own, as those of `factory-sandbox` and `factory-daemon`: the binary
+# is also the supervisor shim and the first process that its tests start, and
+# its tests are ignored unless `SF_SANDBOX_TESTS` holds `process` (DEV-2a).
+[[test]]
+name = "sandbox"
+harness = false

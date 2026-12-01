@@ -2,10 +2,12 @@
 //!
 //! Capture builds a candidate's tree from a work tree in four steps: the
 //! scan, by `lstat` alone; the staging git, which lists and stages the change
-//! set in `quarantine/` and hands back a tree name and a pack; the ingest of
-//! that pack into `host.git`, through `ingest/`; and, apart, the commit. The
-//! export writes a candidate into a new, empty directory. Nothing moves bytes
-//! through an in-tree attribute (WS-11).
+//! set in `quarantine/`, in the sandbox instance of the capture, and hands
+//! back a tree name and a pack; the ingest of that pack into `host.git`,
+//! through `ingest/`; and, apart, the commit. Before the first, the subject
+//! of the commit is held to the rule of 9.4. The export writes a candidate
+//! into a new, empty directory. Nothing moves bytes through an in-tree
+//! attribute (WS-11).
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -15,6 +17,9 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use factory_core::outbound::{has_reference, skip_token};
+use factory_sandbox::{Access, Mount, SandboxInstance};
 
 use crate::cli::{EMPTY_TREE, GitCli, Output, option};
 use crate::names::{Oid, absolute};
@@ -54,8 +59,12 @@ const STAGE_CONFIG: &str = "[core]
 /// headers *(tunable)*.
 const PACK_HEADROOM: u64 = 1_048_576;
 
-/// The most bytes of a listing or a tree that the host reads *(tunable)*.
-const LISTING_CAP: usize = 67_108_864;
+/// The most bytes of a listing, a tree, a diff or a link's target that the
+/// host reads *(tunable)*.
+pub(crate) const LISTING_CAP: usize = 67_108_864;
+
+/// The most characters of a commit subject (9.4).
+pub const SUBJECT_CHARS: usize = 72;
 
 /// The capture limits of 9.4.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +114,30 @@ pub struct CaptureDirs<'a> {
     pub ingest: &'a Path,
 }
 
+impl CaptureDirs<'_> {
+    /// What the sandbox instance of the capture shows its worker beside the
+    /// backend's baseline (SEC-6, capture only), each at the path that it
+    /// has on the host, since the staging git names them by those paths:
+    /// the workspace, read-only; `quarantine/`, read-write, with the
+    /// configuration and the alternate that the host wrote in it read-only;
+    /// and `host.git/objects`, read-only. The host's git installation is in
+    /// the baseline where it lies below `/usr`, as the `PATH` of WS-8 has it,
+    /// and the caller adds it where it does not.
+    #[must_use]
+    pub fn mounts(&self) -> Vec<Mount> {
+        vec![
+            Mount::at_its_path(self.workspace, Access::ReadOnly),
+            Mount::at_its_path(self.host_git.join("objects"), Access::ReadOnly),
+            Mount::at_its_path(self.quarantine, Access::ReadWrite),
+            Mount::at_its_path(self.quarantine.join("config"), Access::ReadOnly),
+            Mount::at_its_path(
+                self.quarantine.join("objects/info/alternates"),
+                Access::ReadOnly,
+            ),
+        ]
+    }
+}
+
 /// What a capture compares against (9.4 step 2, WS-12).
 #[derive(Debug, Clone, Copy)]
 pub struct Trees<'a> {
@@ -145,10 +178,50 @@ impl fmt::Display for TreePath {
     }
 }
 
+/// What is wrong with a commit subject (9.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, thiserror::Error)]
+pub enum SubjectFault {
+    /// More than [`SUBJECT_CHARS`] characters.
+    #[error("{0} characters, more than {SUBJECT_CHARS}")]
+    TooLong(usize),
+    /// A control character, a line break among them.
+    #[error("a control character")]
+    Control,
+    /// A skip token, as it is written in small letters.
+    #[error("the skip token {0}")]
+    SkipToken(&'static str),
+    /// A reference of GH-5a.
+    #[error("a reference to an issue or a pull request")]
+    Reference,
+}
+
+/// What is wrong with `subject` under the rule of 9.4, `None` where nothing
+/// is: one line of at most [`SUBJECT_CHARS`] characters without a control
+/// character, a skip token or a reference of GH-5a. The forms of a reference
+/// and the skip tokens are those of the encoder's module (D-33).
+#[must_use]
+pub fn subject_fault(subject: &str) -> Option<SubjectFault> {
+    let chars = subject.chars().count();
+    if chars > SUBJECT_CHARS {
+        Some(SubjectFault::TooLong(chars))
+    } else if subject.chars().any(char::is_control) {
+        Some(SubjectFault::Control)
+    } else if let Some(token) = skip_token(subject) {
+        Some(SubjectFault::SkipToken(token))
+    } else if has_reference(subject) {
+        Some(SubjectFault::Reference)
+    } else {
+        None
+    }
+}
+
 /// Why a capture built no candidate. Each returns the run to `implement`
 /// with the rejection in its feedback (7.3).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, thiserror::Error)]
 pub enum Rejection {
+    /// A commit subject that the rule of 9.4 refuses.
+    #[error("the commit subject holds {0}")]
+    Subject(SubjectFault),
     /// An entry whose name git treats as `.git` (step 1).
     #[error("{0}: a name that git treats as .git")]
     DotGit(TreePath),
@@ -474,25 +547,38 @@ fn attr_source() -> OsString {
     option("--attr-source=", EMPTY_TREE)
 }
 
-/// The options of every command of the staging git: `quarantine` as its
-/// repository, the workspace as its work tree, and the attribute source of
-/// WS-11.
-struct Staging([OsString; 3]);
+/// The commands of the staging git: each in the sandbox instance of the
+/// capture, with `quarantine` as its repository, the workspace as its work
+/// tree, and the attribute source of WS-11.
+struct Staging<'a> {
+    git: &'a GitCli,
+    options: [OsString; 3],
+    instance: &'a dyn SandboxInstance,
+}
 
-impl Staging {
-    fn new(dirs: CaptureDirs<'_>) -> Self {
-        Self([
-            option("--git-dir=", dirs.quarantine),
-            option("--work-tree=", dirs.workspace),
-            attr_source(),
-        ])
+impl<'a> Staging<'a> {
+    fn new(git: &'a GitCli, dirs: CaptureDirs<'_>, instance: &'a dyn SandboxInstance) -> Self {
+        Self {
+            git,
+            options: [
+                option("--git-dir=", dirs.quarantine),
+                option("--work-tree=", dirs.workspace),
+                attr_source(),
+            ],
+            instance,
+        }
     }
 
-    /// The options, then `args`.
-    fn args<'a>(&'a self, args: &[&'a OsStr]) -> Vec<&'a OsStr> {
-        let mut all: Vec<&OsStr> = self.0.iter().map(OsString::as_os_str).collect();
+    /// Runs the staging git with the options, then `args`, in the instance.
+    async fn run(
+        &self,
+        args: &[&OsStr],
+        stdin: Option<&[u8]>,
+        cap: usize,
+    ) -> Result<Output, Error> {
+        let mut all: Vec<&OsStr> = self.options.iter().map(OsString::as_os_str).collect();
         all.extend_from_slice(args);
-        all
+        self.git.raw_in(self.instance, &all, stdin, cap).await
     }
 }
 
@@ -524,15 +610,23 @@ impl GitCli {
         crate::cli::one_oid("git rev-parse", &lines)
     }
 
-    /// Steps 1 to 3 of 9.4.
+    /// The subject rule, then steps 1 to 3 of 9.4, the staging step in
+    /// `instance`.
     pub(crate) async fn capture(
         &self,
         dirs: CaptureDirs<'_>,
         trees: Trees<'_>,
+        subject: &str,
         limits: Limits,
+        instance: &dyn SandboxInstance,
     ) -> Result<Captured, Error> {
         for dir in [dirs.workspace, dirs.host_git, dirs.quarantine, dirs.ingest] {
             absolute(dir)?;
+        }
+        // A subject that the rule refuses builds nothing, and the run returns
+        // to `implement` before anything of the workspace is read.
+        if let Some(fault) = subject_fault(subject) {
+            return Ok(Captured::Rejected(vec![Rejection::Subject(fault)]));
         }
         let workspace = dirs.workspace.to_owned();
         // A panic of the scan is one of this activity (19.3). A blocking task
@@ -547,12 +641,19 @@ impl GitCli {
         // The quarantine is the host's to make, before the staging step and
         // outside its time.
         self.make_quarantine(dirs.host_git, dirs.quarantine).await?;
+        let staging = Staging::new(self, dirs, instance);
         let staged = tokio::time::timeout(
             limits.staging,
-            self.stage(dirs, trees.previous, &inventory, limits),
+            self.stage(&staging, trees.previous, &inventory, limits),
         )
-        .await
-        .map_err(|_| Error::TimedOut(limits.staging))??;
+        .await;
+        let Ok(staged) = staged else {
+            // The command that the limit cut off is dropped with its process;
+            // whatever it started in the instance is killed here.
+            instance.kill_all().await?;
+            return Err(Error::TimedOut(limits.staging));
+        };
+        let staged = staged?;
         match staged {
             Staged::Rejected(rejections) => Ok(Captured::Rejected(rejections)),
             Staged::Output { tree, pack } => {
@@ -563,25 +664,22 @@ impl GitCli {
     }
 
     /// Step 2: the staging git, with `quarantine` as its repository and the
-    /// workspace as its work tree.
-    ///
-    /// In M0 the host's git runs it outside any sandbox. The capture stage of
-    /// M1a runs these commands in one sandbox instance with no network and
-    /// no credentials (9.4, 13.3), and takes back what [`Staged::Output`]
+    /// workspace as its work tree, its commands one after another in the
+    /// sandbox instance of the capture, which has no network and no
+    /// credentials (9.4, 13.3). The host takes back what [`Staged::Output`]
     /// holds alone.
     async fn stage(
         &self,
-        dirs: CaptureDirs<'_>,
+        staging: &Staging<'_>,
         previous: &Oid,
         inventory: &Inventory,
         limits: Limits,
     ) -> Result<Staged, Error> {
-        let staging = Staging::new(dirs);
         // A failed command of the staging git is the workspace's doing, and a
         // rejection: it reads nothing else.
         macro_rules! staged {
             ($args:expr, $stdin:expr, $cap:expr) => {{
-                let output = self.raw(&staging.args($args), &[], $stdin, $cap).await?;
+                let output = staging.run($args, $stdin, $cap).await?;
                 match output.staged() {
                     Ok(output) => output,
                     Err(failed) => return Ok(Staged::Rejected(vec![failed])),
@@ -595,7 +693,7 @@ impl GitCli {
             None,
             LISTING_CAP
         );
-        let listing = self.list(&staging).await?;
+        let listing = self.list(staging).await?;
         let listing = match listing {
             Ok(listing) => listing,
             Err(failed) => return Ok(Staged::Rejected(vec![failed])),
@@ -626,7 +724,7 @@ impl GitCli {
         }
         // `update-index` skips a path it refuses and exits 0, so what is still
         // listed was not staged.
-        let left = match self.list(&staging).await? {
+        let left = match self.list(staging).await? {
             Ok(left) => left,
             Err(failed) => return Ok(Staged::Rejected(vec![failed])),
         };
@@ -638,16 +736,15 @@ impl GitCli {
         let mut input = tree.clone();
         input.push(b'\n');
         let cap = usize::try_from(limits.pack_bytes()).unwrap_or(usize::MAX);
-        let output = self
-            .raw(
-                &staging.args(&[
+        let output = staging
+            .run(
+                &[
                     "pack-objects".as_ref(),
                     "--revs".as_ref(),
                     "--stdout".as_ref(),
                     "--local".as_ref(),
                     "-q".as_ref(),
-                ]),
-                &[],
+                ],
                 Some(&input),
                 cap,
             )
@@ -669,18 +766,17 @@ impl GitCli {
     /// The change set, by the staging git: changed and deleted tracked paths,
     /// submodules ignored, and untracked paths less those that the
     /// workspace's `.gitignore` files ignore.
-    async fn list(&self, staging: &Staging) -> Result<Result<Listing, Rejection>, Error> {
+    async fn list(&self, staging: &Staging<'_>) -> Result<Result<Listing, Rejection>, Error> {
         let command = "git diff-files";
-        let diff = self
-            .raw(
-                &staging.args(&[
+        let diff = staging
+            .run(
+                &[
                     "diff-files".as_ref(),
                     "-z".as_ref(),
                     "--raw".as_ref(),
                     "--no-renames".as_ref(),
                     "--ignore-submodules=all".as_ref(),
-                ]),
-                &[],
+                ],
                 None,
                 LISTING_CAP,
             )
@@ -690,15 +786,14 @@ impl GitCli {
             Err(failed) => return Ok(Err(failed)),
         };
         let mut listing = parse_diff_files(&diff.stdout, command)?;
-        let others = self
-            .raw(
-                &staging.args(&[
+        let others = staging
+            .run(
+                &[
                     "ls-files".as_ref(),
                     "-z".as_ref(),
                     "--others".as_ref(),
                     "--exclude-standard".as_ref(),
-                ]),
-                &[],
+                ],
                 None,
                 LISTING_CAP,
             )
@@ -1005,10 +1100,56 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
+    use std::path::Path;
+
+    use factory_sandbox::{Access, Mount};
+
     use super::{
-        Identity, Inventory, Kind, Limits, Listing, Rejection, TreePath, index_last,
-        parse_diff_files, parse_tree, remove,
+        CaptureDirs, Identity, Inventory, Kind, Limits, Listing, Rejection, SubjectFault, TreePath,
+        index_last, parse_diff_files, parse_tree, remove, subject_fault,
     };
+
+    #[test]
+    fn the_instance_of_a_capture_shows_what_sec_6_gives_it_at_the_paths_of_the_host() {
+        let dirs = CaptureDirs {
+            workspace: Path::new("/srv/sf/runs/7/workspace"),
+            host_git: Path::new("/srv/sf/runs/7/host.git"),
+            quarantine: Path::new("/srv/sf/runs/7/quarantine"),
+            ingest: Path::new("/srv/sf/runs/7/ingest"),
+        };
+        let at = |path: &str, access| Mount::at_its_path(path, access);
+        assert_eq!(
+            dirs.mounts(),
+            [
+                at("/srv/sf/runs/7/workspace", Access::ReadOnly),
+                at("/srv/sf/runs/7/host.git/objects", Access::ReadOnly),
+                at("/srv/sf/runs/7/quarantine", Access::ReadWrite),
+                at("/srv/sf/runs/7/quarantine/config", Access::ReadOnly),
+                at(
+                    "/srv/sf/runs/7/quarantine/objects/info/alternates",
+                    Access::ReadOnly
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_subject_is_refused_for_the_first_fault_that_it_holds() {
+        assert_eq!(
+            subject_fault(&"#1".repeat(40)),
+            Some(SubjectFault::TooLong(80))
+        );
+        assert_eq!(subject_fault("[skip ci] #1\n"), Some(SubjectFault::Control));
+        assert_eq!(
+            subject_fault("[skip ci] #1"),
+            Some(SubjectFault::SkipToken("[skip ci]"))
+        );
+        assert_eq!(subject_fault(""), None);
+        assert_eq!(
+            Rejection::Subject(SubjectFault::TooLong(80)).to_string(),
+            "the commit subject holds 80 characters, more than 72"
+        );
+    }
 
     #[test]
     fn the_default_limits_are_those_of_9_4() {

@@ -8,8 +8,8 @@
 //! following a redirect, and with no credential of its own: the gateway
 //! sends the `Authorization` header of each request.
 //!
-//! - **The queue (GH-13).** Every request that is not a `GET` or a `HEAD` is
-//!   a mutation. Mutations are sent one at a time, in the order they came,
+//! - **The queue (GH-13).** Every request that is not a `GET`, a `HEAD` or a
+//!   GraphQL query ([`Request::query`]) is a mutation. Mutations are sent one at a time, in the order they came,
 //!   with at least [`MUTATION_SPACING`] between two sends, a retry included.
 //!   Nothing in the queue is dropped. A mutation waits for the one before it
 //!   to end, its retries included.
@@ -19,6 +19,8 @@
 //!   `retry-after` is waited for, an `x-ratelimit-remaining` of 0 waits until
 //!   `x-ratelimit-reset`, and a 403 or a 429 that names a secondary rate limit
 //!   without either waits for a minute at least, and longer by the backoff.
+//!   GitHub's documentation has a GraphQL query meet either limit with a 200
+//!   too, whose body holds an error: it is followed in the same way.
 //!   A request is sent [`Backoff::attempts`] times at most. An attempt that
 //!   gets no connection within [`CONNECT_TIMEOUT`], or no answer within
 //!   [`READ_TIMEOUT`], is a network error. Any other status,
@@ -96,6 +98,9 @@ pub enum Error {
         /// GitHub's `message`, or the body where it has none.
         message: String,
     },
+    /// GitHub answered a GraphQL query with errors, with or without data.
+    #[error("the GraphQL query failed: {0}")]
+    Query(String),
     /// The request was sent as often as the gateway sends one.
     #[error("{method} {path} was sent {attempts} times; the last attempt: {last}")]
     Exhausted {
@@ -120,7 +125,7 @@ impl Error {
     #[must_use]
     pub fn failure(&self) -> Failure {
         match self {
-            Self::Status { .. } | Self::Invalid(_) => Failure::Permanent,
+            Self::Status { .. } | Self::Query(_) | Self::Invalid(_) => Failure::Permanent,
             Self::Exhausted { failure, .. } => *failure,
         }
     }
@@ -186,7 +191,7 @@ impl fmt::Debug for Auth {
     }
 }
 
-/// One request of the REST API.
+/// One request of the REST API, or a GraphQL query.
 #[derive(Debug, Clone)]
 pub struct Request {
     /// The method.
@@ -197,6 +202,8 @@ pub struct Request {
     pub auth: Auth,
     /// The JSON body, where there is one.
     pub body: Option<serde_json::Value>,
+    /// Whether it is a GraphQL query: a read, though it is a `POST`.
+    query: bool,
 }
 
 impl Request {
@@ -208,6 +215,7 @@ impl Request {
             path: path.into(),
             auth,
             body: None,
+            query: false,
         }
     }
 
@@ -219,13 +227,25 @@ impl Request {
             path: path.into(),
             auth,
             body: Some(body),
+            query: false,
+        }
+    }
+
+    /// The GraphQL query `document` with `variables`, which MUST hold no
+    /// mutation: it does not go through the serial queue.
+    #[must_use]
+    pub fn query(document: &str, variables: serde_json::Value, auth: Auth) -> Self {
+        let body = serde_json::json!({ "query": document, "variables": variables });
+        Self {
+            query: true,
+            ..Self::post("/graphql", auth, body)
         }
     }
 
     /// Whether the request goes through the serial queue (GH-13).
     #[must_use]
     pub fn is_mutation(&self) -> bool {
-        self.method != Method::GET && self.method != Method::HEAD
+        !self.query && self.method != Method::GET && self.method != Method::HEAD
     }
 }
 
@@ -267,14 +287,51 @@ impl Response {
             ))
         })
     }
+
+    /// The `data` of the answer to a GraphQL query, read into `T`. Data that
+    /// comes with an error is incomplete, and none of it is used.
+    ///
+    /// # Errors
+    ///
+    /// As [`Response::json`], and [`Error::Query`] where the answer holds an
+    /// error.
+    pub fn data<T: DeserializeOwned>(&self) -> Result<T, Error> {
+        let answer: Answer<serde_json::Value> = self.json()?;
+        if let Some(errors) = query_errors(&answer) {
+            return Err(Error::Query(errors));
+        }
+        serde_json::from_value(answer.data.unwrap_or_default()).map_err(|error| {
+            Error::Invalid(format!("the data of a GraphQL query is not read: {error}"))
+        })
+    }
+}
+
+/// The body of an answer to a GraphQL query.
+#[derive(serde::Deserialize)]
+struct Answer<T> {
+    data: Option<T>,
+    #[serde(default)]
+    errors: Vec<Message>,
+}
+
+/// GitHub's `message` in an error.
+#[derive(serde::Deserialize)]
+struct Message {
+    message: String,
+}
+
+/// The messages of the errors of a GraphQL answer, where it has any.
+fn query_errors<T>(answer: &Answer<T>) -> Option<String> {
+    let messages: Vec<&str> = answer
+        .errors
+        .iter()
+        .map(|error| error.message.as_str())
+        .collect();
+    (!messages.is_empty()).then(|| messages.join("; "))
 }
 
 /// GitHub's `message` in an error body, or the body as text.
 fn message(body: &[u8]) -> String {
-    #[derive(serde::Deserialize)]
-    struct Message {
-        message: String,
-    }
     serde_json::from_slice::<Message>(body)
         .map(|body| body.message)
         .unwrap_or_else(|_| String::from_utf8_lossy(body).into_owned())
@@ -414,11 +471,11 @@ impl Gateway {
             headers: parts.headers,
             body,
         };
-        Ok(self.classify(response, attempt))
+        Ok(self.classify(response, request.query, attempt))
     }
 
     /// What a response comes to (8.6, GH-14).
-    fn classify(&self, response: Response, attempt: u32) -> Outcome {
+    fn classify(&self, response: Response, query: bool, attempt: u32) -> Outcome {
         let status = response.status;
         if status.is_server_error() {
             return Outcome::Retry(
@@ -427,9 +484,19 @@ impl Gateway {
                 format!("{status}: {}", message(&response.body)),
             );
         }
-        if status != StatusCode::FORBIDDEN && status != StatusCode::TOO_MANY_REQUESTS {
+        let refused = if status == StatusCode::FORBIDDEN || status == StatusCode::TOO_MANY_REQUESTS
+        {
+            Some(message(&response.body))
+        } else if query {
+            serde_json::from_slice::<Answer<serde::de::IgnoredAny>>(&response.body)
+                .ok()
+                .and_then(|answer| query_errors(&answer))
+        } else {
+            None
+        };
+        let Some(refused) = refused else {
             return Outcome::Done(response);
-        }
+        };
         let headers = &response.headers;
         let now = self.timer.wall();
         let wait = if let Some(seconds) = number(headers, "retry-after") {
@@ -440,9 +507,7 @@ impl Gateway {
             let reset = UNIX_EPOCH + Duration::from_secs(reset);
             reset.duration_since(now).unwrap_or(Duration::ZERO)
         } else if status == StatusCode::TOO_MANY_REQUESTS
-            || message(&response.body)
-                .to_ascii_lowercase()
-                .contains("rate limit")
+            || refused.to_ascii_lowercase().contains("rate limit")
         {
             self.jittered(attempt).max(SECONDARY_WAIT)
         } else {
@@ -451,7 +516,7 @@ impl Gateway {
         Outcome::Retry(
             wait,
             Failure::RateLimited { until: now + wait },
-            format!("{status}: {}", message(&response.body)),
+            format!("{status}: {refused}"),
         )
     }
 

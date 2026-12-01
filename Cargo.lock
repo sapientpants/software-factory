@@ -613,6 +613,7 @@ name = "factory-github"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "factory-core",
  "factory-testkit",
  "http",
  "http-body-util",

@@ -9,6 +9,7 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
+factory-core = { path = "../factory-core" }
 http.workspace = true
 http-body-util.workspace = true
 octocrab.workspace = true

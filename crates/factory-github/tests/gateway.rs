@@ -382,3 +382,177 @@ async fn a_rate_limit_longer_than_the_longest_wait_ends_the_request_at_once() {
     assert!(matches!(error.failure(), Failure::RateLimited { .. }));
     assert!(timer.sleeps().is_empty());
 }
+
+/// A GraphQL query, sent to `/graphql`.
+fn query() -> Request {
+    Request::query(
+        "query { x }",
+        json!({ "n": 1 }),
+        Auth::Bearer("t".to_owned()),
+    )
+}
+
+/// The answers of `server` to a GraphQL query: `first` once, then data.
+async fn query_answers(server: &MockServer, first: ResponseTemplate) {
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(first)
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/graphql"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "data": { "x": 7 } })))
+        .with_priority(2)
+        .mount(server)
+        .await;
+}
+
+fn query_error(kind: &str, message: &str) -> serde_json::Value {
+    json!({ "data": null, "errors": [{ "type": kind, "message": message }] })
+}
+
+#[derive(Debug, serde::Deserialize, PartialEq)]
+struct X {
+    x: u32,
+}
+
+#[tokio::test]
+async fn a_query_is_a_post_with_its_variables_and_is_not_held_by_the_queue() {
+    let server = MockServer::start().await;
+    query_answers(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({ "data": { "x": 7 }, "errors": [] })),
+    )
+    .await;
+    let (gateway, timer) = gateway(&server, 0.5);
+    for _ in 0..2 {
+        let response = gateway.send(&query()).await.unwrap();
+        assert_eq!(response.data::<X>().unwrap(), X { x: 7 });
+    }
+    assert!(timer.sleeps().is_empty());
+    let sent = server.received_requests().await.unwrap();
+    assert_eq!(
+        sent[0].body_json::<serde_json::Value>().unwrap(),
+        json!({ "query": "query { x }", "variables": { "n": 1 } })
+    );
+}
+
+#[tokio::test]
+async fn a_primary_rate_limit_of_a_query_comes_with_a_200_and_is_waited_for() {
+    let server = MockServer::start().await;
+    let (gateway, timer) = gateway(&server, 0.0);
+    let reset = {
+        use factory_github::timer::Timer as _;
+        timer.wall() + Duration::from_secs(90)
+    };
+    let reset = reset.duration_since(UNIX_EPOCH).unwrap().as_secs();
+    query_answers(
+        &server,
+        ResponseTemplate::new(200)
+            .insert_header("x-ratelimit-remaining", "0")
+            .insert_header("x-ratelimit-reset", reset.to_string().as_str())
+            .set_body_json(query_error("ANY", "Something")),
+    )
+    .await;
+    let response = gateway.send(&query()).await.unwrap();
+    assert_eq!(response.data::<X>().unwrap(), X { x: 7 });
+    let sleeps = timer.sleeps();
+    assert_eq!(sleeps.len(), 1);
+    assert!(sleeps[0] > Duration::from_secs(88) && sleeps[0] <= Duration::from_secs(90));
+}
+
+#[tokio::test]
+async fn a_secondary_rate_limit_of_a_query_comes_with_a_200_and_waits_a_minute() {
+    let server = MockServer::start().await;
+    query_answers(
+        &server,
+        ResponseTemplate::new(200).set_body_json(query_error(
+            "ANY",
+            "You have exceeded a secondary rate limit.",
+        )),
+    )
+    .await;
+    let (gateway, timer) = gateway(&server, 0.0);
+    gateway.send(&query()).await.unwrap();
+    assert_eq!(timer.sleeps(), [SECONDARY_WAIT]);
+}
+
+#[tokio::test]
+async fn the_last_point_of_a_rate_limit_still_gives_its_data() {
+    let server = MockServer::start().await;
+    query_answers(
+        &server,
+        ResponseTemplate::new(200)
+            .insert_header("x-ratelimit-remaining", "0")
+            .insert_header("x-ratelimit-reset", "99999999999")
+            .set_body_json(json!({ "data": { "x": 5 } })),
+    )
+    .await;
+    let (gateway, timer) = gateway(&server, 0.0);
+    let response = gateway.send(&query()).await.unwrap();
+    assert_eq!(response.data::<X>().unwrap(), X { x: 5 });
+    assert!(timer.sleeps().is_empty());
+}
+
+#[tokio::test]
+async fn a_query_that_github_answers_with_an_error_fails_also_where_it_has_data() {
+    let server = MockServer::start().await;
+    query_answers(
+        &server,
+        ResponseTemplate::new(200).set_body_json(json!({
+            "data": { "x": 5 },
+            "errors": [{ "message": "One." }, { "type": "NOT_FOUND", "message": "Two." }],
+        })),
+    )
+    .await;
+    let (gateway, timer) = gateway(&server, 0.0);
+    let error = gateway
+        .send(&query())
+        .await
+        .unwrap()
+        .data::<X>()
+        .unwrap_err();
+    assert_eq!(error.to_string(), "the GraphQL query failed: One.; Two.");
+    assert_eq!(error.failure(), Failure::Permanent);
+    assert!(timer.sleeps().is_empty());
+}
+
+#[tokio::test]
+async fn a_rest_response_with_an_errors_key_is_no_failed_query() {
+    let server = MockServer::start().await;
+    first(
+        &server,
+        1,
+        ResponseTemplate::new(200).set_body_json(query_error("ANY", "a rate limit")),
+    )
+    .await;
+    let (gateway, timer) = gateway(&server, 0.0);
+    assert_eq!(gateway.send(&write("/x")).await.unwrap().status, 200);
+    assert!(timer.sleeps().is_empty());
+}
+
+#[tokio::test]
+async fn a_query_whose_status_is_no_success_and_one_without_its_data_fail() {
+    let server = MockServer::start().await;
+    query_answers(
+        &server,
+        ResponseTemplate::new(401).set_body_json(json!({ "message": "Bad credentials" })),
+    )
+    .await;
+    let (gateway, _) = gateway(&server, 0.0);
+    let refused = gateway.send(&query()).await.unwrap();
+    assert!(matches!(
+        refused.data::<X>().unwrap_err(),
+        Error::Status {
+            status: StatusCode::UNAUTHORIZED,
+            ..
+        }
+    ));
+    let answered = gateway.send(&query()).await.unwrap();
+    assert!(matches!(
+        answered.data::<String>().unwrap_err(),
+        Error::Invalid(_)
+    ));
+}

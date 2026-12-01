@@ -8,11 +8,29 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
-# The credential mode of the invocation (AG-1, AG-3a).
+# The credential mode of the invocation (AG-1, AG-3a) and the model of a
+# session (10.1).
 factory-core = { path = "../factory-core" }
+# The process of a session and its stop sequence (AG-12, AG-13), in a sandbox
+# instance (10.1).
+factory-proc = { path = "../factory-proc" }
+factory-sandbox = { path = "../factory-sandbox" }
 # The stream-JSON lines of the CLI and the host-written files (AG-1, AG-8).
 serde_json.workspace = true
+# The chain of `events.jsonl` (AG-6).
+sha2.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+
+[dev-dependencies]
+factory-testkit = { path = "../factory-testkit" }
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 
 [lints]
 workspace = true
+
+# A harness of its own: the binary is also the fake agent that its tests
+# start.
+[[test]]
+name = "driver"
+harness = false

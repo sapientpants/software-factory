@@ -33,6 +33,7 @@ use std::process::{ExitCode, ExitStatus};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use factory_agent::driver::MAX_LINE;
 use factory_agent::session::{self, Invocation, SessionId, Token};
 use factory_agent::stream::{self, Stream};
 pub use factory_core::check_tool::CheckTool;
@@ -102,11 +103,6 @@ pub const MAX_TURNS: u32 = 10;
 
 /// The CLI's own cap of dollars in the agent form *(tunable)* (CLI-6).
 pub const MAX_BUDGET_USD: f64 = 1.0;
-
-/// The longest line of the stream that is read, in bytes, the cap of AG-6.
-/// A longer line is passed over here: failing the session for it is a limit
-/// of the driver, which arrives in M1a (CLI-6).
-pub const MAX_LINE: usize = 10 << 20;
 
 /// What the operator asked for: a command line or an agent session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1216,8 +1212,8 @@ async fn record(
     line: &Line,
 ) -> Result<bool, Error> {
     let Line::Text(text) = line else {
-        // A line over the cap or of no UTF-8 is passed over: failing the
-        // session for it is a limit of the driver (AG-6, CLI-6).
+        // A line over the cap or of no UTF-8 is passed over here: only a
+        // driver's session fails for it (AG-6, CLI-6).
         return Ok(false);
     };
     stdout

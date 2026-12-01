@@ -131,6 +131,8 @@ pub struct Process {
     /// The pipe of the program's report, held open.
     _report: Option<Receiver>,
     stdin: Option<ChildStdin>,
+    /// The bytes of [`Process::queue_input`] that are not written yet.
+    input: Vec<u8>,
     stdout: Option<Lines>,
     stderr: Option<ChildStderr>,
     sink: Pin<Box<dyn AsyncWrite + Send>>,
@@ -167,6 +169,7 @@ impl Process {
             signalled,
             _report: report,
             stdin: child.stdin().take(),
+            input: Vec::new(),
             stdout: child
                 .stdout()
                 .take()
@@ -216,6 +219,14 @@ impl Process {
         self.stdin.take()
     }
 
+    /// Queues `bytes` for stdin, which are written while the output is read,
+    /// so that a command that reads no input, or writes output first, stalls
+    /// neither. Stdin stays open after them. A command that has closed its
+    /// stdin is given none of what is left, and its output is read on.
+    pub fn queue_input(&mut self, bytes: &[u8]) {
+        self.input.extend_from_slice(bytes);
+    }
+
     /// Closes stdin.
     pub fn close_stdin(&mut self) {
         self.stdin = None;
@@ -256,62 +267,88 @@ impl Process {
             .ok_or_else(|| Error::Wait(std::io::Error::other("the output ended before the leader")))
     }
 
-    /// Stops the command by the sequence of AG-12: SIGINT to what
-    /// [`Process::signalled`] names, and a
-    /// wait of `times.interrupt` for the leader to exit or for a line that
-    /// `result` accepts; then stdin is closed, SIGTERM goes to it, and after
-    /// `times.terminate` SIGKILL. The output is read throughout and
-    /// drained after the leader exits.
+    /// Stops the command as [`Process::stop_each`] does, and returns the
+    /// lines of stdout that were read meanwhile.
     ///
     /// # Errors
     ///
-    /// As [`Process::next_line`], and where a signal cannot be sent.
+    /// As [`Process::stop_each`].
     pub async fn stop(
         &mut self,
         times: StopTimes,
         mut result: impl FnMut(&Line) -> bool,
     ) -> Result<Stopped, Error> {
         let mut lines = Vec::new();
+        let (by, status) = self
+            .stop_each(times, |line| {
+                let accepted = result(&line);
+                lines.push(line);
+                accepted
+            })
+            .await?;
+        Ok(Stopped { by, status, lines })
+    }
+
+    /// Stops the command by the sequence of AG-12: SIGINT to what
+    /// [`Process::signalled`] names, and a
+    /// wait of `times.interrupt` for the leader to exit or for a line that
+    /// `each` accepts; then stdin is closed, SIGTERM goes to it, and after
+    /// `times.terminate` SIGKILL. The output is read throughout and
+    /// drained after the leader exits, and `each` is given every line as it
+    /// is read. What it returns counts in the first wait alone.
+    ///
+    /// # Errors
+    ///
+    /// As [`Process::next_line`], and where a signal cannot be sent.
+    pub async fn stop_each(
+        &mut self,
+        times: StopTimes,
+        mut each: impl FnMut(Line) -> bool,
+    ) -> Result<(StoppedBy, ExitStatus), Error> {
         let mut by = StoppedBy::Itself;
         if self.status.is_none() {
             by = StoppedBy::Interrupt;
             self.signal(Signal::SIGINT)?;
             let deadline = Instant::now() + times.interrupt;
-            if !self.until(Some(deadline), &mut lines, &mut result).await? {
+            if !self.until(Some(deadline), &mut each).await? {
                 by = StoppedBy::Terminate;
                 self.close_stdin();
                 self.signal(Signal::SIGTERM)?;
                 let deadline = Instant::now() + times.terminate;
-                if !self
-                    .until(Some(deadline), &mut lines, &mut |_| false)
-                    .await?
-                {
+                let mut unaccepted = |line| {
+                    each(line);
+                    false
+                };
+                if !self.until(Some(deadline), &mut unaccepted).await? {
                     by = StoppedBy::Kill;
                     self.signal(Signal::SIGKILL)?;
                     // The shim, which is no member of the group, then
                     // exits after the command; the close would make it kill
                     // the group too (AG-16).
                     self.supervisor = None;
-                    self.until(None, &mut lines, &mut |_| false).await?;
+                    self.until(None, &mut unaccepted).await?;
                 }
             }
         }
         while let Some(line) = self.next_line().await? {
-            lines.push(line);
+            each(line);
         }
-        let status = self.wait().await?;
-        Ok(Stopped { by, status, lines })
+        Ok((by, self.wait().await?))
     }
 
     /// Reads the output until the leader exits (`true`), or until a line that
-    /// `result` accepts or the deadline (`false`).
+    /// `each` accepts or the deadline (`false`).
     async fn until(
         &mut self,
         deadline: Option<Instant>,
-        lines: &mut Vec<Line>,
-        result: &mut impl FnMut(&Line) -> bool,
+        each: &mut impl FnMut(Line) -> bool,
     ) -> Result<bool, Error> {
         loop {
+            // A timeout polls the output first, so it never ends while a
+            // line is always ready.
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Ok(false);
+            }
             let event = match deadline {
                 Some(deadline) => match timeout_at(deadline, self.pump()).await {
                     Ok(event) => event?,
@@ -321,9 +358,7 @@ impl Process {
             };
             match event {
                 Some(Event::Line(line)) => {
-                    let accepted = result(&line);
-                    lines.push(line);
-                    if accepted {
+                    if each(line) {
                         return Ok(false);
                     }
                 }
@@ -387,6 +422,8 @@ impl Process {
             }
             let Self {
                 child,
+                stdin,
+                input,
                 stdout,
                 stderr,
                 sink,
@@ -415,6 +452,16 @@ impl Process {
                     match written.map_err(Error::Sink)? {
                         0 => return Err(Error::Sink(std::io::ErrorKind::WriteZero.into())),
                         n => drop(pending.drain(..n.min(pending.len()))),
+                    }
+                }
+                written = write(stdin, input), if stdin.is_some() && !input.is_empty() => {
+                    match written {
+                        Ok(n) if n > 0 => drop(input.drain(..n.min(input.len()))),
+                        // The command has closed its stdin.
+                        _ => {
+                            *stdin = None;
+                            input.clear();
+                        }
                     }
                 }
                 exited = child.wait(), if status.is_none() => {
@@ -506,6 +553,13 @@ impl Lines {
 
 async fn next_line(stdout: &mut Option<Lines>) -> Option<std::io::Result<Line>> {
     stdout.as_mut()?.next().await
+}
+
+async fn write(stdin: &mut Option<ChildStdin>, input: &[u8]) -> std::io::Result<usize> {
+    match stdin {
+        Some(stdin) => stdin.write(input).await,
+        None => Ok(0),
+    }
 }
 
 async fn read(

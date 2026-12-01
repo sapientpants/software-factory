@@ -542,8 +542,13 @@ name = "factory-agent"
 version = "0.1.0"
 dependencies = [
  "factory-core",
+ "factory-proc",
+ "factory-sandbox",
+ "factory-testkit",
  "serde_json",
+ "sha2 0.11.2",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -670,11 +675,16 @@ name = "factory-testkit"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "factory-agent",
+ "factory-core",
  "factory-github",
+ "factory-proc",
+ "factory-sandbox",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "nix",
  "ring",
  "rsa",
  "serde_json",

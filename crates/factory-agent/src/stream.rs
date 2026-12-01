@@ -1,8 +1,7 @@
-//! What M0 builds of the stream-JSON protocol, for the agent form of
-//! `sf sandbox exec` (CLI-6): the one message that a session is given, and a
-//! reading of the lines as far as the first `result` line, which counts the
-//! uses of the Bash tool. Event normalisation, the limits and the structured
-//! result are the driver's, and arrive with it in M1a (AG-5, 22).
+//! The one message that a session is given, and what the agent form of
+//! `sf sandbox exec` reads of the stream (CLI-6): the lines as far as the
+//! first `result` line, with the uses of the Bash tool counted. `event` reads
+//! the stream of a driver's session.
 
 use std::collections::BTreeSet;
 

@@ -146,3 +146,54 @@ fn the_sequence_ends_both_commands_within_the_times_of_ag_12() {
         );
     });
 }
+
+#[test]
+fn each_line_of_the_sequence_is_handed_over_as_it_is_read() {
+    within(async {
+        // A line after each signal: that of the interrupt ends its wait, and
+        // the one after SIGTERM is handed over too.
+        let mut process = started(
+            "trap 'echo result' INT; trap 'echo late; exit 0' TERM; echo ready; \
+             while :; do /bin/sleep 0.05; done",
+        )
+        .await;
+        let mut lines = Vec::new();
+        let (by, status) = process
+            .stop_each(StopTimes::AG_12, |line| {
+                let result = line == Line::Text("result".to_owned());
+                lines.push(line);
+                result
+            })
+            .await
+            .unwrap();
+        assert_eq!(by, StoppedBy::Terminate);
+        assert_eq!(status.code(), Some(0));
+        assert_eq!(
+            lines,
+            ["result", "late"].map(|line| Line::Text(line.to_owned()))
+        );
+    });
+}
+
+#[test]
+fn a_command_that_writes_without_pause_is_killed_at_its_time() {
+    within(async {
+        // The signals that the shell ignores stay ignored in `yes`.
+        for times in [
+            SHORT,
+            StopTimes {
+                interrupt: Duration::ZERO,
+                terminate: Duration::ZERO,
+            },
+        ] {
+            let mut process = started("trap '' INT TERM; echo ready; exec /usr/bin/yes").await;
+            let started = Instant::now();
+            let (by, _) = process.stop_each(times, |_| false).await.unwrap();
+            let elapsed = started.elapsed();
+            let waits = times.interrupt + times.terminate;
+            assert_eq!(by, StoppedBy::Kill);
+            assert!(elapsed >= waits, "{elapsed:?}");
+            assert!(elapsed < waits + Duration::from_secs(1), "{elapsed:?}");
+        }
+    });
+}

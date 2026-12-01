@@ -44,6 +44,7 @@ const ALLOWED: &[(&str, &[&str])] = &[
         &[
             "factory-core",
             "factory-proc",
+            "factory-sandbox",
             "factory-store",
             "factory-git",
             "factory-agent",

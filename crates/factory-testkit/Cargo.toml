@@ -9,10 +9,18 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
+# The driver that starts the fake agent, and the passthrough instance that it
+# runs in (10.1, 13.3).
+factory-agent = { path = "../factory-agent" }
+factory-core = { path = "../factory-core" }
 factory-github = { path = "../factory-github" }
+factory-proc = { path = "../factory-proc" }
+factory-sandbox = { path = "../factory-sandbox" }
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util.workspace = true
+# The signals, the fork and the session of the fake agent (19.4).
+nix.workspace = true
 ring.workspace = true
 rsa.workspace = true
 serde_json.workspace = true

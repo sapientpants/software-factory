@@ -269,3 +269,47 @@ fn a_taken_stdin_is_written_while_stdout_is_read() {
         assert_eq!(received, sent);
     });
 }
+
+#[test]
+fn queued_input_is_written_while_stdout_is_read_and_stdin_stays_open() {
+    within(async {
+        // More than a pipe holds in each direction, in two pieces.
+        let mut command = Command::new("/bin/cat");
+        command.stdin_piped();
+        let mut process = spawn(&mut command).await;
+        let long = "x".repeat(1 << 19);
+        process.queue_input(format!("{long}\n").as_bytes());
+        process.queue_input(b"last\n");
+        assert_eq!(read_text(&mut process).await, long);
+        assert_eq!(read_text(&mut process).await, "last");
+        assert!(process.stdin().is_some());
+        process.close_stdin();
+        assert!(process.wait().await.unwrap().success());
+    });
+}
+
+#[test]
+fn input_that_nothing_reads_is_dropped_and_the_output_is_read_on() {
+    within(async {
+        let mut command = sh("exec <&-; echo closed; /bin/sleep 0.2; echo after");
+        command.stdin_piped();
+        let mut process = spawn(&mut command).await;
+        assert_eq!(read_text(&mut process).await, "closed");
+        process.queue_input(b"to nobody");
+        assert_eq!(read_text(&mut process).await, "after");
+        assert!(process.stdin().is_none());
+        assert!(process.wait().await.unwrap().success());
+    });
+}
+
+#[test]
+fn a_process_that_writes_without_pause_after_the_leader_exits_is_drained_for_2_s() {
+    within(async {
+        let started = Instant::now();
+        let mut process = spawn(&mut sh("/usr/bin/yes & exit 3")).await;
+        assert_eq!(process.wait().await.unwrap().code(), Some(3));
+        let elapsed = started.elapsed();
+        assert!(elapsed >= DRAIN, "{elapsed:?}");
+        assert!(elapsed < DRAIN + Duration::from_secs(1), "{elapsed:?}");
+    });
+}

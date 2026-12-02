@@ -1,0 +1,329 @@
+//! What `fake-github` holds of a repository: its labels, the rules on its
+//! branches, the roles of its accounts, and its issues with the trace that
+//! each change leaves (P-8).
+
+use std::collections::BTreeMap;
+use std::time::SystemTime;
+
+use serde_json::{Value, json};
+
+use super::graphql::{Item, Node};
+use super::iso;
+
+/// The newest edits that GitHub's list of an edit history holds, beside the
+/// entry for the text as created (P-8).
+const NEWEST_EDITS: usize = 99;
+
+/// An account, with its login as GraphQL gives it: REST appends `[bot]` to
+/// that of a bot (P-8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Actor {
+    bot: bool,
+    login: String,
+    id: u64,
+}
+
+impl Actor {
+    /// The User `login`.
+    #[must_use]
+    pub fn user(login: &str, id: u64) -> Self {
+        Self {
+            bot: false,
+            login: login.to_owned(),
+            id,
+        }
+    }
+
+    /// The bot account of the App whose slug is `slug`.
+    #[must_use]
+    pub fn bot(slug: &str, id: u64) -> Self {
+        Self {
+            bot: true,
+            login: slug.to_owned(),
+            id,
+        }
+    }
+
+    /// Its `id` in REST and `databaseId` in GraphQL.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    fn kind(&self) -> &'static str {
+        if self.bot { "Bot" } else { "User" }
+    }
+
+    /// The login as REST gives it.
+    pub(super) fn rest_login(&self) -> String {
+        let suffix = if self.bot { "[bot]" } else { "" };
+        format!("{}{suffix}", self.login)
+    }
+
+    pub(super) fn rest(&self) -> Value {
+        json!({ "login": self.rest_login(), "id": self.id, "type": self.kind() })
+    }
+
+    fn node(actor: Option<&Self>) -> Node {
+        actor.map_or(Node::Leaf(Value::Null), |actor| {
+            Node::Object(
+                actor.kind(),
+                BTreeMap::from([
+                    ("login", Node::Leaf(json!(actor.login))),
+                    ("databaseId", Node::Leaf(json!(actor.id))),
+                ]),
+            )
+        })
+    }
+}
+
+/// A change of an issue. One that changes nothing leaves no trace (P-8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change<'a> {
+    /// The body becomes this text.
+    Body(&'a str),
+    /// The title becomes this text.
+    Title(&'a str),
+    /// The label is added.
+    Label(&'a str),
+    /// The label is removed.
+    Unlabel(&'a str),
+    /// A comment with this text is added.
+    Comment(&'a str),
+    /// A comment with this text is added, and minimised.
+    MinimisedComment(&'a str),
+    /// The oldest comment is deleted.
+    DeleteOldestComment,
+    /// The issue is closed.
+    Close,
+}
+
+struct Edit {
+    id: u64,
+    at: SystemTime,
+    editor: Option<Actor>,
+}
+
+struct Event {
+    id: u64,
+    at: SystemTime,
+    actor: Option<Actor>,
+    /// The type of the event, and that of GraphQL's filter.
+    kind: (&'static str, &'static str),
+    label: Option<String>,
+}
+
+struct Comment {
+    id: u64,
+    at: SystemTime,
+    author: Option<Actor>,
+    body: String,
+    minimised: bool,
+}
+
+/// An issue.
+pub(super) struct Issue {
+    open: bool,
+    created: SystemTime,
+    author: Option<Actor>,
+    title: String,
+    body: String,
+    labels: Vec<String>,
+    /// The entry for the text as created and each edit, the oldest first.
+    /// Empty until the first edit.
+    edits: Vec<Edit>,
+    events: Vec<Event>,
+    comments: Vec<Comment>,
+}
+
+impl Issue {
+    pub(super) fn new(created: SystemTime, author: Option<Actor>, title: &str, body: &str) -> Self {
+        Self {
+            open: true,
+            created,
+            author,
+            title: title.to_owned(),
+            body: body.to_owned(),
+            labels: Vec::new(),
+            edits: Vec::new(),
+            events: Vec::new(),
+            comments: Vec::new(),
+        }
+    }
+
+    /// Makes `change` as `actor` at `at`. `id` gives new ids, which rise.
+    pub(super) fn change(
+        &mut self,
+        actor: Option<&Actor>,
+        at: SystemTime,
+        mut id: impl FnMut() -> u64,
+        change: Change<'_>,
+    ) {
+        let carries = |label: &str| self.labels.iter().any(|name| name == label);
+        let event = match change {
+            Change::Body(body) if body != self.body => {
+                body.clone_into(&mut self.body);
+                if self.edits.is_empty() {
+                    self.edits.push(Edit {
+                        id: id(),
+                        at: self.created,
+                        editor: self.author.clone(),
+                    });
+                }
+                self.edits.push(Edit {
+                    id: id(),
+                    at,
+                    editor: actor.cloned(),
+                });
+                None
+            }
+            Change::Title(title) if title != self.title => {
+                title.clone_into(&mut self.title);
+                Some((("RenamedTitleEvent", "RENAMED_TITLE_EVENT"), None))
+            }
+            Change::Label(label) if !carries(label) => {
+                self.labels.push(label.to_owned());
+                Some((("LabeledEvent", "LABELED_EVENT"), Some(label)))
+            }
+            Change::Unlabel(label) if carries(label) => {
+                self.labels.retain(|name| name != label);
+                Some((("UnlabeledEvent", "UNLABELED_EVENT"), Some(label)))
+            }
+            Change::Comment(body) | Change::MinimisedComment(body) => {
+                self.comments.push(Comment {
+                    id: id(),
+                    at,
+                    author: actor.cloned(),
+                    body: body.to_owned(),
+                    minimised: matches!(change, Change::MinimisedComment(_)),
+                });
+                None
+            }
+            Change::DeleteOldestComment => {
+                self.comments.drain(..self.comments.len().min(1));
+                None
+            }
+            Change::Close => {
+                self.open = false;
+                None
+            }
+            Change::Body(_) | Change::Title(_) | Change::Label(_) | Change::Unlabel(_) => None,
+        };
+        if let Some((kind, label)) = event {
+            self.events.push(Event {
+                id: id(),
+                at,
+                actor: actor.cloned(),
+                kind,
+                label: label.map(str::to_owned),
+            });
+        }
+    }
+
+    /// The issue as a query reads it, with the events of the types
+    /// `item_types`.
+    pub(super) fn node(&self, item_types: &[&str]) -> Node {
+        let last_edited = self.edits.last().map(|edit| iso(edit.at));
+        let newest = self.edits.len().saturating_sub(NEWEST_EDITS).max(1);
+        let edits = self
+            .edits
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| *at == 0 || *at >= newest)
+            .rev()
+            .map(|(_, edit)| Item {
+                id: edit.id,
+                node: Node::Object(
+                    "UserContentEdit",
+                    BTreeMap::from([
+                        ("editedAt", Node::Leaf(json!(iso(edit.at)))),
+                        ("editor", Actor::node(edit.editor.as_ref())),
+                    ]),
+                ),
+            });
+        let events = self
+            .events
+            .iter()
+            .filter(|event| item_types.contains(&event.kind.1))
+            .map(|event| {
+                let mut fields = BTreeMap::from([
+                    ("createdAt", Node::Leaf(json!(iso(event.at)))),
+                    ("actor", Actor::node(event.actor.as_ref())),
+                ]);
+                if let Some(label) = &event.label {
+                    fields.insert("label", label_node(label));
+                }
+                Item {
+                    id: event.id,
+                    node: Node::Object(event.kind.0, fields),
+                }
+            });
+        let comments = self.comments.iter().map(|comment| Item {
+            id: comment.id,
+            node: Node::Object(
+                "IssueComment",
+                BTreeMap::from([
+                    ("createdAt", Node::Leaf(json!(iso(comment.at)))),
+                    ("author", Actor::node(comment.author.as_ref())),
+                    ("body", Node::Leaf(json!(comment.body))),
+                    ("isMinimized", Node::Leaf(json!(comment.minimised))),
+                ]),
+            ),
+        });
+        let labels = self.labels.iter().zip(0..).map(|(label, id)| Item {
+            id,
+            node: label_node(label),
+        });
+        let state = if self.open { "OPEN" } else { "CLOSED" };
+        Node::Object(
+            "Issue",
+            BTreeMap::from([
+                ("state", Node::Leaf(json!(state))),
+                ("title", Node::Leaf(json!(self.title))),
+                ("body", Node::Leaf(json!(self.body))),
+                ("lastEditedAt", Node::Leaf(json!(last_edited))),
+                ("author", Actor::node(self.author.as_ref())),
+                ("labels", Node::List(labels.collect())),
+                ("userContentEdits", Node::List(edits.collect())),
+                ("timelineItems", Node::List(events.collect())),
+                ("comments", Node::List(comments.collect())),
+            ]),
+        )
+    }
+}
+
+fn label_node(label: &str) -> Node {
+    Node::Object(
+        "Label",
+        BTreeMap::from([("name", Node::Leaf(json!(label)))]),
+    )
+}
+
+/// A repository.
+#[derive(Default)]
+pub(super) struct Repository {
+    pub labels: Vec<String>,
+    /// The entries of the rules read, by the name of the branch.
+    pub rules: BTreeMap<String, Vec<Value>>,
+    /// The role of an account, by its login in REST.
+    pub roles: BTreeMap<String, String>,
+    /// The issues, by their numbers.
+    pub issues: BTreeMap<u64, Issue>,
+}
+
+impl Repository {
+    /// The answer of the permission endpoint for `actor`. A role that no
+    /// test gave is that of a User without one, and for a bot none (P-8).
+    /// The legacy permission of `maintain` and of `triage` is as GitHub
+    /// documents it, and was not observed.
+    pub(super) fn permission(&self, actor: &Actor) -> Value {
+        let (permission, role) = match self.roles.get(&actor.rest_login()).map(String::as_str) {
+            None if actor.bot => ("none", ""),
+            None => ("read", "read"),
+            Some("maintain") => ("write", "maintain"),
+            Some("triage") => ("read", "triage"),
+            Some(role) => (role, role),
+        };
+        json!({ "permission": permission, "role_name": role, "user": actor.rest() })
+    }
+}

@@ -1,0 +1,575 @@
+//! `fake-github` against what it says it answers to the claim's reads
+//! (19.4): the lists of the REST API, the permission endpoint, and the
+//! queries of an issue, each as probes P-8, P-25 and P-45 recorded GitHub.
+//! The queries here are not the adapter's, so that a wrong fake fails here.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "the helpers of the tests, which clippy does not see as test code (19.3)"
+)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use factory_github::app::{App, Repository};
+use factory_github::gateway::{Auth, Backoff, Gateway, Request, Response};
+use factory_github::key::AppKey;
+use factory_testkit::app_key::MadeUpKey;
+use factory_testkit::fake_github::{Actor, Change, FakeGitHub, iso};
+use factory_testkit::timer::FakeTimer;
+use http::StatusCode;
+use serde_json::{Value, json};
+
+const SCRATCH: &str = "sapientpants/sf-scratch";
+const OTHER: &str = "sapientpants/other";
+const THREE: &str = "itemTypes: [RENAMED_TITLE_EVENT, LABELED_EVENT, UNLABELED_EVENT]";
+
+struct World {
+    fake: FakeGitHub,
+    gateway: Arc<Gateway>,
+    /// A token of the scratch repository alone.
+    token: Auth,
+    operator: Actor,
+}
+
+async fn world() -> World {
+    let key = MadeUpKey::generate();
+    let fake = FakeGitHub::start().unwrap();
+    fake.add_app(1, "app-a", &key, &[]);
+    fake.install(1, &[SCRATCH, OTHER], &[]);
+    let backoff = Backoff {
+        attempts: 1,
+        ..Backoff::DEFAULT
+    };
+    let gateway =
+        Arc::new(Gateway::new(fake.url(), Arc::new(FakeTimer::new(0.0)), backoff).unwrap());
+    let pem = AppKey::from_pem(key.private_pem.as_bytes()).unwrap();
+    let app = App::new(1, pem, Arc::clone(&gateway));
+    let scratch = Repository::parse(SCRATCH).unwrap();
+    let token = app.token(&scratch).await.unwrap().auth();
+    World {
+        fake,
+        gateway,
+        token,
+        operator: Actor::user("sapientpants", 305_936),
+    }
+}
+
+impl World {
+    async fn send(&self, request: Request) -> Response {
+        // A fake that does not answer fails the test, and does not hang it.
+        tokio::time::timeout(Duration::from_secs(5), self.gateway.send(&request))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn get(&self, path: &str) -> Response {
+        self.send(Request::get(path, self.token.clone())).await
+    }
+
+    /// The whole answer to `document`.
+    async fn ask(&self, document: &str, variables: Value) -> Value {
+        let request = Request::query(document, variables, self.token.clone());
+        let response = self.send(request).await;
+        assert_eq!(response.status, StatusCode::OK);
+        body(&response)
+    }
+
+    /// What `selection` selects of the issue `number`.
+    async fn issue(&self, number: u64, selection: &str) -> Value {
+        let document = format!(
+            "query {{ repository(owner: $o, name: $r) {{ issue(number: {number}) {{ {selection} }} }} }}"
+        );
+        let variables = json!({ "o": "sapientpants", "r": "sf-scratch" });
+        let answer = self.ask(&document, variables).await;
+        if answer["errors"].is_null() {
+            answer["data"]["repository"]["issue"].clone()
+        } else {
+            answer
+        }
+    }
+
+    fn open(&self) -> u64 {
+        self.fake
+            .open_issue(SCRATCH, Some(&self.operator), "Title 0", "Body 0.")
+    }
+
+    fn change(&self, number: u64, change: Change<'_>) {
+        self.fake
+            .change_issue(SCRATCH, number, Some(&self.operator), change);
+    }
+}
+
+fn body(response: &Response) -> Value {
+    serde_json::from_slice(&response.body).unwrap()
+}
+
+fn link(response: &Response) -> Option<&str> {
+    response
+        .headers
+        .get("link")
+        .map(|link| link.to_str().unwrap())
+}
+
+fn error(answer: &Value) -> (&str, &str) {
+    (
+        answer["errors"][0]["type"].as_str().unwrap(),
+        answer["errors"][0]["message"].as_str().unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn a_list_comes_in_pages_of_30_or_of_per_page_up_to_100() {
+    let world = world().await;
+    for at in 0..111 {
+        world.fake.add_label(SCRATCH, &format!("label {at}"));
+    }
+    let path = format!("/repos/{SCRATCH}/labels");
+    let to = |size: usize, page: usize, rel: &str| {
+        format!("<https://api.github.com{path}?per_page={size}&page={page}>; rel=\"{rel}\"")
+    };
+    for (query, count, first, next) in [
+        ("", 30, "label 0", Some((30, 2, 4))),
+        ("?page=0", 30, "label 0", Some((30, 2, 4))),
+        ("?per_page=100", 100, "label 0", Some((100, 2, 2))),
+        ("?per_page=500", 100, "label 0", Some((100, 2, 2))),
+        ("?per_page=50&page=2", 50, "label 50", Some((50, 3, 3))),
+        ("?per_page=100&page=2", 11, "label 100", None),
+    ] {
+        let response = world.get(&format!("{path}{query}")).await;
+        let list = body(&response);
+        assert_eq!(list.as_array().unwrap().len(), count, "{query}");
+        assert_eq!(list[0]["name"], first, "{query}");
+        let expected = next.map(|(size, next, last)| {
+            format!("{}, {}", to(size, next, "next"), to(size, last, "last"))
+        });
+        assert_eq!(link(&response), expected.as_deref(), "{query}");
+    }
+    let beyond = world.get(&format!("{path}?per_page=100&page=9")).await;
+    assert_eq!((body(&beyond), link(&beyond)), (json!([]), None));
+}
+
+#[tokio::test]
+async fn a_label_and_a_rule_are_those_that_a_test_added() {
+    let world = world().await;
+    world.fake.add_label(SCRATCH, "bug");
+    let labels = world.get(&format!("/repos/{SCRATCH}/labels")).await;
+    assert_eq!(
+        body(&labels),
+        json!([{ "name": "bug", "color": "ededed", "default": false, "description": null }])
+    );
+    let entry = json!({ "type": "creation", "ruleset_id": 28_195_358 });
+    world
+        .fake
+        .add_rule(SCRATCH, "factory/issue-1", entry.clone());
+    let rules = format!("/repos/{SCRATCH}/rules/branches");
+    let listed = world.get(&format!("{rules}/factory/issue-1")).await;
+    assert_eq!(body(&listed), json!([entry]));
+    let main = world.get(&format!("{rules}/main")).await;
+    assert_eq!((main.status, body(&main)), (StatusCode::OK, json!([])));
+}
+
+#[tokio::test]
+async fn the_permission_is_that_of_the_role() {
+    let world = world().await;
+    let stranger = Actor::user("octocat", 583_231);
+    world.fake.open_issue(SCRATCH, Some(&stranger), "", "");
+    let ask = async |login: &str| {
+        let path = format!("/repos/{SCRATCH}/collaborators/{login}/permission");
+        world.get(&path).await
+    };
+    assert_eq!(
+        body(&ask("octocat").await),
+        json!({
+            "permission": "read", "role_name": "read",
+            "user": { "login": "octocat", "id": 583_231, "type": "User" },
+        })
+    );
+    let bot = world.fake.bot(1).unwrap();
+    assert_eq!(
+        body(&ask("app-a%5Bbot%5D").await),
+        json!({
+            "permission": "none", "role_name": "",
+            "user": { "login": "app-a[bot]", "id": bot.id(), "type": "Bot" },
+        })
+    );
+    for (role, permission) in [
+        ("admin", "admin"),
+        ("maintain", "write"),
+        ("write", "write"),
+        ("triage", "read"),
+    ] {
+        world.fake.set_role(SCRATCH, &stranger, role);
+        let answer = body(&ask("octocat").await);
+        assert_eq!(
+            (&answer["permission"], &answer["role_name"]),
+            (&json!(permission), &json!(role))
+        );
+    }
+    assert_eq!(ask("app-a").await.status, StatusCode::NOT_FOUND);
+    // An account that a change named is known too.
+    let editor = Actor::user("editor", 5);
+    let change = Change::Title("Theirs");
+    world.fake.change_issue(SCRATCH, 1, Some(&editor), change);
+    assert_eq!(ask("editor").await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn each_app_has_a_bot_account() {
+    let world = world().await;
+    let bot = world.fake.bot(1).unwrap();
+    assert_eq!(bot.id(), 300_000_001);
+    assert_eq!(world.fake.bot(2), None);
+    let account = world.get("/users/app-a%5Bbot%5D").await;
+    assert_eq!(
+        body(&account),
+        json!({ "login": "app-a[bot]", "id": bot.id(), "type": "Bot" })
+    );
+    let none = world.get("/users/app-a").await;
+    assert_eq!(none.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_read_takes_a_token_of_its_repository() {
+    let world = world().await;
+    let labels = |name: &str| format!("/repos/{name}/labels");
+    let other = world.get(&labels(OTHER)).await;
+    assert_eq!(other.status, StatusCode::NOT_FOUND);
+    let unknown = world.get(&format!("/repos/{SCRATCH}/unknown")).await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    for request in [
+        Request::get(labels(SCRATCH), Auth::None),
+        Request::query("query { x }", json!({}), Auth::None),
+    ] {
+        let refused = world.send(request).await;
+        assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    }
+    let user = Request::get("/users/app-a%5Bbot%5D", Auth::None);
+    assert_eq!(world.send(user).await.status, StatusCode::NOT_FOUND);
+
+    let document = "query { repository(owner: $o, name: $n) { issue(number: 1) { title } } }";
+    world.fake.open_issue(OTHER, None, "", "");
+    let answer = world
+        .ask(document, json!({ "o": "sapientpants", "n": "other" }))
+        .await;
+    assert_eq!(answer["data"], json!({ "repository": null }));
+    assert_eq!(error(&answer).0, "NOT_FOUND");
+}
+
+#[tokio::test]
+async fn an_issue_that_is_not_there_is_null_with_an_error() {
+    let world = world().await;
+    let answer = world.issue(9, "title").await;
+    assert_eq!(answer["data"], json!({ "repository": { "issue": null } }));
+    assert_eq!(
+        error(&answer),
+        (
+            "NOT_FOUND",
+            "Could not resolve to an Issue with the number of 9."
+        )
+    );
+}
+
+#[tokio::test]
+async fn an_answer_holds_what_is_selected_and_an_unknown_field_is_an_error() {
+    let world = world().await;
+    let number = world.open();
+    assert_eq!(number, 1);
+    assert_eq!(world.open(), 2);
+    assert_eq!(
+        world
+            .issue(number, "title state lastEditedAt author { login }")
+            .await,
+        json!({
+            "title": "Title 0", "state": "OPEN", "lastEditedAt": null,
+            "author": { "login": "sapientpants" },
+        })
+    );
+    let answer = world.issue(number, "author { name }").await;
+    assert_eq!(answer["data"], Value::Null);
+    assert_eq!(
+        error(&answer),
+        (
+            "undefinedField",
+            "Field 'name' doesn't exist on type 'User'"
+        )
+    );
+    let answer = world.issue(number, "comments(last: 1) { edges }").await;
+    assert_eq!(error(&answer).0, "undefinedField");
+}
+
+#[tokio::test]
+async fn a_fragment_selects_for_its_type_and_for_an_actor() {
+    let world = world().await;
+    let number = world.open();
+    let document = "query Q($n: Int!) {
+        repository(owner: $o, name: $r) { issue(number: $n) { author { ...who } } }
+    }
+    fragment who on Actor { __typename, ... on User { databaseId } ... on Bot { login } }";
+    let mut variables = json!({ "o": "sapientpants", "r": "sf-scratch", "n": number });
+    let answer = world.ask(document, variables.clone()).await;
+    assert_eq!(
+        answer["data"]["repository"]["issue"]["author"],
+        json!({ "__typename": "User", "databaseId": 305_936 })
+    );
+    let bot = world.fake.bot(1).unwrap();
+    variables["n"] = json!(world.fake.open_issue(SCRATCH, Some(&bot), "", ""));
+    let answer = world.ask(document, variables).await;
+    assert_eq!(
+        answer["data"]["repository"]["issue"]["author"],
+        json!({ "__typename": "Bot", "login": "app-a" })
+    );
+    let answer = world.issue(number, "author { ...who }").await;
+    assert_eq!(error(&answer).0, "undefinedFragment");
+}
+
+#[tokio::test]
+async fn a_document_that_the_fake_cannot_read_is_an_error() {
+    let world = world().await;
+    for (document, message) in [
+        ("mutation { x }", "Unexpected \"mutation\""),
+        ("query", "Unexpected end of document"),
+        ("query { x", "Unexpected end of document"),
+        ("query { x(a 1) }", "Unexpected \"1\""),
+        ("query { 1 }", "Unexpected \"1\""),
+        ("query { _x: y }", "Unexpected \":\""),
+        ("fragment f at T { x }", "Unexpected \"at\""),
+    ] {
+        let answer = world.ask(document, json!({})).await;
+        assert_eq!(error(&answer), ("SYNTAX", message), "{document}");
+    }
+}
+
+#[tokio::test]
+async fn the_edit_history_is_the_text_as_created_and_the_newest_99_edits() {
+    let world = world().await;
+    let number = world.open();
+    let created = iso(world.fake.now());
+    let all = "userContentEdits(first: 100) {
+        totalCount pageInfo { hasNextPage } nodes { editedAt editor { login } }
+    } lastEditedAt body";
+    let read = world.issue(number, all).await;
+    assert_eq!(read["userContentEdits"]["totalCount"], 0);
+
+    let stranger = Actor::user("octocat", 583_231);
+    for at in 1..=100 {
+        world.fake.advance(Duration::from_secs(1));
+        let actor = if at == 1 { &stranger } else { &world.operator };
+        let body = format!("Body {at}.");
+        world
+            .fake
+            .change_issue(SCRATCH, number, Some(actor), Change::Body(&body));
+        let read = world.issue(number, all).await;
+        let edits = &read["userContentEdits"];
+        let count = (at + 1).min(100);
+        assert_eq!(edits["totalCount"], count);
+        assert_eq!(edits["nodes"].as_array().unwrap().len(), count);
+        assert_eq!(edits["pageInfo"]["hasNextPage"], false);
+        // The newest comes first, and the text as created last.
+        let now = iso(world.fake.now());
+        assert_eq!(read["body"], body);
+        assert_eq!(read["lastEditedAt"], now);
+        assert_eq!(edits["nodes"][0]["editedAt"], now);
+        let last = &edits["nodes"][count - 1];
+        assert_eq!(last["editedAt"], created);
+        assert_eq!(last["editor"]["login"], "sapientpants");
+        // The first edit leaves the list with the hundredth.
+        let first = &edits["nodes"][count - 2]["editor"]["login"];
+        assert_eq!(first == "octocat", at < 100);
+    }
+}
+
+#[tokio::test]
+async fn the_edit_history_has_the_limits_that_p_8_met() {
+    let world = world().await;
+    let number = world.open();
+    for body in ["Body 1.", "Body 2."] {
+        world.change(number, Change::Body(body));
+    }
+    let edits = async |arguments: &str| {
+        let selection = format!(
+            "userContentEdits{arguments} {{ pageInfo {{ hasNextPage hasPreviousPage }} nodes {{ editedAt }} }}"
+        );
+        world.issue(number, &selection).await
+    };
+    let page = edits("(first: 2)").await;
+    assert_eq!(
+        page["userContentEdits"]["pageInfo"],
+        json!({ "hasNextPage": true, "hasPreviousPage": false })
+    );
+    assert_eq!(
+        error(&edits("(first: 101)").await),
+        (
+            "EXCESSIVE_PAGINATION",
+            "Requesting 101 records on the `userContentEdits` connection exceeds the `first` limit of 100 records."
+        )
+    );
+    assert_eq!(error(&edits("").await).0, "MISSING_PAGINATION_BOUNDARIES");
+    for not_built in [
+        "(first: 1, before: $o)",
+        "(first: 1, after: $o)",
+        "(first: 1, itemTypes: [X])",
+    ] {
+        assert_eq!(error(&edits(not_built).await).0, "NOT_BUILT", "{not_built}");
+    }
+}
+
+#[tokio::test]
+async fn a_change_leaves_its_trace_and_one_that_changes_nothing_leaves_none() {
+    let world = world().await;
+    let number = world.open();
+    for change in [
+        Change::Title("Title 0"),
+        Change::Body("Body 0."),
+        Change::Unlabel("bug"),
+        Change::DeleteOldestComment,
+        Change::Title("Title 1"),
+        Change::Label("bug"),
+        Change::Label("bug"),
+        Change::Label("risk:low"),
+        Change::Unlabel("bug"),
+        Change::Close,
+    ] {
+        world.change(number, change);
+    }
+    let selection = format!(
+        "title state labels(first: 5) {{ nodes {{ name }} }}
+         userContentEdits(first: 5) {{ totalCount }}
+         timelineItems(last: 101, {THREE}) {{ nodes {{
+            __typename ... on LabeledEvent {{ label {{ name }} actor {{ login }} }}
+         }} }}"
+    );
+    assert_eq!(
+        world.issue(number, &selection).await,
+        json!({
+            "title": "Title 1", "state": "CLOSED",
+            "labels": { "nodes": [{ "name": "risk:low" }] },
+            "userContentEdits": { "totalCount": 0 },
+            "timelineItems": { "nodes": [
+                { "__typename": "RenamedTitleEvent" },
+                {
+                    "__typename": "LabeledEvent",
+                    "label": { "name": "bug" }, "actor": { "login": "sapientpants" },
+                },
+                {
+                    "__typename": "LabeledEvent",
+                    "label": { "name": "risk:low" }, "actor": { "login": "sapientpants" },
+                },
+                { "__typename": "UnlabeledEvent" },
+            ] },
+        })
+    );
+    // The filter takes the types that it names.
+    let labeled = "timelineItems(last: 1, itemTypes: [LABELED_EVENT]) {
+        totalCount nodes { ... on LabeledEvent { label { name } } }
+    }";
+    assert_eq!(
+        world.issue(number, labeled).await["timelineItems"],
+        json!({ "totalCount": 2, "nodes": [{ "label": { "name": "risk:low" } }] })
+    );
+}
+
+#[tokio::test]
+async fn a_list_pages_from_either_end_and_a_cursor_names_an_item() {
+    let world = world().await;
+    let number = world.open();
+    for at in 1..=5 {
+        world.change(number, Change::Comment(&format!("Comment {at}.")));
+    }
+    let comments = async |arguments: String| {
+        let selection = format!(
+            "comments({arguments}) {{
+                totalCount nodes {{ body }}
+                pageInfo {{ hasNextPage hasPreviousPage startCursor endCursor }}
+            }}"
+        );
+        let page = world.issue(number, &selection).await;
+        assert!(page["errors"].is_null(), "{page}");
+        page["comments"].clone()
+    };
+    let numbers = |page: &Value| -> Vec<char> {
+        let nodes = page["nodes"].as_array().unwrap();
+        nodes
+            .iter()
+            .filter_map(|node| node["body"].as_str()?.chars().nth(8))
+            .collect()
+    };
+    let info = |page: &Value| {
+        (
+            page["pageInfo"]["hasNextPage"] == true,
+            page["pageInfo"]["hasPreviousPage"] == true,
+        )
+    };
+    let oldest = comments("first: 2".to_owned()).await;
+    assert_eq!(numbers(&oldest), ['1', '2']);
+    assert_eq!(info(&oldest), (true, false));
+    let newest = comments("last: 2".to_owned()).await;
+    assert_eq!(numbers(&newest), ['4', '5']);
+    assert_eq!(info(&newest), (false, true));
+    assert_eq!(newest["totalCount"], 5);
+    let all = comments("last: 5".to_owned()).await;
+    assert_eq!(numbers(&all), ['1', '2', '3', '4', '5']);
+    assert_eq!(info(&all), (false, false));
+    assert_eq!(
+        all["pageInfo"]["endCursor"],
+        newest["pageInfo"]["endCursor"]
+    );
+
+    // The page before a cursor is the same after a comment was added, and
+    // the count is that of the list as it then is.
+    let document = "query { repository(owner: $o, name: $r) { issue(number: $n) {
+        comments(last: 2, before: $before) {
+            totalCount nodes { body } pageInfo { hasPreviousPage }
+        }
+    } } }";
+    let before = async |cursor: &Value| {
+        let variables = json!({
+            "o": "sapientpants", "r": "sf-scratch", "n": number, "before": cursor,
+        });
+        world.ask(document, variables).await
+    };
+    let cursor = &newest["pageInfo"]["startCursor"];
+    for count in [5, 6] {
+        let answer = before(cursor).await;
+        let page = &answer["data"]["repository"]["issue"]["comments"];
+        assert_eq!(numbers(page), ['2', '3']);
+        assert_eq!(info(page), (false, true));
+        assert_eq!(page["totalCount"], count);
+        world.change(number, Change::MinimisedComment("Comment 6."));
+    }
+    // And after the comment that the cursor names was deleted.
+    for _ in 0..4 {
+        world.change(number, Change::DeleteOldestComment);
+    }
+    let answer = before(cursor).await;
+    let page = &answer["data"]["repository"]["issue"]["comments"];
+    assert_eq!((numbers(page), info(page)), (vec![], (false, false)));
+    assert_eq!(page["totalCount"], 3);
+
+    let answer = before(&json!("no cursor")).await;
+    assert_eq!(error(&answer).0, "INVALID_CURSOR_ARGUMENTS");
+}
+
+#[tokio::test]
+async fn a_comment_has_its_author_its_time_and_whether_it_is_minimised() {
+    let world = world().await;
+    let number = world.open();
+    world.change(number, Change::Comment("Shown."));
+    let hidden = Change::MinimisedComment("Hidden.");
+    world.fake.change_issue(SCRATCH, number, None, hidden);
+    let selection = "comments(last: 5) {
+        nodes { author { login } createdAt isMinimized body }
+    }";
+    let now = iso(world.fake.now());
+    assert_eq!(
+        world.issue(number, selection).await["comments"]["nodes"],
+        json!([
+            {
+                "author": { "login": "sapientpants" }, "createdAt": now,
+                "isMinimized": false, "body": "Shown.",
+            },
+            { "author": null, "createdAt": now, "isMinimized": true, "body": "Hidden." },
+        ])
+    );
+}

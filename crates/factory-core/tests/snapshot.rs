@@ -426,3 +426,48 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn the_walk_goes_on_until_a_comment_does_not_fit_or_the_body_is_over_its_cap() {
+    use factory_core::snapshot::walk_goes_on;
+    let goes_on = |body: &str, bodies: &[(usize, bool)]| {
+        let bodies: Vec<(String, bool)> = bodies
+            .iter()
+            .map(|(size, admitted)| ("x".repeat(*size), *admitted))
+            .collect();
+        let comments: Vec<Comment<'_>> = bodies
+            .iter()
+            .map(|(body, admitted)| Comment {
+                author: "operator",
+                created_at: "2026-11-20T20:10:25Z",
+                body,
+                admitted: *admitted,
+            })
+            .collect();
+        walk_goes_on(&Texts {
+            title: "",
+            body,
+            comments: &comments,
+            total_count: comments.len(),
+            oldest_read: false,
+        })
+    };
+    let (kib_8, kib_32) = (8 * 1024, "x".repeat(32 * 1024));
+    assert!(goes_on("", &[]));
+    // The body and four comments of 8 KiB are the 64 KiB.
+    assert!(goes_on(&kib_32, &[(kib_8, true); 4]));
+    assert!(!goes_on(
+        &kib_32,
+        &[
+            (1, true),
+            (kib_8, true),
+            (kib_8, true),
+            (kib_8, true),
+            (kib_8, true)
+        ]
+    ));
+    // Neither a comment over its own cap nor one that is not admitted ends it.
+    assert!(goes_on(&kib_32, &[(kib_8 + 1, true); 5]));
+    assert!(goes_on(&kib_32, &[(kib_8, false); 5]));
+    assert!(!goes_on(&format!("{kib_32}x"), &[]));
+}

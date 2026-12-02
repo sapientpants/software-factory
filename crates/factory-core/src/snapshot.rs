@@ -119,6 +119,47 @@ pub fn snapshot(texts: &Texts<'_>) -> Result<Snapshot, BodyTooLarge> {
     if body.text.len() > BODY_CAP {
         return Err(BodyTooLarge { title, body });
     }
+    let (comments, did_not_fit) = walk(texts, &title, &body);
+    let read = texts.comments.len();
+    let left_out = match did_not_fit {
+        Some(at) => texts.total_count.saturating_sub(read - at - 1),
+        None if texts.oldest_read => 0,
+        None => texts.total_count.saturating_sub(read),
+    };
+    let snapshot_sha256 = snapshot_hash(&title.text, &body.text, &comments, left_out);
+    let title_body_sha256 = {
+        let mut hash = Framed::default();
+        hash.text(texts.title);
+        hash.text(texts.body);
+        hash.finish()
+    };
+    Ok(Snapshot {
+        title,
+        body,
+        comments,
+        left_out,
+        snapshot_sha256,
+        title_body_sha256,
+    })
+}
+
+/// Whether the walk of SEC-4 goes on past the comments of `texts`, so that
+/// the claim reads the page before them (GH-21): the body is within its cap,
+/// and each comment that SEC-3 admits fitted or is over its own cap.
+#[must_use]
+pub fn walk_goes_on(texts: &Texts<'_>) -> bool {
+    let body = sanitise(texts.body);
+    body.text.len() <= BODY_CAP && walk(texts, &sanitise_title(texts.title), &body).1.is_none()
+}
+
+/// The walk back from the newest comment (SEC-4): the comments of the
+/// snapshot, in the order written, and the index of the first that did not
+/// fit, which ended the walk.
+fn walk(
+    texts: &Texts<'_>,
+    title: &Sanitised,
+    body: &Sanitised,
+) -> (Vec<SnapshotComment>, Option<usize>) {
     let mut room = TOTAL_CAP.saturating_sub(title.text.len() + body.text.len());
     let mut comments = Vec::new();
     let mut did_not_fit = None;
@@ -148,27 +189,7 @@ pub fn snapshot(texts: &Texts<'_>) -> Result<Snapshot, BodyTooLarge> {
         });
     }
     comments.reverse();
-    let read = texts.comments.len();
-    let left_out = match did_not_fit {
-        Some(at) => texts.total_count.saturating_sub(read - at - 1),
-        None if texts.oldest_read => 0,
-        None => texts.total_count.saturating_sub(read),
-    };
-    let snapshot_sha256 = snapshot_hash(&title.text, &body.text, &comments, left_out);
-    let title_body_sha256 = {
-        let mut hash = Framed::default();
-        hash.text(texts.title);
-        hash.text(texts.body);
-        hash.finish()
-    };
-    Ok(Snapshot {
-        title,
-        body,
-        comments,
-        left_out,
-        snapshot_sha256,
-        title_body_sha256,
-    })
+    (comments, did_not_fit)
 }
 
 /// `snapshot_sha256` (SEC-4): the title and the body as sanitised, the

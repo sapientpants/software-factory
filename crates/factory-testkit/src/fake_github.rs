@@ -1,11 +1,12 @@
-//! `fake-github`: a stateful HTTP fake of the REST calls that the gateway
-//! makes, hosted by the test process (19.4, D-46).
+//! `fake-github`: a stateful HTTP fake of the REST calls and the GraphQL
+//! queries that the gateway makes, hosted by the test process (19.4, D-46).
 //!
 //! It starts here with the calls of App authentication (GH-12) and of the
 //! App check of `sf doctor` (CLI-1), and each later call joins it in the
 //! change that adds the call to the adapter. Where a probe saw GitHub answer
 //! a call, the fake answers as GitHub did: `docs/research/17-scratch-app.md`
-//! and probe P-5 of `docs/research/probes.md`, as the scratch App.
+//! and probes P-5, P-8, P-25 and P-45 of `docs/research/probes.md`, as the
+//! scratch App.
 //!
 //! | Call | Credential | Answer |
 //! |---|---|---|
@@ -13,12 +14,24 @@
 //! | `GET /repos/{o}/{r}/installation` | the App's token | the installation, or `404 Not Found` where the App is not installed on the repository, as in `17-scratch-app` |
 //! | `POST /app/installations/{id}/access_tokens` | the App's token | `201` with a token valid for one hour, its permissions and the repositories that `repositories` named, as in P-5 |
 //! | `GET /installation/repositories` | an installation token | the repositories that the token was restricted to, as in P-5 |
+//! | `GET /repos/{o}/{r}/labels` | an installation token of the repository, as for each call below | its labels, as in P-25 |
+//! | `GET /repos/{o}/{r}/rules/branches/{branch}` | | the rules that a test gave the name, whether or not there is such a ref, as in P-45 |
+//! | `GET /repos/{o}/{r}/collaborators/{username}/permission` | | the permission and the role, as in P-8: `read` for a User without a role, `none` and an empty role for a bot. An account that the fake does not know gets a 404, which was not observed |
+//! | `GET /users/{login}` | any installation token | the account, a bot under its login with `[bot]`, as in P-8 |
+//! | `POST /graphql` | | a query of one issue, with its labels, its edit history, its events and its comments, each list in pages as in P-8. An issue that is not there is null, with an error of type `NOT_FOUND`, as GitHub answered the adapter's query on 2026-12-01, sent with the operator's token |
+//!
+//! A list of the REST API comes in pages of 30, or of `per_page` up to 100,
+//! with a `Link` header that names the next page and the last one, as P-8 saw
+//! for the events of an issue. A page after the last is empty.
 //!
 //! The fake verifies the signature of a JSON Web Token with the public key
 //! of the App it names, and that it is no longer valid than the ten
 //! minutes GitHub accepts. Every response names the API version that the
 //! request named, in `X-GitHub-Api-Version-Selected`, as GitHub did in P-5.
 //! Every request is recorded, credentials as their kind alone.
+
+mod graphql;
+mod repository;
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -42,11 +55,18 @@ use tokio::task::JoinSet;
 
 use crate::app_key::MadeUpKey;
 
+use self::graphql::{Failed, Node, Query};
+pub use self::repository::{Actor, Change};
+use self::repository::{Issue, Repository};
+
 /// How long an installation token is valid, as in P-5.
 pub const TOKEN_LIFETIME: Duration = Duration::from_secs(3600);
 
 /// The longest a JSON Web Token may be valid, as GitHub documents it.
 pub const JWT_LIMIT: Duration = Duration::from_secs(600);
+
+/// What the id of an App's bot account is above the id of the App.
+const BOT_IDS: u64 = 300_000_000;
 
 /// The version that GitHub selects where a request names none.
 const DEFAULT_VERSION: &str = "2022-11-28";
@@ -95,6 +115,7 @@ pub struct Issued {
 struct App {
     id: u64,
     slug: String,
+    bot: Actor,
     public_der: Vec<u8>,
     permissions: BTreeMap<String, String>,
 }
@@ -119,6 +140,11 @@ struct State {
     now: SystemTime,
     /// Answers that the next requests get in place of their own, in order.
     refusals: std::collections::VecDeque<Refusal>,
+    /// The repositories, as `owner/repo`.
+    repositories: BTreeMap<String, Repository>,
+    /// The accounts, by their login in REST: the last that a test named by
+    /// a login has it.
+    accounts: BTreeMap<String, Actor>,
 }
 
 /// An answer that a request gets in place of its own: a status, its
@@ -158,6 +184,8 @@ impl Default for State {
             next_id: 0,
             now: UNIX_EPOCH,
             refusals: std::collections::VecDeque::new(),
+            repositories: BTreeMap::new(),
+            accounts: BTreeMap::new(),
         }
     }
 }
@@ -170,6 +198,14 @@ impl State {
     fn id(&mut self) -> u64 {
         self.next_id += 1;
         1_000_000 + self.next_id
+    }
+
+    fn know(&mut self, actor: &Actor) {
+        self.accounts.insert(actor.rest_login(), actor.clone());
+    }
+
+    fn repository(&mut self, name: &str) -> &mut Repository {
+        self.repositories.entry(name.to_owned()).or_default()
     }
 }
 
@@ -238,9 +274,13 @@ impl FakeGitHub {
     /// Adds an App with `id` and `slug`, whose key is `key` and which asks
     /// for `permissions`.
     pub fn add_app(&self, id: u64, slug: &str, key: &MadeUpKey, permissions: &[(&str, &str)]) {
-        lock(&self.state).apps.push(App {
+        let mut state = lock(&self.state);
+        let bot = Actor::bot(slug, BOT_IDS + id);
+        state.know(&bot);
+        state.apps.push(App {
             id,
             slug: slug.to_owned(),
+            bot,
             public_der: key.public_der.clone(),
             permissions: map(permissions),
         });
@@ -269,6 +309,86 @@ impl FakeGitHub {
             permissions: map(permissions),
         });
         id
+    }
+
+    /// The bot account of the App `app`, whose id is not the App's (P-8).
+    #[must_use]
+    pub fn bot(&self, app: u64) -> Option<Actor> {
+        lock(&self.state)
+            .apps
+            .iter()
+            .find(|known| known.id == app)
+            .map(|known| known.bot.clone())
+    }
+
+    /// Adds the label `name` to `repository`, `owner/repo`.
+    pub fn add_label(&self, repository: &str, name: &str) {
+        let mut state = lock(&self.state);
+        state.repository(repository).labels.push(name.to_owned());
+    }
+
+    /// Adds `entry` to the rules that GitHub lists for the name `branch`.
+    pub fn add_rule(&self, repository: &str, branch: &str, entry: Value) {
+        let mut state = lock(&self.state);
+        let rules = &mut state.repository(repository).rules;
+        rules.entry(branch.to_owned()).or_default().push(entry);
+    }
+
+    /// Gives `actor` the role `role` on `repository`. The login of `actor`
+    /// is then that account's, also where another had it.
+    pub fn set_role(&self, repository: &str, actor: &Actor, role: &str) {
+        let mut state = lock(&self.state);
+        state.know(actor);
+        let roles = &mut state.repository(repository).roles;
+        roles.insert(actor.rest_login(), role.to_owned());
+    }
+
+    /// Opens an issue of `author` at the fake's time, and gives its number.
+    /// An `author` of none is one that GitHub does not name.
+    pub fn open_issue(
+        &self,
+        repository: &str,
+        author: Option<&Actor>,
+        title: &str,
+        body: &str,
+    ) -> u64 {
+        let mut state = lock(&self.state);
+        if let Some(author) = author {
+            state.know(author);
+        }
+        let issue = Issue::new(state.now, author.cloned(), title, body);
+        let issues = &mut state.repository(repository).issues;
+        let number = issues.last_key_value().map_or(1, |(last, _)| last + 1);
+        issues.insert(number, issue);
+        number
+    }
+
+    /// Makes `change` to the issue `number` as `actor`, at the fake's time.
+    /// An `actor` of none is one that GitHub does not name.
+    pub fn change_issue(
+        &self,
+        repository: &str,
+        number: u64,
+        actor: Option<&Actor>,
+        change: Change<'_>,
+    ) {
+        let mut state = lock(&self.state);
+        if let Some(actor) = actor {
+            state.know(actor);
+        }
+        let state = &mut *state;
+        let (now, next) = (state.now, &mut state.next_id);
+        if let Some(issue) = state
+            .repositories
+            .get_mut(repository)
+            .and_then(|repository| repository.issues.get_mut(&number))
+        {
+            let id = || {
+                *next += 1;
+                *next
+            };
+            issue.change(actor, now, id, change);
+        }
     }
 
     /// Gives each of the next `times` requests `refusal` in place of its own
@@ -408,6 +528,10 @@ async fn answer(request: Request<Incoming>, state: &Mutex<State>) -> Answer {
             body.as_ref(),
         ),
     };
+    let (value, link) = match value {
+        Value::Array(items) => page(items, &path),
+        value => (value, None),
+    };
     let mut response = Response::new(Full::new(Bytes::from(value.to_string())));
     *response.status_mut() = status;
     let headers = response.headers_mut();
@@ -418,6 +542,9 @@ async fn answer(request: Request<Incoming>, state: &Mutex<State>) -> Answer {
         ) {
             headers.insert(name, value);
         }
+    }
+    if let Some(link) = link.and_then(|link| hyper::header::HeaderValue::from_str(&link).ok()) {
+        headers.insert(hyper::header::LINK, link);
     }
     headers.insert(
         hyper::header::CONTENT_TYPE,
@@ -442,6 +569,31 @@ fn error(status: StatusCode, message: &str) -> (StatusCode, Value) {
     )
 }
 
+/// The page of `items` that the query of `path` asks for, and its `Link`
+/// header where there is a next page.
+fn page(items: Vec<Value>, path: &str) -> (Value, Option<String>) {
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let number = |name: &str| {
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(key, _)| *key == name)
+            .and_then(|(_, value)| value.parse::<usize>().ok())
+            .filter(|number| *number > 0)
+    };
+    let size = number("per_page").unwrap_or(30).min(100);
+    let at = number("page").unwrap_or(1);
+    let last = items.len().div_ceil(size);
+    let link = (at < last).then(|| {
+        let to = |page: usize, rel: &str| {
+            format!("<https://api.github.com{path}?per_page={size}&page={page}>; rel=\"{rel}\"")
+        };
+        format!("{}, {}", to(at + 1, "next"), to(last, "last"))
+    });
+    let items = items.into_iter().skip((at - 1) * size).take(size);
+    (items.collect(), link)
+}
+
 fn not_found() -> (StatusCode, Value) {
     error(StatusCode::NOT_FOUND, "Not Found")
 }
@@ -455,6 +607,11 @@ fn route(
     body: Option<&Value>,
 ) -> (StatusCode, Value) {
     let path = path.split_once('?').map_or(path, |(path, _)| path);
+    let path = &path.replace("%5B", "[").replace("%5D", "]");
+    let token = bearer
+        .filter(|_| *credential == Credential::Token)
+        .and_then(|bearer| state.issued.iter().find(|issued| issued.token == bearer))
+        .cloned();
     let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     let jwt = match credential {
         Credential::Jwt(app) => Some(*app),
@@ -486,8 +643,115 @@ fn route(
             (Credential::Token, Some(token)) => repositories(state, token),
             _ => error(StatusCode::UNAUTHORIZED, "Bad credentials"),
         },
+        (&Method::GET, ["users", login]) if token.is_some() => state
+            .accounts
+            .get(*login)
+            .map_or_else(not_found, |account| (StatusCode::OK, account.rest())),
+        (&Method::POST, ["graphql"]) => match (token, body) {
+            (Some(token), Some(body)) => (StatusCode::OK, graphql(state, &token, body)),
+            _ => error(StatusCode::UNAUTHORIZED, "Bad credentials"),
+        },
+        (&Method::GET, ["repos", owner, repo, rest @ ..]) => {
+            read(state, token.as_ref(), &format!("{owner}/{repo}"), rest)
+        }
         _ => not_found(),
     }
+}
+
+/// A read of the repository `name`, which is not there for a token of
+/// another.
+fn read(state: &State, token: Option<&Issued>, name: &str, rest: &[&str]) -> (StatusCode, Value) {
+    let empty = Repository::default();
+    let repository = state.repositories.get(name).unwrap_or(&empty);
+    let (status, value) = match rest {
+        ["labels"] => {
+            let label = |name| json!({ "name": name, "color": "ededed", "default": false, "description": null });
+            (
+                StatusCode::OK,
+                repository.labels.iter().map(label).collect(),
+            )
+        }
+        ["rules", "branches", branch @ ..] => {
+            let rules = repository.rules.get(&branch.join("/"));
+            (StatusCode::OK, rules.cloned().unwrap_or_default().into())
+        }
+        ["collaborators", login, "permission"] => state
+            .accounts
+            .get(*login)
+            .map_or_else(not_found, |account| {
+                (StatusCode::OK, repository.permission(account))
+            }),
+        _ => return not_found(),
+    };
+    match token {
+        None => error(StatusCode::UNAUTHORIZED, "Bad credentials"),
+        Some(token) if !token.repositories.iter().any(|known| known == name) => not_found(),
+        Some(_) => (status, value),
+    }
+}
+
+/// The answer to the GraphQL query of `body`: its data, or its error.
+fn graphql(state: &State, token: &Issued, body: &Value) -> Value {
+    issue_query(state, token, body).map_or_else(
+        |failed| {
+            json!({
+                "data": failed.data,
+                "errors": [{ "type": failed.kind, "message": failed.message }],
+            })
+        },
+        |data| json!({ "data": data }),
+    )
+}
+
+/// The data of a query of one issue.
+fn issue_query(state: &State, token: &Issued, body: &Value) -> Result<Value, Failed> {
+    let document = body.get("query").and_then(Value::as_str).unwrap_or("");
+    let query = Query::read(document, body.get("variables").unwrap_or(&Value::Null))?;
+    let argument = |path: &[&str], name: &str| {
+        query
+            .arguments(path)
+            .and_then(|arguments| arguments.get(name))
+    };
+    let text = |name| argument(&["repository"], name).and_then(Value::as_str);
+    let name = format!(
+        "{}/{}",
+        text("owner").unwrap_or(""),
+        text("name").unwrap_or("")
+    );
+    let missing = |data: Value, message: String| Failed {
+        kind: "NOT_FOUND",
+        message,
+        data,
+    };
+    if !token.repositories.contains(&name) {
+        return Err(missing(
+            json!({ "repository": null }),
+            format!("Could not resolve to a Repository with the name '{name}'."),
+        ));
+    }
+    let number = argument(&["repository", "issue"], "number")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let issue = state
+        .repositories
+        .get(&name)
+        .and_then(|repository| repository.issues.get(&number))
+        .ok_or_else(|| {
+            missing(
+                json!({ "repository": { "issue": null } }),
+                format!("Could not resolve to an Issue with the number of {number}."),
+            )
+        })?;
+    let types: Vec<&str> = argument(&["repository", "issue", "timelineItems"], "itemTypes")
+        .and_then(Value::as_array)
+        .map(|types| types.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let object = |kind, name, node| Node::Object(kind, BTreeMap::from([(name, node)]));
+    query.answer(&object(
+        "Query",
+        "repository",
+        object("Repository", "issue", issue.node(&types)),
+    ))
 }
 
 fn get_app(state: &State, id: u64) -> (StatusCode, Value) {

@@ -66,9 +66,14 @@ impl Repository {
         &self.name
     }
 
+    /// The path of the repository.
+    pub(crate) fn path(&self) -> String {
+        format!("/repos/{}/{}", self.owner, self.name)
+    }
+
     /// The path of the App's installation on the repository.
     fn installation_path(&self) -> String {
-        format!("/repos/{}/{}/installation", self.owner, self.name)
+        format!("{}/installation", self.path())
     }
 }
 
@@ -169,6 +174,11 @@ impl App {
     #[must_use]
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// The gateway that every call goes through.
+    pub(crate) fn gateway(&self) -> &Gateway {
+        &self.gateway
     }
 
     /// A JSON Web Token of the App, made now.

@@ -5257,3 +5257,18 @@ In the steps `again` and `end` the script looked for the value of each token in 
 2. The row of this probe in 23.2.
 3. The weak point of `subscription` mode in 23.3.
 4. Decision D-56 in 23.1.
+
+## P-8: the claim's queries, and the account that the permission endpoint names
+
+Observed on 2026-12-01 for #199, by a session on the operator's Mac. The three GraphQL documents that the adapter then held (`crates/factory-github/src/issue.rs`) were sent with `gh api graphql`, on the operator's OAuth token, as reads alone: the first read for issue 133 of `sapientpants/sf-scratch`, the issue of the paging part above, then the older events and the older comments, each with the `startCursor` of the first read, and the first read once more for an issue number that does not exist. Nothing was written. No installation token was used, and the responses were not kept beyond what stands here.
+
+| Asked | Returned |
+|---|---|
+| The first read of issue 133 | No `errors` key. `state` `CLOSED`, no label, and the author as `User` with `databaseId` 305936. 100 entries of the edit history, `hasNextPage` false. 100 events and 100 comments, each with `hasPreviousPage` true, and a `totalCount` of 105 for the comments |
+| The events before its cursor | 13 events, `hasPreviousPage` false. The first is the rename by the scratch App, a `Bot` with `databaseId` 361295021 |
+| The comments before its cursor | 5 comments, `hasPreviousPage` false. The first is that of the scratch App |
+| The first read of issue 99999 | `data` with `repository.issue` null, and one error of type `NOT_FOUND`: "Could not resolve to an Issue with the number of 99999." |
+
+**The permission endpoint names the account.** The responses of 2026-11-25 ("P-8: the reads, as the App", above) hold a `user` object that its table leaves out, with `login`, `id` and `type`. The `id` is the account's: 305936 for `sapientpants`, 583231 for `octocat`, and 41898282 for `github-actions[bot]`, whose `type` is `Bot`. They are on the branch `prototype/app-token-probes`, in `crates/factory-github/prototype/app-token/responses/p8/`, as `2a-permission-operator.txt`, `2b-permission-stranger.txt` and `2c-permission-actions-bot.txt`.
+
+What changed in the spec: SEC-2 compares that `id` with the one that was read, and the row of P-46 is new, for what was not observed.

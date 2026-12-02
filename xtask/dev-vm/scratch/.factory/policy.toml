@@ -1,0 +1,27 @@
+# The policy of the scratch repository, the first that `sf` reads (SPEC
+# BOOT-6). It holds what the one real issue of M1a needs, and its verify
+# commands need nothing that M1a does not show a worker: no setup command
+# runs, the crate has no dependency, and no command reads the advisory
+# database, which a worker is shown from M1b (VAL-1a).
+schema_version = 1
+ecosystem = "rust"
+
+[models]
+implement = { id = "claude-opus-5-5", effort = "medium" }
+
+[verify]
+commands = [
+  "cargo fmt --all --check",
+  "cargo clippy --workspace --all-targets --locked -- -D warnings",
+  "cargo nextest run --workspace --locked",
+  "cargo test --doc --workspace --locked",
+]
+
+[tools]
+cargo-nextest = "0.9.152"
+
+[merge]
+strategy = "human"
+
+[paths]
+lockfiles = ["/Cargo.lock"]

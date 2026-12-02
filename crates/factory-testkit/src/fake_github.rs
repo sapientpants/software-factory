@@ -18,7 +18,8 @@
 //! | `GET /repos/{o}/{r}/rules/branches/{branch}` | | the rules that a test gave the name, whether or not there is such a ref, as in P-45 |
 //! | `GET /repos/{o}/{r}/collaborators/{username}/permission` | | the permission and the role, as in P-8: `read` for a User without a role, `none` and an empty role for a bot. An account that the fake does not know gets a 404, which was not observed |
 //! | `GET /users/{login}` | any installation token | the account, a bot under its login with `[bot]`, as in P-8 |
-//! | `POST /graphql` | | a query of one issue, with its labels, its edit history, its events and its comments, each list in pages as in P-8. An issue that is not there is null, with an error of type `NOT_FOUND`, as GitHub answered the adapter's query on 2026-12-01, sent with the operator's token |
+//! | `POST /repos/{o}/{r}/issues/{n}/comments` | an installation token that holds `issues: write` | `201` with the comment, written by the App's bot account, as GitHub documents it; `403 Resource not accessible by integration` for a token without that permission, and `404 Not Found` for an issue that is not there. None of it was observed |
+//! | `POST /graphql` | | a query of one issue, with its labels, its edit history, its events and its comments, each list in pages as in P-8. An issue that is not there is null, with an error of type `NOT_FOUND`, as GitHub answered the adapter's query on 2026-12-01, sent with the operator's token. And a query of the `node` of a comment, with its `bodyHTML` rendered after what P-15 saw (`render.rs`); a node that is not there is null, with an error of type `NOT_FOUND` |
 //!
 //! A list of the REST API comes in pages of 30, or of `per_page` up to 100,
 //! with a `Link` header that names the next page and the last one, as P-8 saw
@@ -31,6 +32,7 @@
 //! Every request is recorded, credentials as their kind alone.
 
 mod graphql;
+mod render;
 mod repository;
 
 use std::collections::BTreeMap;
@@ -651,6 +653,13 @@ fn route(
             (Some(token), Some(body)) => (StatusCode::OK, graphql(state, &token, body)),
             _ => error(StatusCode::UNAUTHORIZED, "Bad credentials"),
         },
+        (&Method::POST, ["repos", owner, repo, "issues", number, "comments"]) => write_comment(
+            state,
+            token.as_ref(),
+            &format!("{owner}/{repo}"),
+            number,
+            body,
+        ),
         (&Method::GET, ["repos", owner, repo, rest @ ..]) => {
             read(state, token.as_ref(), &format!("{owner}/{repo}"), rest)
         }
@@ -690,9 +699,88 @@ fn read(state: &State, token: Option<&Issued>, name: &str, rest: &[&str]) -> (St
     }
 }
 
+/// The prefix of the node id of a comment, before its id in REST.
+const COMMENT_NODE: &str = "IC_kwDOfake";
+
+/// A comment that the bot of the App of `token` writes on the issue `number`
+/// of the repository `name`.
+fn write_comment(
+    state: &mut State,
+    token: Option<&Issued>,
+    name: &str,
+    number: &str,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let Some(token) = token else {
+        return error(StatusCode::UNAUTHORIZED, "Bad credentials");
+    };
+    if !token.repositories.iter().any(|known| known == name) {
+        return not_found();
+    }
+    let installation = state
+        .installations
+        .iter()
+        .find(|installation| installation.id == token.installation);
+    let writes = installation.is_some_and(|installation| {
+        installation.permissions.get("issues").map(String::as_str) == Some("write")
+    });
+    if !writes {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Resource not accessible by integration",
+        );
+    }
+    let bot = installation.and_then(|installation| {
+        state
+            .apps
+            .iter()
+            .find(|app| app.id == installation.app)
+            .map(|app| app.bot.clone())
+    });
+    let Some(text) = body
+        .and_then(|body| body.get("body"))
+        .and_then(Value::as_str)
+    else {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid request.\n\n\"body\" wasn't supplied.",
+        );
+    };
+    let (Some(bot), Ok(number)) = (bot, number.parse::<u64>()) else {
+        return not_found();
+    };
+    let (id, now) = (state.id(), state.now);
+    let Some(issue) = state
+        .repositories
+        .get_mut(name)
+        .and_then(|repository| repository.issues.get_mut(&number))
+    else {
+        return not_found();
+    };
+    let comment = issue.add_comment(id, now, bot, text);
+    (
+        StatusCode::CREATED,
+        json!({
+            "id": comment.id,
+            "node_id": format!("{COMMENT_NODE}{}", comment.id),
+            "html_url": format!("https://github.com/{name}/issues/{number}#issuecomment-{}", comment.id),
+            "body": comment.body,
+            "user": comment.author.as_ref().map(Actor::rest),
+            "created_at": iso(comment.at),
+            "updated_at": iso(comment.at),
+        }),
+    )
+}
+
 /// The answer to the GraphQL query of `body`: its data, or its error.
 fn graphql(state: &State, token: &Issued, body: &Value) -> Value {
-    issue_query(state, token, body).map_or_else(
+    let document = body.get("query").and_then(Value::as_str).unwrap_or("");
+    let answered = match Query::read(document, body.get("variables").unwrap_or(&Value::Null)) {
+        Ok(query) if query.arguments(&["node"]).is_some() => node_query(state, token, &query),
+        Ok(query) => issue_query(state, token, &query),
+        Err(failed) => Err(failed),
+    };
+    answered.map_or_else(
         |failed| {
             json!({
                 "data": failed.data,
@@ -703,10 +791,50 @@ fn graphql(state: &State, token: &Issued, body: &Value) -> Value {
     )
 }
 
+/// The data of a query of the node of a comment, in a repository that
+/// `token` holds.
+fn node_query(state: &State, token: &Issued, query: &Query) -> Result<Value, Failed> {
+    let id = query
+        .arguments(&["node"])
+        .and_then(|arguments| arguments.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let found = id
+        .strip_prefix(COMMENT_NODE)
+        .and_then(|number| number.parse::<u64>().ok())
+        .and_then(|number| {
+            token.repositories.iter().find_map(|name| {
+                let repository = state.repositories.get(name)?;
+                repository
+                    .issues
+                    .values()
+                    .find_map(|issue| issue.comment(number))
+                    .map(|comment| (name, comment))
+            })
+        });
+    let Some((name, comment)) = found else {
+        return Err(Failed {
+            kind: "NOT_FOUND",
+            message: format!("Could not resolve to a node with the global id of '{id}'"),
+            data: json!({ "node": null }),
+        });
+    };
+    let node = Node::Object(
+        "IssueComment",
+        BTreeMap::from([
+            ("id", Node::Leaf(json!(id))),
+            ("body", Node::Leaf(json!(comment.body))),
+            (
+                "bodyHTML",
+                Node::Leaf(json!(render::body_html(&comment.body, name))),
+            ),
+        ]),
+    );
+    query.answer(&Node::Object("Query", BTreeMap::from([("node", node)])))
+}
+
 /// The data of a query of one issue.
-fn issue_query(state: &State, token: &Issued, body: &Value) -> Result<Value, Failed> {
-    let document = body.get("query").and_then(Value::as_str).unwrap_or("");
-    let query = Query::read(document, body.get("variables").unwrap_or(&Value::Null))?;
+fn issue_query(state: &State, token: &Issued, query: &Query) -> Result<Value, Failed> {
     let argument = |path: &[&str], name: &str| {
         query
             .arguments(path)
@@ -904,6 +1032,30 @@ fn repositories(state: &State, token: &str) -> (StatusCode, Value) {
 /// the fake holds no credential of anyone's.
 fn new_token(id: u64) -> String {
     format!("ghs_{id:036}")
+}
+
+/// The live links of HTML as GitHub renders it: for each link whose class
+/// is `user-mention` or `issue-link`, in the order of the HTML, that class.
+/// In probe P-15 a `user-mention` went with a notification and an
+/// `issue-link` with a cross-reference in every case (19.4).
+///
+/// A class is read from a `class="…"` attribute alone, so a text that names
+/// one is no link: GitHub writes the `"` of a text as `&quot;`.
+#[must_use]
+pub fn links(html: &str) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    for attribute in html.split("class=\"").skip(1) {
+        let classes = attribute.split('"').next().unwrap_or_default();
+        for class in classes.split_ascii_whitespace() {
+            if let Some(live) = ["user-mention", "issue-link"]
+                .into_iter()
+                .find(|live| *live == class)
+            {
+                found.push(live);
+            }
+        }
+    }
+    found
 }
 
 /// A time as GitHub writes it, `2026-11-25T22:16:05Z`, to the second.

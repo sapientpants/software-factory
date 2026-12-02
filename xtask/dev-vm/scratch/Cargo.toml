@@ -1,0 +1,16 @@
+[package]
+name = "sf-scratch"
+description = "The crate of the software factory's scratch repository"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# A workspace of its own: this repository has one crate.
+[workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

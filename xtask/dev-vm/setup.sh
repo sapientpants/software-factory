@@ -7,6 +7,12 @@
 #   xtask/dev-vm/setup.sh config
 #   xtask/dev-vm/setup.sh key <the scratch App's key file on the Mac>
 #   pbpaste | xtask/dev-vm/setup.sh token
+#   xtask/dev-vm/setup.sh tools
+#
+# `tools` runs after `cargo xtask check`, whose `mise install` in the VM
+# installed the toolchain and the check tools that it copies. `config` leaves
+# a configuration that differs as it is: to replace an older one, the operator
+# first removes it with `limactl shell sf-dev rm .config/sf/config.toml`.
 #
 # `token` reads what `claude setup-token` gave. A value goes to the VM over
 # standard input, so no command line holds one, and none is printed.
@@ -47,12 +53,13 @@ give() {
 }
 
 # The operator configuration of the VM, from the example of SPEC 16.4. The App
-# is the scratch App (docs/research/17-scratch-app.md). It names no toolchains
-# directory and no tools directory: the VM has neither yet.
+# is the scratch App (docs/research/17-scratch-app.md). The toolchains
+# directory and the tools directory are those that `tools` fills.
 config() {
   cat <<'TOML'
 schema_version = 1
 data_dir = "/srv/sf/data"
+tools_dir = "/srv/tools"
 
 [credentials]
 mode = "subscription"
@@ -67,6 +74,9 @@ level = "process"
 
 [agent]
 cli = "/opt/claude-code/claude"
+
+[ecosystem.rust]
+toolchains_dir = "/srv/rustup/toolchains"
 
 [prices."claude-opus-5-5"]
 input = 4.00
@@ -128,7 +138,60 @@ case "${1:-}" in
       echo "setup.sh: warning: the token has ${#token} bytes and those of P-42 had 108:" \
         "was it copied whole, and nothing else with it?" >&2
     ;;
+  tools)
+    # The toolchain and the check tools that the scratch repository's files
+    # name (WS-7, WS-7a), copied from what mise installed in the VM for the
+    # factory repository into the directories of the configuration above. Root
+    # owns them, so the VM's user can read them and replace nothing there.
+    scratch=$(dirname "$0")/scratch
+    channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$scratch/rust-toolchain.toml")
+    test -n "$channel" || fail "$scratch/rust-toolchain.toml names no channel"
+    # Each line `name = "version"` of the policy's table [tools].
+    tools=$(awk '/^\[/ { in_tools = ($0 == "[tools]"); next }
+      in_tools && /^[a-z][a-z0-9-]* = "[^"]*"$/ { gsub(/"/, "", $3); print $1 "@" $3 }' \
+      "$scratch/.factory/policy.toml")
+    # shellcheck disable=SC2016,SC2086 # the VM's shell expands it; one argument a tool
+    guest '
+      set -eu
+      channel=$1
+      shift
+      toolchain=$channel-$(uname -m)-unknown-linux-gnu
+      from=$HOME/.rustup/toolchains/$toolchain
+      test -x "$from/bin/cargo" || { echo "$from holds no toolchain: run cargo xtask check first" >&2; exit 1; }
+      sudo install -d -o root -g root -m 0755 /srv/rustup /srv/rustup/toolchains /srv/tools
+      if test -d "/srv/rustup/toolchains/$toolchain"; then
+        echo "/srv/rustup/toolchains/$toolchain is there already"
+      else
+        sudo cp -R "$from" "/srv/rustup/toolchains/.$toolchain"
+        sudo chown -R root:root "/srv/rustup/toolchains/.$toolchain"
+        sudo chmod -R go-w "/srv/rustup/toolchains/.$toolchain"
+        sudo mv "/srv/rustup/toolchains/.$toolchain" "/srv/rustup/toolchains/$toolchain"
+        echo "/srv/rustup/toolchains/$toolchain is written"
+      fi
+      for tool in "$@"; do
+        name=${tool%@*}
+        version=${tool#*@}
+        to=/srv/tools/$name/$version
+        if test -d "$to"; then
+          echo "$to is there already"
+          continue
+        fi
+        from=$HOME/.local/share/mise/installs/$name/$version
+        test -d "$from" || { echo "$from is not there: mise installed no $name $version" >&2; exit 1; }
+        sudo install -d -o root -g root -m 0755 "/srv/tools/$name" "/srv/tools/$name/.$version" "/srv/tools/$name/.$version/bin"
+        find "$from" -maxdepth 1 -type f -perm -u+x -exec sudo install -o root -g root -m 0755 {} "/srv/tools/$name/.$version/bin/" \;
+        # WS-7a: a tool is present where its bin holds an executable file.
+        test -n "$(ls "/srv/tools/$name/.$version/bin")" || {
+          sudo rm -rf "/srv/tools/$name/.$version"
+          echo "$from holds no executable file at its top" >&2
+          exit 1
+        }
+        sudo mv "/srv/tools/$name/.$version" "$to"
+        echo "$to is written: $(ls "$to/bin" | tr "\n" " ")"
+      done
+    ' "$channel" $tools
+    ;;
   *)
-    fail "usage: setup.sh config | setup.sh key <file> | setup.sh token"
+    fail "usage: setup.sh config | setup.sh key <file> | setup.sh token | setup.sh tools"
     ;;
 esac

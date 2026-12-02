@@ -7,6 +7,7 @@ use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
+use super::git::Git;
 use super::graphql::{Item, Node};
 use super::iso;
 
@@ -334,6 +335,8 @@ pub(super) struct Repository {
     pub roles: BTreeMap<String, String>,
     /// The issues, by their numbers.
     pub issues: BTreeMap<u64, Issue>,
+    /// The Git objects and the branches.
+    pub git: Git,
 }
 
 impl Repository {

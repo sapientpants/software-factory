@@ -1,0 +1,214 @@
+//! What `fake-github` holds of a repository's Git objects: its branches,
+//! with a commit at the head of each, the commit's tree and the blobs of its
+//! files, as the Git data API gives them (P-47).
+
+use std::collections::BTreeMap;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::{Value, json};
+
+/// The default branch of a repository that no test named another for.
+pub const DEFAULT_BRANCH: &str = "main";
+
+/// How many characters of base64 a line of a blob's `content` holds, as
+/// GitHub broke them in P-47.
+const BASE64_LINE: usize = 60;
+
+/// One entry of a tree that a test commits, at its path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Entry<'a> {
+    /// A regular file, mode `100644`, with its bytes.
+    File(&'a [u8]),
+    /// An executable file, mode `100755`, with its bytes.
+    Executable(&'a [u8]),
+    /// A symbolic link, mode `120000`, to its target.
+    Link(&'a str),
+    /// A submodule, mode `160000`.
+    Submodule,
+}
+
+/// A Git object, by its made-up SHA.
+enum Object {
+    Blob(Vec<u8>),
+    Tree(Vec<TreeEntry>),
+    Commit { tree: String },
+}
+
+/// One entry of a tree as the Git data API lists it.
+struct TreeEntry {
+    name: String,
+    mode: &'static str,
+    kind: &'static str,
+    sha: String,
+}
+
+/// An entry of a tree that is being built: a file where it holds an
+/// entry, and otherwise a directory.
+#[derive(Default)]
+struct Draft<'a> {
+    entry: Option<Entry<'a>>,
+    children: BTreeMap<&'a str, Draft<'a>>,
+}
+
+/// The Git objects of one repository.
+#[derive(Default)]
+pub(super) struct Git {
+    objects: BTreeMap<String, Object>,
+    /// The head of each branch, by its name.
+    branches: BTreeMap<String, String>,
+    /// The default branch, where a test named one.
+    default_branch: Option<String>,
+    next: u64,
+}
+
+impl Git {
+    /// The name of the default branch.
+    pub(super) fn default_branch(&self) -> &str {
+        self.default_branch.as_deref().unwrap_or(DEFAULT_BRANCH)
+    }
+
+    /// Makes `name` the default branch.
+    pub(super) fn set_default_branch(&mut self, name: &str) {
+        self.default_branch = Some(name.to_owned());
+    }
+
+    fn sha(&mut self) -> String {
+        self.next += 1;
+        format!("{:040x}", 0x00fa_4e00_0000_u64 + self.next)
+    }
+
+    fn store(&mut self, object: Object) -> String {
+        let sha = self.sha();
+        self.objects.insert(sha.clone(), object);
+        sha
+    }
+
+    /// Commits a tree of `files`, each at its path with `/` between the
+    /// names, to the head of the default branch, and gives the commit's SHA.
+    pub(super) fn commit(&mut self, files: &[(&str, Entry<'_>)]) -> String {
+        let mut root = BTreeMap::new();
+        for (path, entry) in files {
+            let mut directory = &mut root;
+            let mut names = path.split('/').peekable();
+            while let Some(name) = names.next() {
+                let draft: &mut Draft<'_> = directory.entry(name).or_default();
+                if names.peek().is_none() {
+                    draft.entry = Some(*entry);
+                    break;
+                }
+                draft.entry = None;
+                directory = &mut draft.children;
+            }
+        }
+        let tree = self.tree(&root);
+        let commit = self.store(Object::Commit { tree });
+        let branch = self.default_branch().to_owned();
+        self.branches.insert(branch, commit.clone());
+        commit
+    }
+
+    fn tree(&mut self, directory: &BTreeMap<&str, Draft<'_>>) -> String {
+        let mut entries = Vec::new();
+        for (name, draft) in directory {
+            let (mode, kind, sha) = match draft.entry {
+                None => ("040000", "tree", self.tree(&draft.children)),
+                Some(Entry::File(bytes)) => {
+                    ("100644", "blob", self.store(Object::Blob(bytes.to_vec())))
+                }
+                Some(Entry::Executable(bytes)) => {
+                    ("100755", "blob", self.store(Object::Blob(bytes.to_vec())))
+                }
+                Some(Entry::Link(target)) => (
+                    "120000",
+                    "blob",
+                    self.store(Object::Blob(target.as_bytes().to_vec())),
+                ),
+                // The commit of a submodule lies in another repository.
+                Some(Entry::Submodule) => ("160000", "commit", self.sha()),
+            };
+            entries.push(TreeEntry {
+                name: (*name).to_owned(),
+                mode,
+                kind,
+                sha,
+            });
+        }
+        self.store(Object::Tree(entries))
+    }
+
+    /// `GET /repos/{o}/{r}/git/ref/heads/{branch}`: the ref, or `None` for
+    /// a branch that is not there.
+    pub(super) fn reference(&self, base: &str, branch: &str) -> Option<Value> {
+        let sha = self.branches.get(branch)?;
+        Some(json!({
+            "ref": format!("refs/heads/{branch}"),
+            "url": format!("{base}/git/refs/heads/{branch}"),
+            "object": {
+                "sha": sha,
+                "type": "commit",
+                "url": format!("{base}/git/commits/{sha}"),
+            },
+        }))
+    }
+
+    /// `GET /repos/{o}/{r}/git/trees/{sha}`: the tree, or that of a commit,
+    /// with the SHA that was asked for, as GitHub answered in P-47; `None`
+    /// for any other SHA.
+    pub(super) fn tree_json(&self, base: &str, sha: &str) -> Option<Value> {
+        let tree = match self.objects.get(sha)? {
+            Object::Commit { tree } => tree,
+            Object::Tree(_) => sha,
+            Object::Blob(_) => return None,
+        };
+        let Some(Object::Tree(entries)) = self.objects.get(tree) else {
+            return None;
+        };
+        let entries: Vec<Value> = entries
+            .iter()
+            .map(|entry| {
+                let mut value = json!({
+                    "path": entry.name,
+                    "mode": entry.mode,
+                    "type": entry.kind,
+                    "sha": entry.sha,
+                });
+                if let Some(Object::Blob(bytes)) = self.objects.get(&entry.sha) {
+                    value["size"] = json!(bytes.len());
+                }
+                if entry.kind != "commit" {
+                    value["url"] = json!(format!("{base}/git/{}s/{}", entry.kind, entry.sha));
+                }
+                value
+            })
+            .collect();
+        Some(json!({
+            "sha": sha,
+            "url": format!("{base}/git/trees/{sha}"),
+            "tree": entries,
+            "truncated": false,
+        }))
+    }
+
+    /// `GET /repos/{o}/{r}/git/blobs/{sha}`: the blob in base64, a line
+    /// break after every [`BASE64_LINE`] characters and after the last, as
+    /// GitHub answered in P-47; `None` for any other SHA.
+    pub(super) fn blob_json(&self, base: &str, sha: &str) -> Option<Value> {
+        let Some(Object::Blob(bytes)) = self.objects.get(sha) else {
+            return None;
+        };
+        let encoded = STANDARD.encode(bytes);
+        let mut content = String::new();
+        for line in encoded.as_bytes().chunks(BASE64_LINE) {
+            content.push_str(&String::from_utf8_lossy(line));
+            content.push('\n');
+        }
+        Some(json!({
+            "sha": sha,
+            "size": bytes.len(),
+            "url": format!("{base}/git/blobs/{sha}"),
+            "content": content,
+            "encoding": "base64",
+        }))
+    }
+}

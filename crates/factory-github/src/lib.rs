@@ -3,12 +3,14 @@
 //! M1a begins it with App authentication (GH-12) and the part of the gateway
 //! of 5.8 that M1a builds: the serial queue for mutations (GH-13), the
 //! retries (GH-14) and the pinned API version (GH-17). The reads that the
-//! claim makes of a repository and of an issue follow (8.2), and the one way
-//! that every written text takes, with the search of the literal-token scan
+//! claim makes of a repository and of an issue follow (8.2), with the policy
+//! at a default-branch commit (INV-10), and the one way that every written
+//! text takes, with the search of the literal-token scan
 //! and the encoder (SEC-13, GH-5a).
 
 pub mod app;
 pub mod comment;
+pub mod commit;
 pub mod gateway;
 pub mod issue;
 pub mod key;

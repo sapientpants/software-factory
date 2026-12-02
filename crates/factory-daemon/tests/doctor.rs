@@ -504,3 +504,350 @@ mod github_app {
         assert_eq!(sent, 2);
     }
 }
+
+mod repositories {
+    //! The checks of each repository of the M1a row of CLI-1 against
+    //! `fake-github`: the policy at the head of the default branch, held to
+    //! a host that holds everything, one that lacks the toolchain, one that
+    //! lacks a check tool, and a price table that lacks the row (WS-7,
+    //! WS-7a, BUD-3).
+
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use factory_core::ecosystem::{Ecosystem as _, HostTriple, Rust};
+    use factory_daemon::doctor::{self, Check};
+    use factory_testkit::app_key::MadeUpKey;
+    use factory_testkit::fake_github::{Entry, FakeGitHub};
+    use factory_testkit::timer::FakeTimer;
+
+    use super::{MINIMAL, Scratch, block_on};
+
+    const APP: u64 = 5_926_866;
+    const SCRATCH: &str = "sapientpants/sf-scratch";
+    const HOST: HostTriple = HostTriple::X86_64UnknownLinuxGnu;
+    const MODEL: &str = "claude-opus-5-5";
+
+    const POLICY: &str = "schema_version = 1\necosystem = \"rust\"\n\
+        [models]\nimplement = { id = \"claude-opus-5-5\", effort = \"medium\" }\n\
+        [verify]\ncommands = [\"make test\"]\n\
+        [tools]\nnextest = \"0.9.105\"\ntypos = \"1.40.0\"\n";
+
+    const TOOLCHAIN: &str = "[toolchain]\nchannel = \"1.100.0\"\ncomponents = [\"clippy\"]\n";
+
+    const PRICE: &str = "[prices.\"claude-opus-5-5\"]\ninput = 4.0\noutput = 20.0\n\
+        cache_read = 0.2\ncache_write_5m = 5.0\ncache_write_1h = 8.0\n";
+
+    /// The toolchain file of the policy's ecosystem.
+    fn toolchain_file() -> &'static str {
+        Rust.toolchain_file()
+    }
+
+    fn executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// What the host holds.
+    struct Host {
+        toolchain: bool,
+        tools: &'static [(&'static str, &'static str)],
+        price: bool,
+    }
+
+    const EVERYTHING: Host = Host {
+        toolchain: true,
+        tools: &[("nextest", "0.9.105"), ("typos", "1.40.0")],
+        price: true,
+    };
+
+    /// The checks of the scratch repository, whose default branch holds
+    /// `files`, on a host that holds what `host` says, and the paths that the
+    /// fake was asked for with an installation token.
+    fn held(test: &str, files: &[(&str, Entry<'_>)], host: &Host) -> (Vec<Check>, Vec<String>) {
+        let scratch = Scratch::new(test);
+        let toolchains = scratch.0.join("toolchains");
+        let tools = scratch.0.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        if host.toolchain {
+            let directory = toolchains.join("1.100.0-x86_64-unknown-linux-gnu");
+            let lookup = Rust.toolchain(TOOLCHAIN.as_bytes(), HOST).unwrap();
+            for program in &lookup.programs {
+                executable(&directory.join(program));
+            }
+            std::fs::create_dir_all(directory.join("lib/rustlib")).unwrap();
+            std::fs::write(
+                directory.join("lib/rustlib/components"),
+                "rust-std-x86_64-unknown-linux-gnu\nclippy-preview-x86_64-unknown-linux-gnu\n",
+            )
+            .unwrap();
+        } else {
+            std::fs::create_dir_all(&toolchains).unwrap();
+        }
+        for (name, version) in host.tools {
+            executable(&tools.join(name).join(version).join("bin").join(name));
+        }
+
+        let key = MadeUpKey::generate();
+        let file = scratch.write("app-key.pem", &key.private_pem, 0o600);
+        let fake = FakeGitHub::start().unwrap();
+        fake.add_app(APP, "sf-scratch-app", &key, &[]);
+        fake.install(APP, &[SCRATCH], &[]);
+        fake.commit(SCRATCH, files);
+
+        let mut text = format!(
+            "schema_version = 1\ndata_dir = \"/srv/sf/data\"\ntools_dir = {tools:?}\n\
+             [sandbox]\nlevel = \"process\"\n"
+        );
+        text.push_str(&format!(
+            "[github]\napp_id = {APP}\nprivate_key_file = {file:?}\n\
+             [ecosystem.rust]\ntoolchains_dir = {toolchains:?}\n"
+        ));
+        if host.price {
+            text.push_str(PRICE);
+        }
+        text.push_str(&format!("[[repository]]\nname = \"{SCRATCH}\"\n"));
+        let config = doctor::config(&scratch.write("config.toml", &text, 0o644));
+        let config = config.1.unwrap_or_else(|| panic!("{:?}", config.0));
+        let checks = block_on(doctor::repositories(
+            &config,
+            fake.url(),
+            Arc::new(FakeTimer::new(0.5)),
+            Some(HOST),
+        ));
+        let reads = fake
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "GET" && request.path.starts_with("/repos/"))
+            .map(|request| request.path)
+            .collect();
+        (checks, reads)
+    }
+
+    fn committed() -> Vec<(&'static str, Entry<'static>)> {
+        vec![
+            (".factory/policy.toml", Entry::File(POLICY.as_bytes())),
+            (toolchain_file(), Entry::File(TOOLCHAIN.as_bytes())),
+        ]
+    }
+
+    fn names(checks: &[Check]) -> Vec<&str> {
+        checks.iter().map(|check| check.name.as_str()).collect()
+    }
+
+    fn failed(checks: &[Check]) -> Vec<&str> {
+        checks
+            .iter()
+            .filter(|check| !check.ok)
+            .map(|check| check.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_host_that_holds_everything_passes_each_check() {
+        let (checks, reads) = held("repo-everything", &committed(), &EVERYTHING);
+        assert_eq!(
+            names(&checks),
+            [
+                "sapientpants/sf-scratch: policy",
+                "sapientpants/sf-scratch: toolchain",
+                "sapientpants/sf-scratch: check tool nextest 0.9.105",
+                "sapientpants/sf-scratch: check tool typos 1.40.0",
+                "sapientpants/sf-scratch: price of implement",
+            ]
+        );
+        assert!(failed(&checks).is_empty(), "{checks:#?}");
+        assert!(
+            checks[0].text.starts_with("`.factory/policy.toml` at ")
+                && checks[0].text.ends_with(" is valid"),
+            "{}",
+            checks[0].text
+        );
+        assert!(
+            checks[1].text.contains("1.100.0-x86_64-unknown-linux-gnu"),
+            "{}",
+            checks[1].text
+        );
+        assert_eq!(
+            checks[4].text,
+            format!("the price table has a row for `{MODEL}`, the model of `implement`")
+        );
+        // The head is read once, and nothing is read from a work tree.
+        let heads = reads
+            .iter()
+            .filter(|path| path.contains("/git/ref/"))
+            .count();
+        assert_eq!(heads, 1, "{reads:?}");
+    }
+
+    #[test]
+    fn a_host_that_lacks_the_toolchain_fails_that_check_alone() {
+        let host = Host {
+            toolchain: false,
+            ..EVERYTHING
+        };
+        let (checks, _) = held("repo-no-toolchain", &committed(), &host);
+        assert_eq!(failed(&checks), ["sapientpants/sf-scratch: toolchain"]);
+        assert!(
+            checks[1]
+                .text
+                .starts_with("the toolchain 1.100.0 is missing: "),
+            "{}",
+            checks[1].text
+        );
+
+        // A tree without the file names no toolchain, which is missing.
+        let files = [(".factory/policy.toml", Entry::File(POLICY.as_bytes()))];
+        let (checks, _) = held("repo-no-file", &files, &EVERYTHING);
+        assert_eq!(failed(&checks), ["sapientpants/sf-scratch: toolchain"]);
+        assert_eq!(
+            checks[1].text,
+            format!(
+                "the toolchain is missing: the tree holds no `{}`, so it names none",
+                toolchain_file()
+            )
+        );
+    }
+
+    #[test]
+    fn a_host_that_lacks_a_check_tool_fails_the_check_of_that_tool() {
+        let host = Host {
+            tools: &[("typos", "1.40.0"), ("nextest", "0.9.104")],
+            ..EVERYTHING
+        };
+        let (checks, _) = held("repo-no-tool", &committed(), &host);
+        assert_eq!(
+            failed(&checks),
+            ["sapientpants/sf-scratch: check tool nextest 0.9.105"]
+        );
+        assert!(
+            checks[2]
+                .text
+                .starts_with("the check tool nextest 0.9.105 is missing: "),
+            "{}",
+            checks[2].text
+        );
+    }
+
+    #[test]
+    fn a_price_table_that_lacks_the_row_fails_the_check_of_the_price() {
+        let host = Host {
+            price: false,
+            ..EVERYTHING
+        };
+        let (checks, _) = held("repo-no-price", &committed(), &host);
+        assert_eq!(
+            failed(&checks),
+            ["sapientpants/sf-scratch: price of implement"]
+        );
+        assert_eq!(
+            checks[4].text,
+            format!(
+                "the price table has no row for `{MODEL}`, the model of `implement`, so no \
+                 session of it starts (BUD-3)"
+            )
+        );
+
+        // A policy that names no model for `implement` needs no row.
+        let policy = POLICY.replace(
+            "implement = { id = \"claude-opus-5-5\", effort = \"medium\" }\n",
+            "",
+        );
+        let files = [
+            (".factory/policy.toml", Entry::File(policy.as_bytes())),
+            (toolchain_file(), Entry::File(TOOLCHAIN.as_bytes())),
+        ];
+        let (checks, _) = held("repo-no-model", &files, &host);
+        assert!(failed(&checks).is_empty(), "{checks:#?}");
+        assert_eq!(
+            checks[4].text,
+            "the policy names no model for `implement`, so no session of it starts (16.2)"
+        );
+    }
+
+    #[test]
+    fn a_repository_without_a_policy_fails_this_check_and_no_other() {
+        let files = [(toolchain_file(), Entry::File(TOOLCHAIN.as_bytes()))];
+        let (checks, _) = held("repo-no-policy", &files, &EVERYTHING);
+        assert_eq!(names(&checks), ["sapientpants/sf-scratch: policy"]);
+        assert!(!checks[0].ok);
+        assert!(
+            checks[0]
+                .text
+                .ends_with(": the commit holds no `.factory/policy.toml`"),
+            "{}",
+            checks[0].text
+        );
+    }
+
+    #[test]
+    fn an_invalid_policy_fails_with_its_reason() {
+        let policy = POLICY.replace("typos = \"1.40.0\"", "Typos = \"1.40.0\"");
+        let files = [(".factory/policy.toml", Entry::File(policy.as_bytes()))];
+        let (checks, _) = held("repo-invalid", &files, &EVERYTHING);
+        assert_eq!(names(&checks), ["sapientpants/sf-scratch: policy"]);
+        assert!(!checks[0].ok);
+        assert!(
+            checks[0]
+                .text
+                .contains("`.factory/policy.toml` is invalid: `tools.Typos`"),
+            "{}",
+            checks[0].text
+        );
+    }
+
+    #[test]
+    fn without_github_the_policy_is_not_read_and_the_check_passes() {
+        let scratch = Scratch::new("repo-no-github");
+        let text = format!("{MINIMAL}[[repository]]\nname = \"{SCRATCH}\"\n");
+        let config = doctor::config(&scratch.write("config.toml", &text, 0o644))
+            .1
+            .unwrap();
+        let checks = block_on(doctor::repositories(
+            &config,
+            "http://127.0.0.1:9",
+            Arc::new(FakeTimer::new(0.5)),
+            Some(HOST),
+        ));
+        assert_eq!(names(&checks), ["sapientpants/sf-scratch: policy"]);
+        assert!(checks[0].ok);
+        assert!(
+            checks[0].text.starts_with("not read: "),
+            "{}",
+            checks[0].text
+        );
+    }
+
+    #[test]
+    fn without_a_host_triple_no_toolchain_is_found() {
+        // The same as the host that holds everything, but for a build of no
+        // triple of 4.4: only the toolchain fails.
+        let scratch = Scratch::new("repo-no-triple");
+        let key = MadeUpKey::generate();
+        let file = scratch.write("app-key.pem", &key.private_pem, 0o600);
+        let fake = FakeGitHub::start().unwrap();
+        fake.add_app(APP, "sf-scratch-app", &key, &[]);
+        fake.install(APP, &[SCRATCH], &[]);
+        fake.commit(SCRATCH, &committed());
+        let text = format!(
+            "{MINIMAL}[github]\napp_id = {APP}\nprivate_key_file = {file:?}\n{PRICE}\
+             [[repository]]\nname = \"{SCRATCH}\"\n"
+        );
+        let config = doctor::config(&scratch.write("config.toml", &text, 0o644))
+            .1
+            .unwrap();
+        let checks = block_on(doctor::repositories(
+            &config,
+            fake.url(),
+            Arc::new(FakeTimer::new(0.5)),
+            None,
+        ));
+        assert!(failed(&checks).contains(&"sapientpants/sf-scratch: toolchain"));
+        assert_eq!(
+            checks[1].text,
+            "this build has no host triple of 4.4, so no toolchain is found"
+        );
+    }
+}

@@ -40,6 +40,7 @@ pub use factory_core::check_tool::CheckTool;
 use factory_core::config::{CredentialMode, OperatorConfig, SandboxLevel};
 use factory_core::ecosystem::{Ecosystem, HostTriple, Rust, ToolchainFileError};
 use factory_core::engine::RunId;
+use factory_core::policy::EcosystemName;
 use factory_net::proxy::{self, Allowlist, BindError, Connect, Denial, Failure, ListError, Proxy};
 use factory_proc::{Line, StopTimes};
 use factory_sandbox::{
@@ -986,15 +987,7 @@ pub async fn run<C: Connect>(
         .as_deref()
         .map(|target| directory(target, "--target"))
         .transpose()?;
-    let directories = Directories {
-        toolchains: config
-            .ecosystem
-            .rust
-            .toolchains_dir
-            .as_ref()
-            .map(|dir| dir.as_path()),
-        tools: config.tools_dir.as_ref().map(|dir| dir.as_path()),
-    };
+    let directories = Directories::of(config, EcosystemName::Rust);
     let given = given(
         host.ecosystem,
         host.triple,

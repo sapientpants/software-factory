@@ -329,7 +329,14 @@ impl Layout {
     /// directory `target` where the request names one.
     #[must_use]
     pub fn new(data_dir: &Path, id: &str, target: Option<&Path>) -> Self {
-        let root = data_dir.join(DIRECTORY).join(id);
+        Self::new_in(&data_dir.join(DIRECTORY), id, target)
+    }
+
+    /// The directories of the command `id` below `parent`, a directory below
+    /// the data directory.
+    #[must_use]
+    pub fn new_in(parent: &Path, id: &str, target: Option<&Path>) -> Self {
+        let root = parent.join(id);
         Self {
             home: root.join("home"),
             tmp: root.join("tmp"),
@@ -372,9 +379,20 @@ impl Layout {
     ///
     /// Where a directory cannot be created.
     pub fn create(data_dir: &Path, target: Option<&Path>) -> Result<Self, Error> {
+        Self::create_in(&data_dir.join(DIRECTORY), target)
+    }
+
+    /// Creates the directories of a new command below `parent`, a directory
+    /// below the data directory, as [`Layout::create`] does below
+    /// [`DIRECTORY`].
+    ///
+    /// # Errors
+    ///
+    /// Where a directory cannot be created.
+    pub fn create_in(parent: &Path, target: Option<&Path>) -> Result<Self, Error> {
         let pid = std::process::id();
         for n in 0..IDS {
-            let layout = Self::new(data_dir, &format!("{pid}-{n}"), target);
+            let layout = Self::new_in(parent, &format!("{pid}-{n}"), target);
             match layout.create_dirs() {
                 Ok(()) => return Ok(layout),
                 Err(CreateError::Taken) => {}
@@ -388,7 +406,7 @@ impl Layout {
         Err(Error::Host {
             what: format!(
                 "find an id for the directory of the command below {}",
-                data_dir.join(DIRECTORY).display()
+                parent.display()
             ),
             source: std::io::ErrorKind::AlreadyExists.into(),
         })
@@ -506,14 +524,14 @@ enum Resolved<'a> {
 
 /// What an agent session needs of the host before anything is created: the
 /// token, read once (SEC-13), and the CLI.
-struct AgentHost {
-    token: Token,
-    cli: AgentCli,
+pub(crate) struct AgentHost {
+    pub(crate) token: Token,
+    pub(crate) cli: AgentCli,
 }
 
 /// Reads the token and finds the CLI that `config` names. Without either no
 /// agent session starts (16.4).
-fn agent_host(config: &OperatorConfig) -> Result<AgentHost, Error> {
+pub(crate) fn agent_host(config: &OperatorConfig) -> Result<AgentHost, Error> {
     let file = config
         .credentials
         .subscription_token_file
@@ -554,7 +572,7 @@ fn prepare_session(layout: &Layout) -> Result<Vec<PathBuf>, Error> {
         move |source| Error::Host { what, source }
     };
     std::fs::create_dir(&layout.agent).map_err(host("the directory", &layout.agent))?;
-    session::write_host_files(&layout.agent)
+    session::write_host_files(&layout.agent, None)
         .map_err(host("the host's files of the session in", &layout.agent))?;
     session::create_config_dir(&layout.home)
         .map_err(host("the configuration directory in", &layout.home))
@@ -642,7 +660,7 @@ pub fn size(dir: &Path) -> u64 {
 
 /// What the proxy refused and what it could not reach, kept for the report.
 #[derive(Debug, Default)]
-struct Records {
+pub(crate) struct Records {
     denials: Mutex<Vec<Denial>>,
     failures: Mutex<Vec<Failure>>,
 }
@@ -664,7 +682,7 @@ impl proxy::Log for Records {
 }
 
 impl Records {
-    fn take(&self) -> (Vec<Denial>, Vec<Failure>) {
+    pub(crate) fn take(&self) -> (Vec<Denial>, Vec<Failure>) {
         (
             std::mem::take(&mut *self.denials.lock().unwrap_or_else(PoisonError::into_inner)),
             std::mem::take(&mut *self.failures.lock().unwrap_or_else(PoisonError::into_inner)),

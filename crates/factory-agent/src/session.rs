@@ -57,17 +57,26 @@ pub fn create_config_dir(home: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(read_only)
 }
 
+/// The variable of the settings file's `env` block that holds the longest
+/// timeout of the CLI's shell tool, in milliseconds (AG-8).
+pub const BASH_MAX_TIMEOUT: &str = "BASH_MAX_TIMEOUT_MS";
+
 /// Writes the host's `--settings` file, which turns the CLI's own Bash
 /// sandbox off (AG-8, SEC-8), and its MCP file, which names no server
 /// (AG-3a), into `dir`, which lies outside every path that a worker can
-/// write (AG-4). The shell-tool timeout stays as it is: it is a key of
-/// policy, which the driver reads in M1a (AG-8, CLI-6).
+/// write (AG-4). The settings file raises the longest timeout of the shell
+/// tool to `tool_call`, where a session has a limit of its own for one tool
+/// call (AG-8); the agent form of `sf sandbox exec` has none, and its CLI
+/// keeps its own (CLI-6).
 ///
 /// # Errors
 ///
 /// Where a file cannot be written.
-pub fn write_host_files(dir: &Path) -> std::io::Result<()> {
-    let settings = serde_json::json!({ "sandbox": { "enabled": false } });
+pub fn write_host_files(dir: &Path, tool_call: Option<std::time::Duration>) -> std::io::Result<()> {
+    let mut settings = serde_json::json!({ "sandbox": { "enabled": false } });
+    if let Some(timeout) = tool_call {
+        settings["env"] = serde_json::json!({ BASH_MAX_TIMEOUT: timeout.as_millis().to_string() });
+    }
     let mcp = serde_json::json!({ "mcpServers": {} });
     std::fs::write(dir.join(SETTINGS_FILE), format!("{settings}\n"))?;
     std::fs::write(dir.join(MCP_FILE), format!("{mcp}\n"))

@@ -1,7 +1,8 @@
 //! `sf sandbox exec` as the binary `sf` runs it (SPEC CLI-6): the operator
 //! configuration that it reads, and what it does where it runs no command.
 //! None of these creates a sandbox; the sandbox tests of `factory-daemon` run
-//! the command in one (19.4).
+//! the command in one (19.4). `sf contract` reads the same configuration,
+//! and its one test here is what it does where it runs no case (CLI-8).
 
 #![expect(
     clippy::unwrap_used,
@@ -196,4 +197,29 @@ fn the_agent_form_without_an_agent_cli_starts_no_session() {
     };
     assert!(stderr.starts_with(expected), "{stderr}");
     assert!(!home.0.join("data").exists());
+}
+
+#[test]
+fn contract_without_a_configuration_runs_no_case_and_says_why() {
+    let home = Home::new("contract");
+
+    let (code, stderr) = sf(&home.0, &["contract", "--model", "claude-opus-5-5"]);
+    assert_eq!(code, Some(125), "{stderr}");
+    assert!(
+        stderr.starts_with("sf contract: cannot read the operator configuration"),
+        "{stderr}"
+    );
+
+    let (code, stderr) = sf(
+        &home.0,
+        &["contract", "--json", "--model", "claude-opus-5-5"],
+    );
+    assert_eq!(code, Some(125), "{stderr}");
+    let json: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();
+    assert!(
+        json["error"]
+            .as_str()
+            .unwrap()
+            .contains("operator configuration")
+    );
 }

@@ -115,9 +115,21 @@ pub enum Error {
         /// Its class.
         failure: Failure,
     },
-    /// The request could not be built, or the response not read.
+    /// The request could not be built, or the response not read; or a text
+    /// is not written because agent text would start it (GH-5a).
     #[error("{0}")]
     Invalid(String),
+    /// A part of the text for `surface` holds the value of a credential that
+    /// a worker's environment holds, and nothing was written (SEC-13). It
+    /// names the surface and never the value.
+    #[error(
+        "the text for {surface} holds the value of a credential that a worker holds, \
+         and was not written (SEC-13)"
+    )]
+    Credential {
+        /// What the text was for.
+        surface: crate::text::Surface,
+    },
 }
 
 impl Error {
@@ -125,7 +137,9 @@ impl Error {
     #[must_use]
     pub fn failure(&self) -> Failure {
         match self {
-            Self::Status { .. } | Self::Query(_) | Self::Invalid(_) => Failure::Permanent,
+            Self::Status { .. } | Self::Query(_) | Self::Invalid(_) | Self::Credential { .. } => {
+                Failure::Permanent
+            }
             Self::Exhausted { failure, .. } => *failure,
         }
     }

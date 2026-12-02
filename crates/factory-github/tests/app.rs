@@ -9,6 +9,7 @@
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
+use factory_core::literal_scan::Scan;
 use factory_github::app::{self, App, Repository, TOKEN_MARGIN};
 use factory_github::gateway::{API_VERSION, Auth, Backoff, Error, Failure, Gateway, Request};
 use factory_github::key::{AppKey, KeyError};
@@ -47,6 +48,7 @@ fn world() -> World {
         APP,
         AppKey::from_pem(key.private_pem.as_bytes()).unwrap(),
         gateway,
+        Scan::default(),
     );
     World { fake, timer, app }
 }
@@ -84,6 +86,7 @@ async fn a_token_signed_by_another_key_is_refused_with_a_401_that_is_not_sent_ag
         APP,
         AppKey::from_pem(other.private_pem.as_bytes()).unwrap(),
         gateway,
+        Scan::default(),
     );
     let error = app.info().await.unwrap_err();
     let Error::Status {

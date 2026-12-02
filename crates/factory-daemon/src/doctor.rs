@@ -32,6 +32,7 @@ use std::time::Duration;
 
 use factory_core::config::OperatorConfig;
 use factory_core::ecosystem::{HostTriple, Rust};
+use factory_core::literal_scan::Scan;
 use factory_github::app::{App, Repository};
 use factory_github::gateway::{self, Backoff, Gateway};
 use factory_github::key::AppKey;
@@ -454,7 +455,8 @@ fn read_app(id: u64, key: &Path, api: &str, timer: Arc<dyn Timer>) -> Result<App
         ..Backoff::DEFAULT
     };
     let gateway = Gateway::new(api, timer, backoff).map_err(|error| error.to_string())?;
-    Ok(App::new(id, key, Arc::new(gateway)))
+    // `sf doctor` writes nothing to GitHub, so it searches for nothing.
+    Ok(App::new(id, key, Arc::new(gateway), Scan::default()))
 }
 
 async fn app_permissions(app: &App) -> Result<String, String> {

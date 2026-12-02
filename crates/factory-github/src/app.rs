@@ -16,6 +16,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use factory_core::literal_scan::Scan;
 use http::StatusCode;
 use serde::Deserialize;
 use tokio::sync::Mutex;
@@ -146,6 +147,9 @@ pub struct App {
     id: u64,
     key: AppKey,
     gateway: Arc<Gateway>,
+    /// The search of the literal-token scan that every text written takes
+    /// (SEC-13, [`crate::text`]).
+    scan: Scan,
     tokens: Mutex<HashMap<Repository, InstallationToken>>,
 }
 
@@ -159,13 +163,17 @@ impl fmt::Debug for App {
 }
 
 impl App {
-    /// The App `id`, with its key, through `gateway`.
+    /// The App `id`, with its key, through `gateway`. Every text that it
+    /// writes is searched with `scan` first (SEC-13): the scan of the values
+    /// that the command read when it started, or [`Scan::default`] for one
+    /// that reads no token file.
     #[must_use]
-    pub fn new(id: u64, key: AppKey, gateway: Arc<Gateway>) -> Self {
+    pub fn new(id: u64, key: AppKey, gateway: Arc<Gateway>, scan: Scan) -> Self {
         Self {
             id,
             key,
             gateway,
+            scan,
             tokens: Mutex::new(HashMap::new()),
         }
     }
@@ -179,6 +187,11 @@ impl App {
     /// The gateway that every call goes through.
     pub(crate) fn gateway(&self) -> &Gateway {
         &self.gateway
+    }
+
+    /// The search that every text written takes (SEC-13).
+    pub(crate) fn scan(&self) -> &Scan {
+        &self.scan
     }
 
     /// A JSON Web Token of the App, made now.

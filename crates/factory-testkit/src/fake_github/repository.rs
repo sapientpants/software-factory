@@ -113,11 +113,12 @@ struct Event {
     label: Option<String>,
 }
 
-struct Comment {
-    id: u64,
-    at: SystemTime,
-    author: Option<Actor>,
-    body: String,
+/// A comment on an issue.
+pub(super) struct Comment {
+    pub id: u64,
+    pub at: SystemTime,
+    pub author: Option<Actor>,
+    pub body: String,
     minimised: bool,
 }
 
@@ -218,6 +219,30 @@ impl Issue {
                 label: label.map(str::to_owned),
             });
         }
+    }
+
+    /// Adds a comment of `author` at `at` with the id `id`, as the REST API
+    /// writes one.
+    pub(super) fn add_comment(
+        &mut self,
+        id: u64,
+        at: SystemTime,
+        author: Actor,
+        body: &str,
+    ) -> &Comment {
+        self.comments.push(Comment {
+            id,
+            at,
+            author: Some(author),
+            body: body.to_owned(),
+            minimised: false,
+        });
+        &self.comments[self.comments.len() - 1]
+    }
+
+    /// The comment whose id is `id`.
+    pub(super) fn comment(&self, id: u64) -> Option<&Comment> {
+        self.comments.iter().find(|comment| comment.id == id)
     }
 
     /// The issue as a query reads it, with the events of the types

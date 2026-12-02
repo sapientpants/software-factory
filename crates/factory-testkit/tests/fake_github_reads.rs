@@ -11,6 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use factory_core::literal_scan::Scan;
 use factory_github::app::{App, Repository};
 use factory_github::gateway::{Auth, Backoff, Gateway, Request, Response};
 use factory_github::key::AppKey;
@@ -44,7 +45,7 @@ async fn world() -> World {
     let gateway =
         Arc::new(Gateway::new(fake.url(), Arc::new(FakeTimer::new(0.0)), backoff).unwrap());
     let pem = AppKey::from_pem(key.private_pem.as_bytes()).unwrap();
-    let app = App::new(1, pem, Arc::clone(&gateway));
+    let app = App::new(1, pem, Arc::clone(&gateway), Scan::default());
     let scratch = Repository::parse(SCRATCH).unwrap();
     let token = app.token(&scratch).await.unwrap().auth();
     World {

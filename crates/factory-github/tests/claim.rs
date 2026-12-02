@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use factory_core::labels;
+use factory_core::literal_scan::Scan;
 use factory_core::readiness::{
     Account, AccountKind, Authority, Place, Refusal, Risk, Tier, accounts, approval, classes,
 };
@@ -59,7 +60,7 @@ fn world() -> World {
     World {
         fake,
         timer,
-        app: App::new(APP, key, Arc::new(gateway)),
+        app: App::new(APP, key, Arc::new(gateway), Scan::default()),
         operator,
         stranger: Actor::user("octocat", 583_231),
     }
@@ -567,7 +568,7 @@ async fn read_of(issue: serde_json::Value) -> Result<IssueRead, Error> {
     let timer = Arc::new(FakeTimer::new(0.5));
     let gateway = Gateway::new(&server.uri(), timer, Backoff::DEFAULT).unwrap();
     let key = AppKey::from_pem(MadeUpKey::generate().private_pem.as_bytes()).unwrap();
-    App::new(APP, key, Arc::new(gateway))
+    App::new(APP, key, Arc::new(gateway), Scan::default())
         .read_issue(&scratch(), 1)
         .await
 }

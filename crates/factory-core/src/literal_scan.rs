@@ -101,6 +101,17 @@ impl Scan {
     }
 }
 
+impl Default for Scan {
+    /// The scan with no value, of a command that reads no token file: where
+    /// the operator configuration names none, no session starts and there
+    /// is nothing to search for (SEC-13).
+    fn default() -> Self {
+        Self {
+            finders: Vec::new(),
+        }
+    }
+}
+
 impl fmt::Debug for Scan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let lengths: Vec<usize> = self

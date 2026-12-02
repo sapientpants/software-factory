@@ -35,8 +35,6 @@ printf '%s\n' "$manifest" | limactl shell --workdir=/ "$vm" -- sh -c '
   echo "lines in the token file: $(wc -l < /etc/sf/subscription-token || true)"
   echo "== a login of the CLI itself"
   if test -e "$HOME/.claude/.credentials.json"; then echo "there is one"; else echo "none"; fi
-  echo "== the toolchains and the check tools (WS-7, WS-7a)"
-  stat -c "%n %U:%G %a" /srv/rustup/toolchains /srv/rustup/toolchains/* /srv/tools /srv/tools/*/* /srv/tools/*/*/bin/* || true
   echo "== the operator configuration"
   stat -c "%n %U:%G %a" "$HOME/.config/sf/config.toml" /srv/sf/data || true
   cat "$HOME/.config/sf/config.toml" || true

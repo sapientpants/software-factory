@@ -12,6 +12,7 @@
 
 use crate::check_tool::{self, CheckTool, CheckToolError};
 use crate::config::{Limit, RequiredCheck};
+use crate::ecosystem::{self, Ecosystem};
 use crate::path_pattern::PathPattern;
 use crate::toml_file::{self, Failure, SchemaVersion, at_position};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema as schema};
@@ -22,6 +23,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 pub use crate::toml_file::{Position, SCHEMA_VERSION};
+
+/// The path of the policy, from the root of a tree (16.1). It is read at a
+/// default-branch commit and never from a workspace (INV-10).
+pub const PATH: &str = ".factory/policy.toml";
 
 /// A policy of version 1, every key of 16.2.
 ///
@@ -76,6 +81,16 @@ pub struct Policy {
 pub enum EcosystemName {
     /// The `rust` implementation of `Ecosystem`.
     Rust,
+}
+
+impl EcosystemName {
+    /// The implementation of `Ecosystem` that the name names (9.5).
+    #[must_use]
+    pub fn ecosystem(self) -> &'static dyn Ecosystem {
+        match self {
+            Self::Rust => &ecosystem::Rust,
+        }
+    }
 }
 
 /// `[stages]`. Nothing of M1 reads it: the milestone that builds a stage
@@ -168,6 +183,51 @@ pub struct Models {
     /// `review` (M2).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review: Option<Model>,
+}
+
+impl Models {
+    /// The model that `[models]` names for `stage`, where it names one.
+    #[must_use]
+    pub fn get(&self, stage: SessionStage) -> Option<&Model> {
+        match stage {
+            SessionStage::Plan => self.plan.as_ref(),
+            SessionStage::Implement => self.implement.as_ref(),
+            SessionStage::Review => self.review.as_ref(),
+        }
+    }
+}
+
+/// A stage that runs an agent session, by its key of `[models]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SessionStage {
+    /// `plan` (M2).
+    Plan,
+    /// `implement`.
+    Implement,
+    /// `review` (M2).
+    Review,
+}
+
+impl SessionStage {
+    /// The stages that this build runs a session of, for which the host
+    /// needs a row of the price table (BUD-3): `implement` alone through M1.
+    pub const BUILT: &[Self] = &[Self::Implement];
+
+    /// The stage's key of `[models]`.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Plan => "plan",
+            Self::Implement => "implement",
+            Self::Review => "review",
+        }
+    }
+}
+
+impl fmt::Display for SessionStage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.key())
+    }
 }
 
 /// The model of one stage.

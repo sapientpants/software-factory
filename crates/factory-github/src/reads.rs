@@ -135,7 +135,11 @@ impl App {
     }
 
     /// Sends a `GET` of `path` with a token of `repository`.
-    async fn get(&self, repository: &Repository, path: String) -> Result<Response, Error> {
+    pub(crate) async fn get(
+        &self,
+        repository: &Repository,
+        path: String,
+    ) -> Result<Response, Error> {
         let auth = self.token(repository).await?.auth();
         self.gateway().send(&Request::get(path, auth)).await
     }

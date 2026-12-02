@@ -695,3 +695,34 @@ fn the_json_schema_refuses_an_unknown_key_and_requires_what_16_2_requires() {
     assert_eq!(required, ["ecosystem", "schema_version", "verify"]);
     assert_eq!(schema["$defs"]["SchemaVersion"]["const"], 1);
 }
+
+#[test]
+fn the_stages_that_this_build_runs_a_session_of_are_implement_alone() {
+    use factory_core::policy::SessionStage;
+
+    assert_eq!(SessionStage::BUILT, &[SessionStage::Implement]);
+    let policy = Policy::parse(
+        b"schema_version = 1\necosystem = \"rust\"\n[verify]\ncommands = [\"make\"]\n\
+          [models]\nimplement = { id = \"m-impl\", effort = \"low\" }\n\
+          review = { id = \"m-review\", effort = \"high\" }\n",
+    )
+    .expect("the policy is valid");
+    let id = |stage| policy.models.get(stage).map(|model| model.id.as_str());
+    assert_eq!(id(SessionStage::Implement), Some("m-impl"));
+    assert_eq!(id(SessionStage::Review), Some("m-review"));
+    assert_eq!(id(SessionStage::Plan), None);
+    assert_eq!(SessionStage::Implement.to_string(), "implement");
+    assert_eq!(SessionStage::Plan.key(), "plan");
+    assert_eq!(SessionStage::Review.key(), "review");
+}
+
+#[test]
+fn the_name_of_the_ecosystem_gives_its_implementation() {
+    use factory_core::ecosystem::{Ecosystem as _, Rust};
+
+    assert_eq!(
+        EcosystemName::Rust.ecosystem().toolchain_file(),
+        Rust.toolchain_file()
+    );
+    assert_eq!(factory_core::policy::PATH, ".factory/policy.toml");
+}

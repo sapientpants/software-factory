@@ -5272,3 +5272,19 @@ Observed on 2026-12-01 for #199, by a session on the operator's Mac. The three G
 **The permission endpoint names the account.** The responses of 2026-11-25 ("P-8: the reads, as the App", above) hold a `user` object that its table leaves out, with `login`, `id` and `type`. The `id` is the account's: 305936 for `sapientpants`, 583231 for `octocat`, and 41898282 for `github-actions[bot]`, whose `type` is `Bot`. They are on the branch `prototype/app-token-probes`, in `crates/factory-github/prototype/app-token/responses/p8/`, as `2a-permission-operator.txt`, `2b-permission-stranger.txt` and `2c-permission-actions-bot.txt`.
 
 What changed in the spec: SEC-2 compares that `id` with the one that was read, and the row of P-46 is new, for what was not observed.
+
+## P-47: the reads of a default-branch commit
+
+Observed on 2026-12-02 for #201, by a session on the operator's Mac. Five reads were sent with `gh api`, on the operator's OAuth token, to `sapientpants/sf-scratch`, whose default branch then held a directory `.github` and a file `README.md` of 75 bytes. Nothing was written. No installation token was used.
+
+| Asked | Returned |
+|---|---|
+| `GET /repos/sapientpants/sf-scratch` | `default_branch` `main` |
+| `GET /repos/sapientpants/sf-scratch/git/ref/heads/main` | `ref` `refs/heads/main`, and `object` with the `sha` of the commit at the head, `17d8464c…`, and `type` `commit` |
+| `GET /repos/sapientpants/sf-scratch/git/trees/<that commit's SHA>` | The root tree of the commit, under the `sha` of the commit and not of the tree, and `truncated` false. Each entry has `path`, `mode`, `type`, `sha` and `url`: `.github` with mode `040000` and type `tree`, and `README.md` with mode `100644`, type `blob` and a `size` of 75 |
+| `GET /repos/sapientpants/sf-scratch/git/blobs/<the SHA of README.md>` | `encoding` `base64`, `size` 75, and a `content` of two lines of base64, of 60 characters and of 40, each ending in a line break, which decode to the 75 bytes of the file |
+| `GET /repos/sapientpants/sf-scratch/git/trees/0000000000000000000000000000000000000000` | `404`, `Not Found` |
+
+Not observed: an entry of a symbolic link or of a submodule, whose modes Git writes as `120000` and `160000`, since the scratch repository holds neither; a branch or a blob that is not there; and the same calls with an installation token, which the scratch App's installation would make. `fake-github` answers the first two by GitHub's documentation, and the rest as the table above.
+
+What changed in the spec: the row of P-47, CLI-1 on the checks of each repository, and D-62.

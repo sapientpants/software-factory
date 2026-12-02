@@ -1,6 +1,7 @@
 //! `fake-github` against what it says it answers to the claim's reads
-//! (19.4): the lists of the REST API, the permission endpoint, and the
-//! queries of an issue, each as probes P-8, P-25 and P-45 recorded GitHub.
+//! (19.4): the lists of the REST API, the permission endpoint, the queries
+//! of an issue, and the reads of a default-branch commit, each as probes
+//! P-8, P-25, P-45 and P-47 recorded GitHub.
 //! The queries here are not the adapter's, so that a wrong fake fails here.
 
 #![expect(
@@ -11,12 +12,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+
 use factory_core::literal_scan::Scan;
 use factory_github::app::{App, Repository};
 use factory_github::gateway::{Auth, Backoff, Gateway, Request, Response};
 use factory_github::key::AppKey;
 use factory_testkit::app_key::MadeUpKey;
-use factory_testkit::fake_github::{Actor, Change, FakeGitHub, iso};
+use factory_testkit::fake_github::{Actor, Change, Entry, FakeGitHub, iso};
 use factory_testkit::timer::FakeTimer;
 use http::StatusCode;
 use serde_json::{Value, json};
@@ -573,4 +577,129 @@ async fn a_comment_has_its_author_its_time_and_whether_it_is_minimised() {
             { "author": null, "createdAt": now, "isMinimized": true, "body": "Hidden." },
         ])
     );
+}
+
+#[tokio::test]
+async fn the_head_of_the_default_branch_its_tree_and_its_blobs() {
+    let world = world().await;
+    let repository = world.get(&format!("/repos/{SCRATCH}")).await;
+    assert_eq!(body(&repository)["default_branch"], "main");
+    assert_eq!(body(&repository)["full_name"], SCRATCH);
+    let head = format!("/repos/{SCRATCH}/git/ref/heads/main");
+    // A repository without a commit has no branch.
+    assert_eq!(world.get(&head).await.status, StatusCode::NOT_FOUND);
+
+    let readme = b"# sf-scratch\nScratch repository for live GitHub probes of software-factory\n";
+    let sha = world.fake.commit(
+        SCRATCH,
+        &[
+            ("README.md", Entry::File(readme)),
+            (".factory/policy.toml", Entry::File(b"schema_version = 1\n")),
+            ("run.sh", Entry::Executable(b"#!/bin/sh\n")),
+            ("link", Entry::Link("README.md")),
+            ("vendor", Entry::Submodule),
+        ],
+    );
+    let reference = body(&world.get(&head).await);
+    assert_eq!(reference["ref"], "refs/heads/main");
+    assert_eq!(reference["object"]["sha"], sha.as_str());
+    assert_eq!(reference["object"]["type"], "commit");
+
+    // The tree of a commit names the commit's SHA, as in P-47.
+    let tree = body(
+        &world
+            .get(&format!("/repos/{SCRATCH}/git/trees/{sha}"))
+            .await,
+    );
+    assert_eq!(tree["sha"], sha.as_str());
+    assert_eq!(tree["truncated"], false);
+    let entries: Vec<(&str, &str, &str)> = tree["tree"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["path"].as_str().unwrap(),
+                entry["mode"].as_str().unwrap(),
+                entry["type"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            (".factory", "040000", "tree"),
+            ("README.md", "100644", "blob"),
+            ("link", "120000", "blob"),
+            ("run.sh", "100755", "blob"),
+            ("vendor", "160000", "commit"),
+        ]
+    );
+    assert_eq!(tree["tree"][1]["size"], 75);
+    // An entry names the URL of its object, but a submodule's, whose commit
+    // lies in another repository.
+    let blob_url = format!("https://api.github.com/repos/{SCRATCH}/git/blobs/");
+    assert!(
+        tree["tree"][1]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with(&blob_url)
+    );
+    assert!(tree["tree"][4].get("url").is_none(), "{tree}");
+
+    let factory = tree["tree"][0]["sha"].as_str().unwrap();
+    let inner = body(
+        &world
+            .get(&format!("/repos/{SCRATCH}/git/trees/{factory}"))
+            .await,
+    );
+    assert_eq!(inner["sha"], factory);
+    assert_eq!(inner["tree"][0]["path"], "policy.toml");
+
+    // The blob in lines of 60 characters of base64 and the rest, each
+    // ending in a line break, as in P-47.
+    let blob = tree["tree"][1]["sha"].as_str().unwrap();
+    let read = body(
+        &world
+            .get(&format!("/repos/{SCRATCH}/git/blobs/{blob}"))
+            .await,
+    );
+    assert_eq!(read["encoding"], "base64");
+    assert_eq!(read["size"], 75);
+    let content = read["content"].as_str().unwrap();
+    let lines: Vec<usize> = content.split_terminator('\n').map(str::len).collect();
+    assert_eq!(lines, [60, 40]);
+    assert!(content.ends_with('\n'));
+    let decoded = STANDARD.decode(content.replace('\n', "")).unwrap();
+    assert_eq!(decoded, readme);
+
+    let zeros = "0".repeat(40);
+    for path in [
+        format!("git/trees/{zeros}"),
+        format!("git/blobs/{zeros}"),
+        format!("git/blobs/{sha}"),
+    ] {
+        let missing = world.get(&format!("/repos/{SCRATCH}/{path}")).await;
+        assert_eq!(missing.status, StatusCode::NOT_FOUND, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_default_branch_that_a_test_named_and_a_token_of_another_repository() {
+    let world = world().await;
+    world.fake.set_default_branch(SCRATCH, "trunk");
+    let sha = world.fake.commit(SCRATCH, &[("a", Entry::File(b"a"))]);
+    let repository = body(&world.get(&format!("/repos/{SCRATCH}")).await);
+    assert_eq!(repository["default_branch"], "trunk");
+    let head = world
+        .get(&format!("/repos/{SCRATCH}/git/ref/heads/trunk"))
+        .await;
+    assert_eq!(body(&head)["object"]["sha"], sha.as_str());
+
+    // The token is of the scratch repository alone.
+    world.fake.commit(OTHER, &[("a", Entry::File(b"a"))]);
+    let other = world
+        .get(&format!("/repos/{OTHER}/git/ref/heads/main"))
+        .await;
+    assert_eq!(other.status, StatusCode::NOT_FOUND);
 }

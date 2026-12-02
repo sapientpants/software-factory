@@ -17,6 +17,14 @@
 //!   table of 5.7 and no other (GH-11, GH-11b). Without `[github]` the check
 //!   says that a command which needs GitHub refuses (16.4), and passes: the
 //!   server holds no key before M1b (GH-11b).
+//! - For each repository of the allowlist, the policy at the head of its
+//!   default branch, read as the claim reads it (INV-10, 8.2), held to the
+//!   host: the toolchain that the commit names (WS-7), each check tool of
+//!   `[tools]` (WS-7a), and a row of the price table for the model of each
+//!   stage that this build runs a session of (BUD-3). A policy that is
+//!   missing or invalid fails its check, and no other check of the
+//!   repository is made. Without `[github]` the checks say that the policy
+//!   is not read, and pass, as the App check does.
 //!
 //! A check that needs the configuration is not made where the configuration
 //! is invalid, and says so. Each program is asked for its version on the
@@ -30,10 +38,14 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use factory_core::check_tool::CheckTool;
 use factory_core::config::OperatorConfig;
-use factory_core::ecosystem::{HostTriple, Rust};
+use factory_core::ecosystem::{HostTriple, Rust, ToolchainFileError};
+use factory_core::engine::Sha;
 use factory_core::literal_scan::Scan;
+use factory_core::policy::{Policy, SessionStage};
 use factory_github::app::{App, Repository};
+use factory_github::commit::Governing;
 use factory_github::gateway::{self, Backoff, Gateway};
 use factory_github::key::AppKey;
 use factory_github::permissions;
@@ -41,6 +53,7 @@ use factory_github::timer::{SystemTimer, Timer};
 use factory_net::proxy::{self, Connect};
 use factory_proc::{Command, Line, StopTimes};
 
+use crate::host::{self as installed, Directories, Missing};
 use crate::sandbox_exec::{self, Form, Host, Interrupts, Request};
 
 /// The oldest `git` that 4.4 accepts.
@@ -405,6 +418,9 @@ async fn read_agent_cli(config: &OperatorConfig) -> Result<String, String> {
 /// The name of the App check.
 const GITHUB: &str = "GitHub App";
 
+/// The name of the checks of each repository where they are not made.
+const REPOSITORIES: &str = "repositories";
+
 /// How often the App check sends a request at most: fewer than a run's, so
 /// that `sf doctor` answers within minutes where GitHub does not
 /// *(tunable)*.
@@ -501,6 +517,181 @@ async fn installation_permissions(app: &App, name: &str) -> Result<String, Strin
     against_the_table(&comparison, format!("installation {}", installation.id))
 }
 
+/// The checks of each repository of the allowlist (CLI-1): the policy at
+/// the head of its default branch, read with [`App::default_head`] and
+/// [`App::policy_at`] as the claim reads it (8.2, INV-10), at the REST API
+/// `api` through a gateway with `timer`, and held to this host, whose
+/// triple is `triple`:
+///
+/// - `<repository>: policy`, which fails for a policy that is missing or
+///   invalid, with its reason, and for a commit that cannot be read. Where it
+///   fails, no other check of the repository is made.
+/// - `<repository>: toolchain`, the toolchain that the commit names, found
+///   or not (WS-7).
+/// - `<repository>: check tool <name> <version>` for each tool of
+///   `[tools]`, found or not (WS-7a).
+/// - `<repository>: price of <stage>` for each stage that this build runs a
+///   session of, [`SessionStage::BUILT`]: the row of the price table for
+///   the model that the policy names for it, there or not (BUD-3).
+///
+/// Without `[github]` the one check of each repository says that its
+/// policy is not read, and passes, as [`github_app`] does (16.4, GH-11b).
+pub async fn repositories(
+    config: &OperatorConfig,
+    api: &str,
+    timer: Arc<dyn Timer>,
+    triple: Option<HostTriple>,
+) -> Vec<Check> {
+    let named = |repository: &str| format!("{repository}: policy");
+    let Some(github) = &config.github else {
+        return config
+            .repositories
+            .iter()
+            .map(|repository| {
+                Check::pass(
+                    named(&repository.name),
+                    "not read: the operator configuration names no `[github]`, so a command \
+                     that needs GitHub refuses (16.4)"
+                        .to_owned(),
+                )
+            })
+            .collect();
+    };
+    if config.repositories.is_empty() {
+        return Vec::new();
+    }
+    let app = match read_app(github.app_id, github.private_key_file.as_path(), api, timer) {
+        Ok(app) => app,
+        Err(text) => {
+            return config
+                .repositories
+                .iter()
+                .map(|repository| Check::fail(named(&repository.name), format!("not read: {text}")))
+                .collect();
+        }
+    };
+    let mut checks = Vec::new();
+    for repository in &config.repositories {
+        let name = &repository.name;
+        match read_policy(&app, name).await {
+            Err(text) => checks.push(Check::fail(named(name), text)),
+            Ok((commit, governing)) => {
+                checks.push(Check::pass(
+                    named(name),
+                    format!("`{}` at {} is valid", factory_core::policy::PATH, commit.0),
+                ));
+                checks.extend(held_to_the_host(config, name, &governing, triple));
+            }
+        }
+    }
+    checks
+}
+
+/// The valid policy at the head of the default branch of `name`, with the
+/// commit, or what is wrong.
+async fn read_policy(app: &App, name: &str) -> Result<(Sha, Governing), String> {
+    let repository = Repository::parse(name)
+        .ok_or_else(|| format!("`{name}` is no repository of the form `owner/repo`"))?;
+    let head = app
+        .default_head(&repository)
+        .await
+        .map_err(|error| format!("the head of the default branch cannot be read: {error}"))?;
+    let at = app
+        .policy_at(&repository, &head)
+        .await
+        .map_err(|error| format!("the policy at {} cannot be read: {error}", head.0))?;
+    at.read
+        .map(|governing| (head.clone(), governing))
+        .map_err(|fault| format!("at {}: {fault}", head.0))
+}
+
+/// The checks of a valid policy of `name` against this host (WS-7, WS-7a,
+/// BUD-3).
+fn held_to_the_host(
+    config: &OperatorConfig,
+    name: &str,
+    governing: &Governing,
+    triple: Option<HostTriple>,
+) -> Vec<Check> {
+    let policy = &governing.policy;
+    let directories = Directories::of(config, policy.ecosystem);
+    let mut checks = vec![Check::outcome(
+        format!("{name}: toolchain"),
+        toolchain(policy, directories, &governing.toolchain_file, triple),
+    )];
+    for tool in &policy.tools {
+        checks.push(Check::outcome(
+            format!("{name}: check tool {tool}"),
+            check_tool(directories, tool),
+        ));
+    }
+    for stage in SessionStage::BUILT {
+        checks.push(Check::outcome(
+            format!("{name}: price of {stage}"),
+            price(config, policy, *stage),
+        ));
+    }
+    checks
+}
+
+/// Every thing that is missing, one after the other.
+fn missing(missing: &[Missing]) -> String {
+    missing
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn toolchain(
+    policy: &Policy,
+    directories: Directories<'_>,
+    file: &Result<Option<Vec<u8>>, ToolchainFileError>,
+    triple: Option<HostTriple>,
+) -> Result<String, String> {
+    let triple = triple.ok_or("this build has no host triple of 4.4, so no toolchain is found")?;
+    let file = file
+        .as_ref()
+        .map_err(|error| missing(&[Missing::ToolchainFile(error.clone())]))?;
+    installed::find_named_toolchain(
+        policy.ecosystem.ecosystem(),
+        triple,
+        directories.toolchains,
+        file.as_deref(),
+    )
+    .map(|toolchain| format!("found at {}", toolchain.directory.display()))
+    .map_err(|problems| missing(&problems))
+}
+
+fn check_tool(directories: Directories<'_>, tool: &CheckTool) -> Result<String, String> {
+    match installed::find_check_tools(directories.tools, std::slice::from_ref(tool)) {
+        Ok(found) => Ok(found.first().map_or_else(String::new, |found| {
+            format!("found at {}", found.directory.display())
+        })),
+        Err(problems) => Err(missing(&problems)),
+    }
+}
+
+fn price(config: &OperatorConfig, policy: &Policy, stage: SessionStage) -> Result<String, String> {
+    let Some(model) = policy.models.get(stage) else {
+        return Ok(format!(
+            "the policy names no model for `{stage}`, so no session of it starts (16.2)"
+        ));
+    };
+    if config.prices.contains_key(&model.id) {
+        Ok(format!(
+            "the price table has a row for `{}`, the model of `{stage}`",
+            model.id
+        ))
+    } else {
+        Err(format!(
+            "the price table has no row for `{}`, the model of `{stage}`, so no session of it \
+             starts (BUD-3)",
+            model.id
+        ))
+    }
+}
+
 /// The name of the sandbox check.
 const SANDBOX: &str = "sandbox";
 
@@ -585,7 +776,8 @@ impl Drop for Work {
     }
 }
 
-/// Every check of the M0 row of CLI-1 and the App check of its M1a row,
+/// Every check of the M0 row of CLI-1 and the App check and the checks of
+/// each repository of its M1a row,
 /// with the operator configuration of this user, the programs that the
 /// `PATH` finds and GitHub's REST API.
 async fn checks() -> Report {
@@ -614,11 +806,14 @@ async fn checks() -> Report {
         checks.push(Check::fail(SANDBOX, not_made.to_owned()));
         checks.push(Check::fail(AGENT, not_made.to_owned()));
         checks.push(Check::fail(GITHUB, not_made.to_owned()));
+        checks.push(Check::fail(REPOSITORIES, not_made.to_owned()));
         return Report { checks };
     };
     checks.push(configured_sandbox(&config, interrupts).await);
     checks.push(agent_cli(&config).await);
-    checks.extend(github_app(&config, gateway::API, Arc::new(SystemTimer::default())).await);
+    let timer: Arc<dyn Timer> = Arc::new(SystemTimer::default());
+    checks.extend(github_app(&config, gateway::API, Arc::clone(&timer)).await);
+    checks.extend(repositories(&config, gateway::API, timer, HostTriple::THIS).await);
     Report { checks }
 }
 

@@ -16,9 +16,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use factory_core::check_tool::CheckTool;
+use factory_core::config::OperatorConfig;
 use factory_core::ecosystem::{
     Ecosystem, HostTriple, PartKind, ToolchainFileError, ToolchainLookup,
 };
+use factory_core::policy::EcosystemName;
 
 /// The two directories of the operator configuration that the lookup reads
 /// (16.4): `[ecosystem.<name>] toolchains_dir` and `tools_dir`. Where the
@@ -29,6 +31,20 @@ pub struct Directories<'a> {
     pub toolchains: Option<&'a Path>,
     /// The tools directory (WS-7a).
     pub tools: Option<&'a Path>,
+}
+
+impl<'a> Directories<'a> {
+    /// The directories that `config` names for the ecosystem `name`.
+    #[must_use]
+    pub fn of(config: &'a OperatorConfig, name: EcosystemName) -> Self {
+        let toolchains = match name {
+            EcosystemName::Rust => config.ecosystem.rust.toolchains_dir.as_ref(),
+        };
+        Self {
+            toolchains: toolchains.map(|dir| dir.as_path()),
+            tools: config.tools_dir.as_ref().map(|dir| dir.as_path()),
+        }
+    }
 }
 
 /// A toolchain that is present.
@@ -146,15 +162,7 @@ pub fn resolve(
     toolchain_file: Option<&[u8]>,
     tools: &[CheckTool],
 ) -> Result<HostPaths, Vec<Missing>> {
-    let toolchain = match toolchain_file {
-        None => Err(vec![Missing::NoToolchainFile {
-            file: ecosystem.toolchain_file(),
-        }]),
-        Some(file) => match ecosystem.toolchain(file, host) {
-            Err(error) => Err(vec![Missing::ToolchainFile(error)]),
-            Ok(lookup) => find_toolchain(directories.toolchains, &lookup),
-        },
-    };
+    let toolchain = find_named_toolchain(ecosystem, host, directories.toolchains, toolchain_file);
     let tools = find_check_tools(directories.tools, tools);
     match (toolchain, tools) {
         (Ok(toolchain), Ok(tools)) => Ok(HostPaths { toolchain, tools }),
@@ -164,6 +172,30 @@ pub fn resolve(
             .into_iter()
             .chain(tools.err().unwrap_or_default())
             .collect()),
+    }
+}
+
+/// Looks up the toolchain that `toolchain_file` names, the bytes of the
+/// ecosystem's file at the root of the tree or `None` where the tree has
+/// none, below `toolchains` (WS-7).
+///
+/// # Errors
+///
+/// Every thing that is missing of the toolchain.
+pub fn find_named_toolchain(
+    ecosystem: &dyn Ecosystem,
+    host: HostTriple,
+    toolchains: Option<&Path>,
+    toolchain_file: Option<&[u8]>,
+) -> Result<Toolchain, Vec<Missing>> {
+    match toolchain_file {
+        None => Err(vec![Missing::NoToolchainFile {
+            file: ecosystem.toolchain_file(),
+        }]),
+        Some(file) => match ecosystem.toolchain(file, host) {
+            Err(error) => Err(vec![Missing::ToolchainFile(error)]),
+            Ok(lookup) => find_toolchain(toolchains, &lookup),
+        },
     }
 }
 

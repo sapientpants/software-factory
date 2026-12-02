@@ -427,7 +427,10 @@ async fn a_token_ends_when_it_expires_and_is_no_token_of_the_app() {
 async fn a_call_the_fake_does_not_know_is_not_found() {
     let world = world();
     for request in [
-        Request::get("/repos/sapientpants/sf-scratch", world.jwt(A, &world.a)),
+        Request::get(
+            "/repos/sapientpants/sf-scratch/pulls",
+            world.jwt(A, &world.a),
+        ),
         Request::post("/app", world.jwt(A, &world.a), json!({})),
     ] {
         let response = world.send(request).await;

@@ -19,6 +19,10 @@
 //! | `GET /repos/{o}/{r}/collaborators/{username}/permission` | | the permission and the role, as in P-8: `read` for a User without a role, `none` and an empty role for a bot. An account that the fake does not know gets a 404, which was not observed |
 //! | `GET /users/{login}` | any installation token | the account, a bot under its login with `[bot]`, as in P-8 |
 //! | `POST /repos/{o}/{r}/issues/{n}/comments` | an installation token that holds `issues: write` | `201` with the comment, written by the App's bot account, as GitHub documents it; `403 Resource not accessible by integration` for a token without that permission, and `404 Not Found` for an issue that is not there. None of it was observed |
+//! | `GET /repos/{o}/{r}` | | the repository, with its `default_branch`, `main` unless a test named another, as in P-47 |
+//! | `GET /repos/{o}/{r}/git/ref/heads/{branch}` | | the ref, with the SHA of the commit at its head, as in P-47; `404 Not Found` for a branch that is not there, which was not observed |
+//! | `GET /repos/{o}/{r}/git/trees/{sha}` | | the tree, or that of a commit with the commit's SHA, each entry with its `mode` and `type`, as in P-47; `404 Not Found` for any other SHA, as in P-47 |
+//! | `GET /repos/{o}/{r}/git/blobs/{sha}` | | the blob in base64, with a line break after every 60 characters, as in P-47; `404 Not Found` for any other SHA, which was not observed |
 //! | `POST /graphql` | | a query of one issue, with its labels, its edit history, its events and its comments, each list in pages as in P-8. An issue that is not there is null, with an error of type `NOT_FOUND`, as GitHub answered the adapter's query on 2026-12-01, sent with the operator's token. And a query of the `node` of a comment, with its `bodyHTML` rendered after what P-15 saw (`render.rs`); a node that is not there is null, with an error of type `NOT_FOUND` |
 //!
 //! A list of the REST API comes in pages of 30, or of `per_page` up to 100,
@@ -31,6 +35,7 @@
 //! request named, in `X-GitHub-Api-Version-Selected`, as GitHub did in P-5.
 //! Every request is recorded, credentials as their kind alone.
 
+mod git;
 mod graphql;
 mod render;
 mod repository;
@@ -57,6 +62,7 @@ use tokio::task::JoinSet;
 
 use crate::app_key::MadeUpKey;
 
+pub use self::git::{DEFAULT_BRANCH, Entry};
 use self::graphql::{Failed, Node, Query};
 pub use self::repository::{Actor, Change};
 use self::repository::{Issue, Repository};
@@ -334,6 +340,21 @@ impl FakeGitHub {
         let mut state = lock(&self.state);
         let rules = &mut state.repository(repository).rules;
         rules.entry(branch.to_owned()).or_default().push(entry);
+    }
+
+    /// Commits a tree of `files`, each at its path from the root with `/`
+    /// between the names, to the head of the default branch of
+    /// `repository`, and gives the SHA of the commit. Its SHA and those of
+    /// its objects are made up.
+    pub fn commit(&self, repository: &str, files: &[(&str, Entry<'_>)]) -> String {
+        let mut state = lock(&self.state);
+        state.repository(repository).git.commit(files)
+    }
+
+    /// Makes `branch` the default branch of `repository`.
+    pub fn set_default_branch(&self, repository: &str, branch: &str) {
+        let mut state = lock(&self.state);
+        state.repository(repository).git.set_default_branch(branch);
     }
 
     /// Gives `actor` the role `role` on `repository`. The login of `actor`
@@ -672,7 +693,27 @@ fn route(
 fn read(state: &State, token: Option<&Issued>, name: &str, rest: &[&str]) -> (StatusCode, Value) {
     let empty = Repository::default();
     let repository = state.repositories.get(name).unwrap_or(&empty);
+    let base = format!("https://api.github.com/repos/{name}");
+    let found =
+        |value: Option<Value>| value.map_or_else(not_found, |value| (StatusCode::OK, value));
     let (status, value) = match rest {
+        [] => {
+            let (_, short) = name.split_once('/').unwrap_or(("", name));
+            (
+                StatusCode::OK,
+                json!({
+                    "name": short,
+                    "full_name": name,
+                    "private": false,
+                    "default_branch": repository.git.default_branch(),
+                }),
+            )
+        }
+        ["git", "ref", "heads", branch @ ..] => {
+            found(repository.git.reference(&base, &branch.join("/")))
+        }
+        ["git", "trees", sha] => found(repository.git.tree_json(&base, sha)),
+        ["git", "blobs", sha] => found(repository.git.blob_json(&base, sha)),
         ["labels"] => {
             let label = |name| json!({ "name": name, "color": "ededed", "default": false, "description": null });
             (

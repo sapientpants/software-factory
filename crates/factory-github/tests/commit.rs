@@ -1,0 +1,355 @@
+//! The reads of a default-branch commit against `fake-github` (INV-10): the
+//! head is read once, and the policy and the toolchain file at that commit,
+//! from the Git data API and never from a work tree.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "the helpers of the tests, which clippy does not see as test code (19.3)"
+)]
+
+use std::sync::Arc;
+
+use factory_core::engine::Sha;
+use factory_core::literal_scan::Scan;
+use factory_core::policy::EcosystemName;
+use factory_github::app::{App, Repository};
+use factory_github::commit::PolicyFault;
+use factory_github::gateway::{Backoff, Error, Gateway};
+use factory_github::key::AppKey;
+use factory_testkit::app_key::MadeUpKey;
+use factory_testkit::fake_github::{Credential, Entry, FakeGitHub};
+use factory_testkit::timer::FakeTimer;
+use http::Method;
+use serde_json::{Value, json};
+use wiremock::matchers::path;
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const APP: u64 = 5_926_866;
+const SCRATCH: &str = "sapientpants/sf-scratch";
+
+const POLICY: &[u8] = b"schema_version = 1\necosystem = \"rust\"\n\
+    [models]\nimplement = { id = \"claude-opus-5-5\", effort = \"medium\" }\n\
+    [verify]\ncommands = [\"make test\"]\n\
+    [tools]\nnextest = \"0.9.105\"\n";
+
+const TOOLCHAIN: &[u8] = b"[toolchain]\nchannel = \"1.100.0\"\n";
+
+/// The toolchain file of the policy's ecosystem.
+fn toolchain_file() -> &'static str {
+    EcosystemName::Rust.ecosystem().toolchain_file()
+}
+
+fn world() -> (FakeGitHub, App) {
+    let key = MadeUpKey::generate();
+    let fake = FakeGitHub::start().unwrap();
+    fake.add_app(APP, "sf-scratch-app", &key, &[]);
+    fake.install(APP, &[SCRATCH], &[]);
+    let gateway =
+        Gateway::new(fake.url(), Arc::new(FakeTimer::new(0.5)), Backoff::DEFAULT).unwrap();
+    let key = AppKey::from_pem(key.private_pem.as_bytes()).unwrap();
+    let app = App::new(APP, key, Arc::new(gateway), Scan::default());
+    (fake, app)
+}
+
+fn scratch() -> Repository {
+    Repository::parse(SCRATCH).unwrap()
+}
+
+/// The paths of the requests made with an installation token.
+fn reads(fake: &FakeGitHub) -> Vec<String> {
+    fake.requests()
+        .into_iter()
+        .filter(|request| request.credential == Credential::Token)
+        .map(|request| {
+            assert_eq!(request.method, Method::GET, "{request:?}");
+            request.path
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_head_is_read_once_and_the_files_at_that_commit() {
+    let (fake, app) = world();
+    let first = fake.commit(
+        SCRATCH,
+        &[
+            (".factory/policy.toml", Entry::File(POLICY)),
+            (toolchain_file(), Entry::File(TOOLCHAIN)),
+        ],
+    );
+    let head = app.default_head(&scratch()).await.unwrap();
+    assert_eq!(head, Sha(first.clone()));
+
+    // A later commit to the branch changes nothing of what is read at the
+    // head that was read.
+    fake.commit(SCRATCH, &[(".factory/policy.toml", Entry::File(b"x"))]);
+    let at = app.policy_at(&scratch(), &head).await.unwrap();
+    assert_eq!(at.commit, head);
+    let governing = at.read.unwrap();
+    assert_eq!(
+        governing.policy.models.implement.unwrap().id,
+        "claude-opus-5-5"
+    );
+    assert_eq!(governing.toolchain_file, Ok(Some(TOOLCHAIN.to_vec())));
+
+    let reads = reads(&fake);
+    let heads: Vec<_> = reads
+        .iter()
+        .filter(|path| path.contains("/git/ref/"))
+        .collect();
+    assert_eq!(heads, [&format!("/repos/{SCRATCH}/git/ref/heads/main")]);
+    assert_eq!(reads[0], format!("/repos/{SCRATCH}"));
+    // Every read of a tree or a blob is at the commit that was read, or
+    // below it.
+    assert_eq!(reads[2], format!("/repos/{SCRATCH}/git/trees/{first}"));
+    assert!(
+        reads[2..]
+            .iter()
+            .all(|path| path.contains("/git/trees/") || path.contains("/git/blobs/")),
+        "{reads:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_head_of_a_default_branch_of_another_name() {
+    let (fake, app) = world();
+    fake.set_default_branch(SCRATCH, "trunk/v1");
+    let sha = fake.commit(SCRATCH, &[("a", Entry::File(b"a"))]);
+    assert_eq!(app.default_head(&scratch()).await.unwrap(), Sha(sha));
+    assert!(
+        reads(&fake).contains(&format!("/repos/{SCRATCH}/git/ref/heads/trunk/v1")),
+        "{:?}",
+        reads(&fake)
+    );
+}
+
+#[tokio::test]
+async fn a_tree_without_a_toolchain_file_names_none() {
+    let (fake, app) = world();
+    let sha = fake.commit(SCRATCH, &[(".factory/policy.toml", Entry::File(POLICY))]);
+    let at = app.policy_at(&scratch(), &Sha(sha)).await.unwrap();
+    assert_eq!(at.read.unwrap().toolchain_file, Ok(None));
+}
+
+#[tokio::test]
+async fn a_toolchain_file_that_is_a_link_is_not_followed() {
+    let (fake, app) = world();
+    let sha = fake.commit(
+        SCRATCH,
+        &[
+            (".factory/policy.toml", Entry::File(POLICY)),
+            ("toolchain", Entry::File(TOOLCHAIN)),
+            (toolchain_file(), Entry::Link("toolchain")),
+        ],
+    );
+    let at = app.policy_at(&scratch(), &Sha(sha)).await.unwrap();
+    let error = at.read.unwrap().toolchain_file.unwrap_err();
+    assert_eq!(error.file, toolchain_file());
+    assert_eq!(
+        error.problem,
+        format!(
+            "it is no regular file: `{}` has the mode 120000",
+            toolchain_file()
+        )
+    );
+}
+
+#[tokio::test]
+async fn an_executable_policy_is_a_regular_file() {
+    let (fake, app) = world();
+    let sha = fake.commit(
+        SCRATCH,
+        &[(".factory/policy.toml", Entry::Executable(POLICY))],
+    );
+    let at = app.policy_at(&scratch(), &Sha(sha)).await.unwrap();
+    assert!(at.read.is_ok(), "{at:?}");
+}
+
+#[tokio::test]
+async fn a_commit_without_a_valid_policy_holds_none_and_no_toolchain_is_read() {
+    let (fake, app) = world();
+    let cases: [(&[(&str, Entry<'_>)], &str); 5] = [
+        (
+            &[(toolchain_file(), Entry::File(TOOLCHAIN))],
+            "the commit holds no `.factory/policy.toml`",
+        ),
+        (
+            &[(".factory/other.toml", Entry::File(POLICY))],
+            "the commit holds no `.factory/policy.toml`",
+        ),
+        (
+            &[(".factory", Entry::Link("elsewhere"))],
+            "`.factory/policy.toml` is no regular file at the commit: `.factory` has the mode 120000",
+        ),
+        (
+            &[(".factory/policy.toml", Entry::Link("../policy.toml"))],
+            "`.factory/policy.toml` is no regular file at the commit: \
+             `.factory/policy.toml` has the mode 120000",
+        ),
+        (
+            &[(".factory/policy.toml", Entry::File(b"schema_version = 2\n"))],
+            "`.factory/policy.toml` is invalid: ",
+        ),
+    ];
+    for (files, text) in cases {
+        let mut files = files.to_vec();
+        files.push((toolchain_file(), Entry::File(TOOLCHAIN)));
+        let sha = fake.commit(SCRATCH, &files);
+        let before = reads(&fake).len();
+        let at = app.policy_at(&scratch(), &Sha(sha)).await.unwrap();
+        let fault = at.read.unwrap_err();
+        assert!(fault.to_string().starts_with(text), "{fault}");
+        // The toolchain file is not read where there is no policy.
+        let blobs = reads(&fake)[before..]
+            .iter()
+            .filter(|path| path.contains("/git/blobs/"))
+            .count();
+        assert!(blobs <= 1, "{:?}", &reads(&fake)[before..]);
+    }
+
+    let sha = fake.commit(SCRATCH, &[(".factory/policy.toml", Entry::Submodule)]);
+    let at = app.policy_at(&scratch(), &Sha(sha)).await.unwrap();
+    assert_eq!(
+        at.read.unwrap_err(),
+        PolicyFault::NotAFile {
+            entry: ".factory/policy.toml".to_owned(),
+            mode: "160000".to_owned()
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_repository_without_a_commit_or_without_the_app_is_an_error() {
+    let (_fake, app) = world();
+    assert!(app.default_head(&scratch()).await.is_err());
+    let elsewhere = Repository::parse("sapientpants/software-factory").unwrap();
+    assert!(app.default_head(&elsewhere).await.is_err());
+    let missing = Sha("0".repeat(40));
+    assert!(app.policy_at(&scratch(), &missing).await.is_err());
+}
+
+// What is not read: answers that GitHub did not give in P-47.
+
+/// An App at a server that answers each path of `answers` with its value,
+/// beside those of App authentication.
+async fn mocked(answers: &[(&'static str, Value)]) -> (MockServer, App) {
+    let server = MockServer::start().await;
+    let authentication = [
+        (
+            "/repos/sapientpants/sf-scratch/installation",
+            json!({ "id": 1, "permissions": {} }),
+        ),
+        (
+            "/app/installations/1/access_tokens",
+            json!({ "token": "t", "expires_at": "2099-01-01T00:00:00Z" }),
+        ),
+    ];
+    for (at, answer) in authentication.iter().chain(answers) {
+        Mock::given(path(*at))
+            .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+            .mount(&server)
+            .await;
+    }
+    let gateway = Gateway::new(
+        &server.uri(),
+        Arc::new(FakeTimer::new(0.5)),
+        Backoff::DEFAULT,
+    )
+    .unwrap();
+    let key = AppKey::from_pem(MadeUpKey::generate().private_pem.as_bytes()).unwrap();
+    (
+        server,
+        App::new(APP, key, Arc::new(gateway), Scan::default()),
+    )
+}
+
+const REPO: &str = "/repos/sapientpants/sf-scratch";
+
+#[tokio::test]
+async fn a_head_that_is_no_commit_is_not_read() {
+    let (_server, app) = mocked(&[
+        (REPO, json!({ "default_branch": "main" })),
+        (
+            "/repos/sapientpants/sf-scratch/git/ref/heads/main",
+            json!({ "object": { "sha": "a", "type": "tag" } }),
+        ),
+    ])
+    .await;
+    let error = app.default_head(&scratch()).await.unwrap_err();
+    assert!(matches!(error, Error::Invalid(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_branch_name_is_escaped_in_the_path_of_its_ref() {
+    let (server, app) = mocked(&[
+        (REPO, json!({ "default_branch": "dev #1" })),
+        (
+            "/repos/sapientpants/sf-scratch/git/ref/heads/dev%20%231",
+            json!({ "object": { "sha": "a", "type": "commit" } }),
+        ),
+    ])
+    .await;
+    assert_eq!(
+        app.default_head(&scratch()).await.unwrap(),
+        Sha("a".to_owned())
+    );
+    let asked: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| request.url.path().to_owned())
+        .collect();
+    assert!(
+        asked.iter().any(|at| at.ends_with("/heads/dev%20%231")),
+        "{asked:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_truncated_tree_and_a_blob_of_another_encoding_are_not_read() {
+    let policy = json!({ "path": ".factory", "mode": "040000", "type": "tree", "sha": "f" });
+    let (_server, app) = mocked(&[(
+        "/repos/sapientpants/sf-scratch/git/trees/c",
+        json!({ "tree": [policy], "truncated": true }),
+    )])
+    .await;
+    let error = app
+        .policy_at(&scratch(), &Sha("c".to_owned()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Invalid(text) if text.contains("truncated")),
+        "{error:?}"
+    );
+
+    let file = json!({ "path": "policy.toml", "mode": "100644", "type": "blob", "sha": "b" });
+    for (blob, said) in [
+        (json!({ "content": "eA==", "encoding": "utf-8" }), "utf-8"),
+        (
+            json!({ "content": "not base64!", "encoding": "base64" }),
+            "no base64",
+        ),
+    ] {
+        let (_server, app) = mocked(&[
+            (
+                "/repos/sapientpants/sf-scratch/git/trees/c",
+                json!({ "tree": [policy], "truncated": false }),
+            ),
+            (
+                "/repos/sapientpants/sf-scratch/git/trees/f",
+                json!({ "tree": [file], "truncated": false }),
+            ),
+            ("/repos/sapientpants/sf-scratch/git/blobs/b", blob),
+        ])
+        .await;
+        let error = app
+            .policy_at(&scratch(), &Sha("c".to_owned()))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::Invalid(text) if text.contains(said)),
+            "{error:?}"
+        );
+    }
+}

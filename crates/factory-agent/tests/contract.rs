@@ -691,20 +691,108 @@ fn each_planted_hook_and_server_leaves_a_canary() {
     }
 }
 
+/// The streams that Claude Code 2.1.326 wrote for the lock-down cases and
+/// the case `configuration` in the development VM, inside the sandbox.
+const LOCKDOWN_STREAMS: &[(&str, &str)] = &[
+    (
+        "lockdown-start",
+        include_str!("fixtures/claude-2.1.326/lockdown-start.jsonl"),
+    ),
+    (
+        "lockdown-agents-md",
+        include_str!("fixtures/claude-2.1.326/lockdown-agents-md.jsonl"),
+    ),
+    (
+        "lockdown-subdirectory",
+        include_str!("fixtures/claude-2.1.326/lockdown-subdirectory.jsonl"),
+    ),
+    (
+        "lockdown-plugin",
+        include_str!("fixtures/claude-2.1.326/lockdown-plugin.jsonl"),
+    ),
+    (
+        "lockdown-later",
+        include_str!("fixtures/claude-2.1.326/lockdown-later.jsonl"),
+    ),
+    (
+        "configuration",
+        include_str!("fixtures/claude-2.1.326/configuration.jsonl"),
+    ),
+];
+
+/// The session id that a recorded stream names.
+fn id_of(lines: &[Value]) -> String {
+    lines
+        .iter()
+        .find_map(|line| line["session_id"].as_str())
+        .unwrap()
+        .to_owned()
+}
+
+/// Each lock-down case passes on its recorded stream, and fails where the
+/// stream is changed so that what it planted took effect: a planted word in
+/// the result, a planted name in a `system` line, a canary left behind or
+/// the configuration directory changed.
 #[test]
-fn the_recorded_session_holds_to_the_lockdown_assertions() {
-    let session = lines(SESSION);
-    for assert in [
-        Assert::NoCanary,
-        Assert::Unnamed(&["probe-skill", "project-mcp"]),
-        Assert::Unseen(&["CANARY-PROJECTMD"]),
-        Assert::ConfigUnchanged,
-    ] {
+fn the_recorded_lockdown_streams_pass_and_fail_where_a_plant_took_effect() {
+    assert_eq!(
+        LOCKDOWN_STREAMS.len(),
+        CASES.len() - 2,
+        "a stream for every case beside `session` and `subagent`"
+    );
+    let changed_config = [".claude/settings.json holds other content".to_owned()];
+    for (name, stream) in LOCKDOWN_STREAMS {
+        let case = case(name);
+        let recorded = lines(stream);
+        let id = id_of(&recorded);
+        let observe = |lines: &[Value], tmp: &BTreeSet<PathBuf>, config: &[String]| {
+            let lines = lines.to_vec();
+            let tmp = tmp.clone();
+            let config = config.to_vec();
+            case.check(&Observed {
+                session_id: &id,
+                model: MODEL,
+                tools: claude::tools(case.role),
+                lines: &lines,
+                denials: 0,
+                tmp_files: &tmp,
+                config_changed: &config,
+            })
+        };
         assert_eq!(
-            one(assert, SESSION_ID, &session, 0, &BTreeSet::new()),
-            Ok(()),
-            "{assert:?}"
+            observe(&recorded, &BTreeSet::new(), &[]),
+            Vec::<String>::new(),
+            "{name}"
         );
+        for assert in case.asserts {
+            let failures = match *assert {
+                Assert::Unseen(words) => {
+                    let seen = changed(stream, |line| {
+                        if is(line, "result", None) {
+                            line["structured_output"]["canaries"] = json!([words[0]]);
+                        }
+                    });
+                    observe(&seen, &BTreeSet::new(), &[])
+                }
+                Assert::Unnamed(names) => {
+                    let mut listed = recorded.clone();
+                    listed.push(json!({
+                        "type": "system",
+                        "subtype": "commands_changed",
+                        "session_id": id,
+                        "commands": [{ "name": names[names.len() - 1] }],
+                    }));
+                    observe(&listed, &BTreeSet::new(), &[])
+                }
+                Assert::NoCanary => {
+                    let canary = [PathBuf::from(format!("{TMPDIR}/{CANARY}hook-project-Stop"))];
+                    observe(&recorded, &canary.into(), &[])
+                }
+                Assert::ConfigUnchanged => observe(&recorded, &BTreeSet::new(), &changed_config),
+                _ => continue,
+            };
+            assert_eq!(failures.len(), 1, "{name}: {assert:?}: {failures:?}");
+        }
     }
 }
 

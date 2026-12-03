@@ -195,6 +195,7 @@ mod linux {
             connect,
             ecosystem: &Rust,
             triple: HostTriple::THIS.unwrap(),
+            tested: &["2.1.326"],
         };
         let mut stdout = Vec::new();
         let report = sandbox_exec::run(
@@ -548,6 +549,7 @@ mod linux {
             std::fs::write(
                 &cli,
                 r#"#!/bin/sh
+if [ "$1" = --version ]; then echo '2.1.326 (Claude Code)'; exit 0; fi
 trap 'exit 0' INT
 IFS= read -r line
 echo "message: $line"
@@ -633,6 +635,7 @@ while :; do sleep 0.1; done
                 connect: factory_net::proxy::resolve,
                 ecosystem: &Rust,
                 triple: HostTriple::THIS.unwrap(),
+                tested: &["2.1.326"],
             };
 
             let check = doctor::sandbox(&scratch.config(), host(), std::future::pending()).await;
@@ -896,7 +899,7 @@ fn main() -> ExitCode {
     }
     #[cfg(target_os = "linux")]
     if std::env::args().nth(1).as_deref() == Some(linux::CONTRACT) {
-        return factory_daemon::contract::main("claude-opus-5-5", false);
+        return factory_daemon::contract::main("claude-opus-5-5", "low", false);
     }
     #[cfg(target_os = "linux")]
     if std::env::args().nth(1).as_deref() == Some(linux::INIT) {

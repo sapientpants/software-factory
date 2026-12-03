@@ -107,6 +107,7 @@ fn the_invocation_is_that_of_ag_1_in_subscription_mode() {
         mode: CredentialMode::Subscription,
         session_id: id,
         model: "claude-opus-5-5",
+        effort: None,
         permission_mode: "dontAsk",
         tools: &["Bash"],
         settings: Path::new("/agent/settings.json"),
@@ -142,6 +143,7 @@ fn a_schema_and_a_system_prompt_file_join_the_invocation_where_given() {
         mode: CredentialMode::Subscription,
         session_id: SessionId::from_bytes([0; 16]),
         model: "m",
+        effort: Some("xhigh"),
         permission_mode: "dontAsk",
         tools: &["Read", "Bash"],
         settings: Path::new("/s"),
@@ -164,6 +166,11 @@ fn a_schema_and_a_system_prompt_file_join_the_invocation_where_given() {
         let at = args.iter().position(|arg| arg == flag).unwrap();
         args[at + 1].clone()
     };
+    assert_eq!(after("--model"), "m");
+    assert_eq!(after("--effort"), "xhigh");
+    // The effort follows the model (AG-1).
+    let at = |flag: &str| args.iter().position(|arg| arg == flag).unwrap();
+    assert_eq!(at("--effort"), at("--model") + 2);
     assert_eq!(after("--tools"), "Read,Bash");
     assert_eq!(after("--allowedTools"), "Read,Bash");
     assert_eq!(after("--json-schema"), r#"{"type":"object"}"#);

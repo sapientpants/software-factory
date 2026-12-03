@@ -16,9 +16,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use factory_agent::claude::TESTED_RANGE;
 use factory_agent::contract::{CASES, Case};
 use factory_core::config::OperatorConfig;
 use factory_core::ecosystem::{HostTriple, Rust};
+use factory_core::policy::Model;
 use factory_daemon::contract::{self, DIRECTORY, Report};
 use factory_daemon::sandbox_exec::{Error, Host, WORK};
 use factory_sandbox::{
@@ -195,12 +197,28 @@ fn session_case() -> Case {
     *CASES.iter().find(|case| case.name == "session").unwrap()
 }
 
-/// Runs `cases` with `config`, and the streams on stdout.
+/// Runs `cases` with `config`, at the effort `medium` and with the tested
+/// range of this build, and the streams on stdout.
 fn run(
     config: &OperatorConfig,
     cases: &[Case],
     backend: &OnTheHost,
 ) -> (Result<Report, Error>, String) {
+    run_at(config, cases, backend, "medium", TESTED_RANGE)
+}
+
+/// [`run`] at `effort`, with the version held to `tested`.
+fn run_at(
+    config: &OperatorConfig,
+    cases: &[Case],
+    backend: &OnTheHost,
+    effort: &str,
+    tested: &[&str],
+) -> (Result<Report, Error>, String) {
+    let model = Model {
+        id: "claude-opus-5-5".to_owned(),
+        effort: effort.to_owned(),
+    };
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
         let mut stdout = Vec::new();
@@ -209,12 +227,13 @@ fn run(
             connect: nowhere,
             ecosystem: &Rust,
             triple: HostTriple::X86_64UnknownLinuxGnu,
+            tested,
         };
         let outcome = tokio::time::timeout(
             Duration::from_secs(30),
             contract::run(
                 config,
-                "claude-opus-5-5",
+                &model,
                 cases,
                 host,
                 &mut stdout,
@@ -284,6 +303,10 @@ fn a_case_runs_as_a_stages_session_reports_its_version_and_leaves_nothing() {
     assert!(args.contains("--json-schema\n"), "{args}");
     assert!(
         args.contains("--max-turns\n10\n--max-budget-usd\n1\n"),
+        "{args}"
+    );
+    assert!(
+        args.contains("--model\nclaude-opus-5-5\n--effort\nmedium\n"),
         "{args}"
     );
     assert!(
@@ -386,6 +409,55 @@ fn a_cli_that_prints_no_version_runs_no_case() {
     }
     assert!(backend.policies.lock().unwrap().is_empty());
     assert_eq!(scratch.kept("args"), "");
+}
+
+#[test]
+fn an_effort_that_the_cli_does_not_know_runs_no_case() {
+    let scratch = Scratch::new("effort");
+    let cli = scratch.cli(RECORDED, true);
+    let backend = OnTheHost::default();
+
+    let (report, _) = run_at(
+        &scratch.config(&cli, true),
+        &[session_case()],
+        &backend,
+        "maximal",
+        TESTED_RANGE,
+    );
+
+    match report {
+        Err(Error::Agent(why)) => assert!(
+            why.contains("no effort \"maximal\"") && why.contains("low, medium, high, xhigh, max"),
+            "{why}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert!(backend.policies.lock().unwrap().is_empty());
+    assert!(!scratch.0.join("data").join(DIRECTORY).exists());
+    assert_eq!(scratch.kept("args"), "");
+}
+
+#[test]
+fn the_report_says_where_the_range_that_it_is_given_holds_the_version() {
+    let scratch = Scratch::new("tested");
+    let cli = scratch.cli(RECORDED, true);
+    let backend = OnTheHost::default();
+
+    let (report, _) = run_at(
+        &scratch.config(&cli, true),
+        &[session_case()],
+        &backend,
+        "low",
+        &["2.1.326"],
+    );
+
+    let report = report.unwrap();
+    assert!(report.tested);
+    assert!(
+        report.text().contains("2.1.326, in the tested range"),
+        "{}",
+        report.text()
+    );
 }
 
 #[test]

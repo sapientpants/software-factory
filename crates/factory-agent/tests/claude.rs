@@ -16,10 +16,10 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use factory_agent::claude::{
-    self, ClaudeDriver, FLOOR, HostFiles, IMPLEMENTER_TOOLS, READ_ONLY_TOOLS, TESTED_RANGE,
-    Untested, Version, in_init,
+    self, ClaudeDriver, EFFORTS, FLOOR, HostFiles, IMPLEMENTER_TOOLS, READ_ONLY_TOOLS,
+    TESTED_RANGE, Untested, Version, in_init,
 };
-use factory_agent::driver::{AgentDriver as _, Limits, Logs, Outcome, Role, SessionSpec};
+use factory_agent::driver::{AgentDriver as _, Error, Limits, Logs, Outcome, Role, SessionSpec};
 use factory_agent::session::SessionId;
 use factory_core::config::CredentialMode;
 use factory_core::policy::Model;
@@ -104,9 +104,29 @@ fn the_driver_refuses_a_version_outside_the_range_and_names_it() {
         HostFiles::in_dir(Path::new("/agent")),
     )
     .unwrap_err();
-    assert_eq!(refused, Untested(version("2.1.326")));
+    assert_eq!(
+        refused,
+        Untested {
+            version: version("2.1.326"),
+            range: Vec::new()
+        }
+    );
     let text = refused.to_string();
     assert!(text.contains("2.1.326") && text.contains("empty"), "{text}");
+}
+
+#[test]
+fn a_range_that_a_test_gives_holds_the_version_or_names_itself() {
+    assert_eq!(version("2.1.326").held_to(&["2.1.326"]), Ok(()));
+    let refused = version("2.1.311")
+        .held_to(&["2.1.314", "2.1.326"])
+        .unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .starts_with("the agent CLI is version 2.1.311, which is not in the tested range of this build (2.1.314, 2.1.326)"),
+        "{refused}"
+    );
 }
 
 #[test]
@@ -198,6 +218,8 @@ fn the_invocation_of_a_stage_holds_its_tools_schema_limits_and_files() {
             "11111111-1111-4111-9111-111111111111",
             "--model",
             "claude-opus-5-5",
+            "--effort",
+            "medium",
             "--permission-mode",
             "dontAsk",
             "--permission-prompts",
@@ -225,6 +247,40 @@ fn the_invocation_of_a_stage_holds_its_tools_schema_limits_and_files() {
     );
     // `subscription` mode runs without `--bare` (AG-3a).
     assert!(!args.contains(&"--bare"));
+}
+
+#[test]
+fn the_efforts_are_those_that_the_cli_knows() {
+    // `claude --help` of 2.1.326 lists them; it runs another value at its
+    // default effort, after a warning on its standard error.
+    assert_eq!(EFFORTS, ["low", "medium", "high", "xhigh", "max"]);
+}
+
+#[test]
+fn an_effort_that_the_cli_does_not_know_starts_nothing() {
+    let scratch = Scratch::new("effort");
+    let mut spec = spec(&scratch, BTreeMap::new());
+    spec.model.effort = "medium-high".to_owned();
+    let sandbox = Passthrough::new(&scratch.0.join("pids"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let started = runtime.block_on(async {
+        driver(&scratch.0.join("no-cli"))
+            .start(&spec, &sandbox)
+            .await
+            .map(|_| ())
+    });
+    match started {
+        Err(error @ Error::Effort { .. }) => {
+            let text = error.to_string();
+            assert!(
+                text.contains("\"medium-high\"") && text.contains("low, medium, high, xhigh, max"),
+                "{text}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    // Nothing was written, not even the record.
+    assert!(!spec.logs.events.exists());
 }
 
 #[test]

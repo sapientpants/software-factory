@@ -224,12 +224,27 @@ async fn nowhere(name: String) -> std::io::Result<tokio::net::TcpStream> {
 /// The longest that one command of a test may take.
 const LIMIT: Duration = Duration::from_secs(15);
 
+/// The tested range that these tests give: it holds the version that the
+/// stand-in for the agent CLI prints.
+const TESTED: &[&str] = &["2.1.326"];
+
 /// Runs `request` on `backend` with `config`, and the command's stdout.
 fn exec(
     config: &OperatorConfig,
     request: &Request,
     backend: &OnTheHost,
     stop: Option<Duration>,
+) -> (Result<Report, Error>, String) {
+    exec_in(config, request, backend, stop, TESTED)
+}
+
+/// [`exec`], with the agent CLI's version held to `tested`.
+fn exec_in(
+    config: &OperatorConfig,
+    request: &Request,
+    backend: &OnTheHost,
+    stop: Option<Duration>,
+    tested: &[&str],
 ) -> (Result<Report, Error>, String) {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime.block_on(async {
@@ -239,6 +254,7 @@ fn exec(
             connect: nowhere,
             ecosystem: &Rust,
             triple: TRIPLE,
+            tested,
         };
         let stop = async move {
             match stop {
@@ -841,6 +857,11 @@ const TOKEN: &str = "sf-test-token-0123456789abcdefghijklmnop";
 /// message as the CLI does after a result (P-26), until the stop sequence
 /// interrupts it. Where `then_exit` holds it exits after the stream instead.
 fn agent_cli(scratch: &Scratch, stream: &[&str], then_exit: bool) -> PathBuf {
+    agent_cli_of(scratch, "2.1.326 (Claude Code)", stream, then_exit)
+}
+
+/// [`agent_cli`], printing `version` for `--version`.
+fn agent_cli_of(scratch: &Scratch, version: &str, stream: &[&str], then_exit: bool) -> PathBuf {
     let replay = scratch.0.join("stream.jsonl");
     fs::write(&replay, stream.join("\n") + "\n").unwrap();
     let kept = scratch.0.join("kept");
@@ -857,7 +878,8 @@ fn agent_cli(scratch: &Scratch, stream: &[&str], then_exit: bool) -> PathBuf {
         )
     };
     let script = format!(
-        "#!/bin/sh\nkept={kept:?}\n{trap}printf '%s\\n' \"$@\" > \"$kept/args\"\nenv > \"$kept/env\"\n\
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo {version:?}; exit 0; fi\n\
+         kept={kept:?}\n{trap}printf '%s\\n' \"$@\" > \"$kept/args\"\nenv > \"$kept/env\"\n\
          IFS= read -r line; printf '%s\\n' \"$line\" > \"$kept/message\"\n\
          ls {data:?}/sandbox-exec/*/agent {data:?}/sandbox-exec/*/home/.claude > \"$kept/listing\"\n\
          echo to-stderr >&2\ncat {replay:?}\n{tail}\n"
@@ -1250,12 +1272,76 @@ fn without_an_agent_cli_or_a_token_no_session_starts_and_nothing_is_created() {
 }
 
 #[test]
+fn a_version_outside_the_tested_range_starts_no_session_and_creates_nothing() {
+    let scratch = Scratch::new("agent-untested");
+    let cli = agent_cli(&scratch, &[], true);
+    for (tested, range) in [
+        (&[][..], "empty"),
+        (&["2.1.314", "2.1.325"][..], "2.1.314, 2.1.325"),
+    ] {
+        let backend = OnTheHost::new();
+        let (report, _) = exec_in(
+            &agent_config(&scratch, &cli),
+            &agent_request(&scratch.work()),
+            &backend,
+            None,
+            tested,
+        );
+        match report {
+            Err(error @ Error::Agent(_)) => {
+                let text = error.to_string();
+                assert!(
+                    text.contains("version 2.1.326, which is not in the tested range")
+                        && text.contains(&format!("({range})"))
+                        && text.contains("AG-5"),
+                    "{text}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(backend.asked.lock().unwrap().policies.is_empty());
+    }
+    // The CLI was asked for its version alone.
+    assert_eq!(kept(&scratch, "args"), "");
+    assert_eq!(scratch.left(), None);
+}
+
+#[test]
+fn a_cli_that_prints_no_version_starts_no_session() {
+    let scratch = Scratch::new("agent-no-version");
+    let cli = agent_cli_of(&scratch, "Claude Code", &[], true);
+    let backend = OnTheHost::new();
+    let (report, _) = exec(
+        &agent_config(&scratch, &cli),
+        &agent_request(&scratch.work()),
+        &backend,
+        None,
+    );
+    match report {
+        Err(error @ Error::Agent(_)) => {
+            let text = error.to_string();
+            assert!(
+                text.contains("printed \"Claude Code\" for its version, which is none"),
+                "{text}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(backend.asked.lock().unwrap().policies.is_empty());
+    assert_eq!(scratch.left(), None);
+}
+
+#[test]
 fn a_cli_that_takes_no_message_ends_the_session_without_a_result() {
     let scratch = Scratch::new("agent-closed");
     // It closes its stdin at once and ends a moment later, so that a message
     // larger than a pipe holds cannot be written whole.
     let cli = scratch.0.join("claude");
-    fs::write(&cli, "#!/bin/sh\nexec 0<&-\nsleep 0.3\necho closed\n").unwrap();
+    fs::write(
+        &cli,
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 2.1.326; exit 0; fi\nexec 0<&-\nsleep 0.3\necho closed\n",
+    )
+    .unwrap();
     fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
     let mut request = agent_request(&scratch.work());
     request.form = Form::Agent {

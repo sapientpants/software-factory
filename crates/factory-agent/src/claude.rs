@@ -25,6 +25,28 @@ pub const FLOOR: &str = "2.1.314";
 /// that the sessions of probes P-6, P-21 and P-26 ran with.
 pub const PERMISSION_MODE: &str = "dontAsk";
 
+/// The efforts that the CLI knows, the values of `--effort` (AG-1). The
+/// `--help` of Claude Code 2.1.326 lists them; given another value, the CLI
+/// warns on its standard error and runs at its default effort (P-48), so the
+/// driver starts no session with one.
+pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+/// Holds `effort` to [`EFFORTS`] (AG-1).
+///
+/// # Errors
+///
+/// Where the CLI does not know it.
+pub fn effort(effort: &str) -> Result<(), Error> {
+    if EFFORTS.contains(&effort) {
+        Ok(())
+    } else {
+        Err(Error::Effort {
+            effort: effort.to_owned(),
+            known: EFFORTS,
+        })
+    }
+}
+
 /// The name of the Agent tool on the command line (AG-22). The `system/init`
 /// of Claude Code 2.1.311 lists it as [`AGENT_IN_INIT`].
 pub const AGENT: &str = "Agent";
@@ -101,16 +123,32 @@ impl std::fmt::Display for Version {
 /// contract test's (AG-5, CLI-8).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "the agent CLI is version {0}, which is not in the tested range of this build ({range}), so no session starts (AG-5)",
-    range = range_text()
+    "the agent CLI is version {version}, which is not in the tested range of this build ({}), so no session starts (AG-5)",
+    if .range.is_empty() { "empty".to_owned() } else { .range.join(", ") }
 )]
-pub struct Untested(pub Version);
+pub struct Untested {
+    /// The CLI's version.
+    pub version: Version,
+    /// The range it is not in.
+    pub range: Vec<String>,
+}
 
-fn range_text() -> String {
-    if TESTED_RANGE.is_empty() {
-        "empty".to_owned()
-    } else {
-        TESTED_RANGE.join(", ")
+impl Version {
+    /// Holds the version to `range`, which is [`TESTED_RANGE`] but in a test
+    /// (AG-5).
+    ///
+    /// # Errors
+    ///
+    /// Where `range` does not hold the version.
+    pub fn held_to(&self, range: &[&str]) -> Result<(), Untested> {
+        if self.is_in(range) {
+            Ok(())
+        } else {
+            Err(Untested {
+                version: self.clone(),
+                range: range.iter().map(|version| (*version).to_owned()).collect(),
+            })
+        }
     }
 }
 
@@ -176,11 +214,8 @@ impl ClaudeDriver {
         mode: CredentialMode,
         files: HostFiles,
     ) -> Result<Self, Untested> {
-        if version.is_in(TESTED_RANGE) {
-            Ok(Self::untested(cli, mode, files))
-        } else {
-            Err(Untested(version.clone()))
-        }
+        version.held_to(TESTED_RANGE)?;
+        Ok(Self::untested(cli, mode, files))
     }
 
     /// The driver of the CLI at `cli` whatever its version: for `sf contract`
@@ -204,6 +239,7 @@ impl ClaudeDriver {
             mode: self.mode,
             session_id: spec.session_id,
             model: &spec.model.id,
+            effort: Some(&spec.model.effort),
             permission_mode: PERMISSION_MODE,
             tools: &tools,
             settings: &self.files.settings,
@@ -236,6 +272,7 @@ impl AgentDriver for ClaudeDriver {
         sandbox: &'a dyn SandboxInstance,
     ) -> BoxFuture<'a, Result<SessionHandle<'a>, Error>> {
         Box::pin(async move {
+            effort(&spec.model.effort)?;
             let mut exec = ExecSpec::new(&self.cli, self.args(spec), &spec.cwd);
             for (key, value) in &spec.env {
                 exec = exec.with_env(key, value);

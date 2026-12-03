@@ -33,6 +33,7 @@ use std::process::{ExitCode, ExitStatus};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use factory_agent::claude::{self, Version};
 use factory_agent::driver::MAX_LINE;
 use factory_agent::session::{self, Caps, Invocation, SessionId, Token};
 use factory_agent::stream::{self, Stream};
@@ -563,6 +564,23 @@ pub(crate) fn agent_host(config: &OperatorConfig) -> Result<AgentHost, Error> {
     })
 }
 
+/// The version that the agent CLI of `agent` prints, read on the host (AG-5).
+///
+/// # Errors
+///
+/// Where the CLI does not start, or prints no version.
+pub(crate) async fn agent_version(agent: &AgentHost) -> Result<Version, Error> {
+    let line = crate::doctor::version_line(&agent.cli.file)
+        .await
+        .map_err(Error::Agent)?;
+    Version::parse(&line).ok_or_else(|| {
+        Error::Agent(format!(
+            "the agent CLI {} printed {line:?} for its version, which is none",
+            agent.cli.path.display()
+        ))
+    })
+}
+
 /// Creates the configuration directory of AG-4 in the layout's home and the
 /// host's files of AG-1 and AG-8, and gives the paths of the configuration,
 /// relative to the home, that the sandbox shows read-only.
@@ -619,6 +637,7 @@ fn agent_args(config: &OperatorConfig, model: &str) -> Result<Vec<OsString>, Err
         mode: config.credentials.mode,
         session_id,
         model,
+        effort: None,
         permission_mode: PERMISSION_MODE,
         tools: AGENT_TOOLS,
         settings: &settings,
@@ -940,6 +959,9 @@ pub struct Host<'a, C> {
     pub ecosystem: &'a dyn Ecosystem,
     /// The host triple of the build (WS-7).
     pub triple: HostTriple,
+    /// The tested range of AG-5 that the agent CLI's version is held to:
+    /// [`claude::TESTED_RANGE`], or the range that a test gives.
+    pub tested: &'a [&'a str],
 }
 
 /// The level that `config` asks for: `process` or `hardened`, and never
@@ -972,9 +994,10 @@ fn directory(path: &Path, what: &str) -> Result<PathBuf, Error> {
 /// # Errors
 ///
 /// Where the level cannot be provided, what the request names is no
-/// directory, the host lacks something, or the instance, the proxy or the
-/// command fails. Nothing is created where the level, the request or the
-/// host's installations fail.
+/// directory, the host lacks something, the agent CLI prints no version or
+/// one that `host.tested` does not hold (AG-5), or the instance, the proxy or
+/// the command fails. Nothing is created where the level, the request, the
+/// host's installations or the CLI's version fail.
 pub async fn run<C: Connect>(
     config: &OperatorConfig,
     request: &Request,
@@ -983,14 +1006,22 @@ pub async fn run<C: Connect>(
     stderr: impl AsyncWrite + Send + 'static,
     stop: impl Future<Output = ()> + Send,
 ) -> Result<Report, Error> {
-    // The token is read before anything else (SEC-13).
+    // The token is read before anything else (SEC-13), and no session
+    // starts on a version outside the tested range (AG-5).
     let form = match &request.form {
         Form::Command { program, args } => Resolved::Command { program, args },
-        Form::Agent { model, prompt } => Resolved::Agent {
-            agent: agent_host(config)?,
-            model,
-            prompt,
-        },
+        Form::Agent { model, prompt } => {
+            let agent = agent_host(config)?;
+            agent_version(&agent)
+                .await?
+                .held_to(host.tested)
+                .map_err(|untested| Error::Agent(untested.to_string()))?;
+            Resolved::Agent {
+                agent,
+                model,
+                prompt,
+            }
+        }
     };
     let level = level(config);
     if !host.sandbox.capabilities().provides(level) {
@@ -1395,6 +1426,7 @@ pub fn main(request: &Request, json: bool) -> ExitCode {
             connect: proxy::resolve,
             ecosystem: &Rust,
             triple,
+            tested: claude::TESTED_RANGE,
         };
         run(
             &config,

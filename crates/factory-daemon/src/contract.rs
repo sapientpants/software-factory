@@ -28,7 +28,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use factory_agent::claude::{self, ClaudeDriver, HostFiles, Version};
+use factory_agent::claude::{self, ClaudeDriver, HostFiles};
 use factory_agent::contract::{CASES, Case, Observed, TMPDIR};
 use factory_agent::driver::{AgentDriver as _, Logs, SessionSpec};
 use factory_agent::session::{self, SessionId};
@@ -240,18 +240,19 @@ impl Report {
     }
 }
 
-/// Runs `cases` with `model`, as CLI-8 says, writes the lines of each
-/// session's stream to `stdout`, and interrupts the session that runs where
-/// `stop` ends first; the cases after it do not run.
+/// Runs `cases` with `model` and its effort, as CLI-8 says, writes the lines
+/// of each session's stream to `stdout`, and interrupts the session that
+/// runs where `stop` ends first; the cases after it do not run.
 ///
 /// # Errors
 ///
 /// Where the token or the CLI is missing, the CLI does not say its version,
-/// or the level cannot be provided. Nothing is created then. A case whose
-/// directory, instance or session fails is reported as not run.
+/// the CLI knows no such effort (AG-1), or the level cannot be provided.
+/// Nothing is created then. A case whose directory, instance or session
+/// fails is reported as not run.
 pub async fn run<C: Connect + Clone>(
     config: &OperatorConfig,
-    model: &str,
+    model: &Model,
     cases: &[Case],
     host: Host<'_, C>,
     stdout: &mut (impl AsyncWrite + Unpin + Send),
@@ -259,15 +260,8 @@ pub async fn run<C: Connect + Clone>(
 ) -> Result<Report, Error> {
     // The token is read before anything else (SEC-13).
     let agent = sandbox_exec::agent_host(config)?;
-    let line = crate::doctor::version_line(&agent.cli.file)
-        .await
-        .map_err(Error::Agent)?;
-    let version = Version::parse(&line).ok_or_else(|| {
-        Error::Agent(format!(
-            "the agent CLI {} printed {line:?} for its version, which is none",
-            agent.cli.path.display()
-        ))
-    })?;
+    let version = sandbox_exec::agent_version(&agent).await?;
+    claude::effort(&model.effort).map_err(|error| Error::Agent(error.to_string()))?;
     let level = sandbox_exec::level(config);
     if !host.sandbox.capabilities().provides(level) {
         return Err(Error::Level(format!(
@@ -303,7 +297,7 @@ pub async fn run<C: Connect + Clone>(
         }
     };
     Ok(Report {
-        tested: version.is_in(claude::TESTED_RANGE),
+        tested: version.is_in(host.tested),
         version: version.to_string(),
         cases,
     })
@@ -313,7 +307,7 @@ pub async fn run<C: Connect + Clone>(
 /// and removes its directory.
 async fn one<C: Connect + Clone>(
     config: &OperatorConfig,
-    model: &str,
+    model: &Model,
     case: &Case,
     agent: &AgentHost,
     host: &Host<'_, C>,
@@ -353,7 +347,7 @@ fn plant(work: &Path, case: &Case) -> Result<(), Error> {
 /// with the token, the tools of its role and its limits.
 fn spec(
     case: &Case,
-    model: &str,
+    model: &Model,
     agent: &AgentHost,
     layout: &Layout,
     given: &Given,
@@ -384,10 +378,7 @@ fn spec(
             .iter()
             .map(|tool| (*tool).to_owned())
             .collect(),
-        model: Model {
-            id: model.to_owned(),
-            effort: String::new(),
-        },
+        model: model.clone(),
         limits: case.limits,
         env,
         logs: Logs {
@@ -403,7 +394,7 @@ fn spec(
 )]
 async fn in_its_directory<C: Connect + Clone>(
     config: &OperatorConfig,
-    model: &str,
+    model: &Model,
     case: &Case,
     agent: &AgentHost,
     host: &Host<'_, C>,
@@ -478,7 +469,7 @@ async fn in_its_directory<C: Connect + Clone>(
     let tools: Vec<&str> = spec.tools.iter().map(String::as_str).collect();
     let observed = Observed {
         session_id: &session_id,
-        model,
+        model: &model.id,
         tools: &tools,
         lines: &values,
         denials: denials.len(),
@@ -557,6 +548,7 @@ async fn session_in_an_instance<C: Connect>(
 
 fn agent_error(error: factory_agent::driver::Error) -> Error {
     match error {
+        error @ factory_agent::driver::Error::Effort { .. } => Error::Agent(error.to_string()),
         factory_agent::driver::Error::Process(error) => Error::Process(error),
         factory_agent::driver::Error::Sandbox(error) => Error::Sandbox(error),
         factory_agent::driver::Error::Log { file, source } => Error::Host {
@@ -606,11 +598,15 @@ fn recorded(file: &Path) -> Result<Vec<String>, Error> {
         .collect())
 }
 
-/// `sf contract`: runs the cases of this build with `model` and the operator
-/// configuration of this user, writes the streams to stdout and the report or
-/// what failed to stderr, as JSON where `json` holds, and exits with 0 only
-/// where every case passed, or with [`FAILED`] where it ran none.
-pub fn main(model: &str, json: bool) -> ExitCode {
+/// `sf contract`: runs the cases of this build with `model` at `effort` and
+/// the operator configuration of this user, writes the streams to stdout and
+/// the report or what failed to stderr, as JSON where `json` holds, and exits
+/// with 0 only where every case passed, or with [`FAILED`] where it ran none.
+pub fn main(model: &str, effort: &str, json: bool) -> ExitCode {
+    let model = Model {
+        id: model.to_owned(),
+        effort: effort.to_owned(),
+    };
     let failed = |error: &Error| {
         if json {
             eprintln!("{}", serde_json::json!({ "error": error.to_string() }));
@@ -642,10 +638,11 @@ pub fn main(model: &str, json: bool) -> ExitCode {
             connect: proxy::resolve,
             ecosystem: &Rust,
             triple,
+            tested: claude::TESTED_RANGE,
         };
         run(
             &config,
-            model,
+            &model,
             CASES,
             host,
             &mut tokio::io::stdout(),

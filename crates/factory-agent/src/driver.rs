@@ -208,6 +208,14 @@ pub struct SessionOutcome {
 /// the agent.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// The session's effort is none that the CLI knows (AG-1).
+    #[error("the agent CLI knows no effort {effort:?}; it knows {}", .known.join(", "))]
+    Effort {
+        /// The effort of the session's model.
+        effort: String,
+        /// The efforts that the CLI knows.
+        known: &'static [&'static str],
+    },
     /// A log of the session cannot be opened or written.
     #[error("cannot write {}: {source}", .file.display())]
     Log {

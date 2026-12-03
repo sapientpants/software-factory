@@ -1,17 +1,21 @@
 //! `sf doctor` (CLI-1): reports on the installation with the checks of the
-//! M0 row of CLI-1 and, of the M1a row, the App's permissions (GH-11b).
+//! M0 and M1a rows of CLI-1.
 //!
 //! - The operator configuration parses as version 1 (CFG-2, 16.4), and where
 //!   it does not, the check names the key and what is wrong with it (CFG-6).
 //! - Each credential file that the configuration names exists with mode 0600
-//!   (13.5).
+//!   (13.5), and the value of the subscription token is as long as the
+//!   literal-token scan asks (SEC-13). The value is never reported.
 //! - The `git` that the `PATH` finds is of a version that 4.4 accepts.
 //! - The `bwrap` that the `PATH` finds is of a version that 4.4 accepts, and
 //!   unprivileged user namespaces are enabled (4.4).
 //! - A sandbox instance at the configured level starts and runs a command
 //!   (13.3), as `sf sandbox exec` creates one (CLI-6).
-//! - The agent CLI that the configuration names is present, and which
-//!   version it is (10.3).
+//! - The agent CLI that the configuration names is present, and its version
+//!   is in the tested range (10.3, AG-5).
+//! - The agent CLI knows each flag of the driver's invocation, tried one at a
+//!   time against the stub model endpoint of AG-1, so that no session reaches
+//!   the model and nothing is spent. No help text is read.
 //! - The App of `[github]` authenticates, and its permissions, and those of
 //!   its installation on each repository of the allowlist, are those of the
 //!   table of 5.7 and no other (GH-11, GH-11b). Without `[github]` the check
@@ -38,11 +42,13 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use factory_agent::claude::{self, Flag, HostFiles, Version as AgentVersion};
+use factory_agent::session::{self, Token};
 use factory_core::check_tool::CheckTool;
 use factory_core::config::OperatorConfig;
 use factory_core::ecosystem::{HostTriple, Rust, ToolchainFileError};
 use factory_core::engine::Sha;
-use factory_core::literal_scan::Scan;
+use factory_core::literal_scan::{MIN_VALUE_BYTES, Scan};
 use factory_core::policy::{Policy, SessionStage};
 use factory_github::app::{App, Repository};
 use factory_github::commit::Governing;
@@ -51,7 +57,9 @@ use factory_github::key::AppKey;
 use factory_github::permissions;
 use factory_github::timer::{SystemTimer, Timer};
 use factory_net::proxy::{self, Connect};
+use factory_net::stub::Stub;
 use factory_proc::{Command, Line, StopTimes};
+use tokio_util::sync::CancellationToken;
 
 use crate::host::{self as installed, Directories, Missing};
 use crate::sandbox_exec::{self, Form, Host, Interrupts, Request};
@@ -185,9 +193,7 @@ pub fn config(path: &Path) -> (Check, Option<OperatorConfig>) {
 const CREDENTIALS: &str = "credential files";
 
 /// One check for each credential file that `config` names: it exists, is a
-/// regular file and has mode 0600 (13.5). The length of the token's value is
-/// a check of M1a (CLI-1), against the same least length as the read of the
-/// token file, [`factory_core::literal_scan::MIN_VALUE_BYTES`] (SEC-13).
+/// regular file and has mode 0600 (13.5).
 #[must_use]
 pub fn credentials(config: &OperatorConfig) -> Vec<Check> {
     let token = config
@@ -387,17 +393,46 @@ fn read_user_namespaces(proc_sys: &Path) -> Result<String, String> {
     Ok("enabled".to_owned())
 }
 
+/// The name of the token check.
+const TOKEN: &str = "subscription token";
+
+/// The value of the subscription token that `config` names is at least
+/// [`MIN_VALUE_BYTES`] long, as the literal-token scan asks (SEC-13): read
+/// as a command that is allowed the token reads it, by [`Token::read`]. The
+/// report gives the length of the value, and never the value. None where
+/// the configuration names no token file.
+#[must_use]
+pub fn subscription_token(config: &OperatorConfig) -> Option<Check> {
+    let file = config.credentials.subscription_token_file.as_ref()?;
+    Some(match Token::read(file.as_path()) {
+        Ok(token) => Check::pass(
+            TOKEN,
+            format!(
+                "the value in {} is {} bytes, at least the {MIN_VALUE_BYTES} that the \
+                 literal-token scan asks (SEC-13)",
+                file.as_path().display(),
+                token.value().len()
+            ),
+        ),
+        Err(error) => Check::fail(TOKEN, error.to_string()),
+    })
+}
+
 /// The name of the agent CLI check.
 const AGENT: &str = "agent CLI";
 
+/// The name of the check of the agent CLI's flags.
+const AGENT_FLAGS: &str = "agent CLI flags";
+
 /// The agent CLI that `config` names, `[agent] cli`, is an executable file,
-/// and the version it prints (10.3). Whether that version is in the tested
-/// range is a check of M1a (CLI-1).
-pub async fn agent_cli(config: &OperatorConfig) -> Check {
-    Check::outcome(AGENT, read_agent_cli(config).await)
+/// and the version it prints is in `range`, the tested range of AG-5,
+/// [`claude::TESTED_RANGE`] but in a test (10.3).
+pub async fn agent_cli(config: &OperatorConfig, range: &[&str]) -> Check {
+    Check::outcome(AGENT, read_agent_cli(config, range).await)
 }
 
-async fn read_agent_cli(config: &OperatorConfig) -> Result<String, String> {
+/// The agent CLI that `config` names, where it is an executable file.
+fn configured_cli(config: &OperatorConfig) -> Result<&Path, String> {
     let cli = config.agent.cli.as_ref().ok_or_else(|| {
         "the operator configuration names no `[agent] cli`, so no agent session starts (16.4)"
             .to_owned()
@@ -411,8 +446,164 @@ async fn read_agent_cli(config: &OperatorConfig) -> Result<String, String> {
     if metadata.permissions().mode() & 0o111 == 0 {
         return Err(format!("{} is not executable", path.display()));
     }
+    Ok(path)
+}
+
+async fn read_agent_cli(config: &OperatorConfig, range: &[&str]) -> Result<String, String> {
+    let path = configured_cli(config)?;
     let line = version_line(path).await?;
-    Ok(format!("{} is {line:?}", path.display()))
+    let version = AgentVersion::parse(&line).ok_or_else(|| {
+        format!(
+            "{} printed {line:?} for its version, which holds no version",
+            path.display()
+        )
+    })?;
+    version
+        .held_to(range)
+        .map_err(|untested| format!("{}: {untested}", path.display()))?;
+    Ok(format!(
+        "{} is version {version}, in the tested range of this build (AG-5)",
+        path.display()
+    ))
+}
+
+/// How long the agent CLI has to end, started with one flag *(tunable)*.
+/// One that is still running then has reported no unknown option, and is
+/// stopped.
+pub const FLAG_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The prompt of each start of the flag check. No session of it reaches the
+/// model.
+const FLAG_PROMPT: &str = "ok";
+
+/// The API key that the agent CLI is given for the stub model endpoint,
+/// which takes none: it is no credential, and only the stub sees it.
+const STUB_KEY: &str = "sf-doctor-stub-model-endpoint";
+
+/// What the agent CLI prints for an option that it does not know, in a line
+/// that names it: `error: unknown option '<flag>'` (P-49).
+const UNKNOWN_OPTION: &str = "unknown option";
+
+/// The agent CLI that `config` names knows each flag of the driver's
+/// invocation, [`claude::flags`] (AG-1). The CLI is started once for each
+/// flag, with `-p`, a prompt and that flag with its values, on the host,
+/// with the stub model endpoint of `factory-net` as its model host, a new
+/// home and no credential (CLI-1). A flag is reported where the CLI's
+/// output holds an unknown-option error that names it. No help text is
+/// read, since it leaves out some supported flags (AG-1). A start that has
+/// not ended within [`FLAG_TIMEOUT`] is stopped and reports none. The
+/// host's files of the invocation, the home and the CLI's output are
+/// written below `work`, which is removed afterwards.
+pub async fn agent_flags(config: &OperatorConfig, work: &Path) -> Check {
+    Check::outcome(AGENT_FLAGS, read_agent_flags(config, work).await)
+}
+
+async fn read_agent_flags(config: &OperatorConfig, work: &Path) -> Result<String, String> {
+    let cli = configured_cli(config)
+        .map_err(|why| format!("not made, since the agent CLI is not there: {why}"))?;
+    let work = Work::at(work.to_owned())?;
+    let files = work.0.join("files");
+    let home = work.0.join("home");
+    for dir in [&files, &home] {
+        std::fs::create_dir(dir)
+            .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    }
+    let host_files = HostFiles::in_dir(&files);
+    session::write_host_files(&files, None)
+        .and_then(|()| std::fs::write(&host_files.system_prompt, ""))
+        .map_err(|error| format!("cannot write the files of the invocation: {error}"))?;
+    let stub = Stub::bind()
+        .await
+        .map_err(|error| format!("the stub model endpoint does not bind: {error}"))?;
+    let url = stub.url();
+    let flags = claude::flags(&host_files);
+    let stop = CancellationToken::new();
+    let each = async {
+        let mut refused = Vec::new();
+        let mut outcome = Ok(());
+        for flag in &flags {
+            match try_flag(cli, flag, &url, &home, &work.0).await {
+                Ok(true) => refused.push(format!("`{}`", flag.name)),
+                Ok(false) => {}
+                Err(error) => {
+                    outcome = Err(error);
+                    break;
+                }
+            }
+        }
+        stop.cancel();
+        outcome.map(|()| refused)
+    };
+    let ((), refused) = tokio::join!(stub.serve(stop.clone()), each);
+    drop(work);
+    let refused = refused?;
+    if refused.is_empty() {
+        Ok(format!(
+            "{} knows each of the {} flags of the driver (AG-1)",
+            cli.display(),
+            flags.len()
+        ))
+    } else {
+        Err(format!(
+            "{} does not know {} of the flags of the driver: {} (AG-1)",
+            cli.display(),
+            refused.len(),
+            refused.join(", ")
+        ))
+    }
+}
+
+/// Starts `cli` with `flag` against the stub at `url`, and says whether its
+/// output holds an unknown-option error that names the flag.
+async fn try_flag(
+    cli: &Path,
+    flag: &Flag,
+    url: &str,
+    home: &Path,
+    work: &Path,
+) -> Result<bool, String> {
+    let shown = cli.display();
+    let stderr_file = work.join("stderr");
+    let stderr = tokio::fs::File::create(&stderr_file)
+        .await
+        .map_err(|error| format!("cannot create {}: {error}", stderr_file.display()))?;
+    let mut command = Command::new(cli);
+    command
+        .args(["-p", FLAG_PROMPT, &flag.name])
+        .args(&flag.values)
+        .current_dir(work)
+        .env("HOME", home)
+        .env("ANTHROPIC_BASE_URL", url)
+        .env("ANTHROPIC_API_KEY", STUB_KEY)
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+    if let Some(path) = std::env::var_os("PATH") {
+        command.env("PATH", path);
+    }
+    let mut process = command
+        .spawn(stderr)
+        .await
+        .map_err(|error| format!("{shown} does not start: {error}"))?;
+    let mut output = String::new();
+    let read = async {
+        while let Some(line) = process.next_line().await? {
+            if let Line::Text(text) = line {
+                output.push_str(&text);
+                output.push('\n');
+            }
+        }
+        process.wait().await
+    };
+    let ended = tokio::time::timeout(FLAG_TIMEOUT, read).await;
+    if ended.is_err() {
+        let _ = process.stop(StopTimes::AG_12, |_| false).await;
+    }
+    drop(process);
+    let stderr = std::fs::read(&stderr_file)
+        .map_err(|error| format!("cannot read {}: {error}", stderr_file.display()))?;
+    output.push_str(&String::from_utf8_lossy(&stderr));
+    Ok(output.lines().any(|line| {
+        line.to_lowercase().contains(UNKNOWN_OPTION) && line.contains(flag.name.as_str())
+    }))
 }
 
 /// The name of the App check.
@@ -755,14 +946,26 @@ async fn run_sandbox<C: Connect>(
     ))
 }
 
-/// The working directory of the sandbox check, removed when dropped.
+/// The working directory below `<data directory>/doctor/` of a check of
+/// this process, named by its pid and `suffix`.
+fn work_dir(data_dir: &Path, suffix: &str) -> PathBuf {
+    data_dir
+        .join(DIRECTORY)
+        .join(format!("{}{suffix}", std::process::id()))
+}
+
+/// The working directory of a check, removed when dropped.
 struct Work(PathBuf);
 
 impl Work {
+    /// The working directory of the sandbox check.
     fn create(data_dir: &Path) -> Result<Self, String> {
-        let path = data_dir
-            .join(DIRECTORY)
-            .join(std::process::id().to_string());
+        Self::at(work_dir(data_dir, ""))
+    }
+
+    /// A new, empty directory at `path`, where whatever was there is
+    /// removed.
+    fn at(path: PathBuf) -> Result<Self, String> {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path)
             .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
@@ -776,10 +979,9 @@ impl Drop for Work {
     }
 }
 
-/// Every check of the M0 row of CLI-1 and the App check and the checks of
-/// each repository of its M1a row,
-/// with the operator configuration of this user, the programs that the
-/// `PATH` finds and GitHub's REST API.
+/// Every check of the M0 and M1a rows of CLI-1, with the operator
+/// configuration of this user, the programs that the `PATH` finds and
+/// GitHub's REST API.
 async fn checks() -> Report {
     let interrupts = Interrupts::install();
     let mut checks = Vec::new();
@@ -796,7 +998,10 @@ async fn checks() -> Report {
     };
     let not_made = "not made, since no valid operator configuration was read";
     match &config {
-        Some(config) => checks.extend(credentials(config)),
+        Some(config) => {
+            checks.extend(credentials(config));
+            checks.extend(subscription_token(config));
+        }
         None => checks.push(Check::fail(CREDENTIALS, not_made.to_owned())),
     }
     checks.push(git(sandbox_exec::on_the_path("git").as_deref()).await);
@@ -805,12 +1010,15 @@ async fn checks() -> Report {
     let Some(config) = config else {
         checks.push(Check::fail(SANDBOX, not_made.to_owned()));
         checks.push(Check::fail(AGENT, not_made.to_owned()));
+        checks.push(Check::fail(AGENT_FLAGS, not_made.to_owned()));
         checks.push(Check::fail(GITHUB, not_made.to_owned()));
         checks.push(Check::fail(REPOSITORIES, not_made.to_owned()));
         return Report { checks };
     };
     checks.push(configured_sandbox(&config, interrupts).await);
-    checks.push(agent_cli(&config).await);
+    checks.push(agent_cli(&config, claude::TESTED_RANGE).await);
+    let flags_work = work_dir(config.data_dir.as_path(), "-agent");
+    checks.push(agent_flags(&config, &flags_work).await);
     let timer: Arc<dyn Timer> = Arc::new(SystemTimer::default());
     checks.extend(github_app(&config, gateway::API, Arc::clone(&timer)).await);
     checks.extend(repositories(&config, gateway::API, timer, HostTriple::THIS).await);
@@ -832,7 +1040,7 @@ async fn configured_sandbox(config: &OperatorConfig, interrupts: Interrupts) -> 
         connect: proxy::resolve,
         ecosystem: &Rust,
         triple,
-        tested: factory_agent::claude::TESTED_RANGE,
+        tested: claude::TESTED_RANGE,
     };
     sandbox(config, host, interrupts.received()).await
 }

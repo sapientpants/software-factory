@@ -221,39 +221,184 @@ fn unprivileged_user_namespaces_are_read_from_the_sysctls() {
     assert!(unread.text.contains("cannot read"), "{}", unread.text);
 }
 
+/// The tested range that the tests hold a stand-in for the agent CLI to.
+const RANGE: &[&str] = &["2.1.326"];
+
+/// A configuration in `scratch` that names `cli` as the agent CLI.
+fn with_cli(scratch: &Scratch, cli: &Path) -> factory_core::config::OperatorConfig {
+    let text = format!("{MINIMAL}[agent]\ncli = {cli:?}\n");
+    doctor::config(&scratch.write("config.toml", &text, 0o644))
+        .1
+        .unwrap()
+}
+
 #[test]
-fn the_agent_cli_is_present_and_gives_its_version() {
+fn the_agent_cli_is_present_and_its_version_is_in_the_tested_range() {
     let scratch = Scratch::new("agent");
-    let cli = program(&scratch, "claude", "2.1.3 (Claude Code)", 0);
-    let config = |cli: &Path| {
-        let text = format!("{MINIMAL}[agent]\ncli = {cli:?}\n");
+    let config = |cli: &Path| with_cli(&scratch, cli);
+
+    let cli = program(&scratch, "claude", "2.1.326 (Claude Code)", 0);
+    let check = block_on(doctor::agent_cli(&config(&cli), RANGE));
+    assert!(passed(&check), "{check:?}");
+    assert!(check.text.contains("2.1.326"), "{}", check.text);
+    assert!(check.text.contains("tested range"), "{}", check.text);
+
+    let outside = program(&scratch, "outside", "2.1.300 (Claude Code)", 0);
+    let outside = block_on(doctor::agent_cli(&config(&outside), RANGE));
+    assert!(!passed(&outside), "{outside:?}");
+    assert!(
+        outside.text.contains("2.1.300") && outside.text.contains("not in the tested range"),
+        "{}",
+        outside.text
+    );
+
+    let unread = program(&scratch, "unread", "Claude Code", 0);
+    let unread = block_on(doctor::agent_cli(&config(&unread), RANGE));
+    assert!(!passed(&unread), "{unread:?}");
+    assert!(unread.text.contains("no version"), "{}", unread.text);
+
+    let missing = block_on(doctor::agent_cli(&config(&scratch.0.join("absent")), RANGE));
+    assert!(!passed(&missing));
+    assert!(missing.text.contains("absent"), "{}", missing.text);
+
+    let plain = scratch.write("plain", "#!/bin/sh\necho 1.0\n", 0o644);
+    let plain = block_on(doctor::agent_cli(&config(&plain), RANGE));
+    assert!(!passed(&plain));
+    assert!(plain.text.contains("not executable"), "{}", plain.text);
+
+    let failing = program(&scratch, "broken", "oops", 2);
+    assert!(!passed(&block_on(doctor::agent_cli(
+        &config(&failing),
+        RANGE
+    ))));
+
+    let unnamed = doctor::config(&scratch.write("unnamed.toml", MINIMAL, 0o644))
+        .1
+        .unwrap();
+    let unnamed = block_on(doctor::agent_cli(&unnamed, RANGE));
+    assert!(!passed(&unnamed));
+    assert!(unnamed.text.contains("`[agent] cli`"), "{}", unnamed.text);
+}
+
+/// A stand-in for the agent CLI in `scratch` that prints the version of the
+/// range, logs each other start to `log` with its arguments, the model host
+/// and the home it was given, and refuses `refused` as Claude Code refuses
+/// an option that it does not know. Otherwise it prints its arguments, which
+/// name the flag, and a line that holds `unknown option` and names none, so
+/// that neither alone reports a flag.
+fn stand_in(scratch: &Scratch, name: &str, log: &Path, refused: Option<&str>) -> PathBuf {
+    let refuse = refused.map_or_else(String::new, |flag| {
+        format!(
+            "for arg in \"$@\"; do\n  if [ \"$arg\" = {flag} ]; then\n    echo \"error: unknown option '{flag}'\" >&2\n    exit 1\n  fi\ndone\n"
+        )
+    });
+    scratch.write(
+        name,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then\n  echo '2.1.326 (Claude Code)'\n  exit 0\nfi\nprintf '%s|%s|%s\\n' \"$*\" \"$ANTHROPIC_BASE_URL\" \"$HOME\" >> {log:?}\n{refuse}echo \"started with $*\" >&2\necho 'warning: an unknown option in no flag' >&2\necho 'Invalid API key' >&2\nexit 1\n"
+        ),
+        0o755,
+    )
+}
+
+#[test]
+fn each_flag_of_the_driver_is_tried_alone_against_the_stub_model_endpoint() {
+    let scratch = Scratch::new("flags");
+    let log = scratch.0.join("starts.log");
+    let cli = stand_in(&scratch, "claude", &log, None);
+    let work = scratch.0.join("work");
+
+    let check = block_on(doctor::agent_flags(&with_cli(&scratch, &cli), &work));
+    assert!(passed(&check), "{check:?}");
+
+    let starts = std::fs::read_to_string(&log).unwrap();
+    let starts: Vec<&str> = starts.lines().collect();
+    let flags: Vec<String> =
+        factory_agent::claude::flags(&factory_agent::claude::HostFiles::in_dir(Path::new("/")))
+            .into_iter()
+            .map(|flag| flag.name)
+            .collect();
+    assert_eq!(starts.len(), flags.len(), "{starts:#?}");
+    for (start, flag) in starts.iter().zip(&flags) {
+        let mut fields = start.split('|');
+        let (args, url, home) = (
+            fields.next().unwrap(),
+            fields.next().unwrap(),
+            fields.next().unwrap(),
+        );
+        // Each start is `-p`, a prompt and one flag with its values.
+        assert!(args.starts_with("-p "), "{start}");
+        let named: Vec<&str> = args
+            .split_whitespace()
+            .filter(|arg| arg.starts_with("--"))
+            .collect();
+        assert_eq!(named, [flag.as_str()], "{start}");
+        assert!(!args.contains("--help"), "{start}");
+        assert!(url.starts_with("http://127.0.0.1:"), "{start}");
+        assert!(Path::new(home).starts_with(&work), "{start}");
+    }
+    // What the check made is removed.
+    assert!(!work.exists());
+}
+
+#[test]
+fn a_flag_that_the_cli_does_not_know_is_reported_by_its_name() {
+    let scratch = Scratch::new("refused");
+    let log = scratch.0.join("starts.log");
+    let cli = stand_in(&scratch, "claude", &log, Some("--forward-subagent-text"));
+
+    let check = block_on(doctor::agent_flags(
+        &with_cli(&scratch, &cli),
+        &scratch.0.join("work"),
+    ));
+    assert!(!passed(&check), "{check:?}");
+    assert!(
+        check.text.contains("`--forward-subagent-text`"),
+        "{}",
+        check.text
+    );
+    assert!(!check.text.contains("`--model`"), "{}", check.text);
+
+    let missing = block_on(doctor::agent_flags(
+        &with_cli(&scratch, &scratch.0.join("absent")),
+        &scratch.0.join("work"),
+    ));
+    assert!(!passed(&missing), "{missing:?}");
+    assert!(missing.text.contains("not made"), "{}", missing.text);
+}
+
+#[test]
+fn a_token_shorter_than_the_scan_asks_is_reported_and_its_value_never() {
+    let scratch = Scratch::new("token");
+    let config = |value: &str| {
+        let token = scratch.write("token", value, 0o600);
+        let text = format!("{MINIMAL}[credentials]\nsubscription_token_file = {token:?}\n");
         doctor::config(&scratch.write("config.toml", &text, 0o644))
             .1
             .unwrap()
     };
 
-    let check = block_on(doctor::agent_cli(&config(&cli)));
+    let long = "sk-ant-oat01-a-made-up-value-of-forty-bytes";
+    let check = doctor::subscription_token(&config(&format!("{long}\n"))).unwrap();
     assert!(passed(&check), "{check:?}");
-    assert!(check.text.contains("2.1.3 (Claude Code)"), "{}", check.text);
+    assert!(!check.text.contains(long), "{}", check.text);
+    assert!(
+        check.text.contains(&format!("{} bytes", long.len())),
+        "{}",
+        check.text
+    );
 
-    let missing = block_on(doctor::agent_cli(&config(&scratch.0.join("absent"))));
-    assert!(!passed(&missing));
-    assert!(missing.text.contains("absent"), "{}", missing.text);
+    let short = "made-up-short";
+    let check = doctor::subscription_token(&config(short)).unwrap();
+    assert!(!passed(&check), "{check:?}");
+    assert!(!check.text.contains(short), "{}", check.text);
+    assert!(check.text.contains("13 bytes"), "{}", check.text);
+    assert!(check.text.contains("SEC-13"), "{}", check.text);
 
-    let plain = scratch.write("plain", "#!/bin/sh\necho 1.0\n", 0o644);
-    let plain = block_on(doctor::agent_cli(&config(&plain)));
-    assert!(!passed(&plain));
-    assert!(plain.text.contains("not executable"), "{}", plain.text);
-
-    let failing = program(&scratch, "broken", "oops", 2);
-    assert!(!passed(&block_on(doctor::agent_cli(&config(&failing)))));
-
-    let unnamed = doctor::config(&scratch.write("unnamed.toml", MINIMAL, 0o644))
+    let none = doctor::config(&scratch.write("none.toml", MINIMAL, 0o644))
         .1
         .unwrap();
-    let unnamed = block_on(doctor::agent_cli(&unnamed));
-    assert!(!passed(&unnamed));
-    assert!(unnamed.text.contains("`[agent] cli`"), "{}", unnamed.text);
+    assert!(doctor::subscription_token(&none).is_none());
 }
 
 #[test]

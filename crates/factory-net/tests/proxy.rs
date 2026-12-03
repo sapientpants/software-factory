@@ -105,7 +105,10 @@ impl Harness {
         F: Fn(String) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = std::io::Result<TcpStream>> + Send + 'static,
     {
-        let dir = std::env::temp_dir().join(format!("sf-proxy-{}-{name}", std::process::id()));
+        // `/tmp` and not `TMPDIR`, which the mutation step names below the
+        // target directory, where the socket's path is too long (DEV-2a).
+        let dir =
+            std::path::Path::new("/tmp").join(format!("sf-proxy-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap_or_else(|error| panic!("{error}"));
         let socket = dir.join("proxy.sock");

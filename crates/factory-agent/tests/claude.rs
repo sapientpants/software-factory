@@ -363,3 +363,53 @@ fn a_recorded_session_completes_with_its_result_and_the_capabilities_of_its_init
     assert_eq!(record.lines().count(), RECORDED.lines().count());
     assert!(record.contains(RECORDED_ID));
 }
+
+#[test]
+fn the_flags_of_the_driver_are_those_of_its_invocation_each_with_its_values() {
+    let files = HostFiles::in_dir(Path::new("/doctor"));
+    let flags = claude::flags(&files);
+    let names: Vec<&str> = flags.iter().map(|flag| flag.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "--setting-sources",
+            "--output-format",
+            "--verbose",
+            "--input-format",
+            "--session-id",
+            "--model",
+            "--effort",
+            "--permission-mode",
+            "--permission-prompts",
+            "--tools",
+            "--allowedTools",
+            "--settings",
+            "--mcp-config",
+            "--strict-mcp-config",
+            "--json-schema",
+            "--max-turns",
+            "--max-budget-usd",
+            "--append-system-prompt-file",
+            "--include-partial-messages",
+            "--forward-subagent-text",
+        ]
+    );
+    let values = |name: &str| -> Vec<OsString> {
+        flags
+            .iter()
+            .find(|flag| flag.name == name)
+            .unwrap()
+            .values
+            .clone()
+    };
+    assert_eq!(values("--setting-sources"), [OsString::from("user")]);
+    assert_eq!(values("--settings"), [files.settings.into_os_string()]);
+    assert_eq!(
+        values("--append-system-prompt-file"),
+        [files.system_prompt.into_os_string()]
+    );
+    assert_eq!(values("--effort").len(), 1);
+    assert!(EFFORTS.contains(&values("--effort")[0].to_str().unwrap()));
+    assert!(values("--verbose").is_empty());
+    assert!(values("--strict-mcp-config").is_empty());
+}

@@ -9,7 +9,7 @@ use factory_proc::StopTimes;
 use factory_sandbox::{BoxFuture, ExecSpec, SandboxInstance};
 
 use crate::driver::{AgentDriver, Capabilities, Error, Role, SessionHandle, SessionSpec};
-use crate::session::{self, Invocation};
+use crate::session::{self, Caps, Invocation, SessionId};
 
 /// The tested range of AG-5: the exact versions of the CLI on which the
 /// contract test passed whole, in the development VM and inside the sandbox
@@ -191,6 +191,58 @@ pub const SYSTEM_PROMPT_FILE: &str = "system-prompt.md";
 pub fn write_host_files(dir: &Path, spec: &SessionSpec) -> std::io::Result<()> {
     session::write_host_files(dir, Some(spec.limits.tool_call))?;
     std::fs::write(dir.join(SYSTEM_PROMPT_FILE), &spec.system_prompt)
+}
+
+/// One flag of the invocation of AG-1, with the values that follow it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Flag {
+    /// Its name, such as `--model`.
+    pub name: String,
+    /// Its values, none for a flag that takes none.
+    pub values: Vec<std::ffi::OsString>,
+}
+
+/// The model of the session that [`flags`] gives the flags of. Any name
+/// does: no session of it reaches the model (CLI-1).
+const SAMPLE_MODEL: &str = "claude-opus-5-5";
+
+/// The flags of the driver's invocation (AG-1) in their order, each with
+/// its values for an implementer's session whose host files are `files`:
+/// the list that `sf doctor` starts the CLI with, one flag at a time,
+/// against the stub model endpoint (CLI-1). `-p`, which every invocation
+/// starts with, is not one of them.
+#[must_use]
+pub fn flags(files: &HostFiles) -> Vec<Flag> {
+    let args = Invocation {
+        mode: CredentialMode::Subscription,
+        session_id: SessionId::from_bytes([0; 16]),
+        model: SAMPLE_MODEL,
+        effort: EFFORTS.first().copied(),
+        permission_mode: PERMISSION_MODE,
+        tools: IMPLEMENTER_TOOLS,
+        settings: &files.settings,
+        mcp_config: &files.mcp_config,
+        json_schema: Some(r#"{"type":"object"}"#),
+        caps: Caps {
+            turns: 1,
+            usd: 0.01,
+        },
+        system_prompt_file: Some(&files.system_prompt),
+    }
+    .args();
+    let mut flags: Vec<Flag> = Vec::new();
+    for arg in args.into_iter().skip(1) {
+        match (arg.to_str(), flags.last_mut()) {
+            (Some(name), _) if name.starts_with("--") => flags.push(Flag {
+                name: name.to_owned(),
+                values: Vec::new(),
+            }),
+            (_, Some(flag)) => flag.values.push(arg),
+            // The invocation has no value before its first flag.
+            (_, None) => {}
+        }
+    }
+    flags
 }
 
 /// The driver of Claude Code in `subscription` mode (10.3).

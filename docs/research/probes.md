@@ -5375,6 +5375,40 @@ The streams of P-41, run with no effort given, had 246 and 1,020 output tokens a
 - **The default effort** that the CLI runs at when it is given none, or an unknown value.
 
 
+## P-49: a flag the CLI does not know, and the answer of the stub model endpoint
+
+Answered on 2026-12-03 for #205: on Claude Code 2.1.326 at `/opt/claude-code/claude` in the development VM `sf-dev` (Debian 13, aarch64), and on Claude Code 2.1.331 on the operator's Mac (macOS, aarch64).
+
+**Answer.** Given a flag that it does not know, the CLI writes `error: unknown option '<flag>'` to its standard error and exits with 1, before it sends any request. Given only flags that it knows, it sends its request to the host that `ANTHROPIC_BASE_URL` names, `POST /v1/messages?beta=true`. What it does then depends on the answer. After a `403` with `permission_error` it prints `Failed to authenticate. API Error: 403 stub` and exits with 1, after that one request. After a `401` with `authentication_error` it sends the request again, with a backoff, and was still running when it was stopped. After a `400` or a `404` it sent the request more than once before it ended. Both versions behaved alike.
+
+### Method
+
+- **The stub.** A Python `http.server` on `127.0.0.1` that answered every request with one status and a body of the model API's error form, `{"type":"error","error":{"type":"<type>","message":"stub"}}`, and counted the requests. It was run once for each of `401` `authentication_error`, `403` `permission_error`, `400` `invalid_request_error` and `404` `not_found_error`.
+- **The CLI.** `claude -p ok --verbose`, with stdin from `/dev/null` and an environment of `PATH`, a new empty `HOME`, `ANTHROPIC_BASE_URL` at the stub, `ANTHROPIC_API_KEY` set to a value that is no credential and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, under `timeout 30` in the VM and `timeout 40` on the Mac. For the unknown flag, `claude -p ok --no-such-flag` with no stub.
+- **`sf doctor`.** On the Mac, the build of #205 checked the 20 flags of the driver against 2.1.331, first with a stub that answered `401`, which took 4 minutes because each start ran to the timeout of 15 s, and then with one that answered `403`, which took 3 seconds. It reported every flag as known.
+
+### The run
+
+| Answer | 2.1.326 | 2.1.331 |
+|---|---|---|
+| `401` | 6 requests, still running at 30 s | 5 requests, still running at 40 s |
+| `403` | 1 request, exit 1 | 1 request, exit 1, within 0.2 s |
+| `400` | 6 requests, exit 1 | 6 requests, exit 1 |
+| `404` | 2 requests, exit 1 | 2 requests, exit 1 |
+
+On the Mac, the stub of the `401` run logged 5 requests: at 0, 1, 2, 5 and 10 s from the first.
+
+### What changed in the spec
+
+1. AG-1: how the CLI reaches the stub, and that the stub answers `403`.
+2. CLI-1: how `sf doctor` starts the CLI for each flag, and what it reports.
+3. The row of this probe in 23.2.
+
+### Still open
+
+- **Other versions.** A version that joins the tested range can behave otherwise. With a stub whose answer it sends again, the check still reports an unknown flag, but each start runs to the timeout.
+- **The sandbox.** The check starts the CLI on the host, as the M0 row asks the version on the host. Nothing was observed inside the sandbox.
+
 ## The contract test, whole, on 2.1.326
 
 Run on 2026-12-03 for #204, in the development VM `sf-dev` (Debian 13, aarch64, bubblewrap 0.12.0), on Claude Code 2.1.326 at `/opt/claude-code/claude`, as `xtask/dev-vm/contract.sh claude-opus-5-5 low` from the work tree of #204 after `cargo xtask check` passed. Each session ran in a sandbox instance of its own at level `process`, behind a proxy of its own. It is no probe of 23.2: it is the first run of every case of SPEC 19.4, the lock-down of AG-3a among them, and the run with which 2.1.326 joins the tested range of AG-5.

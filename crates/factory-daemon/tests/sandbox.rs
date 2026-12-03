@@ -676,15 +676,17 @@ while :; do sleep 0.1; done
     }
 
     /// `sf doctor` as the binary runs it (CLI-1): every check of the M0 row,
-    /// and the App check, which passes without `[github]` (16.4), passes on
+    /// the App check, which passes without `[github]` (16.4), the token's
+    /// length and the agent CLI's version and flags of the M1a row, passes on
     /// this host with a configuration whose files are in order,
     /// and it fails where a credential file has another mode than 0600. A
-    /// stand-in for the agent CLI prints a version.
+    /// stand-in for the agent CLI prints a version of the tested range and
+    /// takes every flag.
     fn sf_doctor_passes_where_every_check_passes_and_fails_otherwise() {
         within(async {
             let scratch = Scratch::new("doctor-main");
             let cli = scratch.0.join("claude");
-            std::fs::write(&cli, "#!/bin/sh\necho '2.1.3 (Claude Code)'\n").unwrap();
+            std::fs::write(&cli, "#!/bin/sh\necho '2.1.326 (Claude Code)'\n").unwrap();
             std::fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o755))
                 .unwrap();
             let token = scratch.0.join("token");
@@ -704,7 +706,7 @@ while :; do sleep 0.1; done
 
             let (code, out) = doctor_main(&home).await;
             assert_eq!(code, Some(0), "{out}");
-            assert_eq!(out.lines().count(), 8, "{out}");
+            assert_eq!(out.lines().count(), 10, "{out}");
             assert!(out.lines().all(|line| line.starts_with("ok  ")), "{out}");
 
             std::fs::set_permissions(&token, std::os::unix::fs::PermissionsExt::from_mode(0o644))

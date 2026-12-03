@@ -77,11 +77,12 @@ fn a_version_is_the_first_word_that_the_cli_prints() {
 }
 
 #[test]
-fn the_tested_range_is_empty_until_the_whole_contract_test_has_passed() {
-    // The lock-down cases are not built yet, so no version passed the whole
-    // test (AG-5, D-46).
-    assert_eq!(TESTED_RANGE, &[] as &[&str]);
-    assert!(!version("2.1.326 (Claude Code)").is_in(TESTED_RANGE));
+fn the_tested_range_holds_the_one_version_that_passed_the_whole_contract_test() {
+    // 2.1.326 passed every case in the development VM on 2026-12-03, and
+    // through M1 the range holds one version (AG-5, D-46).
+    assert_eq!(TESTED_RANGE, &["2.1.326"]);
+    assert!(version("2.1.326 (Claude Code)").is_in(TESTED_RANGE));
+    assert!(!version("2.1.327 (Claude Code)").is_in(TESTED_RANGE));
 }
 
 #[test]
@@ -97,22 +98,28 @@ fn the_range_holds_exact_versions_and_none_below_the_floor() {
 
 #[test]
 fn the_driver_refuses_a_version_outside_the_range_and_names_it() {
-    let refused = ClaudeDriver::new(
-        "/opt/claude-code/claude".into(),
-        &version("2.1.326"),
-        CredentialMode::Subscription,
-        HostFiles::in_dir(Path::new("/agent")),
-    )
-    .unwrap_err();
+    let new = |found: &str| {
+        ClaudeDriver::new(
+            "/opt/claude-code/claude".into(),
+            &version(found),
+            CredentialMode::Subscription,
+            HostFiles::in_dir(Path::new("/agent")),
+        )
+    };
+    assert!(new("2.1.326").is_ok());
+    let refused = new("2.1.327").unwrap_err();
     assert_eq!(
         refused,
         Untested {
-            version: version("2.1.326"),
-            range: Vec::new()
+            version: version("2.1.327"),
+            range: vec!["2.1.326".to_owned()]
         }
     );
     let text = refused.to_string();
-    assert!(text.contains("2.1.326") && text.contains("empty"), "{text}");
+    assert!(
+        text.contains("2.1.327") && text.contains("2.1.326"),
+        "{text}"
+    );
 }
 
 #[test]

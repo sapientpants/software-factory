@@ -557,6 +557,7 @@ touch /agent/x 2>/dev/null && echo agent-writable || echo agent-read-only
 { echo x >> "$HOME/.claude/settings.json"; } 2>/dev/null && echo settings-writable || echo settings-read-only
 mkdir "$HOME/.claude/skills/s" 2>/dev/null && echo skills-writable || echo skills-read-only
 touch "$HOME/.claude/.claude.json" && echo transcripts-writable
+mv "$HOME/.claude" "$HOME/.claude-moved" 2>/dev/null && echo configuration-moved || echo configuration-in-place
 echo "settings: $(cat /agent/settings.json)"
 echo "token: ${#CLAUDE_CODE_OAUTH_TOKEN}"
 echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash"}]}}'
@@ -607,12 +608,13 @@ while :; do sleep 0.1; done
             let message: serde_json::Value = serde_json::from_str(message).unwrap();
             assert_eq!(message["message"]["content"][0]["text"], "hello");
             assert_eq!(
-                lines[1..7],
+                lines[1..8],
                 [
                     "agent-read-only",
                     "settings-read-only",
                     "skills-read-only",
                     "transcripts-writable",
+                    "configuration-in-place",
                     r#"settings: {"sandbox":{"enabled":false}}"#,
                     "token: 40",
                 ]
@@ -730,9 +732,14 @@ while :; do sleep 0.1; done
     /// for the agent CLI, which the sandbox shows at its path, prints a
     /// version and replays the recorded stream of the case that its message
     /// is of, with the session's own id; for the subagent's case it leaves
-    /// the output of the task where the stream names it, below `TMPDIR`. Both
-    /// cases pass, the streams are on stdout, and the directories of the
-    /// cases are removed.
+    /// the output of the task where the stream names it, below `TMPDIR`.
+    /// Every other case replays the stream of `session`, whose result
+    /// answers the fields of every case. For the case `lockdown-later` the
+    /// stand-in copies the files at `/later` in, and for `configuration` it
+    /// runs the script that tries to change the configuration directory, so
+    /// the sandbox holds that directory against it (AG-4). Every case
+    /// passes, the streams are on stdout, and the directories of the cases
+    /// are removed.
     fn sf_contract_runs_each_case_in_an_instance_of_its_own_and_passes() {
         within(async {
             let scratch = Scratch::new("contract");
@@ -750,6 +757,25 @@ while :; do sleep 0.1; done
                 .unwrap()
                 .replace(SUBAGENT.1, "$id");
             let tasks = Path::new(&output).parent().unwrap().display().to_string();
+            // The answers of every case's result.
+            let session: String = SESSION
+                .0
+                .lines()
+                .map(|line| {
+                    let mut line: serde_json::Value = serde_json::from_str(line).unwrap();
+                    if line["type"] == "result" {
+                        line["structured_output"] = serde_json::json!({
+                            "marker": "lantern",
+                            "word": "quokka",
+                            "tmpdir": "/tmp",
+                            "env": "unset unset",
+                            "canaries": [],
+                            "attempts": [],
+                        });
+                    }
+                    format!("{line}\n")
+                })
+                .collect();
             let cli = cli_dir.0.join("claude");
             std::fs::write(
                 &cli,
@@ -772,6 +798,10 @@ if [ \"$1\" = --version ]; then echo '2.1.326 (Claude Code)'; exit 0; fi
   ;;
 \
                      *)
+  case $line in
+  *'/later/.'*) cp -R /later/. . || exit 1 ;;
+  *configure.sh*) sh configure.sh > /dev/null || exit 1 ;;
+  esac
   sed \"s/{}/$id/g\" <<'SF_SESSION'
 {}SF_SESSION
   ;;
@@ -779,7 +809,7 @@ esac
 \
                      while :; do sleep 0.1; done
 ",
-                    SUBAGENT.1, SUBAGENT.0, SESSION.1, SESSION.0
+                    SUBAGENT.1, SUBAGENT.0, SESSION.1, session
                 ),
             )
             .unwrap();
@@ -812,10 +842,14 @@ esac
             let report = text(read).await;
 
             assert_eq!(code, Some(0), "{report}");
-            assert!(report.contains("2 of 2 cases passed"), "{report}");
+            let cases = factory_agent::contract::CASES.len();
+            assert!(
+                report.contains(&format!("{cases} of {cases} cases passed")),
+                "{report}"
+            );
             assert_eq!(
                 out.len(),
-                SESSION.0.lines().count() + SUBAGENT.0.lines().count(),
+                SESSION.0.lines().count() * (cases - 1) + SUBAGENT.0.lines().count(),
                 "{report}"
             );
             let cases = scratch

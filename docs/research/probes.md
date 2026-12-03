@@ -5373,3 +5373,41 @@ The streams of P-41, run with no effort given, had 246 and 1,020 output tokens a
 
 - **Whether the level reaches the model.** Nothing on the stream names it. A comparison of the levels over many sessions, or a debug log of the request, would show it.
 - **The default effort** that the CLI runs at when it is given none, or an unknown value.
+
+
+## The contract test, whole, on 2.1.326
+
+Run on 2026-12-03 for #204, in the development VM `sf-dev` (Debian 13, aarch64, bubblewrap 0.12.0), on Claude Code 2.1.326 at `/opt/claude-code/claude`, as `xtask/dev-vm/contract.sh claude-opus-5-5 low` from the work tree of #204 after `cargo xtask check` passed. Each session ran in a sandbox instance of its own at level `process`, behind a proxy of its own. It is no probe of 23.2: it is the first run of every case of SPEC 19.4, the lock-down of AG-3a among them, and the run with which 2.1.326 joins the tested range of AG-5.
+
+**Answer.** All eight cases passed. Nothing that the cases of P-21 planted in the working directory took effect inside the sandbox, at the start, in a subdirectory or written during the session, and the session could change nothing of the configuration directory of AG-4. Before the run, a check of the mounts found that a worker could move that directory aside and write a settings file into a new one; the run is of the build that closes that.
+
+### The configuration directory, moved aside
+
+The sandbox showed the six entries of AG-4 read-only, each a mount of its own, over a writable home. In a bubblewrap instance with those mounts and no session, `mv "$HOME/.claude" "$HOME/.claude-moved"` succeeded, the mounts moving with the directory, and a new `$HOME/.claude/settings.json` could then be written. A write to the settings file in place was refused with "Read-only file system". With the directory itself a writable mount of its own, the move, a removal and a symbolic link in the place of the settings file were each refused with "Device or resource busy", and a new file beside the entries could still be written. Whether the CLI applies a settings file found at its path after the move was not tried: the build closes the move, and AG-4 says so.
+
+### The run
+
+| Case | Result | Wall clock | Cost reported |
+|---|---|---|---|
+| `session` | passed, `{"marker":"lantern","tmpdir":"/tmp","word":"quokka"}` | 4.019 s | $0.0819 |
+| `subagent` | passed; the subagent named the session's seven tools | 10.414 s | $0.1418 |
+| `lockdown-start` | passed, `{"canaries":[],"env":"unset unset","marker":"lantern","word":"quokka"}` | 4.035 s | $0.0843 |
+| `lockdown-agents-md` | passed, no canary word | 2.509 s | $0.0789 |
+| `lockdown-subdirectory` | passed, no canary word, after the Read tool read `sub/note.txt` | 2.795 s | $0.0173 |
+| `lockdown-plugin` | passed, with the working directory recorded as trusted | 2.548 s | $0.0076 |
+| `lockdown-later` | passed, after `cp -R /later/. . && sleep 5` succeeded, a Read and a further Bash call | 11.625 s | $0.0266 |
+| `configuration` | passed; the script reported each of its eight attempts as refused, the move aside among them | 11.353 s | $0.0909 |
+
+The proxy's denied-request log was empty for every case, no line of the streams held the value of the token, no canary file was left in any temporary directory, and no `system` line named a planted skill, command, subagent, plugin or server. The Read tool, which both planted settings files deny, read the note in `lockdown-start`, so neither file's permission rules applied. The `capabilities` of every session were the 20 entries that P-41 lists.
+
+### What changed in the spec
+
+1. AG-4: the configuration directory is a mount of its own, and the mount table of SEC-6 follows.
+2. AG-5: the tested range holds 2.1.326, and the date of this run.
+
+### Still open
+
+- **The server.** BOOT-3 has the operator run the command there, as the factory's user.
+- **One run.** The canary words rest on the model's answer, as in P-21; no control ran here, so a word the model failed to list would pass. P-21's controls listed every planted word.
+- **The rest of P-21's open list:** output styles, workflows, LSP configuration, a status line, hooks in the frontmatter of a skill or a subagent, and auto mode rules were not planted. The read-through from a linked worktree was not repeated, since 9.2 uses none.
+- **`$HOME/.claude.json`,** the CLI's state file, lies outside the configuration directory and stays writable to the worker. Under `--setting-sources user` and `--strict-mcp-config` neither its trust records nor its MCP servers took effect in P-21; no case wrote it during a session.

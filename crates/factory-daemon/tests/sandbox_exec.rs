@@ -1039,22 +1039,31 @@ fn the_session_is_given_the_invocation_and_the_environment_of_cli_6() {
     // read-only, over the writable home.
     let policy = &asked.policies[0];
     let root = policy.tmp.parent().unwrap();
-    let read_only: Vec<&Mount> = policy.mounts[3..].iter().collect();
-    let mut expected: Vec<Mount> = [
-        "settings.json",
-        "CLAUDE.md",
-        "skills",
-        "rules",
-        "commands",
-        "agents",
-    ]
-    .iter()
-    .map(|name| Mount {
-        host: root.join("home/.claude").join(name),
-        sandbox: Path::new(HOME).join(".claude").join(name),
-        access: Access::ReadOnly,
-    })
-    .collect();
+    let agent_mounts: Vec<&Mount> = policy.mounts[3..].iter().collect();
+    // The configuration directory is a writable mount of its own, so that
+    // a worker cannot move it aside, and its entries are read-only over it
+    // (AG-4).
+    let mut expected = vec![Mount {
+        host: root.join("home/.claude"),
+        sandbox: Path::new(HOME).join(".claude"),
+        access: Access::ReadWrite,
+    }];
+    expected.extend(
+        [
+            "settings.json",
+            "CLAUDE.md",
+            "skills",
+            "rules",
+            "commands",
+            "agents",
+        ]
+        .iter()
+        .map(|name| Mount {
+            host: root.join("home/.claude").join(name),
+            sandbox: Path::new(HOME).join(".claude").join(name),
+            access: Access::ReadOnly,
+        }),
+    );
     expected.push(Mount {
         host: root.join("agent"),
         sandbox: AGENT.into(),
@@ -1065,7 +1074,7 @@ fn the_session_is_given_the_invocation_and_the_environment_of_cli_6() {
         sandbox: cli.clone(),
         access: Access::ReadOnly,
     });
-    assert_eq!(read_only, expected.iter().collect::<Vec<_>>());
+    assert_eq!(agent_mounts, expected.iter().collect::<Vec<_>>());
 }
 
 #[test]

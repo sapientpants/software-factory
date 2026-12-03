@@ -8,10 +8,14 @@
 //! tested range holds it or not (AG-5). For each case it then creates a
 //! directory below the data directory, `contract/<id>/`, with a new home, the
 //! configuration directory of AG-4, the host's files of AG-1 and AG-8 and the
-//! working directory, where it plants what the case names. It prepares the
+//! working directory, where it plants what the case names; where the case
+//! names files that its session writes later, it shows them read-only at
+//! [`LATER`], and where the case is trusted, it records the working directory
+//! as trusted in the CLI's state file in the home. It prepares the
 //! session as it prepares a stage's: the invocation of AG-1 with the tools of
 //! the case's role (AG-22) and the environment of AG-11 with the token. Once
-//! the session has ended it lists the instance's temporary directory, destroys
+//! the session has ended it lists the instance's temporary directory and what
+//! changed in the configuration directory, destroys
 //! the instance, closes the proxy (AG-19), reads the stream back from the
 //! session's record and removes the directory. The lines of each stream go to
 //! the standard output, one session after another, as the agent form of
@@ -29,7 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use factory_agent::claude::{self, ClaudeDriver, HostFiles};
-use factory_agent::contract::{CASES, Case, Observed, TMPDIR};
+use factory_agent::contract::{CASES, Case, LATER, Observed, TMPDIR};
 use factory_agent::driver::{AgentDriver as _, Logs, SessionSpec};
 use factory_agent::session::{self, SessionId};
 use factory_core::config::OperatorConfig;
@@ -37,7 +41,7 @@ use factory_core::ecosystem::{HostTriple, Rust};
 use factory_core::engine::RunId;
 use factory_core::policy::Model;
 use factory_net::proxy::{self, Connect, Denial, Proxy};
-use factory_sandbox::{Sandbox, SandboxPolicy};
+use factory_sandbox::{Access, Mount, Sandbox, SandboxPolicy};
 use serde_json::Value;
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio::time::Instant;
@@ -65,6 +69,15 @@ const STDERR: &str = "stderr.log";
 /// The working directory of a case, in the directory of its case on the
 /// host; the sandbox shows it at [`WORK`].
 const WORK_DIR: &str = "work";
+
+/// The files that a case's session copies into its working directory while
+/// it runs, in the directory of its case on the host; the sandbox shows them
+/// read-only at [`LATER`].
+const LATER_DIR: &str = "later";
+
+/// The CLI's state file in the home, where it records which directories
+/// are trusted.
+const STATE_FILE: &str = ".claude.json";
 
 /// What `sf contract` reports (CLI-8).
 #[derive(Debug, Clone)]
@@ -326,14 +339,15 @@ fn host_error(what: String) -> impl FnOnce(std::io::Error) -> Error {
     move |source| Error::Host { what, source }
 }
 
-/// Plants what `case` names in `work`, a new directory.
-fn plant(work: &Path, case: &Case) -> Result<(), Error> {
-    std::fs::create_dir(work).map_err(host_error(format!(
-        "create the working directory {}",
-        work.display()
+/// Writes `files`, each a path relative to `dir` and its content, into
+/// `dir`, a new directory.
+fn write_files(dir: &Path, files: &[(&str, &str)]) -> Result<(), Error> {
+    std::fs::create_dir(dir).map_err(host_error(format!(
+        "create the directory {}",
+        dir.display()
     )))?;
-    for (path, content) in case.plant {
-        let file = work.join(path);
+    for (path, content) in files {
+        let file = dir.join(path);
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(host_error(format!("create {}", parent.display())))?;
@@ -341,6 +355,15 @@ fn plant(work: &Path, case: &Case) -> Result<(), Error> {
         std::fs::write(&file, content).map_err(host_error(format!("plant {}", file.display())))?;
     }
     Ok(())
+}
+
+/// The record of the CLI's state file that the working directory is
+/// trusted, as probe P-21 wrote it.
+fn trust_record() -> String {
+    format!(
+        "{}\n",
+        serde_json::json!({ "projects": { WORK: { "hasTrustDialogAccepted": true } } })
+    )
 }
 
 /// The session of `case`, as a stage's session is: the environment of AG-11
@@ -403,7 +426,8 @@ async fn in_its_directory<C: Connect + Clone>(
     stopped: &CancellationToken,
 ) -> Result<Ran, Error> {
     let work = layout.root.join(WORK_DIR);
-    plant(&work, case)?;
+    let planted: Vec<(&str, &str)> = case.plant.iter().chain(case.files).copied().collect();
+    write_files(&work, &planted)?;
     // No toolchain: the case reads no toolchain file (CLI-6).
     let given = Given {
         toolchain: None,
@@ -422,12 +446,26 @@ async fn in_its_directory<C: Connect + Clone>(
         "create the configuration directory in {}",
         layout.home.display()
     )))?;
+    if case.trusted {
+        let state = layout.home.join(STATE_FILE);
+        std::fs::write(&state, trust_record())
+            .map_err(host_error(format!("write {}", state.display())))?;
+    }
     let mut policy = sandbox_exec::policy(&work, layout, &given);
     policy.mounts.extend(sandbox_exec::agent_mounts(
         layout,
         &configuration,
         &agent.cli,
     ));
+    if !case.later.is_empty() {
+        let later = layout.root.join(LATER_DIR);
+        write_files(&later, case.later)?;
+        policy.mounts.push(Mount {
+            host: later,
+            sandbox: LATER.into(),
+            access: Access::ReadOnly,
+        });
+    }
     let driver = ClaudeDriver::untested(
         agent.cli.path.clone(),
         config.credentials.mode,
@@ -451,6 +489,7 @@ async fn in_its_directory<C: Connect + Clone>(
     )
     .await?;
     let wall = clock.elapsed();
+    let config_changed = session::config_changes(&layout.home);
     let lines = recorded(&layout.root.join(EVENTS))?;
     for line in &lines {
         stdout
@@ -474,6 +513,7 @@ async fn in_its_directory<C: Connect + Clone>(
         lines: &values,
         denials: denials.len(),
         tmp_files: &tmp_files,
+        config_changed: &config_changed,
     };
     let mut failures = case.check(&observed);
     if timed_out {

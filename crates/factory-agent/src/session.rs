@@ -57,6 +57,47 @@ pub fn create_config_dir(home: &Path) -> std::io::Result<Vec<PathBuf>> {
     Ok(read_only)
 }
 
+/// What differs below `home` from what [`create_config_dir`] created there:
+/// one text for each entry of the configuration that is missing, of another
+/// kind, holds other content or, for a directory, holds an entry, in the
+/// order in which the host creates them. A worker cannot change any of it
+/// (AG-4); the rest of the directory, which is writable, is not looked at.
+#[must_use]
+pub fn config_changes(home: &Path) -> Vec<String> {
+    let mut changes = Vec::new();
+    for (name, content) in CONFIGURATION {
+        let relative = Path::new(CONFIG_DIR).join(name);
+        let shown = relative.display();
+        let path = home.join(&relative);
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            changes.push(format!("{shown} is missing"));
+            continue;
+        };
+        match content {
+            Some(_) if !metadata.is_file() => changes.push(format!("{shown} is no file")),
+            Some(content) => {
+                if std::fs::read(&path).ok().as_deref() != Some(content.as_bytes()) {
+                    changes.push(format!("{shown} holds other content"));
+                }
+            }
+            None if !metadata.is_dir() => changes.push(format!("{shown} is no directory")),
+            None => {
+                let mut entries: Vec<String> = std::fs::read_dir(&path)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect();
+                entries.sort();
+                if !entries.is_empty() {
+                    changes.push(format!("{shown} holds {}", entries.join(", ")));
+                }
+            }
+        }
+    }
+    changes
+}
+
 /// The variable of the settings file's `env` block that holds the longest
 /// timeout of the CLI's shell tool, in milliseconds (AG-8).
 pub const BASH_MAX_TIMEOUT: &str = "BASH_MAX_TIMEOUT_MS";

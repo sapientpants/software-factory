@@ -5338,3 +5338,38 @@ A third run, from the work tree of the pull request after `cargo xtask check` pa
 - **What the subagent's context holds.** The six names that it was told of are not on the stream.
 - **The server.** The run was in the development VM; BOOT-3 has the operator run the command on the server.
 - **The lock-down,** which the cases of AG-3a assert once they are built.
+
+
+## P-48: the effort of a session, `--effort`
+
+Answered on 2026-12-03 for #239, in the development VM `sf-dev` (Debian 13, aarch64, bubblewrap 0.12.0), on Claude Code 2.1.326 at `/opt/claude-code/claude`.
+
+**Answer.** The CLI takes the effort of a session as `--effort <level>`. Its `--help` lists the levels `low`, `medium`, `high`, `xhigh` and `max`. Given another value it writes `Warning: Unknown --effort value '<value>' — ignoring it and using the default effort. Valid values: low, medium, high, xhigh, max.` to its standard error and goes on at its default effort; it does not refuse the value. It took `Max` as it took `max`, with no warning, and warned for an empty value. A session started with `--effort low` completed: `sf contract --model claude-opus-5-5 --effort low` passed both cases. The stream does not say which effort a session ran at: `system/init` holds `per_turn_effort_active` and no level.
+
+### Method
+
+- **Without a credential.** `claude -p --bare --effort <value> --max-turns 1 hi`, with a new empty `HOME`, no `CLAUDE_CODE_OAUTH_TOKEN` and no `ANTHROPIC_API_KEY`, for the values `bogus`, `low`, `medium`, `high`, `xhigh`, `max`, `Max` and the empty string. Each printed `Not logged in · Please run /login` and exited with 0, so no session started and nothing was spent. Only `bogus` and the empty string drew the warning.
+- **In a session.** `xtask/dev-vm/contract.sh claude-opus-5-5 low`, from the work tree of #239 after `cargo xtask check` passed, as the factory's user stands in there, each session in a sandbox instance of its own at level `process` behind a proxy of its own. The driver put `--effort low` after `--model` (AG-1).
+
+### The run
+
+| Case | Result | Wall clock | Cost reported | Output tokens | Thinking blocks |
+|---|---|---|---|---|---|
+| `session` | passed, `{"marker":"lantern","tmpdir":"/tmp","word":"quokka"}` | 4.364 s | $0.0819 | 246 | 0 |
+| `subagent` | passed; the subagent named the session's seven tools and, as told of and not callable, `none` | 8.182 s | $0.1360 | 625 | 0 |
+
+The proxy's denied-request log was empty for both, and no line of the streams held the value of the token. The `capabilities` of both were the 20 entries that P-41 lists.
+
+The streams of P-41, run with no effort given, had 246 and 1,020 output tokens and one thinking block in the subagent's case. Fewer tokens and no thinking at `low` fit a lower effort, but one run of each does not show that the flag made the difference. The costs are higher than those of P-41 because more of the prompt was written to the cache (9,386 and 18,069 tokens, against 238 and 11,528), not because of the effort.
+
+### What changed in the spec
+
+1. AG-1: `--effort`, the levels that the CLI knows, and that the driver starts no session at another.
+2. CLI-6: the agent form passes no effort, and holds the CLI's version to the tested range (AG-5).
+3. CLI-8: `--effort <level>`, and the script's second argument.
+4. The row of this probe in 23.2.
+
+### Still open
+
+- **Whether the level reaches the model.** Nothing on the stream names it. A comparison of the levels over many sessions, or a debug log of the request, would show it.
+- **The default effort** that the CLI runs at when it is given none, or an unknown value.

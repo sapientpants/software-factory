@@ -138,7 +138,8 @@ pub struct Caps {
 }
 
 /// One invocation of the CLI (AG-1). Flag names are those of Claude Code
-/// 2.1.311, and `--forward-subagent-text` was observed on 2.1.323 (P-26).
+/// 2.1.311, `--forward-subagent-text` was observed on 2.1.323 (P-26) and
+/// `--effort` on 2.1.326 (P-48).
 #[derive(Debug, Clone)]
 pub struct Invocation<'a> {
     /// The credential mode, which says whether the CLI runs bare (AG-3a).
@@ -147,6 +148,10 @@ pub struct Invocation<'a> {
     pub session_id: SessionId,
     /// The model.
     pub model: &'a str,
+    /// The effort of the session, where it has one: one of the levels that
+    /// the CLI knows, which the driver checks, since the CLI runs another
+    /// value at its default effort (AG-1).
+    pub effort: Option<&'a str>,
     /// The permission mode.
     pub permission_mode: &'a str,
     /// The tool allowlist (AG-22).
@@ -187,8 +192,11 @@ impl Invocation<'_> {
             args.push(arg.into());
         }
         args.push(self.session_id.to_string().into());
+        args.extend(["--model".into(), self.model.into()]);
+        if let Some(effort) = self.effort {
+            args.extend(["--effort".into(), effort.into()]);
+        }
         for (flag, value) in [
-            ("--model", self.model),
             ("--permission-mode", self.permission_mode),
             ("--permission-prompts", "none"),
             ("--tools", &tools),

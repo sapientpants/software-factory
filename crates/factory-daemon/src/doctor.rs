@@ -832,6 +832,7 @@ async fn configured_sandbox(config: &OperatorConfig, interrupts: Interrupts) -> 
         connect: proxy::resolve,
         ecosystem: &Rust,
         triple,
+        tested: factory_agent::claude::TESTED_RANGE,
     };
     sandbox(config, host, interrupts.received()).await
 }

@@ -203,7 +203,10 @@ fn the_agent_form_without_an_agent_cli_starts_no_session() {
 fn contract_without_a_configuration_runs_no_case_and_says_why() {
     let home = Home::new("contract");
 
-    let (code, stderr) = sf(&home.0, &["contract", "--model", "claude-opus-5-5"]);
+    let (code, stderr) = sf(
+        &home.0,
+        &["contract", "--model", "claude-opus-5-5", "--effort", "low"],
+    );
     assert_eq!(code, Some(125), "{stderr}");
     assert!(
         stderr.starts_with("sf contract: cannot read the operator configuration"),
@@ -212,7 +215,14 @@ fn contract_without_a_configuration_runs_no_case_and_says_why() {
 
     let (code, stderr) = sf(
         &home.0,
-        &["contract", "--json", "--model", "claude-opus-5-5"],
+        &[
+            "contract",
+            "--json",
+            "--model",
+            "claude-opus-5-5",
+            "--effort",
+            "low",
+        ],
     );
     assert_eq!(code, Some(125), "{stderr}");
     let json: serde_json::Value = serde_json::from_str(stderr.trim()).unwrap();

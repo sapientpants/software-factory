@@ -4,7 +4,9 @@
 # model that the argument names. A session or the operator runs it on the
 # Mac, in the work tree, after `cargo xtask check`, whose copy of the work
 # tree in the VM is what it builds; it builds nothing where a file of the
-# work tree is not in that copy as it stands. The command runs the cases of
+# work tree is not in that copy as it stands. The second argument is the
+# effort of the sessions, one that the agent CLI knows (AG-1). The command
+# runs the cases of
 # the contract test against the agent CLI and the subscription token of the
 # operator configuration of the VM's user, each session inside the sandbox
 # at the configured level; each session counts against the operator's plan.
@@ -17,9 +19,9 @@
 # xtask/src/vm.rs, as in readback.sh.
 # SF_DEV_VM names another Lima instance than `sf-dev`.
 set -eu
-case ${1-} in
-'' | -*)
-  echo "usage: $0 <model id>" >&2
+case ${1-}/${2-} in
+/* | -* | */ | */-*)
+  echo "usage: $0 <model id> <effort>" >&2
   exit 2
   ;;
 esac
@@ -46,7 +48,7 @@ printf '%s\n' "$manifest" | limactl shell --workdir=/ "$vm" -- sh -c '
   "$HOME/.local/bin/mise" exec -- cargo build --quiet --locked -p factory-cli >&2
   streams=$(mktemp)
   code=0
-  "$CARGO_TARGET_DIR/debug/sf" contract --model "$2" > "$streams" || code=$?
+  "$CARGO_TARGET_DIR/debug/sf" contract --model "$2" --effort "$3" > "$streams" || code=$?
   cat "$streams"
   token=$(sed -n "s/^subscription_token_file = \"\(.*\)\"$/\1/p" "$HOME/.config/sf/config.toml")
   if test -r "$token"; then
@@ -58,4 +60,4 @@ printf '%s\n' "$manifest" | limactl shell --workdir=/ "$vm" -- sh -c '
   rm -f "$streams"
   echo "sf contract exited with $code" >&2
   exit "$code"
-' sh "${root#/}" "$1"
+' sh "${root#/}" "$1" "$2"

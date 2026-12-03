@@ -35,6 +35,9 @@ enum Command {
         /// The model of the sessions.
         #[arg(long, value_name = "id")]
         model: String,
+        /// The effort of the sessions, as the agent CLI is given it (AG-1).
+        #[arg(long, value_name = "level")]
+        effort: String,
         /// The report as JSON.
         #[arg(long)]
         json: bool,
@@ -141,7 +144,11 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(Command::Doctor { json }) => factory_daemon::doctor::main(json),
-        Some(Command::Contract { model, json }) => factory_daemon::contract::main(&model, json),
+        Some(Command::Contract {
+            model,
+            effort,
+            json,
+        }) => factory_daemon::contract::main(&model, &effort, json),
         Some(Command::Sandbox {
             command: SandboxCommand::Exec(exec),
         }) => {
@@ -218,19 +225,28 @@ mod tests {
     }
 
     #[test]
-    fn contract_takes_a_model_and_json_and_nothing_else() {
+    fn contract_takes_a_model_an_effort_and_json_and_nothing_else() {
         assert!(matches!(
-            parsed(&["sf", "contract", "--model", "claude-opus-5-5"]),
-            Some(Command::Contract { model, json: false }) if model == "claude-opus-5-5"
+            parsed(&["sf", "contract", "--model", "claude-opus-5-5", "--effort", "medium"]),
+            Some(Command::Contract { model, effort, json: false })
+                if model == "claude-opus-5-5" && effort == "medium"
         ));
         assert!(matches!(
-            parsed(&["sf", "contract", "--json", "--model", "m"]),
+            parsed(&[
+                "sf", "contract", "--json", "--effort", "low", "--model", "m"
+            ]),
             Some(Command::Contract { json: true, .. })
         ));
         for refused in [
             &["sf", "contract"][..],
-            &["sf", "contract", "--model", "m", "--", "true"],
-            &["sf", "contract", "--model", "m", "--dir", "/w"],
+            &["sf", "contract", "--model", "m"],
+            &["sf", "contract", "--effort", "low"],
+            &[
+                "sf", "contract", "--model", "m", "--effort", "low", "--", "true",
+            ],
+            &[
+                "sf", "contract", "--model", "m", "--effort", "low", "--dir", "/w",
+            ],
         ] {
             assert!(parsed(refused).is_none(), "{refused:?}");
         }

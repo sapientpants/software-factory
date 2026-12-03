@@ -140,6 +140,32 @@ pub enum Stage {
     AwaitChildren,
 }
 
+impl Stage {
+    /// The name of the stage, as 7.3 and 7.4 write it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Claim => "claim",
+            Self::Plan => "plan",
+            Self::PlanGate => "plan_gate",
+            Self::AuthorTests => "author_tests",
+            Self::Implement => "implement",
+            Self::Capture => "capture",
+            Self::Integrity => "integrity",
+            Self::Verify => "verify",
+            Self::Publish => "publish",
+            Self::Ci => "ci",
+            Self::Review => "review",
+            Self::Ready => "ready",
+            Self::HumanReview => "human_review",
+            Self::Merge => "merge",
+            Self::Done => "done",
+            Self::Decompose => "decompose",
+            Self::AwaitChildren => "await_children",
+        }
+    }
+}
+
 /// Where a run is: in the pipeline, or in one of the terminal states of a
 /// run (`GLOSSARY.md`). A run in `needs-human` is active.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -154,40 +154,58 @@ impl Git {
 
     /// `GET /repos/{o}/{r}/git/trees/{sha}`: the tree, or that of a commit,
     /// with the SHA that was asked for, as GitHub answered in P-47; `None`
-    /// for any other SHA.
-    pub(super) fn tree_json(&self, base: &str, sha: &str) -> Option<Value> {
+    /// for any other SHA. With `recursive`, every entry below the tree too,
+    /// each by its path from the tree, a directory before what it holds, as
+    /// GitHub documents the parameter: that answer was not observed.
+    pub(super) fn tree_json(&self, base: &str, sha: &str, recursive: bool) -> Option<Value> {
         let tree = match self.objects.get(sha)? {
             Object::Commit { tree } => tree,
             Object::Tree(_) => sha,
             Object::Blob(_) => return None,
         };
-        let Some(Object::Tree(entries)) = self.objects.get(tree) else {
-            return None;
-        };
-        let entries: Vec<Value> = entries
-            .iter()
-            .map(|entry| {
-                let mut value = json!({
-                    "path": entry.name,
-                    "mode": entry.mode,
-                    "type": entry.kind,
-                    "sha": entry.sha,
-                });
-                if let Some(Object::Blob(bytes)) = self.objects.get(&entry.sha) {
-                    value["size"] = json!(bytes.len());
-                }
-                if entry.kind != "commit" {
-                    value["url"] = json!(format!("{base}/git/{}s/{}", entry.kind, entry.sha));
-                }
-                value
-            })
-            .collect();
+        let mut entries = Vec::new();
+        self.list(base, tree, "", recursive, &mut entries)?;
         Some(json!({
             "sha": sha,
             "url": format!("{base}/git/trees/{sha}"),
             "tree": entries,
             "truncated": false,
         }))
+    }
+
+    /// Appends the entries of the tree `sha` to `listed`, each path after
+    /// `prefix`, and with `recursive` those of every tree below it.
+    fn list(
+        &self,
+        base: &str,
+        sha: &str,
+        prefix: &str,
+        recursive: bool,
+        listed: &mut Vec<Value>,
+    ) -> Option<()> {
+        let Some(Object::Tree(entries)) = self.objects.get(sha) else {
+            return None;
+        };
+        for entry in entries {
+            let path = format!("{prefix}{}", entry.name);
+            let mut value = json!({
+                "path": path,
+                "mode": entry.mode,
+                "type": entry.kind,
+                "sha": entry.sha,
+            });
+            if let Some(Object::Blob(bytes)) = self.objects.get(&entry.sha) {
+                value["size"] = json!(bytes.len());
+            }
+            if entry.kind != "commit" {
+                value["url"] = json!(format!("{base}/git/{}s/{}", entry.kind, entry.sha));
+            }
+            listed.push(value);
+            if recursive && entry.kind == "tree" {
+                self.list(base, &entry.sha, &format!("{path}/"), true, listed)?;
+            }
+        }
+        Some(())
     }
 
     /// `GET /repos/{o}/{r}/git/blobs/{sha}`: the blob in base64, a line

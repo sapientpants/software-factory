@@ -703,3 +703,44 @@ async fn a_default_branch_that_a_test_named_and_a_token_of_another_repository() 
         .await;
     assert_eq!(other.status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn a_repository_has_the_id_that_its_installation_lists() {
+    let world = world().await;
+    let scratch = world.fake.repository_id(SCRATCH);
+    let other = world.fake.repository_id(OTHER);
+    assert!(scratch > 1 && other > 1 && scratch != other);
+    assert_eq!(world.fake.repository_id("sapientpants/nowhere"), 0);
+    let read = body(&world.get(&format!("/repos/{SCRATCH}")).await);
+    assert_eq!(read["id"], scratch);
+}
+
+#[tokio::test]
+async fn a_recursive_tree_lists_every_entry_below_it_by_its_path() {
+    let world = world().await;
+    let sha = world.fake.commit(
+        SCRATCH,
+        &[
+            ("a/b/c", Entry::File(b"c")),
+            ("a/d", Entry::Submodule),
+            ("e", Entry::File(b"e")),
+        ],
+    );
+    let paths = |tree: &Value| -> Vec<String> {
+        tree["tree"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["path"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let path = format!("/repos/{SCRATCH}/git/trees/{sha}");
+    let recursive = body(&world.get(&format!("{path}?recursive=1")).await);
+    assert_eq!(paths(&recursive), ["a", "a/b", "a/b/c", "a/d", "e"]);
+    assert_eq!(recursive["truncated"], false);
+    // Without the parameter, or with another, the root alone.
+    for query in ["", "?per_page=1"] {
+        let flat = body(&world.get(&format!("{path}{query}")).await);
+        assert_eq!(paths(&flat), ["a", "e"], "{query}");
+    }
+}

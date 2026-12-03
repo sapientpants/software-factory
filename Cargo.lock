@@ -590,6 +590,7 @@ dependencies = [
  "factory-net",
  "factory-proc",
  "factory-sandbox",
+ "factory-store",
  "factory-testkit",
  "serde_json",
  "thiserror",

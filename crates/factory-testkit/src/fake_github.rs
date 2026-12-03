@@ -19,9 +19,9 @@
 //! | `GET /repos/{o}/{r}/collaborators/{username}/permission` | | the permission and the role, as in P-8: `read` for a User without a role, `none` and an empty role for a bot. An account that the fake does not know gets a 404, which was not observed |
 //! | `GET /users/{login}` | any installation token | the account, a bot under its login with `[bot]`, as in P-8 |
 //! | `POST /repos/{o}/{r}/issues/{n}/comments` | an installation token that holds `issues: write` | `201` with the comment, written by the App's bot account, as GitHub documents it; `403 Resource not accessible by integration` for a token without that permission, and `404 Not Found` for an issue that is not there. None of it was observed |
-//! | `GET /repos/{o}/{r}` | | the repository, with its `default_branch`, `main` unless a test named another, as in P-47 |
+//! | `GET /repos/{o}/{r}` | | the repository, with its `id`, the one that its installation lists, and its `default_branch`, `main` unless a test named another, as in P-47 |
 //! | `GET /repos/{o}/{r}/git/ref/heads/{branch}` | | the ref, with the SHA of the commit at its head, as in P-47; `404 Not Found` for a branch that is not there, which was not observed |
-//! | `GET /repos/{o}/{r}/git/trees/{sha}` | | the tree, or that of a commit with the commit's SHA, each entry with its `mode` and `type`, as in P-47; `404 Not Found` for any other SHA, as in P-47 |
+//! | `GET /repos/{o}/{r}/git/trees/{sha}` | | the tree, or that of a commit with the commit's SHA, each entry with its `mode` and `type`, as in P-47; `404 Not Found` for any other SHA, as in P-47. With `recursive`, every entry below it too, each by its path from the tree, as GitHub documents the parameter, which was not observed |
 //! | `GET /repos/{o}/{r}/git/blobs/{sha}` | | the blob in base64, with a line break after every 60 characters, as in P-47; `404 Not Found` for any other SHA, which was not observed |
 //! | `POST /graphql` | | a query of one issue, with its labels, its edit history, its events and its comments, each list in pages as in P-8. An issue that is not there is null, with an error of type `NOT_FOUND`, as GitHub answered the adapter's query on 2026-12-01, sent with the operator's token. And a query of the `node` of a comment, with its `bodyHTML` rendered after what P-15 saw (`render.rs`); a node that is not there is null, with an error of type `NOT_FOUND` |
 //!
@@ -212,6 +212,16 @@ impl State {
         self.accounts.insert(actor.rest_login(), actor.clone());
     }
 
+    /// The id of the repository `name`: the one that its installation gave
+    /// it, and 0 for one that no App is installed on.
+    fn repository_id(&self, name: &str) -> u64 {
+        self.installations
+            .iter()
+            .flat_map(|installation| &installation.repositories)
+            .find(|(known, _)| known == name)
+            .map_or(0, |(_, id)| *id)
+    }
+
     fn repository(&mut self, name: &str) -> &mut Repository {
         self.repositories.entry(name.to_owned()).or_default()
     }
@@ -292,6 +302,13 @@ impl FakeGitHub {
             public_der: key.public_der.clone(),
             permissions: map(permissions),
         });
+    }
+
+    /// The id that `GET /repos/{o}/{r}` gives `repository`: the one that its
+    /// installation lists, and 0 for one that no App is installed on.
+    #[must_use]
+    pub fn repository_id(&self, repository: &str) -> u64 {
+        lock(&self.state).repository_id(repository)
     }
 
     /// Installs the App `app` on the repositories `repositories`, each
@@ -629,7 +646,7 @@ fn route(
     bearer: Option<&str>,
     body: Option<&Value>,
 ) -> (StatusCode, Value) {
-    let path = path.split_once('?').map_or(path, |(path, _)| path);
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let path = &path.replace("%5B", "[").replace("%5D", "]");
     let token = bearer
         .filter(|_| *credential == Credential::Token)
@@ -681,16 +698,26 @@ fn route(
             number,
             body,
         ),
-        (&Method::GET, ["repos", owner, repo, rest @ ..]) => {
-            read(state, token.as_ref(), &format!("{owner}/{repo}"), rest)
-        }
+        (&Method::GET, ["repos", owner, repo, rest @ ..]) => read(
+            state,
+            token.as_ref(),
+            &format!("{owner}/{repo}"),
+            rest,
+            query,
+        ),
         _ => not_found(),
     }
 }
 
 /// A read of the repository `name`, which is not there for a token of
-/// another.
-fn read(state: &State, token: Option<&Issued>, name: &str, rest: &[&str]) -> (StatusCode, Value) {
+/// another. `query` is the part of the path after its `?`.
+fn read(
+    state: &State,
+    token: Option<&Issued>,
+    name: &str,
+    rest: &[&str],
+    query: &str,
+) -> (StatusCode, Value) {
     let empty = Repository::default();
     let repository = state.repositories.get(name).unwrap_or(&empty);
     let base = format!("https://api.github.com/repos/{name}");
@@ -702,6 +729,7 @@ fn read(state: &State, token: Option<&Issued>, name: &str, rest: &[&str]) -> (St
             (
                 StatusCode::OK,
                 json!({
+                    "id": state.repository_id(name),
                     "name": short,
                     "full_name": name,
                     "private": false,
@@ -712,7 +740,14 @@ fn read(state: &State, token: Option<&Issued>, name: &str, rest: &[&str]) -> (St
         ["git", "ref", "heads", branch @ ..] => {
             found(repository.git.reference(&base, &branch.join("/")))
         }
-        ["git", "trees", sha] => found(repository.git.tree_json(&base, sha)),
+        ["git", "trees", sha] => {
+            // GitHub documents that any value of `recursive` asks for it.
+            let recursive = query.split('&').any(|pair| {
+                pair.split_once('=')
+                    .is_some_and(|(key, _)| key == "recursive")
+            });
+            found(repository.git.tree_json(&base, sha, recursive))
+        }
         ["git", "blobs", sha] => found(repository.git.blob_json(&base, sha)),
         ["labels"] => {
             let label = |name| json!({ "name": name, "color": "ededed", "default": false, "description": null });

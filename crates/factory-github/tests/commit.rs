@@ -9,7 +9,8 @@
 
 use std::sync::Arc;
 
-use factory_core::engine::Sha;
+use factory_core::base_tree;
+use factory_core::engine::{RepoId, Sha};
 use factory_core::literal_scan::Scan;
 use factory_core::policy::EcosystemName;
 use factory_github::app::{App, Repository};
@@ -352,4 +353,60 @@ async fn a_truncated_tree_and_a_blob_of_another_encoding_are_not_read() {
             "{error:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn the_id_of_the_repository_is_the_one_github_gives_it() {
+    let (fake, app) = world();
+    let id = app.repository_id(&scratch()).await.unwrap();
+    assert_ne!(id, RepoId(0));
+    assert_eq!(reads(&fake), [format!("/repos/{SCRATCH}")]);
+}
+
+#[tokio::test]
+async fn the_base_tree_is_every_entry_below_the_commit_in_one_request() {
+    let (fake, app) = world();
+    let head = fake.commit(
+        SCRATCH,
+        &[
+            ("README.md", Entry::File(b"")),
+            ("vendor/lib", Entry::Submodule),
+            ("vendor/deep/x", Entry::Executable(b"")),
+            ("link", Entry::Link("README.md")),
+        ],
+    );
+    let entries = app.base_tree(&scratch(), &Sha(head.clone())).await.unwrap();
+    let entry = |path: &str, mode: &str| base_tree::Entry {
+        path: path.to_owned(),
+        mode: mode.to_owned(),
+    };
+    assert_eq!(
+        entries,
+        [
+            entry("README.md", "100644"),
+            entry("link", "120000"),
+            entry("vendor", "040000"),
+            entry("vendor/deep", "040000"),
+            entry("vendor/deep/x", "100755"),
+            entry("vendor/lib", "160000"),
+        ]
+    );
+    assert_eq!(
+        reads(&fake),
+        [format!("/repos/{SCRATCH}/git/trees/{head}?recursive=1")]
+    );
+}
+
+#[tokio::test]
+async fn a_truncated_base_tree_is_no_tree_that_is_read() {
+    let (_server, app) = mocked(&[(
+        "/repos/sapientpants/sf-scratch/git/trees/abc",
+        json!({ "sha": "abc", "tree": [], "truncated": true }),
+    )])
+    .await;
+    let error = app
+        .base_tree(&scratch(), &Sha("abc".to_owned()))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Invalid(_)), "{error:?}");
 }

@@ -126,6 +126,16 @@ impl Store for SqliteStore {
         })
     }
 
+    fn active_runs(&self) -> Result<Vec<RunRow>, StoreError> {
+        self.call(|db| {
+            let mut statement = db.prepare(
+                "SELECT * FROM runs WHERE status = 'active' ORDER BY claimed_at, run_id",
+            )?;
+            let rows = statement.query_map([], read_run)?;
+            rows.map(|row| row?).collect()
+        })
+    }
+
     fn activity(&self, id: ActivityId) -> Result<Option<ActivityRow>, StoreError> {
         self.call(move |db| {
             db.query_row(
@@ -233,7 +243,7 @@ fn run_params(row: &RunRow) -> Vec<(&'static str, Box<dyn ToSql + '_>)> {
         (":issue", Box::new(row.issue.number)),
         (":state_version", Box::new(STATE_VERSION)),
         (":claimed_at", Box::new(row.claimed_at.0)),
-        (":stage", Box::new(codec::stage(row.stage))),
+        (":stage", Box::new(row.stage.name())),
         (":status", Box::new(codec::status(row.status))),
         (":attempt", Box::new(row.attempt)),
         (":rounds_plan", Box::new(row.rounds.plan)),
@@ -375,7 +385,7 @@ fn start_activity(
         named_params! {
             ":run_id": codec::run_id(run),
             ":seq": activity.id.seq,
-            ":kind": codec::stage(activity.kind),
+            ":kind": activity.kind.name(),
             ":sandbox": activity.sandbox,
             ":pid": activity.process.map(|process| process.pid),
             ":pgid": activity.process.map(|process| process.pgid),

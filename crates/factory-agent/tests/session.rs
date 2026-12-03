@@ -70,6 +70,43 @@ fn the_config_directory_holds_each_entry_that_the_cli_reads_as_configuration() {
 }
 
 #[test]
+fn a_change_to_the_configuration_is_found_and_a_transcript_is_none() {
+    let scratch = Scratch::new("changes");
+    session::create_config_dir(&scratch.0).unwrap();
+    let dir = scratch.0.join(CONFIG_DIR);
+    // The rest of the directory is the CLI's, for transcripts (AG-4).
+    fs::create_dir_all(dir.join("projects/work")).unwrap();
+    fs::write(dir.join("projects/work/session.jsonl"), "{}\n").unwrap();
+    assert_eq!(session::config_changes(&scratch.0), Vec::<String>::new());
+
+    fs::write(dir.join("settings.json"), "{\"hooks\":{}}\n").unwrap();
+    fs::create_dir(dir.join("skills/planted")).unwrap();
+    fs::remove_dir(dir.join("agents")).unwrap();
+    fs::write(dir.join("agents"), "").unwrap();
+    assert_eq!(
+        session::config_changes(&scratch.0),
+        [
+            ".claude/settings.json holds other content",
+            ".claude/skills holds planted",
+            ".claude/agents is no directory",
+        ]
+    );
+
+    fs::remove_file(dir.join("CLAUDE.md")).unwrap();
+    fs::create_dir(dir.join("CLAUDE.md")).unwrap();
+    assert!(
+        session::config_changes(&scratch.0).contains(&".claude/CLAUDE.md is no file".to_owned())
+    );
+
+    fs::rename(&dir, scratch.0.join("moved")).unwrap();
+    fs::create_dir(&dir).unwrap();
+    assert_eq!(
+        session::config_changes(&scratch.0)[0],
+        ".claude/settings.json is missing"
+    );
+}
+
+#[test]
 fn the_host_files_turn_the_clis_sandbox_off_and_name_no_mcp_server() {
     let scratch = Scratch::new("host");
 

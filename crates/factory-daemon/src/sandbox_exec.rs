@@ -596,20 +596,24 @@ fn prepare_session(layout: &Layout) -> Result<Vec<PathBuf>, Error> {
         .map_err(host("the configuration directory in", &layout.home))
 }
 
-/// The mounts of an agent session, after those of [`policy`]: each entry of
-/// `configuration`, a path relative to the home, read-only over the
-/// writable home (AG-4); the host's files at [`AGENT`]; and the CLI at the
-/// path that the configuration names.
+/// The mounts of an agent session, after those of [`policy`]: the
+/// configuration directory, writable, as a mount of its own, so that the
+/// worker can neither move it aside nor remove it and put another in its
+/// place; each entry of `configuration`, a path relative to the home,
+/// read-only over it (AG-4); the host's files at [`AGENT`]; and the CLI at
+/// the path that the configuration names.
 #[must_use]
 pub fn agent_mounts(layout: &Layout, configuration: &[PathBuf], cli: &AgentCli) -> Vec<Mount> {
-    let mut mounts: Vec<Mount> = configuration
-        .iter()
-        .map(|entry| Mount {
-            host: layout.home.join(entry),
-            sandbox: Path::new(HOME).join(entry),
-            access: Access::ReadOnly,
-        })
-        .collect();
+    let mut mounts = vec![Mount {
+        host: layout.home.join(session::CONFIG_DIR),
+        sandbox: Path::new(HOME).join(session::CONFIG_DIR),
+        access: Access::ReadWrite,
+    }];
+    mounts.extend(configuration.iter().map(|entry| Mount {
+        host: layout.home.join(entry),
+        sandbox: Path::new(HOME).join(entry),
+        access: Access::ReadOnly,
+    }));
     mounts.push(Mount {
         host: layout.agent.clone(),
         sandbox: AGENT.into(),

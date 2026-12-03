@@ -14,8 +14,9 @@ use crate::session::{self, Invocation};
 /// The tested range of AG-5: the exact versions of the CLI on which the
 /// contract test passed whole, in the development VM and inside the sandbox
 /// (19.4, CLI-8). A version joins it only in the change that records that
-/// pass, and none below [`FLOOR`] does (D-46). It is empty until then.
-pub const TESTED_RANGE: &[&str] = &[];
+/// pass, and none below [`FLOOR`] does (D-46). 2.1.326 joined it on
+/// 2026-12-03, when every case passed on it.
+pub const TESTED_RANGE: &[&str] = &["2.1.326"];
 
 /// The lowest version that may join [`TESTED_RANGE`] (AG-5).
 pub const FLOOR: &str = "2.1.314";

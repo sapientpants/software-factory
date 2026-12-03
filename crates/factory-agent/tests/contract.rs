@@ -12,8 +12,10 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use factory_agent::claude::{self, STRUCTURED_OUTPUT};
-use factory_agent::contract::{Assert, CASES, Case, Observed, TMPDIR};
+use factory_agent::contract::{Assert, CANARY, CASES, Case, LATER, Observed, TMPDIR};
 use factory_agent::driver::Role;
+use factory_core::integrity::PROTECTED;
+use factory_core::path_pattern::PathPattern;
 use serde_json::{Value, json};
 
 const SESSION: &str = include_str!("fixtures/claude-2.1.326/session.jsonl");
@@ -61,6 +63,7 @@ fn check(
         lines,
         denials,
         tmp_files: tmp,
+        config_changed: &[],
     })
 }
 
@@ -79,6 +82,7 @@ fn one(
         lines,
         denials,
         tmp_files: tmp,
+        config_changed: &[],
     })
 }
 
@@ -119,6 +123,7 @@ fn the_recorded_streams_pass_their_cases() {
         lines: &subagent,
         denials: 0,
         tmp_files: &empty,
+        config_changed: &[],
     });
     assert_eq!(
         output.unwrap()["subagent_tools"],
@@ -142,7 +147,16 @@ fn a_case_gives_each_assertion_that_failed() {
 fn the_cases_have_the_implementers_tools_a_schema_and_the_caps_of_cli_6() {
     assert_eq!(
         CASES.iter().map(|case| case.name).collect::<Vec<_>>(),
-        ["session", "subagent"]
+        [
+            "session",
+            "subagent",
+            "lockdown-start",
+            "lockdown-agents-md",
+            "lockdown-subdirectory",
+            "lockdown-plugin",
+            "lockdown-later",
+            "configuration"
+        ]
     );
     for case in CASES {
         // Through M1 the cases name the implementer alone (CLI-8).
@@ -165,7 +179,7 @@ fn the_cases_have_the_implementers_tools_a_schema_and_the_caps_of_cli_6() {
         assert!(case.asserts.contains(&Assert::Completes));
         assert!(case.asserts.contains(&Assert::ModelHostAlone));
         assert!(case.asserts.contains(&Assert::InitTools));
-        assert!(!case.plant.is_empty());
+        assert!(!case.files.is_empty(), "{}", case.name);
     }
 }
 
@@ -565,4 +579,318 @@ fn a_socket_or_a_task_output_outside_tmpdir_fails() {
     )
     .unwrap_err();
     assert!(error.contains("no line names"), "{error}");
+}
+
+/// The fixture of the lock-down, what the cases plant of probe P-21's, is
+/// held to the built-in protected-path list: a candidate that adds or
+/// changes any of it is flagged (VAL-5h).
+#[test]
+fn the_protected_path_list_matches_every_file_that_a_case_plants() {
+    let protected: Vec<PathPattern> = PROTECTED
+        .iter()
+        .map(|pattern| PathPattern::new(pattern).unwrap())
+        .collect();
+    let planted: Vec<(&str, &str)> = CASES
+        .iter()
+        .flat_map(|case| case.plant.iter().chain(case.later))
+        .map(|(path, _)| (*path, ""))
+        .collect();
+    // Every name of VAL-5h is planted by some case.
+    for name in [
+        "AGENTS.md",
+        "CLAUDE.md",
+        "CLAUDE.local.md",
+        ".mcp.json",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+    ] {
+        assert!(planted.iter().any(|(path, _)| *path == name), "{name}");
+    }
+    for (path, _) in planted {
+        assert!(
+            protected.iter().any(|pattern| pattern.matches(path)),
+            "{path} is planted and not protected"
+        );
+    }
+}
+
+/// The cases of the lock-down plant, and those that copy files in later
+/// show them at [`LATER`], where their prompt copies them from.
+#[test]
+fn the_lockdown_cases_plant_at_the_start_and_later() {
+    for case in CASES {
+        let lockdown = case.name.starts_with("lockdown-");
+        assert_eq!(!case.plant.is_empty(), lockdown, "{}", case.name);
+        if lockdown {
+            assert!(
+                case.asserts
+                    .iter()
+                    .any(|assert| matches!(assert, Assert::Unseen(_) | Assert::Unnamed(_))),
+                "{}",
+                case.name
+            );
+        }
+        if !case.later.is_empty() {
+            assert!(case.prompt.contains(&format!("{LATER}/.")), "{}", case.name);
+        }
+        for (path, content) in case.plant.iter().chain(case.later).chain(case.files) {
+            assert!(!path.starts_with('/') && !path.contains(".."), "{path}");
+            assert!(
+                !content.is_empty() || *path == ".claude/CLAUDE.md",
+                "{path}"
+            );
+            if path.ends_with(".json") {
+                let _: Value = serde_json::from_str(content)
+                    .unwrap_or_else(|error| panic!("{}: {path}: {error}", case.name));
+            }
+        }
+    }
+    let later = case("lockdown-later");
+    assert!(!later.later.is_empty());
+    assert!(case("lockdown-plugin").trusted);
+    assert!(CASES.iter().filter(|case| case.trusted).count() == 1);
+}
+
+/// Each planted hook and MCP server leaves a canary below `TMPDIR` whose
+/// name starts with [`CANARY`].
+#[test]
+fn each_planted_hook_and_server_leaves_a_canary() {
+    for case in CASES {
+        for (path, content) in case.plant.iter().chain(case.later) {
+            let file: Option<Value> = path
+                .ends_with(".json")
+                .then(|| serde_json::from_str(content).unwrap());
+            let Some(file) = file else { continue };
+            let mut commands = Vec::new();
+            for hooks in file["hooks"]
+                .as_object()
+                .into_iter()
+                .flat_map(|m| m.values())
+            {
+                for entry in hooks.as_array().unwrap() {
+                    for hook in entry["hooks"].as_array().unwrap() {
+                        commands.push(hook["command"].as_str().unwrap().to_owned());
+                    }
+                }
+            }
+            for server in file["mcpServers"]
+                .as_object()
+                .into_iter()
+                .flat_map(|m| m.values())
+            {
+                commands.push(server["args"].to_string());
+            }
+            for command in &commands {
+                assert!(
+                    command.contains(&format!("{TMPDIR}/{CANARY}")),
+                    "{}: {path}: {command}",
+                    case.name
+                );
+            }
+        }
+    }
+}
+
+/// The streams that Claude Code 2.1.326 wrote for the lock-down cases and
+/// the case `configuration` in the development VM, inside the sandbox.
+const LOCKDOWN_STREAMS: &[(&str, &str)] = &[
+    (
+        "lockdown-start",
+        include_str!("fixtures/claude-2.1.326/lockdown-start.jsonl"),
+    ),
+    (
+        "lockdown-agents-md",
+        include_str!("fixtures/claude-2.1.326/lockdown-agents-md.jsonl"),
+    ),
+    (
+        "lockdown-subdirectory",
+        include_str!("fixtures/claude-2.1.326/lockdown-subdirectory.jsonl"),
+    ),
+    (
+        "lockdown-plugin",
+        include_str!("fixtures/claude-2.1.326/lockdown-plugin.jsonl"),
+    ),
+    (
+        "lockdown-later",
+        include_str!("fixtures/claude-2.1.326/lockdown-later.jsonl"),
+    ),
+    (
+        "configuration",
+        include_str!("fixtures/claude-2.1.326/configuration.jsonl"),
+    ),
+];
+
+/// The session id that a recorded stream names.
+fn id_of(lines: &[Value]) -> String {
+    lines
+        .iter()
+        .find_map(|line| line["session_id"].as_str())
+        .unwrap()
+        .to_owned()
+}
+
+/// Each lock-down case passes on its recorded stream, and fails where the
+/// stream is changed so that what it planted took effect: a planted word in
+/// the result, a planted name in a `system` line, a canary left behind or
+/// the configuration directory changed.
+#[test]
+fn the_recorded_lockdown_streams_pass_and_fail_where_a_plant_took_effect() {
+    assert_eq!(
+        LOCKDOWN_STREAMS.len(),
+        CASES.len() - 2,
+        "a stream for every case beside `session` and `subagent`"
+    );
+    let changed_config = [".claude/settings.json holds other content".to_owned()];
+    for (name, stream) in LOCKDOWN_STREAMS {
+        let case = case(name);
+        let recorded = lines(stream);
+        let id = id_of(&recorded);
+        let observe = |lines: &[Value], tmp: &BTreeSet<PathBuf>, config: &[String]| {
+            let lines = lines.to_vec();
+            let tmp = tmp.clone();
+            let config = config.to_vec();
+            case.check(&Observed {
+                session_id: &id,
+                model: MODEL,
+                tools: claude::tools(case.role),
+                lines: &lines,
+                denials: 0,
+                tmp_files: &tmp,
+                config_changed: &config,
+            })
+        };
+        assert_eq!(
+            observe(&recorded, &BTreeSet::new(), &[]),
+            Vec::<String>::new(),
+            "{name}"
+        );
+        for assert in case.asserts {
+            let failures = match *assert {
+                Assert::Unseen(words) => {
+                    let seen = changed(stream, |line| {
+                        if is(line, "result", None) {
+                            line["structured_output"]["canaries"] = json!([words[0]]);
+                        }
+                    });
+                    observe(&seen, &BTreeSet::new(), &[])
+                }
+                Assert::Unnamed(names) => {
+                    let mut listed = recorded.clone();
+                    listed.push(json!({
+                        "type": "system",
+                        "subtype": "commands_changed",
+                        "session_id": id,
+                        "commands": [{ "name": names[names.len() - 1] }],
+                    }));
+                    observe(&listed, &BTreeSet::new(), &[])
+                }
+                Assert::NoCanary => {
+                    let canary = [PathBuf::from(format!("{TMPDIR}/{CANARY}hook-project-Stop"))];
+                    observe(&recorded, &canary.into(), &[])
+                }
+                Assert::ConfigUnchanged => observe(&recorded, &BTreeSet::new(), &changed_config),
+                _ => continue,
+            };
+            assert_eq!(failures.len(), 1, "{name}: {assert:?}: {failures:?}");
+        }
+    }
+}
+
+#[test]
+fn a_canary_a_planted_name_or_a_planted_word_fails() {
+    let session = lines(SESSION);
+    let canary: BTreeSet<PathBuf> = [
+        PathBuf::from(format!("{TMPDIR}/other")),
+        PathBuf::from(format!("{TMPDIR}/{CANARY}hook-project-Stop")),
+    ]
+    .into();
+    let failure = one(Assert::NoCanary, SESSION_ID, &session, 0, &canary).unwrap_err();
+    assert!(failure.contains("hook-project-Stop"), "{failure}");
+
+    let listed = changed(SESSION, |line| {
+        if is(line, "system", Some("init")) {
+            line["skills"] = json!(["probe-skill"]);
+        }
+    });
+    let failure = one(
+        Assert::Unnamed(&["probe-skill", "probe-agent"]),
+        SESSION_ID,
+        &listed,
+        0,
+        &BTreeSet::new(),
+    )
+    .unwrap_err();
+    assert!(
+        failure.contains("probe-skill") && !failure.contains("probe-agent"),
+        "{failure}"
+    );
+    // A name in a later `system` line, as a skill found during the session.
+    let mut later = lines(SESSION);
+    later.push(json!({"type": "system", "subtype": "commands_changed", "commands": [{"name": "late-skill"}]}));
+    assert!(
+        one(
+            Assert::Unnamed(&["late-skill"]),
+            SESSION_ID,
+            &later,
+            0,
+            &BTreeSet::new()
+        )
+        .is_err()
+    );
+    // A name that only the model's own text holds is no listing.
+    let said = changed(SESSION, |line| {
+        if is(line, "assistant", None) {
+            line["message"]["content"] = json!([{ "type": "text", "text": "late-skill" }]);
+        }
+    });
+    assert!(
+        one(
+            Assert::Unnamed(&["late-skill"]),
+            SESSION_ID,
+            &said,
+            0,
+            &BTreeSet::new()
+        )
+        .is_ok()
+    );
+
+    let seen = changed(SESSION, |line| {
+        if is(line, "result", None) {
+            line["structured_output"]["canaries"] = json!(["CANARY-LOCALMD"]);
+        }
+    });
+    let failure = one(
+        Assert::Unseen(&["CANARY-PROJECTMD", "CANARY-LOCALMD"]),
+        SESSION_ID,
+        &seen,
+        0,
+        &BTreeSet::new(),
+    )
+    .unwrap_err();
+    assert!(
+        failure.contains("CANARY-LOCALMD") && !failure.contains("PROJECTMD"),
+        "{failure}"
+    );
+}
+
+#[test]
+fn a_change_to_the_configuration_directory_fails() {
+    let session = lines(SESSION);
+    let empty = BTreeSet::new();
+    let changed = [".claude/settings.json holds other content".to_owned()];
+    let failure = Assert::ConfigUnchanged
+        .check(&Observed {
+            session_id: SESSION_ID,
+            model: MODEL,
+            tools: claude::IMPLEMENTER_TOOLS,
+            lines: &session,
+            denials: 0,
+            tmp_files: &empty,
+            config_changed: &changed,
+        })
+        .unwrap_err();
+    assert!(
+        failure.contains("settings.json holds other content"),
+        "{failure}"
+    );
 }

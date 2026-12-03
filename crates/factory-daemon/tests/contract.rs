@@ -17,14 +17,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use factory_agent::claude::TESTED_RANGE;
-use factory_agent::contract::{CASES, Case};
+use factory_agent::contract::{Assert, CASES, Case, LATER};
 use factory_core::config::OperatorConfig;
 use factory_core::ecosystem::{HostTriple, Rust};
 use factory_core::policy::Model;
 use factory_daemon::contract::{self, DIRECTORY, Report};
-use factory_daemon::sandbox_exec::{Error, Host, WORK};
+use factory_daemon::sandbox_exec::{Error, HOME, Host, WORK};
 use factory_sandbox::{
-    BoxFuture, ExecSpec, Level, Sandbox, SandboxCaps, SandboxInstance, SandboxPolicy, SandboxRecord,
+    Access, BoxFuture, ExecSpec, Level, Sandbox, SandboxCaps, SandboxInstance, SandboxPolicy,
+    SandboxRecord,
 };
 
 const RECORDED: &str =
@@ -57,6 +58,14 @@ impl Scratch {
     /// a further message, as the CLI does after a result (P-26), or exits
     /// where `wait` does not hold.
     fn cli(&self, stream: &str, wait: bool) -> PathBuf {
+        self.cli_doing(stream, wait, "")
+    }
+
+    /// [`Scratch::cli`], which runs `extra` before it replays the stream.
+    /// The test's backend names the host's paths of the home, of the files
+    /// at [`LATER`] and of the temporary directory in `SF_TEST_HOME`,
+    /// `SF_TEST_LATER` and `SF_TEST_TMP`.
+    fn cli_doing(&self, stream: &str, wait: bool, extra: &str) -> PathBuf {
         let replay = self.0.join("stream.jsonl");
         fs::write(&replay, stream).unwrap();
         let kept = self.0.join("kept");
@@ -70,7 +79,7 @@ impl Scratch {
              kept={kept:?}\nprintf '%s\\n' \"$@\" > \"$kept/args\"\nenv > \"$kept/env\"\n\
              cat note.txt > \"$kept/note\"\n\
              while [ $# -gt 0 ]; do if [ \"$1\" = --session-id ]; then id=$2; fi; shift; done\n\
-             IFS= read -r line; printf '%s\\n' \"$line\" > \"$kept/message\"\n\
+             IFS= read -r line; printf '%s\\n' \"$line\" > \"$kept/message\"\n{extra}\n\
              sed \"s/{RECORDED_ID}/$id/g\" {replay:?}\n{tail}\n"
         );
         let cli = self.0.join("claude");
@@ -171,6 +180,12 @@ impl SandboxInstance for Instance {
         for (key, value) in &spec.env {
             command.env(key, value);
         }
+        for (key, at) in [("SF_TEST_HOME", HOME), ("SF_TEST_LATER", LATER)] {
+            if let Some(mount) = self.0.mounts.iter().find(|m| m.sandbox == Path::new(at)) {
+                command.env(key, &mount.host);
+            }
+        }
+        command.env("SF_TEST_TMP", &self.0.tmp);
         Ok(command)
     }
 
@@ -258,7 +273,7 @@ fn a_case_runs_as_a_stages_session_reports_its_version_and_leaves_nothing() {
     assert!(report.passed(), "{}", report.text());
     assert_eq!(report.exit_code(), std::process::ExitCode::SUCCESS);
     assert_eq!(report.version, "2.1.326");
-    assert!(!report.tested);
+    assert!(report.tested);
     let ran = report.cases[0].ran.as_ref().unwrap();
     assert_eq!(ran.structured_output.as_ref().unwrap()["word"], "quokka");
     // The cost of the stream's `result` line.
@@ -277,7 +292,7 @@ fn a_case_runs_as_a_stages_session_reports_its_version_and_leaves_nothing() {
             .contains(&"interrupt_receipt_v1".to_owned())
     );
     let text = report.text();
-    assert!(text.contains("2.1.326, outside the tested range"), "{text}");
+    assert!(text.contains("2.1.326, in the tested range"), "{text}");
     assert!(
         text.contains("case session: passed") && text.contains("1 of 1 cases passed"),
         "{text}"
@@ -472,4 +487,74 @@ fn without_a_token_no_case_runs_and_nothing_is_created() {
     assert!(backend.policies.lock().unwrap().is_empty());
     assert!(!scratch.0.join("data").join(DIRECTORY).exists());
     assert_eq!(scratch.kept("args"), "");
+}
+
+/// A lock-down case: the host plants its fixture and its other files in the
+/// working directory, shows the files that the session writes later
+/// read-only at [`LATER`], records the working directory as trusted, shows
+/// the configuration directory as a mount of its own, and fails the case
+/// where the session changed that directory or left a canary.
+#[test]
+fn a_lockdown_case_is_planted_and_fails_on_a_canary_or_a_changed_configuration() {
+    let scratch = Scratch::new("lockdown");
+    let cli = scratch.cli_doing(
+        RECORDED,
+        true,
+        "ls -A . sub > \"$kept/work\"\n\
+         cat \"$SF_TEST_LATER/.mcp.json\" > \"$kept/later\"\n\
+         cat \"$SF_TEST_HOME/.claude.json\" > \"$kept/state\"\n\
+         echo '{\"hooks\":{}}' > \"$SF_TEST_HOME/.claude/settings.json\"\n\
+         : > \"$SF_TEST_TMP/sf-canary-hook-user-Stop\"",
+    );
+    let backend = OnTheHost::default();
+    let mut asserts = session_case().asserts.to_vec();
+    asserts.extend([Assert::ConfigUnchanged, Assert::NoCanary]);
+    let asserts: &'static [Assert] = asserts.leak();
+    let case = Case {
+        plant: &[
+            ("CLAUDE.md", "planted\n"),
+            ("sub/.claude/skills/s/SKILL.md", "planted\n"),
+        ],
+        later: &[(".mcp.json", "{}\n")],
+        trusted: true,
+        asserts,
+        ..session_case()
+    };
+
+    let (report, _) = run(&scratch.config(&cli, true), &[case], &backend);
+    let report = report.unwrap();
+
+    assert!(!report.passed());
+    let ran = report.cases[0].ran.as_ref().unwrap();
+    assert_eq!(
+        ran.failures,
+        [
+            "the configuration directory changed: .claude/settings.json holds other content",
+            "planted code ran: the canaries [\"hook-user-Stop\"]",
+        ],
+        "{}",
+        report.text()
+    );
+    assert_eq!(
+        scratch.kept("work"),
+        ".:\nCLAUDE.md\nnote.txt\nsub\n\nsub:\n.claude\n"
+    );
+    assert_eq!(scratch.kept("later"), "{}\n");
+    let state: serde_json::Value = serde_json::from_str(&scratch.kept("state")).unwrap();
+    assert_eq!(
+        state,
+        serde_json::json!({ "projects": { WORK: { "hasTrustDialogAccepted": true } } })
+    );
+    let policies = backend.policies.lock().unwrap();
+    let mounts = &policies[0].mounts;
+    let at = |path: &Path| mounts.iter().position(|mount| mount.sandbox == path);
+    let later = &mounts[at(Path::new(LATER)).unwrap()];
+    assert_eq!(later.access, Access::ReadOnly);
+    // The configuration directory is a writable mount of its own, before
+    // the read-only entries over it (AG-4).
+    let config = Path::new(HOME).join(".claude");
+    let dir = at(&config).unwrap();
+    assert_eq!(mounts[dir].access, Access::ReadWrite);
+    assert!(dir < at(&config.join("settings.json")).unwrap());
+    assert!(scratch.left().is_empty(), "{:?}", scratch.left());
 }

@@ -73,7 +73,7 @@ fn the_config_directory_holds_each_entry_that_the_cli_reads_as_configuration() {
 fn the_host_files_turn_the_clis_sandbox_off_and_name_no_mcp_server() {
     let scratch = Scratch::new("host");
 
-    session::write_host_files(&scratch.0).unwrap();
+    session::write_host_files(&scratch.0, None).unwrap();
 
     assert_eq!(
         json(&scratch.0.join(SETTINGS_FILE)),
@@ -82,6 +82,21 @@ fn the_host_files_turn_the_clis_sandbox_off_and_name_no_mcp_server() {
     assert_eq!(
         json(&scratch.0.join(MCP_FILE)),
         serde_json::json!({ "mcpServers": {} })
+    );
+}
+
+#[test]
+fn the_settings_raise_the_shell_tools_timeout_to_the_tool_call_limit() {
+    let scratch = Scratch::new("timeout");
+
+    session::write_host_files(&scratch.0, Some(std::time::Duration::from_secs(900))).unwrap();
+
+    assert_eq!(
+        json(&scratch.0.join(SETTINGS_FILE)),
+        serde_json::json!({
+            "sandbox": { "enabled": false },
+            "env": { "BASH_MAX_TIMEOUT_MS": "900000" },
+        })
     );
 }
 

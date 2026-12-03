@@ -5,7 +5,9 @@
 # The dot directories hold code too: the workflows, the hooks and the
 # settings of the session hooks. git's own directory is no part of the tree.
 ignore-hidden = false
-extend-exclude = ["/.git/"]
+# The streams that the real agent CLI wrote are records too, kept whole as
+# fixtures (19.4): their partial messages cut words at any letter.
+extend-exclude = ["/.git/", "/crates/factory-agent/tests/fixtures/"]
 
 # The records under docs/research/ are left as written. What typos has to
 # accept there is said here, for the records that need it alone. typos matches

@@ -55,6 +55,9 @@ mod linux {
     /// The first argument that makes this binary `sf doctor`.
     pub const DOCTOR: &str = "__doctor";
 
+    /// The first argument that makes this binary `sf contract`.
+    pub const CONTRACT: &str = "__contract";
+
     /// `sf sandbox exec` with the arguments that follow [`EXEC`].
     pub fn exec_main() -> std::process::ExitCode {
         let mut args = std::env::args_os().skip(2).peekable();
@@ -708,8 +711,124 @@ while :; do sleep 0.1; done
         });
     }
 
+    /// The streams that Claude Code 2.1.326 wrote for the two cases of
+    /// `sf contract`, with the session ids that they hold.
+    const SESSION: (&str, &str) = (
+        include_str!("../../factory-agent/tests/fixtures/claude-2.1.326/session.jsonl"),
+        "4bdff552-b456-4c45-9c8f-e5dd4450928a",
+    );
+    const SUBAGENT: (&str, &str) = (
+        include_str!("../../factory-agent/tests/fixtures/claude-2.1.326/subagent.jsonl"),
+        "0ef5a34d-467f-456d-b23c-6be0d9c7e204",
+    );
+
+    /// `sf contract` as the binary runs it (CLI-8), each case in an instance
+    /// of the bubblewrap backend and behind a proxy of its own. A stand-in
+    /// for the agent CLI, which the sandbox shows at its path, prints a
+    /// version and replays the recorded stream of the case that its message
+    /// is of, with the session's own id; for the subagent's case it leaves
+    /// the output of the task where the stream names it, below `TMPDIR`. Both
+    /// cases pass, the streams are on stdout, and the directories of the
+    /// cases are removed.
+    fn sf_contract_runs_each_case_in_an_instance_of_its_own_and_passes() {
+        within(async {
+            let scratch = Scratch::new("contract");
+            let cli_dir = Removed(
+                Path::new(&std::env::var_os("HOME").expect("HOME is set"))
+                    .join(format!(".sf-exec-sandbox-{}-contract", std::process::id())),
+            );
+            let _ = std::fs::remove_dir_all(&cli_dir.0);
+            std::fs::create_dir_all(&cli_dir.0).unwrap();
+            let output = SUBAGENT
+                .0
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+                .find_map(|line| line["output_file"].as_str().map(str::to_owned))
+                .unwrap()
+                .replace(SUBAGENT.1, "$id");
+            let tasks = Path::new(&output).parent().unwrap().display().to_string();
+            let cli = cli_dir.0.join("claude");
+            std::fs::write(
+                &cli,
+                format!(
+                    "#!/bin/sh
+if [ \"$1\" = --version ]; then echo '2.1.326 (Claude Code)'; exit 0; fi
+\
+                     trap 'exit 0' INT
+\
+                     while [ $# -gt 0 ]; do if [ \"$1\" = --session-id ]; then id=$2; fi; shift; done
+\
+                     IFS= read -r line
+\
+                     case $line in
+\
+                     *'Agent tool'*)
+  mkdir -p \"{tasks}\" && ln -s /nowhere \"{output}\"
+  sed \"s/{}/$id/g\" <<'SF_SUBAGENT'
+{}SF_SUBAGENT
+  ;;
+\
+                     *)
+  sed \"s/{}/$id/g\" <<'SF_SESSION'
+{}SF_SESSION
+  ;;
+esac
+\
+                     while :; do sleep 0.1; done
+",
+                    SUBAGENT.1, SUBAGENT.0, SESSION.1, SESSION.0
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+            let token = scratch.0.join("token");
+            std::fs::write(&token, "t".repeat(40)).unwrap();
+            let home = scratch.0.join("home");
+            std::fs::create_dir_all(home.join(".config/sf")).unwrap();
+            std::fs::write(
+                home.join(".config/sf/config.toml"),
+                format!(
+                    "schema_version = 1\ndata_dir = {:?}\n[credentials]\nsubscription_token_file = {token:?}\n[sandbox]\nlevel = \"process\"\n[agent]\ncli = {cli:?}\n",
+                    scratch.0.join("data")
+                ),
+            )
+            .unwrap();
+
+            let mut command =
+                factory_daemon::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .arg(CONTRACT)
+                .env("HOME", &home)
+                .env("PATH", std::env::var_os("PATH").unwrap());
+            let (sink, read) = tokio::io::duplex(1 << 20);
+            let mut process = command.spawn(sink).await.unwrap();
+            let out = lines(&mut process).await;
+            let code = process.wait().await.unwrap().code();
+            drop(process);
+            let report = text(read).await;
+
+            assert_eq!(code, Some(0), "{report}");
+            assert!(report.contains("2 of 2 cases passed"), "{report}");
+            assert_eq!(
+                out.len(),
+                SESSION.0.lines().count() + SUBAGENT.0.lines().count(),
+                "{report}"
+            );
+            let cases = scratch
+                .0
+                .join("data")
+                .join(factory_daemon::contract::DIRECTORY);
+            assert_eq!(std::fs::read_dir(&cases).unwrap().count(), 0);
+        });
+    }
+
     /// The tests, each with its name.
     pub const TESTS: &[(&str, fn())] = &[
+        (
+            "sf_contract_runs_each_case_in_an_instance_of_its_own_and_passes",
+            sf_contract_runs_each_case_in_an_instance_of_its_own_and_passes,
+        ),
         (
             "a_worker_reaches_a_listed_host_through_the_proxy_and_no_other",
             a_worker_reaches_a_listed_host_through_the_proxy_and_no_other,
@@ -774,6 +893,10 @@ fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     if std::env::args().nth(1).as_deref() == Some(linux::DOCTOR) {
         return factory_daemon::doctor::main(false);
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some(linux::CONTRACT) {
+        return factory_daemon::contract::main("claude-opus-5-5", false);
     }
     #[cfg(target_os = "linux")]
     if std::env::args().nth(1).as_deref() == Some(linux::INIT) {

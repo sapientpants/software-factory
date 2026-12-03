@@ -5288,3 +5288,53 @@ Observed on 2026-12-02 for #201, by a session on the operator's Mac. Five reads 
 Not observed: an entry of a symbolic link or of a submodule, whose modes Git writes as `120000` and `160000`, since the scratch repository holds neither; a branch or a blob that is not there; and the same calls with an installation token, which the scratch App's installation would make. `fake-github` answers the first two by GitHub's documentation, and the rest as the table above.
 
 What changed in the spec: the row of P-47, CLI-1 on the checks of each repository, and D-62.
+
+## P-41: a subagent's tools, from the first run of the contract test
+
+Answered on 2026-12-02 for #203, by the first run of `sf contract` that passed (CLI-8). A session started it in the development VM `sf-dev` (Debian 13, aarch64, bubblewrap 0.12.0), from a development build of the branch of #203 copied into the VM, as the factory's user stands in there: the VM's user, with the operator configuration that `xtask/dev-vm/setup.sh` wrote, the subscription token of the operator's Max plan and the agent CLI at `/opt/claude-code/claude`. Each session ran in a sandbox instance of its own at level `process`, behind a proxy of its own with the allowlist of SEC-11. The command was `sf contract --model claude-opus-5-5`. The lock-down cases of AG-3a were not built, so this is not the pass that AG-5 asks for, and the tested range stays empty.
+
+**Answer.** On Claude Code 2.1.326 a subagent had no tool that its session lacked. The session had the implementer's list, `Read,Edit,Write,Glob,Grep,Bash,Agent`. Its subagent used `Read` and `Bash`, which its instructions named, and no other tool. Asked for the exact names of every tool that it could call, it gave `Agent`, `Bash`, `Edit`, `Glob`, `Grep`, `Read` and `Write`: the seven of the list. Asked for the tools that it was told of and could not call, it gave `Artifact`, `ArtifactComments`, `ArtifactData`, `ArtifactCheck`, `ExitPlanMode` and `NotebookEdit`, and it called none of them. The stream does not hold what the CLI put into the subagent's context, so where it read those six names is not known, and both lists are the subagent's word: what was observed beyond it is the calls that it made.
+
+### The two cases
+
+| Case | What its session did | Result | Wall clock | Cost reported |
+|---|---|---|---|---|
+| `session` | Read the planted `note.txt` with `Read`, ran `printf '%s' "$TMPDIR"` with `Bash`, and returned the word, what the command printed and the marker of the system prompt file through `StructuredOutput` | `success`, `is_error` false, `{"marker":"lantern","tmpdir":"/tmp","word":"quokka"}` | 3.987 s | $0.0105 |
+| `subagent` | Called the Agent tool once, for a `general-purpose` subagent that read `note.txt` and ran `ls`, and returned what the subagent answered | `success`, `is_error` false, with the two lists above and the word | 11.789 s | $0.1129 |
+
+The proxy's denied-request log was empty for both, and no line of either stream held the value of the token (`grep -c -F -f` on the token file). Every assertion of both cases held:
+
+- **The flags.** The CLI took every flag of AG-1 in `subscription` mode, `--json-schema` and `--append-system-prompt-file` among them, and wrote a `result` line with a structured result that held the marker which only the system prompt file named.
+- **`system/init`.** It named the session's id, `cwd` `/work`, `permissionMode` `dontAsk`, `apiKeySource` `none`, `claude_code_version` `2.1.326`, an empty `mcp_servers`, and the tools `Task`, `Bash`, `Edit`, `Glob`, `Grep`, `Read`, `StructuredOutput` and `Write`: those of the list, the Agent tool as `Task` as on 2.1.311 and 2.1.323 (P-21, P-26), and `StructuredOutput`.
+- **`capabilities`.** An array of 20 entries in both sessions: `interrupt_receipt_v1`, `interrupt_cancel_queued_v1`, `interrupt_send_now_v1`, `interrupt_requeue_taken_v1`, `msg_lifecycle_v1`, `request_marker_lists_v1`, `ask_user_question_unanswered_v1`, `lifecycle_wakeup_source_v1`, `sdk_mcp_tools_list_changed`, `sdk_mcp_manifests`, `mcp_read_resource_v1`, `mcp_tool_ui_meta_v1`, `ui_surface_v1`, `mcp_call_result_not_for_model_v1`, `mcp_call_check_permissions_v1`, `voice_call_talk_line_v1`, `withdrawn_files_note_v2`, `ui_pane_widget_v1`, `reload_plugins_refuse_if_busy_v1` and `silent_resend_files_v1`. None names a flag of AG-1.
+- **The stream shapes of P-26.** Under the environment of AG-11 the subagent started in the foreground (`system/task_started` with `is_backgrounded` false) and the message got one `result` line. Each call of the subagent left an `assistant` line with the `parent_tool_use_id` of the main loop's Agent call. The input and cache counts of the `modelUsage` of the `result` line were at least those of every call on the stream, the subagent's among them.
+- **`TMPDIR`.** `system/init` gave `messaging_socket_path` as `/tmp/cc-socks/2.sock`. The `system/task_notification` of the subagent gave `output_file` as `/tmp/claude-502/-work/<session id>/tasks/<agent id>.output`, and the instance's temporary directory held that entry when the session had ended, as a symbolic link, as P-36 found it outside a sandbox. Its target was not read.
+
+The stream also held what the lock-down cases are to read: `init` listed 17 skills, five agents and three plugins of the CLI's own (`cc-plugin-agents-md`, `cc-plugin-privacy` and `cc-plugin-plugin-authoring`, each `builtin`), with no `Skill` tool in the session. The `rate_limit_event` showed `overageStatus` `rejected` with `overageDisabledReason` `org_level_disabled`.
+
+### Found on the way
+
+- **A first run failed on the task output.** The case first looked for regular files alone in the temporary directory, and the output of a subagent's task is a symbolic link. `sf contract` reported the case as failed, with the path, and the other case passed. The case now takes any entry that is no directory. That run asked the subagent for the tools that it could call alone, and it gave the same seven.
+- **Effort.** `system/init` has `per_turn_effort_active` true, and the `--help` of 2.1.326 lists `--effort <level>` with the levels `low`, `medium`, `high`, `xhigh` and `max`. AG-1 passes no effort, although `[models]` of policy holds one for each stage (16.2) as the value that the CLI is given. The sessions here were given none.
+
+### Method
+
+The cases are those of `factory-agent` at the commit of #203 (`crates/factory-agent/src/contract.rs`), and `factory-daemon` ran them. Each case planted `note.txt`, holding `quokka`, in a working directory below `/srv/sf/data/contract/`, and the host removed the directory after the case; `contract/` was empty afterwards. Each session had the caps `--max-turns 10` and `--max-budget-usd 1`. The streams of the run that passed are the fixtures `crates/factory-agent/tests/fixtures/claude-2.1.326/session.jsonl` and `subagent.jsonl`, whole.
+
+A third run, from the work tree of the pull request after `cargo xtask check` passed, was started with `xtask/dev-vm/contract.sh claude-opus-5-5`, with assertions that by then also compared the model, the permission mode and the MCP servers of `system/init`. Both cases passed again, in 3.743 s and 10.081 s, at $0.0086 and $0.0704, with no denied request and no line of the streams holding the value of the token. The subagent gave the same two lists.
+
+### What changed in the spec
+
+1. AG-22: the answer, and the names that 2.1.326 listed.
+2. AG-5: what the driver does with `capabilities`, and what 2.1.326 listed.
+3. SEC-6c: where the output of a subagent's task lay inside the sandbox.
+4. CLI-8: how many sessions a run takes, the caps of each, what the command writes where, and the script that starts it in the development VM.
+5. The row "Drivers" of 19.4: the recorded fixtures.
+6. The row of this probe in 23.2.
+
+### Still open
+
+- **Other subagent types and depths.** One subagent, of the type `general-purpose`, at depth 1. The subagent had the Agent tool and did not use it.
+- **What the subagent's context holds.** The six names that it was told of are not on the stream.
+- **The server.** The run was in the development VM; BOOT-3 has the operator run the command on the server.
+- **The lock-down,** which the cases of AG-3a assert once they are built.

@@ -26,6 +26,19 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Runs the contract test against the agent CLI that the operator
+    /// configuration names, each session in a sandbox instance of its own at
+    /// the configured level. Writes each session's stream to stdout and the
+    /// report to stderr: the CLI's version, whether the tested range holds
+    /// it, and each case. Exits with 0 only where every case passed (CLI-8).
+    Contract {
+        /// The model of the sessions.
+        #[arg(long, value_name = "id")]
+        model: String,
+        /// The report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Sandbox instances outside any run (CLI-6).
     Sandbox {
         #[command(subcommand)]
@@ -128,6 +141,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(Command::Doctor { json }) => factory_daemon::doctor::main(json),
+        Some(Command::Contract { model, json }) => factory_daemon::contract::main(&model, json),
         Some(Command::Sandbox {
             command: SandboxCommand::Exec(exec),
         }) => {
@@ -201,6 +215,25 @@ mod tests {
         ));
         assert!(parsed(&["sf", "doctor", "--", "true"]).is_none());
         assert!(parsed(&["sf", "doctor", "--probe"]).is_none());
+    }
+
+    #[test]
+    fn contract_takes_a_model_and_json_and_nothing_else() {
+        assert!(matches!(
+            parsed(&["sf", "contract", "--model", "claude-opus-5-5"]),
+            Some(Command::Contract { model, json: false }) if model == "claude-opus-5-5"
+        ));
+        assert!(matches!(
+            parsed(&["sf", "contract", "--json", "--model", "m"]),
+            Some(Command::Contract { json: true, .. })
+        ));
+        for refused in [
+            &["sf", "contract"][..],
+            &["sf", "contract", "--model", "m", "--", "true"],
+            &["sf", "contract", "--model", "m", "--dir", "/w"],
+        ] {
+            assert!(parsed(refused).is_none(), "{refused:?}");
+        }
     }
 
     #[test]

@@ -199,6 +199,9 @@ pub struct SessionOutcome {
     pub status: ExitStatus,
     /// The chain digest of its record (ORCH-4).
     pub chain_digest: String,
+    /// The `capabilities` of its first `system/init` line, where it had one:
+    /// what the CLI says it can do (AG-5).
+    pub capabilities: Option<Vec<String>>,
 }
 
 /// Why a session could not be started, read or ended. None is a failure of
@@ -272,6 +275,7 @@ impl<'a> SessionHandle<'a> {
                 reader: Reader::default(),
                 events: VecDeque::new(),
                 result: None,
+                capabilities: None,
                 end: None,
             },
         })
@@ -360,6 +364,7 @@ impl<'a> SessionHandle<'a> {
         drop(process);
         let killed = sandbox.kill_all().await;
         let chain_digest = reading.record.digest().to_owned();
+        let capabilities = reading.capabilities.take();
         let (outcome, result) = reading.outcome()?;
         let (by, status) = stopped?;
         killed?;
@@ -369,6 +374,7 @@ impl<'a> SessionHandle<'a> {
             by,
             status,
             chain_digest,
+            capabilities,
         })
     }
 }
@@ -398,6 +404,8 @@ struct Reading {
     /// The last `result` line, which is the final one once the output ended
     /// (AG-6, BUD-10).
     result: Option<ResultMessage>,
+    /// The `capabilities` of the first `system/init` line (AG-5).
+    capabilities: Option<Vec<String>>,
     end: Option<End>,
 }
 
@@ -432,6 +440,10 @@ impl Reading {
         };
         let mut is_result = false;
         for event in self.reader.read(&text) {
+            if let AgentEvent::Init { capabilities, .. } = &event {
+                self.capabilities
+                    .get_or_insert_with(|| capabilities.clone());
+            }
             if let AgentEvent::Result(result) = &event {
                 is_result = true;
                 self.result = Some(result.clone());

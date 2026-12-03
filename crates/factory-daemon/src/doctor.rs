@@ -252,7 +252,7 @@ fn dotted((major, minor, patch): Version) -> String {
 
 /// Runs `program --version` on the host and gives the first line it
 /// printed, where it exits with 0 within [`VERSION_TIMEOUT`].
-async fn version_line(program: &Path) -> Result<String, String> {
+pub(crate) async fn version_line(program: &Path) -> Result<String, String> {
     let shown = program.display();
     let mut command = Command::new(program);
     command.arg("--version");

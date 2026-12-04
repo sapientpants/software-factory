@@ -18,6 +18,8 @@ factory-proc = { path = "../factory-proc" }
 # The traits and the sandbox policy on every target; the bubblewrap backend
 # and its first process are compiled for Linux alone (SPEC 4.4, SEC-10a).
 factory-sandbox = { path = "../factory-sandbox" }
+# The journal of `sf run` (CLI-3, ORCH-6).
+factory-store = { path = "../factory-store" }
 # The report of `sf sandbox exec --json` (SPEC 17, CLI-6).
 serde_json.workspace = true
 thiserror.workspace = true

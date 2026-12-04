@@ -333,6 +333,14 @@ pub trait Store {
     /// As [`Store::run`].
     fn active_run(&self, issue: IssueKey) -> Result<Option<RunRow>, StoreError>;
 
+    /// Every non-terminal run of the store, of whichever issue, in the
+    /// order of their claims, which `sf run` names at its start (ORCH-12).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::run`].
+    fn active_runs(&self) -> Result<Vec<RunRow>, StoreError>;
+
     /// The activity row of this id.
     ///
     /// # Errors

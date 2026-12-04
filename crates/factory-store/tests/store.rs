@@ -275,6 +275,38 @@ fn a_terminal_run_leaves_the_issue_free_for_the_next() {
     );
 }
 
+#[test]
+fn every_non_terminal_run_of_the_store_is_listed_in_the_order_claimed() {
+    let scratch = Scratch::new("active-runs");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    assert_eq!(store.active_runs().unwrap(), []);
+    let other = |id: u128, number: u64, at: u64| RunRow {
+        issue: IssueKey {
+            repo: RepoId(78),
+            number,
+        },
+        claimed_at: Timestamp(at),
+        ..claimed(id)
+    };
+    claim(&store, other(3, 7, 3_000)).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    claim(&store, other(2, 8, 2_000)).unwrap();
+    let cancelled = RunRow {
+        status: RunStatus::Cancelled,
+        ..other(2, 8, 2_000)
+    };
+    store
+        .commit(Transition::event(event(2, "cancel")).with_run(RunWrite::Update(cancelled)))
+        .unwrap();
+    let listed: Vec<u128> = store
+        .active_runs()
+        .unwrap()
+        .into_iter()
+        .map(|row| row.id.0)
+        .collect();
+    assert_eq!(listed, [1, 3]);
+}
+
 /// The number of rows of `events`, read with SQLite itself: the store has no
 /// call that reads an event (ORCH-2).
 fn event_count(dir: &Path) -> rusqlite::Result<u64> {

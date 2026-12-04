@@ -3,6 +3,7 @@
 pub mod contract;
 pub mod doctor;
 pub mod host;
+pub mod run;
 pub mod sandbox_exec;
 pub mod sandbox_init;
 pub mod session;

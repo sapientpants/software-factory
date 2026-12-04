@@ -13,13 +13,19 @@
 //! {sha}`, which gives a blob in base64. A file is read where its entry is a
 //! blob of mode `100644` or `100755`. A symbolic link is not followed, and an
 //! entry of any other kind is no file that the host reads.
+//!
+//! The claim also reads the `id` of the repository from `GET /repos/{o}/{r}`,
+//! and the whole base tree in one `GET /repos/{o}/{r}/git/trees/{sha}` with
+//! `recursive`, for the refusal of WS-13. GitHub documents that parameter,
+//! which probe P-50 is to try.
 
 use std::fmt::Write as _;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use factory_core::base_tree;
 use factory_core::ecosystem::ToolchainFileError;
-use factory_core::engine::Sha;
+use factory_core::engine::{RepoId, Sha};
 use factory_core::policy::{self, Policy, PolicyError};
 use serde::Deserialize;
 
@@ -75,6 +81,12 @@ pub struct Governing {
 #[derive(Deserialize)]
 struct RepositoryInfo {
     default_branch: String,
+}
+
+/// The answer of `GET /repos/{o}/{r}`, as far as the claim reads its id.
+#[derive(Deserialize)]
+struct RepositoryKey {
+    id: u64,
 }
 
 /// The answer of `GET /repos/{o}/{r}/git/ref/{ref}`.
@@ -151,6 +163,53 @@ fn escape(text: &str) -> String {
 }
 
 impl App {
+    /// The id of `repository` on GitHub, by which the store keys its runs
+    /// (18.1). The name is no identity.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::token`].
+    pub async fn repository_id(&self, repository: &Repository) -> Result<RepoId, Error> {
+        let key: RepositoryKey = self.get(repository, repository.path()).await?.json()?;
+        Ok(RepoId(key.id))
+    }
+
+    /// Every entry of the tree of `commit` and of the trees below it, each
+    /// by its path from the root and with its mode, in one request with
+    /// `recursive` (WS-13, step 1 of 8.2).
+    ///
+    /// # Errors
+    ///
+    /// As [`App::token`], and [`Error::Invalid`] for a tree that GitHub
+    /// truncated, of which an entry cannot be told missing.
+    pub async fn base_tree(
+        &self,
+        repository: &Repository,
+        commit: &Sha,
+    ) -> Result<Vec<base_tree::Entry>, Error> {
+        let path = format!(
+            "{}/git/trees/{}?recursive=1",
+            repository.path(),
+            escape(&commit.0)
+        );
+        let tree: Tree = self.get(repository, path).await?.json()?;
+        if tree.truncated {
+            return Err(Error::Invalid(format!(
+                "GitHub truncated the tree of {}, so a submodule entry in it cannot be told \
+                 missing",
+                commit.0
+            )));
+        }
+        Ok(tree
+            .tree
+            .into_iter()
+            .map(|entry| base_tree::Entry {
+                path: entry.path,
+                mode: entry.mode,
+            })
+            .collect())
+    }
+
     /// The commit at the head of the default branch of `repository`, read
     /// once: the claim's `base_sha` and `policy_sha` (8.2).
     ///

@@ -1074,3 +1074,30 @@ fn what_a_session_reports_before_its_end_changes_no_state() {
         h.ignored(event);
     }
 }
+
+#[test]
+fn each_stage_has_its_name_of_7_3() {
+    use factory_core::engine::Stage;
+    let names = [
+        (Stage::Claim, "claim"),
+        (Stage::Plan, "plan"),
+        (Stage::PlanGate, "plan_gate"),
+        (Stage::AuthorTests, "author_tests"),
+        (Stage::Implement, "implement"),
+        (Stage::Capture, "capture"),
+        (Stage::Integrity, "integrity"),
+        (Stage::Verify, "verify"),
+        (Stage::Publish, "publish"),
+        (Stage::Ci, "ci"),
+        (Stage::Review, "review"),
+        (Stage::Ready, "ready"),
+        (Stage::HumanReview, "human_review"),
+        (Stage::Merge, "merge"),
+        (Stage::Done, "done"),
+        (Stage::Decompose, "decompose"),
+        (Stage::AwaitChildren, "await_children"),
+    ];
+    for (stage, name) in names {
+        assert_eq!(stage.name(), name);
+    }
+}

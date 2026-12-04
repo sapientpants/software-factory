@@ -42,6 +42,19 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Runs one issue in the foreground (CLI-3): takes the store lock, names
+    /// every other non-terminal run of the store, and claims the issue where
+    /// the store holds no run of it. This build makes step 1 of the claim
+    /// and inserts the run row (8.2); the writes of the claim are not built,
+    /// so it reports where the run stops and exits with a failure.
+    Run {
+        /// The issue, `owner/repo#n`.
+        #[arg(value_name = "owner/repo#n")]
+        issue: String,
+        /// The report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Sandbox instances outside any run (CLI-6).
     Sandbox {
         #[command(subcommand)]
@@ -149,6 +162,7 @@ fn main() -> ExitCode {
             effort,
             json,
         }) => factory_daemon::contract::main(&model, &effort, json),
+        Some(Command::Run { issue, json }) => factory_daemon::run::main(&issue, json),
         Some(Command::Sandbox {
             command: SandboxCommand::Exec(exec),
         }) => {
@@ -247,6 +261,25 @@ mod tests {
             &[
                 "sf", "contract", "--model", "m", "--effort", "low", "--dir", "/w",
             ],
+        ] {
+            assert!(parsed(refused).is_none(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn run_takes_one_issue_and_json() {
+        assert!(matches!(
+            parsed(&["sf", "run", "sapientpants/sf-scratch#7"]),
+            Some(Command::Run { issue, json: false }) if issue == "sapientpants/sf-scratch#7"
+        ));
+        assert!(matches!(
+            parsed(&["sf", "run", "--json", "o/r#1"]),
+            Some(Command::Run { json: true, .. })
+        ));
+        for refused in [
+            &["sf", "run"][..],
+            &["sf", "run", "o/r#1", "o/r#2"],
+            &["sf", "run", "o/r#1", "--", "true"],
         ] {
             assert!(parsed(refused).is_none(), "{refused:?}");
         }

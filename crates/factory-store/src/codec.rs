@@ -38,32 +38,10 @@ const STAGES: [Stage; 17] = [
     Stage::AwaitChildren,
 ];
 
-pub(crate) const fn stage(stage: Stage) -> &'static str {
-    match stage {
-        Stage::Claim => "claim",
-        Stage::Plan => "plan",
-        Stage::PlanGate => "plan_gate",
-        Stage::AuthorTests => "author_tests",
-        Stage::Implement => "implement",
-        Stage::Capture => "capture",
-        Stage::Integrity => "integrity",
-        Stage::Verify => "verify",
-        Stage::Publish => "publish",
-        Stage::Ci => "ci",
-        Stage::Review => "review",
-        Stage::Ready => "ready",
-        Stage::HumanReview => "human_review",
-        Stage::Merge => "merge",
-        Stage::Done => "done",
-        Stage::Decompose => "decompose",
-        Stage::AwaitChildren => "await_children",
-    }
-}
-
 pub(crate) fn read_stage(name: &str) -> Result<Stage, StoreError> {
     STAGES
         .into_iter()
-        .find(|known| stage(*known) == name)
+        .find(|known| known.name() == name)
         .ok_or_else(|| StoreError::Corrupt(format!("the stage `{name}`")))
 }
 
@@ -148,11 +126,11 @@ mod tests {
 
     #[test]
     fn every_stage_has_a_name_of_its_own_that_reads_back() {
-        let names: std::collections::BTreeSet<_> = STAGES.iter().map(|s| stage(*s)).collect();
+        let names: std::collections::BTreeSet<_> = STAGES.iter().map(|s| s.name()).collect();
         assert_eq!(names.len(), STAGES.len());
-        assert_eq!(stage(Stage::HumanReview), "human_review");
+        assert_eq!(Stage::HumanReview.name(), "human_review");
         for known in STAGES {
-            assert_eq!(read_stage(stage(known)).unwrap(), known);
+            assert_eq!(read_stage(known.name()).unwrap(), known);
         }
         assert!(read_stage("nowhere").is_err());
     }

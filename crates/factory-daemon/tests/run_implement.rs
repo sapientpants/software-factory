@@ -31,7 +31,7 @@ use factory_agent::driver::{AgentDriver, Capabilities, Error, SessionHandle, Ses
 use factory_core::config::OperatorConfig;
 use factory_core::ecosystem::{Ecosystem as _, HostTriple, Rust};
 use factory_core::engine::{
-    ActivityId, ActivityOutcome, Clock, IdGen, Return, RunId, Stage, Timestamp,
+    ActivityId, ActivityOutcome, Clock, IdGen, IssueKey, Return, RunId, Stage, Timestamp,
 };
 use factory_core::labels::LABELS;
 use factory_daemon::run::implement::{Agent, RunDir, Sessions};
@@ -50,6 +50,7 @@ use factory_testkit::passthrough::Passthrough;
 use factory_testkit::timer::FakeTimer;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio_util::sync::CancellationToken;
 
 /// The variable that makes this binary the fake agent.
 const ROLE: &str = "SF_TEST_RUN_IMPLEMENT_ROLE";
@@ -288,6 +289,11 @@ impl World {
 
     /// The operator configuration, with `extra` at its end.
     fn config(&self, extra: &str) -> OperatorConfig {
+        OperatorConfig::parse(self.config_text(extra).as_bytes()).unwrap()
+    }
+
+    /// The text of [`World::config`].
+    fn config_text(&self, extra: &str) -> String {
         let toolchains = self.installed.join("toolchains");
         let directory = toolchains.join("1.100.0-x86_64-unknown-linux-gnu");
         let lookup = Rust.toolchain(TOOLCHAIN.as_bytes(), HOST).unwrap();
@@ -303,7 +309,7 @@ impl World {
         let token_file = self.dir.join("token");
         std::fs::write(&token_file, format!("{TOKEN}\n")).unwrap();
         std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let text = format!(
+        format!(
             "schema_version = 1\ndata_dir = {:?}\n\
              [credentials]\nsubscription_token_file = {token_file:?}\n\
              [sandbox]\nlevel = \"process\"\n\
@@ -312,8 +318,7 @@ impl World {
              {PRICE}[[repository]]\nname = \"{SCRATCH}\"\n{extra}",
             self.data_dir(),
             self.key,
-        );
-        OperatorConfig::parse(text.as_bytes()).unwrap()
+        )
     }
 
     /// An issue of the operator's, approved.
@@ -365,9 +370,7 @@ impl World {
             script: self.fake_dir().join("script"),
             pids: self.fake_dir().join("pids"),
         };
-        let backend = OnTheHost {
-            pids: self.fake_dir().join("pids"),
-        };
+        let backend = OnTheHost::new(&self.fake_dir());
         let agent = Agent::Driver {
             driver: &fake,
             mounts: Vec::new(),
@@ -382,6 +385,28 @@ impl World {
         sandbox: Result<&dyn Sandbox, &str>,
         agent: Agent<'_>,
         idle: Duration,
+    ) -> Report {
+        self.run_until(
+            config,
+            number,
+            sandbox,
+            agent,
+            idle,
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// [`World::run_on`] with `shutdown` as the token that SIGINT or SIGTERM
+    /// cancels (19.3).
+    async fn run_until(
+        &self,
+        config: &OperatorConfig,
+        number: u64,
+        sandbox: Result<&dyn Sandbox, &str>,
+        agent: Agent<'_>,
+        idle: Duration,
+        shutdown: &CancellationToken,
     ) -> Report {
         let target = Target::parse(&format!("{SCRATCH}#{number}")).unwrap();
         let git = GitCli::new(git_program());
@@ -407,6 +432,7 @@ impl World {
                     idle,
                     batch_interval: Duration::ZERO,
                 }),
+                shutdown: shutdown.clone(),
             },
         )
         .await
@@ -468,6 +494,7 @@ impl AgentDriver for FakeAgent {
                 exec = exec.with_env(key, value);
             }
             exec = exec.with_env(ROLE, "agent");
+            exec = exec.with_env(fake_agent::SUPERVISOR, std::process::id().to_string());
             let times = StopTimes {
                 interrupt: Duration::from_millis(500),
                 terminate: Duration::from_millis(500),
@@ -480,14 +507,31 @@ impl AgentDriver for FakeAgent {
 /// A backend that runs each command on the host, in the host directory of
 /// the mount at the working directory, with the spec's environment alone,
 /// and creates the temporary directory as the bubblewrap backend does. It
-/// knows the fake agent's processes by their file of pids.
+/// knows the fake agent's processes by their file of pids. With a shim, each
+/// command is started through it (AG-16), as the bubblewrap backend starts
+/// one. It reaps an instance as it destroys one, and keeps each record that
+/// it was given to reap.
 struct OnTheHost {
     pids: PathBuf,
+    shim: Option<PathBuf>,
+    reaped: std::sync::Mutex<Vec<SandboxRecord>>,
+}
+
+impl OnTheHost {
+    /// The backend of the fake agent whose files lie in `fake`.
+    fn new(fake: &Path) -> Self {
+        Self {
+            pids: fake.join("pids"),
+            shim: None,
+            reaped: std::sync::Mutex::default(),
+        }
+    }
 }
 
 struct Instance {
     pids: Passthrough,
     policy: SandboxPolicy,
+    shim: Option<PathBuf>,
 }
 
 impl Sandbox for OnTheHost {
@@ -509,6 +553,7 @@ impl Sandbox for OnTheHost {
             let instance: Box<dyn SandboxInstance> = Box::new(Instance {
                 pids: Passthrough::new(&self.pids),
                 policy: policy.clone(),
+                shim: self.shim.clone(),
             });
             Ok(instance)
         })
@@ -516,9 +561,14 @@ impl Sandbox for OnTheHost {
 
     fn reap<'a>(
         &'a self,
-        _record: &'a SandboxRecord,
+        record: &'a SandboxRecord,
     ) -> BoxFuture<'a, Result<(), factory_sandbox::Error>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.reaped.lock().unwrap().push(record.clone());
+            Passthrough::new(&self.pids).kill_all().await?;
+            let _ = std::fs::remove_dir_all(&record.tmp);
+            Ok(())
+        })
     }
 }
 
@@ -542,6 +592,9 @@ impl SandboxInstance for Instance {
         command.args(&spec.args).current_dir(&work.host);
         for (key, value) in &spec.env {
             command.env(key, value);
+        }
+        if let Some(shim) = &self.shim {
+            command.supervised_by(factory_daemon::supervise::supervisor(shim));
         }
         Ok(command)
     }
@@ -1337,9 +1390,7 @@ fn a_session_that_cannot_start_ends_its_activity_as_abandoned() {
             script: world.fake_dir().join("script"),
             pids: world.fake_dir().join("pids"),
         };
-        let backend = OnTheHost {
-            pids: world.fake_dir().join("pids"),
-        };
+        let backend = OnTheHost::new(&world.fake_dir());
 
         let report = world
             .run_on(
@@ -1393,6 +1444,676 @@ fn a_workspace_that_is_gone_is_created_again_from_base_sha() {
     });
 }
 
+// The start of `sf run` (ORCH-8) and its shutdown (19.3).
+
+/// What the cut-off line of the handoff block says (ORCH-8).
+const CUT_OFF: &str = "The last session was cut off before it ended";
+
+/// The prompts that the sessions of the run were given, in order.
+fn prompts(dirs: &RunDir) -> Vec<String> {
+    recorded(dirs)
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|line| line["type"] == "user")
+        .filter_map(|line| {
+            line["message"]["content"][0]["text"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// The requests that wrote to `fake-github`: none of its reads, and no token
+/// of an installation.
+fn writes(world: &World) -> Vec<String> {
+    world
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|request| request.method != "GET" && request.path != "/graphql")
+        .filter(|request| !request.path.ends_with("/access_tokens"))
+        .map(|request| format!("{} {}", request.method, request.path))
+        .collect()
+}
+
+/// Waits, for at most 10 s, until no process of the fake agent is left.
+async fn no_worker_left(world: &World) {
+    let pids = Passthrough::new(&world.fake_dir().join("pids"));
+    let gone = async {
+        while !pids.live().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), gone)
+        .await
+        .unwrap_or_else(|_| panic!("workers are left: {:?}", pids.live()));
+}
+
+/// A run of another issue in the store, with a live activity of `seq` whose
+/// instance has `tmp` as its temporary directory: what a `sf run` that was
+/// killed on that issue left (ORCH-8).
+fn left_live(world: &World, run: RunId, seq: u64, tmp: &Path) -> IssueKey {
+    use factory_core::engine::{RepoId, Rounds, RunStatus, Sha};
+    use factory_store::{
+        ActivityWrite, NewActivity, NewEvent, RunRow, RunWrite, StoredSnapshot, Transition, Usage,
+    };
+
+    let issue = IssueKey {
+        repo: RepoId(world.fake.repository_id(SCRATCH)),
+        number: 9_999,
+    };
+    let row = RunRow {
+        id: run,
+        issue,
+        claimed_at: Timestamp(9),
+        stage: Stage::Implement,
+        status: RunStatus::Active,
+        attempt: 1,
+        rounds: Rounds::default(),
+        deadline: None,
+        branch: Some("factory/issue-9999".to_owned()),
+        pull_request: None,
+        status_comment: None,
+        snapshot: StoredSnapshot {
+            bytes: b"{}".to_vec(),
+            snapshot_sha256: "a".repeat(64),
+            title_body_sha256: "b".repeat(64),
+        },
+        base_sha: Sha(world.head.clone()),
+        policy_sha: Sha(world.head.clone()),
+        ref_attempted: true,
+        candidate: None,
+        captured_tree: None,
+        pushed_head: None,
+        feedback: None,
+        hit: None,
+        spend: Usage::default(),
+    };
+    let event = |kind: &str| NewEvent {
+        run,
+        at: Timestamp(9),
+        kind: kind.to_owned(),
+        detail: "{}".to_owned(),
+    };
+    std::fs::create_dir_all(world.data_dir()).unwrap();
+    let store = world.store();
+    store
+        .commit(Transition::event(event("claim")).with_run(RunWrite::Insert(row)))
+        .unwrap();
+    store
+        .commit(
+            Transition::event(event("activity_started")).with_activity(ActivityWrite::Start(
+                NewActivity {
+                    id: ActivityId { run, seq },
+                    kind: Stage::Implement,
+                    sandbox: json!({ "level": "none", "tmp": tmp }).to_string(),
+                    process: None,
+                    model: Some(MODEL.to_owned()),
+                    started_at: Timestamp(9),
+                },
+            )),
+        )
+        .unwrap();
+    issue
+}
+
+fn every_live_activity_of_the_store_is_reaped_before_a_stage_starts() {
+    within(async {
+        let world = World::new("reap", &[]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let config = world.config("");
+        // A run of another issue, which a `sf run` killed on that issue left
+        // with a live activity and a process in its run directory.
+        let other = RunId(7);
+        let tmp = world.dir.join("other-tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let issue = left_live(&world, other, 3, &tmp);
+        let other_dir = RunDir::new(&world.data_dir(), other);
+        std::fs::create_dir_all(other_dir.workspace()).unwrap();
+        let mut survivor = factory_proc::Command::new("/bin/sleep");
+        survivor.arg("30").current_dir(other_dir.workspace());
+        let mut survivor = survivor.spawn(tokio::io::sink()).await.unwrap();
+
+        let report = world.run(&config, number).await;
+
+        let Outcome::Implemented { session, .. } = &report.outcome else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(session.seq, 0);
+        assert_eq!(report.reaped.len(), 1, "{:?}", report.reaped);
+        let reaped = &report.reaped[0];
+        assert_eq!(reaped.activity, ActivityId { run: other, seq: 3 });
+        assert_eq!(reaped.stage, Stage::Implement);
+        assert_eq!(reaped.issue, Some(issue));
+        // The instance is destroyed from the record that the row holds.
+        assert!(!tmp.exists());
+        // AG-18: off Linux no table of processes is read, and the shim is
+        // what ends a worker (AG-16).
+        if cfg!(target_os = "linux") {
+            assert_eq!(reaped.survivors, [survivor.id()]);
+            assert!(!survivor.wait().await.unwrap().success());
+        }
+        let store = world.store();
+        let row = store
+            .activity(ActivityId { run: other, seq: 3 })
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(row.state, ActivityState::Abandoned { .. }),
+            "{row:?}"
+        );
+        assert_eq!(store.live_activities().unwrap(), []);
+        // The run of the other issue keeps its stage.
+        assert_eq!(store.run(other).unwrap().unwrap().stage, Stage::Implement);
+        let abandoned = event(&world, "activity_abandoned");
+        assert_eq!(abandoned["seq"], 3);
+        assert_eq!(abandoned["reaped"], true);
+        // What `sf run` printed, before anything else.
+        let text = report.text();
+        assert!(
+            text.starts_with(&format!(
+                "sf run: reaped stage execution 3 (`implement`) of run {}",
+                run::run_id_text(other)
+            )),
+            "{text}"
+        );
+        assert!(text.contains("ORCH-8"), "{text}");
+        let json = json(&report);
+        assert_eq!(json["reaped"][0]["seq"], 3);
+        assert_eq!(json["reaped"][0]["run"], run::run_id_text(other));
+        assert_eq!(json["reaped"][0]["issue"], 9_999);
+        // The first session of this run was not cut off.
+        assert!(!prompts(&world.run_dir())[0].contains(CUT_OFF));
+    });
+}
+
+fn an_activity_that_cannot_be_reaped_starts_no_stage_and_claims_nothing() {
+    within(async {
+        let world = World::new("noreap", &[]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let config = world.config("");
+        let other = RunId(7);
+        let tmp = world.dir.join("other-tmp");
+        left_live(&world, other, 0, &tmp);
+        // A record that no release writes.
+        {
+            let db = rusqlite::Connection::open(world.data_dir().join(factory_store::STORE_FILE))
+                .unwrap();
+            db.execute("UPDATE activities SET sandbox = 'no record'", [])
+                .unwrap();
+        }
+
+        let report = world.run(&config, number).await;
+
+        let Outcome::Failed(why) = &report.outcome else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert!(why.contains("cannot be reaped"), "{why}");
+        assert!(why.contains("no stage starts"), "{why}");
+        assert_eq!(report.reaped, []);
+        assert_eq!(writes(&world), [] as [String; 0]);
+        let store = world.store();
+        assert_eq!(store.live_activities().unwrap().len(), 1);
+        assert_eq!(store.run(RUN).unwrap(), None);
+    });
+}
+
+fn sigint_during_the_session_stops_it_and_records_it_as_ended() {
+    within(async {
+        let world = World::new("sigint", &[]);
+        let number = world.approved();
+        world.script(&[echo(), turn("msg_1"), "!hang".to_owned()]);
+        let config = world.config("");
+        let dirs = world.run_dir();
+        let shutdown = CancellationToken::new();
+        let fake = FakeAgent {
+            program: std::env::current_exe().unwrap(),
+            script: world.fake_dir().join("script"),
+            pids: world.fake_dir().join("pids"),
+        };
+        let backend = OnTheHost::new(&world.fake_dir());
+        // The signal comes once the session has written its turn.
+        let signal = async {
+            while recorded(&dirs).len() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            shutdown.cancel();
+        };
+        let (report, ()) = tokio::join!(
+            world.run_until(
+                &config,
+                number,
+                Ok(&backend),
+                Agent::Driver {
+                    driver: &fake,
+                    mounts: Vec::new(),
+                },
+                Duration::from_secs(3_600),
+                &shutdown,
+            ),
+            signal
+        );
+
+        assert_eq!(
+            report.outcome,
+            Outcome::Interrupted {
+                run: Some(RUN),
+                stage: Some(Stage::Implement),
+                seq: Some(0)
+            },
+            "{}",
+            report.text()
+        );
+        no_worker_left(&world).await;
+        // Recorded as ended, and the lock is released: the store opens.
+        let store = world.store();
+        let row = store.activity(activity(0)).unwrap().unwrap();
+        assert!(
+            matches!(&row.state, ActivityState::Ended(end) if end.outcome == ActivityOutcome::Interrupted),
+            "{row:?}"
+        );
+        assert_eq!(store.live_activities().unwrap(), []);
+        let run = store.run(RUN).unwrap().unwrap();
+        assert_eq!(run.stage, Stage::Implement);
+        assert_eq!(run.feedback, None);
+        assert_eq!(run.rounds, factory_core::engine::Rounds::default());
+        // The usage up to the signal is kept.
+        assert!(!store.spend(RUN).unwrap().is_empty());
+        drop(store);
+        assert_eq!(event(&world, "activity_ended")["outcome"], "interrupted");
+        let text = report.text();
+        assert!(text.contains("interrupted by SIGINT or SIGTERM"), "{text}");
+        assert!(text.contains("stage execution 0"), "{text}");
+        assert!(text.contains("Run `sf run` again"), "{text}");
+        let json = json(&report);
+        assert_eq!(json["outcome"], "interrupted");
+        assert_eq!(json["stage"], "implement");
+        assert_eq!(json["seq"], 0);
+        assert_eq!(report.exit_code(), ExitCode::FAILURE);
+
+        // Run again, a fresh session is told that the last one was cut off.
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let again = world.run(&config, number).await;
+        let Outcome::Implemented { session, .. } = &again.outcome else {
+            panic!("{:?}\n{}", again.outcome, again.text());
+        };
+        assert_eq!(session.seq, 1);
+        assert_eq!(again.reaped, []);
+        let prompts = prompts(&dirs);
+        assert!(!prompts[0].contains(CUT_OFF));
+        assert!(prompts[1].contains(CUT_OFF), "{}", prompts[1]);
+    });
+}
+
+fn sigint_during_a_setup_command_stops_it_and_starts_no_session() {
+    within(async {
+        let world = World::new("sigsetup", &["touch started; sleep 30"]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let config = world.config("");
+        let dirs = world.run_dir();
+        let shutdown = CancellationToken::new();
+        let fake = FakeAgent {
+            program: std::env::current_exe().unwrap(),
+            script: world.fake_dir().join("script"),
+            pids: world.fake_dir().join("pids"),
+        };
+        let backend = OnTheHost::new(&world.fake_dir());
+        let signal = async {
+            while !dirs.workspace().join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            shutdown.cancel();
+        };
+        let started = std::time::Instant::now();
+        let (report, ()) = tokio::join!(
+            world.run_until(
+                &config,
+                number,
+                Ok(&backend),
+                Agent::Driver {
+                    driver: &fake,
+                    mounts: Vec::new(),
+                },
+                Duration::from_secs(3_600),
+                &shutdown,
+            ),
+            signal
+        );
+
+        assert_eq!(
+            report.outcome,
+            Outcome::Interrupted {
+                run: Some(RUN),
+                stage: Some(Stage::Implement),
+                seq: Some(0)
+            },
+            "{}",
+            report.text()
+        );
+        // Within the shutdown budget of 19.3, and not after the command.
+        assert!(started.elapsed() < Duration::from_secs(25));
+        assert!(recorded(&dirs).is_empty(), "no session started");
+        let store = world.store();
+        let row = store.activity(activity(0)).unwrap().unwrap();
+        assert!(
+            matches!(&row.state, ActivityState::Ended(end) if end.outcome == ActivityOutcome::Interrupted),
+            "{row:?}"
+        );
+        assert_eq!(store.run(RUN).unwrap().unwrap().stage, Stage::Implement);
+    });
+}
+
+fn sigint_before_the_claim_claims_nothing() {
+    within(async {
+        let world = World::new("sigfirst", &[]);
+        let number = world.approved();
+        let config = world.config("");
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let fake = FakeAgent {
+            program: std::env::current_exe().unwrap(),
+            script: world.fake_dir().join("script"),
+            pids: world.fake_dir().join("pids"),
+        };
+        let backend = OnTheHost::new(&world.fake_dir());
+
+        let report = world
+            .run_until(
+                &config,
+                number,
+                Ok(&backend),
+                Agent::Driver {
+                    driver: &fake,
+                    mounts: Vec::new(),
+                },
+                Duration::from_secs(3_600),
+                &shutdown,
+            )
+            .await;
+
+        assert_eq!(
+            report.outcome,
+            Outcome::Interrupted {
+                run: None,
+                stage: None,
+                seq: None
+            }
+        );
+        assert_eq!(writes(&world), [] as [String; 0]);
+        assert_eq!(world.store().run(RUN).unwrap(), None);
+    });
+}
+
+/// The variable that makes this binary the `sf run` that a test kills. It
+/// holds the directory of the world, which holds `config.toml`, `target`,
+/// `api`, `upstream` and the fake agent's files.
+const SF_RUN: &str = "SF_TEST_RUN_IMPLEMENT_SF_RUN";
+
+impl World {
+    /// Writes what [`be_sf_run`] reads for the issue `number`.
+    fn for_sf_run(&self, number: u64) {
+        std::fs::write(self.dir.join("config.toml"), self.config_text("")).unwrap();
+        std::fs::write(self.dir.join("target"), format!("{SCRATCH}#{number}")).unwrap();
+        std::fs::write(self.dir.join("api"), self.fake.url()).unwrap();
+        std::fs::write(self.dir.join("upstream"), self.upstream.to_str().unwrap()).unwrap();
+    }
+
+    /// Runs `sf run` as a process of its own, each command through the
+    /// shim. With a failpoint, it is killed with SIGKILL once it reports that
+    /// it reached it. Its exit status.
+    async fn sf_run_process(&self, failpoint: Option<&str>) -> std::process::ExitStatus {
+        let mut command = factory_proc::Command::new(std::env::current_exe().unwrap());
+        command
+            .env(SF_RUN, &self.dir)
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        if let Some(name) = failpoint {
+            command.env(factory_daemon::failpoint::VARIABLE, name);
+        }
+        let mut process = command.spawn(tokio::io::sink()).await.unwrap();
+        let mut stdout = String::new();
+        while let Some(line) = process.next_line().await.unwrap() {
+            let factory_proc::Line::Text(text) = line else {
+                continue;
+            };
+            if let Some(name) = failpoint
+                && text == format!("failpoint {name}")
+            {
+                factory_testkit::kill::sigkill(process.id()).unwrap();
+                return process.wait().await.unwrap();
+            }
+            stdout.push_str(&text);
+        }
+        let status = process.wait().await.unwrap();
+        assert!(
+            failpoint.is_none(),
+            "`sf run` never reached the failpoint {failpoint:?}: {status:?} {stdout}"
+        );
+        status
+    }
+
+    /// Runs `sf run` as a process of its own, sends it SIGTERM once `ready`
+    /// holds, and returns its exit status and its report.
+    async fn sf_run_terminated(
+        &self,
+        ready: impl Fn() -> bool,
+    ) -> (std::process::ExitStatus, Value) {
+        let mut command = factory_proc::Command::new(std::env::current_exe().unwrap());
+        command
+            .env(SF_RUN, &self.dir)
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        let mut process = command.spawn(tokio::io::sink()).await.unwrap();
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        factory_testkit::kill::sigterm(process.id()).unwrap();
+        let mut stdout = String::new();
+        while let Some(line) = process.next_line().await.unwrap() {
+            if let factory_proc::Line::Text(text) = line {
+                stdout.push_str(&text);
+            }
+        }
+        let status = process.wait().await.unwrap();
+        let report =
+            serde_json::from_str(&stdout).unwrap_or_else(|error| panic!("{error}: {stdout}"));
+        (status, report)
+    }
+}
+
+fn sigterm_to_sf_run_stops_the_session_records_it_and_releases_the_lock() {
+    within(async {
+        let world = World::new("sigterm", &[]);
+        let number = world.approved();
+        world.script(&[echo(), turn("msg_1"), "!hang".to_owned()]);
+        world.for_sf_run(number);
+        let dirs = world.run_dir();
+
+        let (status, report) = world.sf_run_terminated(|| recorded(&dirs).len() >= 2).await;
+
+        // It exits by itself, with its report, and not by the signal.
+        assert_eq!(status.code(), Some(0), "{status:?}");
+        assert_eq!(report["outcome"], "interrupted", "{report}");
+        assert_eq!(report["seq"], 0, "{report}");
+        no_worker_left(&world).await;
+        // The lock is released: the store opens.
+        let store = world.store();
+        let row = store.activity(activity(0)).unwrap().unwrap();
+        assert!(
+            matches!(&row.state, ActivityState::Ended(end) if end.outcome == ActivityOutcome::Interrupted),
+            "{row:?}"
+        );
+        assert_eq!(store.run(RUN).unwrap().unwrap().stage, Stage::Implement);
+    });
+}
+
+/// `sf run` on what `dir` names, as [`World::run`] runs it but with each
+/// command through this binary as the shim, and the report as JSON on stdout.
+fn be_sf_run(dir: &Path) -> ExitCode {
+    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+    let config = OperatorConfig::parse(read("config.toml").as_bytes()).unwrap();
+    let target = Target::parse(read("target").trim()).unwrap();
+    let api = read("api");
+    let upstream = PathBuf::from(read("upstream").trim());
+    let fake_dir = dir.join("fake");
+    let exe = std::env::current_exe().unwrap();
+    let fake = FakeAgent {
+        program: exe.clone(),
+        script: fake_dir.join("script"),
+        pids: fake_dir.join("pids"),
+    };
+    let backend = OnTheHost {
+        shim: Some(exe),
+        ..OnTheHost::new(&fake_dir)
+    };
+    let git = GitCli::new(git_program());
+    let remote = move |_: &factory_github::app::Repository| {
+        Remote::path(&upstream).map_err(|e| e.to_string())
+    };
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let report = runtime.block_on(run::signalled(
+        &config,
+        &target,
+        Inputs {
+            api: api.trim(),
+            timer: Arc::new(FakeTimer::new(0.5)),
+            triple: Some(HOST),
+            clock: &FixedClock,
+            ids: &mut OneId,
+            sessions: Some(Sessions {
+                sandbox: Ok(&backend),
+                connect: nowhere,
+                git: &git,
+                remote: &remote,
+                agent: Agent::Driver {
+                    driver: &fake,
+                    mounts: Vec::new(),
+                },
+                idle: Duration::from_secs(3_600),
+                batch_interval: Duration::ZERO,
+            }),
+            shutdown: CancellationToken::new(),
+        },
+    ));
+    println!("{}", report.json());
+    ExitCode::SUCCESS
+}
+
+fn killed_during_implement_leaves_no_worker_and_the_next_run_reaps_it() {
+    within(async {
+        let world = World::new("killed", &[]);
+        let number = world.approved();
+        // The session kills the `sf run` that supervises it, and then waits
+        // for what ends it.
+        world.script(&[
+            echo(),
+            turn("msg_1"),
+            "!kill-supervisor".to_owned(),
+            "!hang".to_owned(),
+        ]);
+        world.for_sf_run(number);
+
+        let status = world.sf_run_process(None).await;
+
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(9),
+            "{status:?}"
+        );
+        // AG-16: no worker outlives it.
+        assert!(
+            !std::fs::read_to_string(world.fake_dir().join("pids"))
+                .unwrap()
+                .is_empty()
+        );
+        no_worker_left(&world).await;
+        // It recorded nothing more: the row is live.
+        let dirs = world.run_dir();
+        {
+            let store = world.store();
+            let live = store.live_activities().unwrap();
+            assert_eq!(live.len(), 1, "{live:?}");
+            assert_eq!(live[0].id, activity(0));
+        }
+        let killed_session = event(&world, "activity_started")["session_id"].clone();
+        let written = writes(&world);
+        // The workspace stays as the last session left it (INV-11).
+        std::fs::write(dirs.workspace().join("left.txt"), "by the first session\n").unwrap();
+
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let config = world.config("");
+        let report = world.run(&config, number).await;
+
+        assert_eq!(report.reaped.len(), 1, "{}", report.text());
+        assert_eq!(report.reaped[0].activity, activity(0));
+        let Outcome::Implemented { session, .. } = &report.outcome else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        // A new stage execution: a new `<seq>`, home and session id.
+        assert_eq!(session.seq, 1);
+        assert_ne!(json!(session.uuid), killed_session);
+        assert!(dirs.exec().join("1/home").is_dir());
+        assert!(dirs.workspace().join("left.txt").exists());
+        // The killed session's lines may not have reached the record before
+        // the kill; the last prompt is the new session's.
+        let prompts = prompts(&dirs);
+        let last = prompts.last().unwrap();
+        assert!(last.contains(CUT_OFF), "{last}");
+        let store = world.store();
+        assert!(matches!(
+            store.activity(activity(0)).unwrap().unwrap().state,
+            ActivityState::Abandoned { .. }
+        ));
+        // `fake-github` holds nothing new (19.4).
+        assert_eq!(writes(&world), written);
+    });
+}
+
+fn killed_between_the_steps_of_a_return_comes_to_the_return_again() {
+    within(async {
+        let world = World::new("killret", &[]);
+        let number = world.approved();
+        world.script(&[echo(), "!exit 1".to_owned()]);
+        world.for_sf_run(number);
+
+        world.sf_run_process(Some("return-feedback")).await;
+
+        // Step 1 of ORCH-10 is made, and step 3 is not.
+        let dirs = world.run_dir();
+        assert!(dirs.feedback().join("0-implement.md").exists());
+        {
+            let store = world.store();
+            let run = store.run(RUN).unwrap().unwrap();
+            assert_eq!(run.feedback, None);
+            assert_eq!(run.rounds, factory_core::engine::Rounds::default());
+            assert_eq!(store.live_activities().unwrap().len(), 1);
+        }
+
+        let config = world.config("");
+        let report = world.run(&config, number).await;
+
+        assert_eq!(report.reaped.len(), 1, "{}", report.text());
+        let (cause, feedback) = returned(&report);
+        assert_eq!(cause, Return::AgentFailed);
+        assert_eq!(feedback, dirs.feedback().join("1-implement.md"));
+        let store = world.store();
+        let run = store.run(RUN).unwrap().unwrap();
+        assert_eq!(run.feedback.as_deref(), Some("1-implement.md"));
+        // The counter of this row of ORCH-10 is none, and it moved no time
+        // more for the return that was cut off.
+        assert_eq!(run.rounds, factory_core::engine::Rounds::default());
+        // The feedback file that the cut-off `sf run` left without a return
+        // is given to no session.
+        let prompts = prompts(&dirs);
+        assert!(!prompts[1].contains("<<<BEGIN feedback"), "{}", prompts[1]);
+        assert!(prompts[1].contains(CUT_OFF), "{}", prompts[1]);
+    });
+}
+
 // Level `process`.
 
 #[cfg(target_os = "linux")]
@@ -1402,9 +2123,6 @@ mod linux {
     use super::{Agent, Outcome, Path, RUN, Stage, World, git, implemented, json, result, within};
     use factory_sandbox::bubblewrap::Bubblewrap;
     use factory_store::Store as _;
-
-    /// The first argument that makes this binary the shim.
-    pub const SHIM: &str = factory_daemon::supervise::SUBCOMMAND;
 
     /// The first argument that makes this binary the first process.
     pub const INIT: &str = factory_daemon::sandbox_init::SUBCOMMAND;
@@ -1541,6 +2259,38 @@ const TESTS: &[(&str, fn())] = &[
         "a_level_that_the_host_cannot_provide_claims_nothing",
         a_level_that_the_host_cannot_provide_claims_nothing,
     ),
+    (
+        "every_live_activity_of_the_store_is_reaped_before_a_stage_starts",
+        every_live_activity_of_the_store_is_reaped_before_a_stage_starts,
+    ),
+    (
+        "an_activity_that_cannot_be_reaped_starts_no_stage_and_claims_nothing",
+        an_activity_that_cannot_be_reaped_starts_no_stage_and_claims_nothing,
+    ),
+    (
+        "sigint_during_the_session_stops_it_and_records_it_as_ended",
+        sigint_during_the_session_stops_it_and_records_it_as_ended,
+    ),
+    (
+        "sigint_during_a_setup_command_stops_it_and_starts_no_session",
+        sigint_during_a_setup_command_stops_it_and_starts_no_session,
+    ),
+    (
+        "sigint_before_the_claim_claims_nothing",
+        sigint_before_the_claim_claims_nothing,
+    ),
+    (
+        "killed_during_implement_leaves_no_worker_and_the_next_run_reaps_it",
+        killed_during_implement_leaves_no_worker_and_the_next_run_reaps_it,
+    ),
+    (
+        "killed_between_the_steps_of_a_return_comes_to_the_return_again",
+        killed_between_the_steps_of_a_return_comes_to_the_return_again,
+    ),
+    (
+        "sigterm_to_sf_run_stops_the_session_records_it_and_releases_the_lock",
+        sigterm_to_sf_run_stops_the_session_records_it_and_releases_the_lock,
+    ),
 ];
 
 /// The tests of level `process`.
@@ -1562,12 +2312,16 @@ const GATE: &str = "SF_SANDBOX_TESTS";
 const WITH_VALUE: &[&str] = &["--format", "--test-threads", "--skip", "--color", "-Z"];
 
 fn main() -> ExitCode {
+    // The shim first: it is started with the environment of the command,
+    // which names the fake agent's role.
+    if std::env::args().nth(1).as_deref() == Some(factory_daemon::supervise::SUBCOMMAND) {
+        return factory_daemon::supervise::run(std::env::args_os().skip(2).collect());
+    }
     if std::env::var_os(ROLE).is_some() {
         return fake_agent::main(std::env::args_os().skip(1));
     }
-    #[cfg(target_os = "linux")]
-    if std::env::args().nth(1).as_deref() == Some(linux::SHIM) {
-        return factory_daemon::supervise::run(std::env::args_os().skip(2).collect());
+    if let Some(dir) = std::env::var_os(SF_RUN) {
+        return be_sf_run(Path::new(&dir));
     }
     #[cfg(target_os = "linux")]
     if std::env::args().nth(1).as_deref() == Some(linux::INIT) {

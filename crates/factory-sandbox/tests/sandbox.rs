@@ -110,8 +110,10 @@ mod linux {
 
     impl Scratch {
         fn new(test: &str) -> Self {
-            let path =
-                std::env::temp_dir().join(format!("sf-sandbox-{}-{test}", std::process::id()));
+            // `/tmp` and not `TMPDIR`, which the mutation step points at a
+            // path too long for the socket (DEV-2a).
+            let path = std::path::Path::new("/tmp")
+                .join(format!("sf-sandbox-{}-{test}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
             for dir in ["work", "ro", "exec"] {
                 std::fs::create_dir_all(path.join(dir)).unwrap();

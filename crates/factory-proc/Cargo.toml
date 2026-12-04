@@ -1,6 +1,6 @@
 [package]
 name = "factory-proc"
-description = "Process groups, supervisor shim, stop sequence, line codec and timeouts"
+description = "Process groups, supervisor shim, stop sequence, line codec, timeouts and the sweep for survivors"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

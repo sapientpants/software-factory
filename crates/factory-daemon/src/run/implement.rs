@@ -50,8 +50,8 @@ use factory_net::proxy::{self, Allowlist, Denial, Failure, Proxy};
 use factory_proc::{Line, Process, Signalled, StopTimes};
 use factory_sandbox::{Access, BoxFuture, ExecSpec, Mount, Sandbox, SandboxInstance};
 use factory_store::{
-    ActivityEnd, ActivityWrite, NewActivity, NewEvent, ProcessRecord, RunRow, RunWrite,
-    SpendRecord, SqliteStore, Store as _, Transition,
+    ActivityEnd, ActivityState, ActivityWrite, NewActivity, NewEvent, ProcessRecord, RunRow,
+    RunWrite, SpendRecord, SqliteStore, Store as _, Transition,
 };
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt as _;
@@ -61,6 +61,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::at_commit::{self, Governing};
 use super::{Halt, Outcome, SessionReport, run_id_text};
+use crate::failpoint;
 use crate::host::{self, Directories};
 use crate::sandbox_exec::{self, AGENT, Given, HOME, Layout, WORK};
 use crate::session::{self as supervision, Prices, Supervision};
@@ -237,6 +238,8 @@ pub(super) struct Context<'a> {
     pub(super) triple: Option<HostTriple>,
     pub(super) token: Option<&'a Token>,
     pub(super) sessions: &'a Sessions<'a>,
+    /// Cancelled when SIGINT or SIGTERM reaches `sf run` (19.3, ORCH-8).
+    pub(super) shutdown: &'a CancellationToken,
 }
 
 /// The name of the file of a stage execution: `<seq>-implement`.
@@ -260,7 +263,16 @@ pub(super) async fn run(
 ) -> Result<Outcome, String> {
     let dirs = RunDir::new(context.config.data_dir.as_path(), row.id);
     dirs.create()?;
-    let prepared = prepare(context, &row, &dirs, id).await?;
+    // Nothing of the stage execution is live yet, so a shutdown leaves what
+    // a kill would: each repository is renamed into place once it is whole,
+    // and the next `sf run` removes what lies at a `<seq>` that no row names.
+    let prepared = tokio::select! {
+        biased;
+        () = context.shutdown.cancelled() => {
+            return Ok(Outcome::Interrupted { run: Some(row.id), stage: Some(row.stage), seq: None });
+        }
+        prepared = prepare(context, &row, &dirs, id) => prepared?,
+    };
     let report = SessionReport {
         seq: id.seq,
         uuid: prepared.spec.session_id.to_string(),
@@ -418,7 +430,7 @@ async fn prepare(
         feedback: feedback
             .as_ref()
             .map(|(name, text)| FeedbackFile { name, text }),
-        cut_off: false,
+        cut_off: cut_off(context, row)?,
     };
     let prompt = implementer::prompt(&snapshot, &criteria, &handoff);
     let system_prompt = implementer::system_prompt(
@@ -515,6 +527,26 @@ async fn prepare(
         limits,
         instructions: instructions_json(&instructions),
     })
+}
+
+/// Whether the last stage execution of `implement` was cut off: reaped at
+/// the start of a `sf run` after a kill, abandoned after a failure of the
+/// host, or ended by SIGINT or SIGTERM. It returned no result, and so no
+/// notes, and the host says so in the handoff (ORCH-8).
+fn cut_off(context: &Context<'_>, row: &RunRow) -> Result<bool, String> {
+    let activities = context
+        .store
+        .activities(row.id)
+        .map_err(|error| error.to_string())?;
+    Ok(activities
+        .iter()
+        .rev()
+        .find(|activity| activity.kind == Stage::Implement)
+        .is_some_and(|activity| match &activity.state {
+            ActivityState::Abandoned { .. } => true,
+            ActivityState::Ended(end) => end.outcome == ActivityOutcome::Interrupted,
+            ActivityState::Live => false,
+        }))
 }
 
 /// The instruction set as the journal records it (AG-2b).
@@ -835,18 +867,24 @@ async fn steps(
             )
             .map_err(|error| error.to_string())
     };
+    let ended = |outcome, setup_failed| Ran {
+        outcome,
+        feedback: None,
+        result: None,
+        output: None,
+        usage: factory_store::Usage::default(),
+        chain_digest: None,
+        setup_failed,
+        denied: 0,
+    };
     // WS-4: the setup commands are the first step of the activity.
-    if let Some(failed) = setup(dirs, id, prepared, instance, &mut first).await? {
-        return Ok(Ran {
-            outcome: ActivityOutcome::SetupFailed,
-            feedback: None,
-            result: None,
-            output: None,
-            usage: factory_store::Usage::default(),
-            chain_digest: None,
-            setup_failed: Some(failed),
-            denied: 0,
-        });
+    match setup(context, dirs, id, prepared, instance, &mut first).await? {
+        Setup::Done => {}
+        Setup::Failed(failed) => return Ok(ended(ActivityOutcome::SetupFailed, Some(failed))),
+        Setup::Interrupted => return Ok(ended(ActivityOutcome::Interrupted, None)),
+    }
+    if context.shutdown.is_cancelled() {
+        return Ok(ended(ActivityOutcome::Interrupted, None));
     }
     session(context, id, prepared, instance, &mut first).await
 }
@@ -861,38 +899,33 @@ fn process_record(process: &Process) -> ProcessRecord {
     ProcessRecord {
         pid,
         pgid: process.group(),
-        start_time: start_time(pid),
+        start_time: factory_proc::sweep::start_time(pid),
     }
 }
 
-/// The start time of `pid` in clock ticks after the boot, field 22 of
-/// `/proc/<pid>/stat`, which tells a pid that was used again from the one
-/// journalled. Where it cannot be read, 0.
-fn start_time(pid: u32) -> u64 {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(0, |stat| stat_start_time(&stat))
-}
-
-/// Field 22 of a `/proc/<pid>/stat`. The name in parentheses may hold
-/// spaces; the fields after it do not.
-fn stat_start_time(stat: &str) -> u64 {
-    stat.rsplit_once(')')
-        .and_then(|(_, rest)| rest.split_whitespace().nth(19))
-        .and_then(|field| field.parse().ok())
-        .unwrap_or(0)
+/// How the setup commands ended.
+enum Setup {
+    Done,
+    /// The first that failed, with how it failed and the log (WS-4).
+    Failed((String, String, PathBuf)),
+    /// SIGINT or SIGTERM stopped one by the stop sequence, or came before
+    /// one started (19.3).
+    Interrupted,
 }
 
 /// Runs the setup commands one after another under the setup timeout, each
-/// with its output in the log of the setup. The first that fails, with how
-/// it failed and the log, where one does.
+/// with its output in the log of the setup, until one fails or a shutdown
+/// comes.
 async fn setup(
+    context: &Context<'_>,
     dirs: &RunDir,
     id: ActivityId,
     prepared: &Prepared,
     instance: &dyn SandboxInstance,
     first: &mut impl FnMut(&Process) -> Result<(), String>,
-) -> Result<Option<(String, String, PathBuf)>, String> {
+) -> Result<Setup, String> {
     if prepared.setup.is_empty() {
-        return Ok(None);
+        return Ok(Setup::Done);
     }
     let log = dirs.logs().join(named(id.seq, ".setup.log"));
     let ends = Instant::now() + prepared.setup_timeout;
@@ -900,6 +933,10 @@ async fn setup(
         .await
         .map_err(|error| format!("cannot create {}: {error}", log.display()))?;
     for command in &prepared.setup {
+        if context.shutdown.is_cancelled() {
+            file.flush().await.map_err(|error| error.to_string())?;
+            return Ok(Setup::Interrupted);
+        }
         let mut exec = ExecSpec::new("/bin/sh", ["-c", command.as_str()], WORK);
         exec.env.clone_from(&prepared.setup_env);
         let mut spawn = instance.command(&exec).map_err(|error| error.to_string())?;
@@ -915,26 +952,32 @@ async fn setup(
         first(&process)?;
         let status = loop {
             tokio::select! {
+                biased;
+                () = context.shutdown.cancelled() => {
+                    process.stop(StopTimes::AG_12, |_| false).await.map_err(|error| error.to_string())?;
+                    break SetupEnd::Interrupted;
+                }
                 line = process.next_line() => match line.map_err(|error| error.to_string())? {
                     Some(Line::Bytes(bytes)) => {
                         file.write_all(&bytes).await.map_err(|error| error.to_string())?;
                     }
                     Some(_) => {}
-                    None => break Some(process.wait().await.map_err(|error| error.to_string())?),
+                    None => break SetupEnd::Exited(process.wait().await.map_err(|error| error.to_string())?),
                 },
                 () = tokio::time::sleep_until(ends) => {
                     process.stop(StopTimes::AG_12, |_| false).await.map_err(|error| error.to_string())?;
-                    break None;
+                    break SetupEnd::TimedOut;
                 }
             }
         };
         let failed = match status {
-            None => Some(format!(
+            SetupEnd::Interrupted => None,
+            SetupEnd::TimedOut => Some(format!(
                 "it ran into the setup timeout of {} s",
                 prepared.setup_timeout.as_secs()
             )),
-            Some(status) if status.success() => None,
-            Some(status) => Some(format!("it exited with {status}")),
+            SetupEnd::Exited(status) if status.success() => None,
+            SetupEnd::Exited(status) => Some(format!("it exited with {status}")),
         };
         // AG-18: a process that the command left is killed before the next
         // command, or the session, starts.
@@ -944,11 +987,22 @@ async fn setup(
             .map_err(|error| format!("the sweep after `{command}` failed: {error}"))?;
         if let Some(how) = failed {
             file.flush().await.map_err(|error| error.to_string())?;
-            return Ok(Some((command.clone(), how, log)));
+            return Ok(Setup::Failed((command.clone(), how, log)));
+        }
+        if matches!(status, SetupEnd::Interrupted) {
+            file.flush().await.map_err(|error| error.to_string())?;
+            return Ok(Setup::Interrupted);
         }
     }
     file.flush().await.map_err(|error| error.to_string())?;
-    Ok(None)
+    Ok(Setup::Done)
+}
+
+/// How one setup command ended.
+enum SetupEnd {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+    Interrupted,
 }
 
 /// The session, supervised as ORCH-4 says, with its events journalled as
@@ -986,6 +1040,7 @@ async fn session(
         limits: prepared.limits,
         prices,
         batch_interval: sessions.batch_interval,
+        shutdown: context.shutdown,
     };
     // The claim held the section to WI-3, so it parses.
     let criteria = issue::criteria(&prepared.acceptance).unwrap_or_default();
@@ -1217,6 +1272,8 @@ fn end(
         let name = named(id.seq, ".md");
         let path = dirs.feedback().join(&name);
         write(&path, &feedback.render())?;
+        // Between step 1 and step 3 of ORCH-10 (19.4).
+        failpoint::hit("return-feedback");
         row.feedback = Some(name);
         feedback_file = Some(path);
     }
@@ -1294,6 +1351,11 @@ fn end(
                 session: report,
             },
         }),
+        (Some(Rest::Stopped(Stop::Interrupted)), _) => Ok(Outcome::Interrupted {
+            run: Some(row.id),
+            stage: Some(run.stage),
+            seq: Some(id.seq),
+        }),
         (Some(Rest::Stopped(Stop::SetupFailed)), _) => {
             let (command, how, log) = ran
                 .setup_failed
@@ -1333,31 +1395,6 @@ fn outcome_name(outcome: &ActivityOutcome) -> &'static str {
         ActivityOutcome::Looped => "looped",
         ActivityOutcome::LimitReached => "limit_reached",
         ActivityOutcome::SetupFailed => "setup_failed",
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{start_time, stat_start_time};
-
-    #[test]
-    fn the_start_time_is_field_22_of_the_stat_whatever_the_name_holds() {
-        let stat = "42 (a (b) c) S 1 42 42 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 1 0 98765 1000 \
-                    100 18446744073709551615";
-        assert_eq!(stat_start_time(stat), 98_765);
-        assert_eq!(stat_start_time("42 (x) S"), 0);
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn the_start_time_of_this_process_is_read_from_proc() {
-        let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
-        assert_eq!(start_time(std::process::id()), stat_start_time(&stat));
-        assert!(start_time(std::process::id()) > 1);
-    }
-
-    #[test]
-    fn a_process_that_is_not_there_has_no_start_time() {
-        assert_eq!(start_time(u32::MAX), 0);
+        ActivityOutcome::Interrupted => "interrupted",
     }
 }

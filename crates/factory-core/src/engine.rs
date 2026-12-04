@@ -471,6 +471,10 @@ pub enum ActivityOutcome {
     LimitReached,
     /// A setup command of the activity failed (WS-4).
     SetupFailed,
+    /// SIGINT or SIGTERM reached `sf` while the activity ran: it was
+    /// stopped by the stop sequence and recorded as ended (19.3, ORCH-8). A
+    /// session so stopped returned no result.
+    Interrupted,
 }
 
 /// Why a run is cancelled (7.7).
@@ -782,6 +786,9 @@ pub enum Stop {
     /// A stage execution was abandoned: a capture ran into its timeout, or
     /// `sf run` reaped what a killed one left (ORCH-8).
     Abandoned,
+    /// SIGINT or SIGTERM ended the stage execution, and the next start
+    /// starts the stage over (ORCH-8).
+    Interrupted,
     /// A result with the status `needs_human` (7.5).
     NeedsHuman,
     /// A human applied `state:needs-human`.
@@ -1378,6 +1385,14 @@ impl Step<'_> {
             }
             (_, ActivityOutcome::SetupFailed) => {
                 self.end_and_stop(Stop::SetupFailed, EscalationCategory::Infrastructure);
+            }
+            // A shutdown is no failure: the run keeps its stage, which the
+            // next start begins anew, and nothing counts toward a round, a
+            // restart or Poison (19.3, ORCH-8). The daemon's own shutdown,
+            // and how its restart recovery resumes such a run, are M2's.
+            (_, ActivityOutcome::Interrupted) => {
+                self.run.activity = None;
+                self.stop(Stop::Interrupted);
             }
             _ => {}
         }

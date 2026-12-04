@@ -96,6 +96,7 @@ pub(crate) fn outcome(outcome: &ActivityOutcome) -> String {
         ActivityOutcome::Looped => "looped".to_owned(),
         ActivityOutcome::LimitReached => "limit_reached".to_owned(),
         ActivityOutcome::SetupFailed => "setup_failed".to_owned(),
+        ActivityOutcome::Interrupted => "interrupted".to_owned(),
     }
 }
 
@@ -116,6 +117,7 @@ pub(crate) fn read_outcome(text: &str) -> Result<ActivityOutcome, StoreError> {
         "looped" => ActivityOutcome::Looped,
         "limit_reached" => ActivityOutcome::LimitReached,
         "setup_failed" => ActivityOutcome::SetupFailed,
+        "interrupted" => ActivityOutcome::Interrupted,
         other => return Err(StoreError::Corrupt(format!("the outcome `{other}`"))),
     })
 }
@@ -151,6 +153,7 @@ mod tests {
             ActivityOutcome::Looped,
             ActivityOutcome::LimitReached,
             ActivityOutcome::SetupFailed,
+            ActivityOutcome::Interrupted,
         ];
         for outcome in outcomes {
             assert_eq!(read_outcome(&super::outcome(&outcome)).unwrap(), outcome);

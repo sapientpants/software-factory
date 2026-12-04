@@ -18,6 +18,7 @@ use factory_core::usage::Usage;
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::{Instant, timeout_at};
+use tokio_util::sync::CancellationToken;
 
 pub use meter::Prices;
 
@@ -56,6 +57,10 @@ pub struct Supervision<'a> {
     pub prices: Prices<'a>,
     /// [`BATCH_INTERVAL`], but in a test.
     pub batch_interval: Duration,
+    /// Cancelled when SIGINT or SIGTERM reaches `sf`: the session is then
+    /// interrupted through the stop sequence and ends as
+    /// [`ActivityOutcome::Interrupted`] (19.3, ORCH-8).
+    pub shutdown: &'a CancellationToken,
 }
 
 /// How a supervised session ended.
@@ -79,28 +84,33 @@ enum Cut {
     Stall(Deadline),
     /// A loop, with the note that describes it.
     Loop(String),
+    /// SIGINT or SIGTERM reached `sf` (19.3).
+    Shutdown,
 }
 
 impl Cut {
     /// What the engine is told as soon as it is known, what the session then
-    /// comes to, and what the next one is told.
-    fn parts(self, activity: ActivityId) -> (Event, ActivityOutcome, Feedback) {
+    /// comes to, and what the next one is told. A shutdown is told nothing
+    /// before the end, and leaves no feedback: the next session is told that
+    /// this one was cut off (ORCH-8).
+    fn parts(self, activity: ActivityId) -> (Option<Event>, ActivityOutcome, Option<Feedback>) {
         match self {
             Self::Limit(limit) => (
-                Event::LimitReached { activity, limit },
+                Some(Event::LimitReached { activity, limit }),
                 ActivityOutcome::LimitReached,
-                Feedback::Limit(limit),
+                Some(Feedback::Limit(limit)),
             ),
             Self::Stall(deadline) => (
-                Event::Stalled { activity },
+                Some(Event::Stalled { activity }),
                 ActivityOutcome::Stalled,
-                Feedback::Stall(deadline),
+                Some(Feedback::Stall(deadline)),
             ),
             Self::Loop(note) => (
-                Event::LoopDetected { activity },
+                Some(Event::LoopDetected { activity }),
                 ActivityOutcome::Looped,
-                Feedback::Loop { note },
+                Some(Feedback::Loop { note }),
             ),
+            Self::Shutdown => (None, ActivityOutcome::Interrupted, None),
         }
     }
 }
@@ -165,8 +175,10 @@ impl Supervision<'_> {
         let send = |event| drop(engine.send(event));
         let announce = |cut: Cut| {
             let (event, outcome, feedback) = cut.parts(activity);
-            send(event);
-            (outcome, Some(feedback))
+            if let Some(event) = event {
+                send(event);
+            }
+            (outcome, feedback)
         };
         let mut meter = Meter::new(self.prices);
         let mut cut = None;
@@ -189,7 +201,9 @@ impl Supervision<'_> {
             Ok(Outcome::Failed(_)) => shown,
             _ => None,
         };
-        if let Some(limit) = late {
+        // A session that the shutdown stopped keeps that outcome.
+        let interrupted = matches!(&cut, Some((ActivityOutcome::Interrupted, _)));
+        if let Some(limit) = late.filter(|_| !interrupted) {
             cut = Some(announce(Cut::Limit(limit)));
         }
         let usage = meter.finish();
@@ -253,7 +267,12 @@ impl Supervision<'_> {
                     wake = wake.min(next_batch);
                 }
             }
-            let Ok(event) = timeout_at(wake, session.next_event()).await else {
+            let read = tokio::select! {
+                biased;
+                () = self.shutdown.cancelled() => return Some(Cut::Shutdown),
+                read = timeout_at(wake, session.next_event()) => read,
+            };
+            let Ok(event) = read else {
                 continue;
             };
             let event = event?;

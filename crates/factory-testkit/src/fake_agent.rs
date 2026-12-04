@@ -21,6 +21,9 @@
 //! - `!grandchild` starts a process in a session of its own (`setsid`), which
 //!   holds stdout and outlives the fake agent.
 //! - `!stderr <text>` writes a line to stderr.
+//! - `!kill-supervisor` sends SIGKILL to the process that [`SUPERVISOR`]
+//!   names, the one that supervises the session, as a test of the row
+//!   "Drivers" of 19.4 kills `sf` mid-session, and goes on with the script.
 //! - `!hang` does nothing more, and does not read stdin.
 //! - `!exit <code>` exits.
 //!
@@ -37,8 +40,8 @@ use std::time::Duration;
 use factory_agent::driver::{AgentDriver, Capabilities, Error, SessionHandle, SessionSpec};
 use factory_proc::StopTimes;
 use factory_sandbox::{BoxFuture, ExecSpec, SandboxInstance};
-use nix::sys::signal::{SigHandler, SigSet, Signal, signal};
-use nix::unistd::{ForkResult, fork, setsid};
+use nix::sys::signal::{SigHandler, SigSet, Signal, kill, signal};
+use nix::unistd::{ForkResult, Pid, fork, setsid};
 use serde_json::json;
 
 /// How long a process that hangs lives, so that a test that fails leaves
@@ -47,6 +50,11 @@ const HANG: Duration = Duration::from_secs(60);
 
 /// The exit code of a fake agent that cannot run its script.
 pub const FAILED: u8 = 2;
+
+/// The variable that holds the pid of the process that supervises the
+/// session, which `!kill-supervisor` kills. The driver sets it to its own
+/// process.
+pub const SUPERVISOR: &str = "SF_FAKE_AGENT_SUPERVISOR";
 
 /// The driver of the fake agent.
 #[derive(Debug, Clone)]
@@ -85,6 +93,7 @@ impl AgentDriver for FakeAgent {
             for (key, value) in &spec.env {
                 exec = exec.with_env(key, value);
             }
+            exec = exec.with_env(SUPERVISOR, std::process::id().to_string());
             SessionHandle::start(&exec, spec, self.times, sandbox).await
         })
     }
@@ -147,6 +156,7 @@ fn run(script: &Path, pids: &Path) -> std::io::Result<ExitCode> {
             "!garbage" => stdout.write_all(b"\xff\xfe\n")?,
             "!grandchild" => grandchild(pids)?,
             "!stderr" => eprintln!("{argument}"),
+            "!kill-supervisor" => kill_supervisor()?,
             "!hang" => std::thread::sleep(HANG),
             "!exit" => {
                 return u8::try_from(number()?)
@@ -211,8 +221,78 @@ fn grandchild(pids: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Sends SIGKILL to the process that [`SUPERVISOR`] names.
+fn kill_supervisor() -> std::io::Result<()> {
+    let own = std::process::id();
+    let pid = supervisor(std::env::var(SUPERVISOR).ok().as_deref(), own)
+        .ok_or_else(|| std::io::Error::other("no supervisor of this session is named"))?;
+    if !killable(pid, own) {
+        return Err(std::io::Error::other(format!(
+            "{pid} is no supervisor of this session"
+        )));
+    }
+    let pid = i32::try_from(pid).map_err(std::io::Error::other)?;
+    kill(Pid::from_raw(pid), Signal::SIGKILL).map_err(std::io::Error::from)
+}
+
+/// The supervisor that `text` names: a pid above 1 that is not `own`. It is
+/// read as unsigned, so that it names no group and not every process.
+fn supervisor(text: Option<&str>, own: u32) -> Option<u32> {
+    text?
+        .parse::<u32>()
+        .ok()
+        .filter(|pid| *pid > 1 && *pid != own)
+}
+
+/// Whether `pid` may be killed by the process `own`: the second guard behind
+/// that of [`supervisor`], so that no single fault, a mutant of the mutation
+/// step among them (DEV-2a), kills a group or every process of the user. A
+/// pid that is no positive `i32` would name a group or all.
+fn killable(pid: u32, own: u32) -> bool {
+    pid > 1 && pid != own && i32::try_from(pid).is_ok()
+}
+
 /// Appends the pid of this process to the file at `path`.
 fn append_pid(path: &Path) -> std::io::Result<()> {
     let mut file = OpenOptions::new().append(true).create(true).open(path)?;
     file.write_all(format!("{}\n", std::process::id()).as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{killable, supervisor};
+
+    // No test kills with these: were a guard at fault, a pid of 0 or of -1
+    // would kill a group or every process of the user.
+    #[test]
+    fn a_supervisor_is_another_process_and_never_a_group() {
+        for (text, expected) in [
+            (None, None),
+            (Some(""), None),
+            (Some("x"), None),
+            (Some("-1"), None),
+            (Some("0"), None),
+            (Some("1"), None),
+            (Some("500"), None),
+            (Some("2"), Some(2)),
+            (Some("501"), Some(501)),
+        ] {
+            assert_eq!(supervisor(text, 500), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_pid_that_is_no_other_process_is_not_killed() {
+        for (pid, expected) in [
+            (0, false),
+            (1, false),
+            (500, false),
+            (u32::MAX, false),
+            (1 << 31, false),
+            (2, true),
+            (501, true),
+        ] {
+            assert_eq!(killable(pid, 500), expected, "{pid}");
+        }
+    }
 }

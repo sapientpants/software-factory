@@ -139,12 +139,14 @@ async fn supervise(
     let instance = Passthrough::new(&file("pids"));
     let table = prices();
     let (sender, mut receiver) = unbounded_channel();
+    let shutdown = tokio_util::sync::CancellationToken::new();
     let supervision = Supervision {
         activity: ACTIVITY,
         started: Instant::now().checked_sub(ago).unwrap(),
         limits: spec.limits,
         prices: Prices::new(&table, MODEL).unwrap(),
         batch_interval,
+        shutdown: &shutdown,
     };
     let session = agent.start(&spec, &instance).await.unwrap();
     let supervised = supervision

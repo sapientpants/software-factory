@@ -5,9 +5,12 @@
 //!
 //! - Before anything else the value of the subscription token is read, and
 //!   a value that is too short ends the command (SEC-13).
-//! - The store lock is taken (ORCH-8, step 1), and every other non-terminal
-//!   run of the store is named, with its issue and its stage (ORCH-12),
-//!   from the store alone.
+//! - The store lock is taken (ORCH-8, step 1), and every activity that the
+//!   store records as live, of whichever run, is reaped, as [`reap`] says,
+//!   before anything is read of GitHub (ORCH-8, step 2). No stage starts
+//!   until the sweep is empty, and what was reaped is reported first.
+//! - Every other non-terminal run of the store is named, with its issue and
+//!   its stage (ORCH-12), from the store alone.
 //! - The labels of the repository are read (GH-3a), which `sf run` does at
 //!   its start.
 //! - Where the store holds a non-terminal run of the issue at the stage
@@ -47,8 +50,16 @@
 //! one that returns no result to capture returns the run to `implement`
 //! (ORCH-10); a failed setup command and a result with the status
 //! `needs_human` stop it (ORCH-11). Each is reported, and `sf run` exits with
-//! a failure. The reaping of step 2 of ORCH-8 and the read of GitHub of
-//! ORCH-9 on a run that exists are not built.
+//! a failure. A stage execution that a reap or a shutdown cut off starts
+//! again as a new one, whose handoff says so (ORCH-8). The read of GitHub of
+//! ORCH-9 on a run that exists is not built.
+//!
+//! SIGINT and SIGTERM cancel [`Inputs::shutdown`] (19.3). Before an activity
+//! is live, what `sf run` was doing is dropped, as a kill would end it, and
+//! the next `sf run` goes on from the store (ORCH-7). A live activity is
+//! stopped by the stop sequence (AG-12) and recorded as ended, with the
+//! outcome `interrupted`; the run keeps its stage. The lock is released as
+//! the process exits.
 
 use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
@@ -84,6 +95,7 @@ use factory_store::{
     NewEvent, RunRow, RunWrite, SqliteStore, Store, StoredSnapshot, Transition, Usage,
 };
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 use crate::failpoint;
 use crate::host::{self, Directories};
@@ -91,8 +103,10 @@ use crate::sandbox_exec;
 
 mod at_commit;
 pub mod implement;
+pub mod reap;
 
 use implement::Sessions;
+use reap::Reaped;
 
 /// The issue that `sf run` is given, `owner/repo#n` (17).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +227,16 @@ pub enum Outcome {
         stage: Stage,
         halt: Halt,
     },
+    /// SIGINT or SIGTERM reached `sf run` (19.3, ORCH-8). The run, where one
+    /// was claimed or found, keeps its stage, which the next `sf run` starts
+    /// over.
+    Interrupted {
+        run: Option<RunId>,
+        stage: Option<Stage>,
+        /// The stage execution that the stop sequence ended and that is
+        /// recorded as ended, where one was live.
+        seq: Option<u64>,
+    },
 }
 
 /// Where a session of `implement` left its records.
@@ -275,6 +299,8 @@ pub enum WriteStop {
 pub struct Report {
     /// The issue, `owner/repo#n`.
     pub target: String,
+    /// What step 2 of the start reaped (ORCH-8).
+    pub reaped: Vec<Reaped>,
     /// The other non-terminal runs of the store (ORCH-12).
     pub others: Vec<OtherRun>,
     pub outcome: Outcome,
@@ -284,6 +310,7 @@ impl Report {
     fn refused(target: &Target, text: String) -> Self {
         Self {
             target: target.to_string(),
+            reaped: Vec::new(),
             others: Vec::new(),
             outcome: Outcome::Refused(text),
         }
@@ -299,6 +326,9 @@ impl Report {
     #[must_use]
     pub fn text(&self) -> String {
         let mut text = String::new();
+        for reaped in &self.reaped {
+            let _ = writeln!(text, "{}", reaped.text());
+        }
         for other in &self.others {
             let _ = writeln!(
                 text,
@@ -392,6 +422,26 @@ impl Report {
                     "Run `sf run` again to start a fresh session with this feedback in its \
                      handoff (ORCH-10)."
                 );
+            }
+            Outcome::Interrupted { run, stage, seq } => {
+                let _ = write!(text, "sf run: interrupted by SIGINT or SIGTERM (19.3)");
+                if let Some(seq) = seq {
+                    let _ = write!(
+                        text,
+                        ": stage execution {seq} was stopped by the stop sequence (AG-12) and is \
+                         recorded as ended"
+                    );
+                }
+                let _ = writeln!(text, ".");
+                if let (Some(run), Some(stage)) = (run, stage) {
+                    let _ = writeln!(
+                        text,
+                        "Run {} of {target} keeps the stage `{}`. Run `sf run` again to start it \
+                         over (ORCH-8).",
+                        run_id_text(*run),
+                        stage.name(),
+                    );
+                }
             }
             Outcome::Halted { run, stage, halt } => {
                 let run = run_id_text(*run);
@@ -546,6 +596,14 @@ impl Report {
                 "feedback": feedback,
                 "session": session_json(session),
             }),
+            Outcome::Interrupted { run, stage, seq } => json!({
+                "outcome": "interrupted",
+                "run": run.map(run_id_text),
+                "stage": stage.map(Stage::name),
+                "seq": seq,
+                "text": "SIGINT or SIGTERM reached `sf run`; the run keeps its stage, which the \
+                         next `sf run` starts over",
+            }),
             Outcome::Halted { run, stage, halt } => {
                 let mut value = json!({
                     "outcome": "stopped",
@@ -568,7 +626,8 @@ impl Report {
                 value
             }
         };
-        let mut report = json!({ "ok": false, "others": others });
+        let reaped: Vec<Value> = self.reaped.iter().map(Reaped::json).collect();
+        let mut report = json!({ "ok": false, "reaped": reaped, "others": others });
         report["target"] = json!(self.target);
         if let (Value::Object(report), Value::Object(outcome)) = (&mut report, outcome) {
             report.extend(outcome);
@@ -1070,8 +1129,11 @@ pub struct Inputs<'a> {
     pub clock: &'a dyn Clock,
     pub ids: &'a mut dyn IdGen,
     /// What a session of `implement` runs with. Without it a run stops at
-    /// `implement` and starts no session: a test of the claim alone.
+    /// `implement` and starts no session: a test of the claim alone. Its
+    /// sandbox is also the backend that reaps a live activity (ORCH-8).
     pub sessions: Option<Sessions<'a>>,
+    /// Cancelled when SIGINT or SIGTERM reaches `sf run` (19.3, ORCH-8).
+    pub shutdown: CancellationToken,
 }
 
 /// What step 1 of the claim read, which step 2 inserts.
@@ -1092,6 +1154,7 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
         clock,
         ids,
         sessions,
+        shutdown,
     } = inputs;
     // SEC-13: before anything else, the first step of ORCH-8 among it.
     let token = match &config.credentials.subscription_token_file {
@@ -1141,6 +1204,38 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
         Ok(store) => store,
         Err(error) => return Report::refused(target, error.to_string()),
     };
+    // ORCH-8, step 2: before anything is read of GitHub, and whatever a
+    // shutdown says, since a live row is the one record of a worker.
+    let sandbox = sessions
+        .as_ref()
+        .map_or(Err("this `sf run` was given no sandbox"), |sessions| {
+            sessions.sandbox
+        });
+    let reaped = match reap::reap(&store, sandbox, data_dir, clock).await {
+        Ok(reaped) => reaped,
+        Err(not) => {
+            return Report {
+                target: target.to_string(),
+                reaped: not.reaped,
+                others: Vec::new(),
+                outcome: Outcome::Failed(not.error),
+            };
+        }
+    };
+    let report = |others, outcome| Report {
+        target: target.to_string(),
+        reaped: reaped.clone(),
+        others,
+        outcome,
+    };
+    let interrupted = Outcome::Interrupted {
+        run: None,
+        stage: None,
+        seq: None,
+    };
+    if shutdown.is_cancelled() {
+        return report(Vec::new(), interrupted);
+    }
     let scan = match &token {
         None => Ok(Scan::default()),
         Some(token) => Scan::new([token.value()]),
@@ -1156,18 +1251,23 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
     });
     let app = match app {
         Ok(app) => app,
-        Err(text) => return Report::refused(target, text),
+        Err(text) => return report(Vec::new(), Outcome::Refused(text)),
     };
     let mut others = Vec::new();
-    let outcome = claim(
-        &app,
-        &store,
-        config,
-        target,
-        (triple, clock, ids),
-        &mut others,
-    )
-    .await;
+    // No activity is live during the claim, so a shutdown drops it as a
+    // kill would: the next `sf run` completes it (ORCH-7, ORCH-8).
+    let outcome = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => Ok(interrupted),
+        outcome = claim(
+            &app,
+            &store,
+            config,
+            target,
+            (triple, clock, ids),
+            &mut others,
+        ) => outcome,
+    };
     // ORCH-8, step 3: a run at `implement` goes on at the start of its
     // stage, the one that a complete claim leaves among them.
     let outcome = match (outcome, &sessions) {
@@ -1190,17 +1290,14 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
                 triple,
                 token: token.as_ref(),
                 sessions,
+                shutdown: &shutdown,
             };
             go_on(&context, run).await
         }
         (outcome, _) => outcome,
     }
     .unwrap_or_else(Outcome::Failed);
-    Report {
-        target: target.to_string(),
-        others,
-        outcome,
-    }
+    report(others, outcome)
 }
 
 /// The App of `[github]`, through a gateway with the retries of GH-14.
@@ -2035,6 +2132,27 @@ pub(crate) fn decode(stored: &StoredSnapshot) -> Result<Snapshot, String> {
     })
 }
 
+/// [`run`], with the handlers of SIGINT and SIGTERM installed before
+/// anything is created: the first of either cancels [`Inputs::shutdown`]
+/// (19.3, ORCH-8).
+pub async fn signalled(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -> Report {
+    let interrupts = sandbox_exec::Interrupts::install();
+    let shutdown = inputs.shutdown.clone();
+    let done = CancellationToken::new();
+    let watch = async {
+        tokio::select! {
+            () = interrupts.received() => shutdown.cancel(),
+            () = done.cancelled() => {}
+        }
+    };
+    let command = async {
+        let report = run(config, target, inputs).await;
+        done.cancel();
+        report
+    };
+    tokio::join!(command, watch).0
+}
+
 /// `sf run <target>`: runs the command, writes the report to stdout, as
 /// JSON where `json` holds, and exits as CLI-3 says.
 pub fn main(target: &str, json: bool) -> ExitCode {
@@ -2071,28 +2189,27 @@ pub fn main(target: &str, json: bool) -> ExitCode {
     let git = factory_git::GitCli::new(
         sandbox_exec::on_the_path("git").unwrap_or_else(|| PathBuf::from("/usr/bin/git")),
     );
-    let report = runtime.block_on(run(
-        &config,
-        &target,
-        Inputs {
-            api: factory_github::gateway::API,
-            timer: Arc::new(SystemTimer::default()),
-            triple: HostTriple::THIS,
-            clock: &SystemClock,
-            ids: &mut ids,
-            sessions: Some(Sessions {
-                sandbox: backend.as_ref().map(AsRef::as_ref).map_err(String::as_str),
-                connect: implement::resolve,
-                git: &git,
-                remote: &implement::github_remote,
-                agent: implement::Agent::Claude {
-                    tested: factory_agent::claude::TESTED_RANGE,
-                },
-                idle: crate::session::IDLE,
-                batch_interval: crate::session::BATCH_INTERVAL,
-            }),
-        },
-    ));
+    let shutdown = CancellationToken::new();
+    let inputs = Inputs {
+        api: factory_github::gateway::API,
+        timer: Arc::new(SystemTimer::default()),
+        triple: HostTriple::THIS,
+        clock: &SystemClock,
+        ids: &mut ids,
+        sessions: Some(Sessions {
+            sandbox: backend.as_ref().map(AsRef::as_ref).map_err(String::as_str),
+            connect: implement::resolve,
+            git: &git,
+            remote: &implement::github_remote,
+            agent: implement::Agent::Claude {
+                tested: factory_agent::claude::TESTED_RANGE,
+            },
+            idle: crate::session::IDLE,
+            batch_interval: crate::session::BATCH_INTERVAL,
+        }),
+        shutdown: shutdown.clone(),
+    };
+    let report = runtime.block_on(signalled(&config, &target, inputs));
     if json {
         println!("{}", report.json());
     } else {

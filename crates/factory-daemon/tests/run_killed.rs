@@ -171,6 +171,7 @@ fn be_sf_run(dir: &Path) -> ExitCode {
             clock: &FixedClock,
             ids: &mut OneId,
             sessions: None,
+            shutdown: tokio_util::sync::CancellationToken::new(),
         },
     ));
     println!("{}", report.json());

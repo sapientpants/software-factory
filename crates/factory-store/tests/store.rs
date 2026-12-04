@@ -737,3 +737,70 @@ fn an_update_that_names_another_issue_finds_no_row() {
         "{error:?}"
     );
 }
+
+#[test]
+fn the_activities_of_a_run_are_listed_in_the_order_of_their_seq_whatever_their_state() {
+    let scratch = Scratch::new("activities");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    for (run, seq) in [(1, 5), (1, 2)] {
+        store
+            .commit(
+                Transition::event(event(run, "activity_started"))
+                    .with_activity(ActivityWrite::Start(session(run, seq))),
+            )
+            .unwrap();
+    }
+    store
+        .commit(
+            Transition::event(event(1, "activity_abandoned")).with_activity(
+                ActivityWrite::Abandon {
+                    id: session(1, 2).id,
+                    at: Timestamp(6_000),
+                },
+            ),
+        )
+        .unwrap();
+
+    let seqs: Vec<u64> = store
+        .activities(RunId(1))
+        .unwrap()
+        .iter()
+        .map(|row| row.id.seq)
+        .collect();
+    assert_eq!(seqs, [2, 5]);
+    assert_eq!(store.activities(RunId(2)).unwrap(), []);
+}
+
+#[test]
+fn a_row_committed_live_without_a_process_takes_its_first_process_once() {
+    let scratch = Scratch::new("process");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    let mut start = session(1, 3);
+    let process = start.process.take().unwrap();
+    let id = start.id;
+    store
+        .commit(
+            Transition::event(event(1, "activity_started"))
+                .with_activity(ActivityWrite::Start(start)),
+        )
+        .unwrap();
+    assert_eq!(store.activity(id).unwrap().unwrap().process, None);
+
+    store
+        .commit(
+            Transition::event(event(1, "activity_spawned"))
+                .with_activity(ActivityWrite::Process { id, process }),
+        )
+        .unwrap();
+    assert_eq!(store.activity(id).unwrap().unwrap().process, Some(process));
+
+    let error = store
+        .commit(
+            Transition::event(event(1, "again"))
+                .with_activity(ActivityWrite::Process { id, process }),
+        )
+        .unwrap_err();
+    assert!(matches!(error, StoreError::ActivityNotLive(_)), "{error:?}");
+}

@@ -39,14 +39,21 @@
 //!   reaches no engine (8.6): the command ends, the row keeps `claim`, and
 //!   the next `sf run` completes the claim.
 //!
-//! A claim that is complete leaves the run at `implement`, whose session this
-//! build does not start: `sf run` reports that and exits. The reaping of
-//! step 2 of ORCH-8 is not built.
+//! A claim that is complete leaves the run at `implement`, and `sf run` goes
+//! on there in the same invocation, as it does on a run of the store at
+//! `implement` (ORCH-8, step 3): one implementer session, as
+//! [`implement`] says. A session that returns a result with the status
+//! `success` leaves the run at `capture`, which this build does not start;
+//! one that returns no result to capture returns the run to `implement`
+//! (ORCH-10); a failed setup command and a result with the status
+//! `needs_human` stop it (ORCH-11). Each is reported, and `sf run` exits with
+//! a failure. The reaping of step 2 of ORCH-8 and the read of GitHub of
+//! ORCH-9 on a run that exists are not built.
 
 use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
 use std::hash::{BuildHasher as _, Hasher as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -56,8 +63,8 @@ use factory_core::base_tree::{self, Fault};
 use factory_core::config::OperatorConfig;
 use factory_core::ecosystem::HostTriple;
 use factory_core::engine::{
-    self, Clock, Effect, EngineConfig, Event, IdGen, IssueKey, Mode, PublicState, Rest, RunId,
-    RunStatus, Sha, Stage, State, Timestamp, Write, WriteOutcome,
+    self, Clock, Effect, EngineConfig, Event, IdGen, IssueKey, Mode, PublicState, Rest, Return,
+    RunId, RunStatus, Sha, Stage, State, Timestamp, Write, WriteOutcome,
 };
 use factory_core::issue::{ClaimRule, IdFault, Reason, claim_rules};
 use factory_core::labels::{self, Missing as MissingLabel};
@@ -66,7 +73,7 @@ use factory_core::policy::SessionStage;
 use factory_core::readiness::{
     Account, Authority, Classes, Place, Refusal, Risk, Tier, accounts, approval, classes,
 };
-use factory_core::snapshot::{Content, Removed, Sanitised, Snapshot, snapshot};
+use factory_core::snapshot::{Content, Removed, Sanitised, Snapshot, SnapshotComment, snapshot};
 use factory_github::app::{App, Repository};
 use factory_github::commit::PolicyFault;
 use factory_github::gateway::{Backoff, Failure, Gateway};
@@ -81,6 +88,11 @@ use serde_json::{Value, json};
 use crate::failpoint;
 use crate::host::{self, Directories};
 use crate::sandbox_exec;
+
+mod at_commit;
+pub mod implement;
+
+use implement::Sessions;
 
 /// The issue that `sf run` is given, `owner/repo#n` (17).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,8 +167,8 @@ pub enum Outcome {
     /// Step 1 of the claim ended (8.2).
     Ended(Ended),
     /// The claim is complete: the ref and the labels are written, and the
-    /// run stands at `implement` (8.2), whose session this build does not
-    /// start.
+    /// run stands at `implement` (8.2). `sf run` reports this where it was
+    /// given nothing to run a session with ([`Inputs::sessions`]).
     Claimed {
         run: RunId,
         stage: Stage,
@@ -171,9 +183,70 @@ pub enum Outcome {
         status: RunStatus,
         stop: WriteStop,
     },
-    /// The store holds a non-terminal run of the issue past its claim, so
-    /// nothing was claimed anew. Going on with it is not built.
+    /// The store holds a non-terminal run of the issue at a stage past
+    /// `implement`, so nothing was claimed anew. Going on from that stage is
+    /// not built.
     Exists { run: RunId, stage: Stage },
+    /// The session of `implement` returned a result with the status
+    /// `success`, and the run stands at the stage that follows, `capture`,
+    /// which this build does not start.
+    Implemented {
+        run: RunId,
+        stage: Stage,
+        /// The result's summary.
+        summary: String,
+        session: SessionReport,
+    },
+    /// The session returned no result to capture, and the run returned to
+    /// `implement` with its feedback (ORCH-10).
+    Returned {
+        run: RunId,
+        cause: Return,
+        /// The feedback file, which the next session's handoff block takes.
+        feedback: PathBuf,
+        session: SessionReport,
+    },
+    /// The stage execution of `implement` stopped the run in its stage
+    /// (ORCH-11).
+    Halted {
+        run: RunId,
+        stage: Stage,
+        halt: Halt,
+    },
+}
+
+/// Where a session of `implement` left its records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionReport {
+    /// The stage execution's `<seq>`.
+    pub seq: u64,
+    pub session_id: String,
+    /// `events.jsonl` of the run (AG-6).
+    pub events: PathBuf,
+    /// The log of the session's stderr (AG-13).
+    pub stderr: PathBuf,
+    /// How many requests the egress proxy refused during the activity.
+    pub denied: usize,
+    /// The run's denied-request log (SEC-10b).
+    pub denied_log: PathBuf,
+}
+
+/// Why the stage execution of `implement` stopped the run (ORCH-11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Halt {
+    /// A setup command failed (WS-4): the command, how it failed and the log
+    /// of the setup.
+    SetupFailed {
+        command: String,
+        how: String,
+        log: PathBuf,
+    },
+    /// The session returned a result with the status `needs_human` (7.5),
+    /// with its questions.
+    NeedsHuman {
+        questions: Vec<String>,
+        session: SessionReport,
+    },
 }
 
 /// Why a write of the claim stopped the run.
@@ -215,7 +288,7 @@ impl Report {
     }
 
     /// The status to exit with. Every outcome of this build is a failure:
-    /// no run goes on past its claim (CLI-3).
+    /// no run goes on past `implement` (CLI-3, ORCH-10, ORCH-11).
     pub fn exit_code(&self) -> ExitCode {
         ExitCode::FAILURE
     }
@@ -275,10 +348,87 @@ impl Report {
                 let _ = writeln!(
                     text,
                     "sf run: {target} has the non-terminal run {}, at the stage `{}`, so nothing \
-                     is claimed anew. Going on with a run is not built.",
+                     is claimed anew. Going on from that stage is not built.",
                     run_id_text(*run),
                     stage.name(),
                 );
+            }
+            Outcome::Implemented {
+                run,
+                stage,
+                summary,
+                session,
+            } => {
+                let _ = writeln!(
+                    text,
+                    "sf run: the session of run {} of {target} ended with the status `success`. \
+                     The run stands at the stage `{}`, which this build does not start, so it \
+                     stops here.",
+                    run_id_text(*run),
+                    stage.name(),
+                );
+                let _ = writeln!(text, "  summary: {}", summary.escape_debug());
+                session_lines(&mut text, session);
+            }
+            Outcome::Returned {
+                run,
+                cause,
+                feedback,
+                session,
+            } => {
+                let _ = writeln!(
+                    text,
+                    "sf run: run {} of {target} returned to the stage `implement`: {} (ORCH-10). \
+                     Nothing of the session is captured.",
+                    run_id_text(*run),
+                    return_text(*cause),
+                );
+                let _ = writeln!(text, "  feedback: {}", feedback.display());
+                session_lines(&mut text, session);
+                let _ = writeln!(
+                    text,
+                    "Run `sf run` again to start a fresh session with this feedback in its \
+                     handoff (ORCH-10)."
+                );
+            }
+            Outcome::Halted { run, stage, halt } => {
+                let run = run_id_text(*run);
+                match halt {
+                    Halt::SetupFailed { command, how, log } => {
+                        let _ = writeln!(
+                            text,
+                            "sf run: run {run} of {target} stops at the stage `{}`: the setup \
+                             command {:?} failed: {how} (WS-4). The run keeps its stage \
+                             (ORCH-11).",
+                            stage.name(),
+                            command,
+                        );
+                        let _ = writeln!(text, "  setup log: {}", log.display());
+                        let _ = writeln!(
+                            text,
+                            "Remove the cause where there is one, and run `sf run` again \
+                             (ORCH-11)."
+                        );
+                    }
+                    Halt::NeedsHuman { questions, session } => {
+                        let _ = writeln!(
+                            text,
+                            "sf run: run {run} of {target} stops at the stage `{}`: the session \
+                             returned the status `needs_human` (7.5). The run keeps its stage \
+                             (ORCH-11). Its questions:",
+                            stage.name(),
+                        );
+                        for question in questions {
+                            let _ = writeln!(text, "  - {}", question.escape_debug());
+                        }
+                        session_lines(&mut text, session);
+                        let _ = writeln!(
+                            text,
+                            "Answer by editing the issue, then cancel the run and approve the \
+                             issue again (ORCH-11)."
+                        );
+                    }
+                }
             }
         }
         text
@@ -364,8 +514,57 @@ impl Report {
                 "run": run_id_text(*run),
                 "stage": stage.name(),
                 "text": "the issue has a non-terminal run, so nothing is claimed anew; going on \
-                         with a run is not built",
+                         from its stage is not built",
             }),
+            Outcome::Implemented {
+                run,
+                stage,
+                summary,
+                session,
+            } => json!({
+                "outcome": "implemented",
+                "run": run_id_text(*run),
+                "stage": stage.name(),
+                "summary": summary,
+                "session": session_json(session),
+                "text": "the session ended with `success`; the next stage is not built, so the \
+                         run stops here",
+            }),
+            Outcome::Returned {
+                run,
+                cause,
+                feedback,
+                session,
+            } => json!({
+                "outcome": "returned",
+                "run": run_id_text(*run),
+                "stage": Stage::Implement.name(),
+                "reason": return_name(*cause),
+                "text": return_text(*cause),
+                "feedback": feedback,
+                "session": session_json(session),
+            }),
+            Outcome::Halted { run, stage, halt } => {
+                let mut value = json!({
+                    "outcome": "stopped",
+                    "run": run_id_text(*run),
+                    "stage": stage.name(),
+                });
+                match halt {
+                    Halt::SetupFailed { command, how, log } => {
+                        value["reason"] = json!("setup_failed");
+                        value["command"] = json!(command);
+                        value["error"] = json!(how);
+                        value["log"] = json!(log);
+                    }
+                    Halt::NeedsHuman { questions, session } => {
+                        value["reason"] = json!("needs_human");
+                        value["questions"] = json!(questions);
+                        value["session"] = session_json(session);
+                    }
+                }
+                value
+            }
         };
         let mut report = json!({ "ok": false, "others": others });
         report["target"] = json!(self.target);
@@ -373,6 +572,68 @@ impl Report {
             report.extend(outcome);
         }
         report.to_string()
+    }
+}
+
+/// The lines that say where a session left its records.
+fn session_lines(text: &mut String, session: &SessionReport) {
+    let _ = writeln!(
+        text,
+        "  session: {} (stage execution {})",
+        session.session_id, session.seq
+    );
+    let _ = writeln!(text, "  events: {}", session.events.display());
+    let _ = writeln!(text, "  stderr: {}", session.stderr.display());
+    let _ = writeln!(
+        text,
+        "  denied requests: {} (the log is {})",
+        session.denied,
+        session.denied_log.display()
+    );
+}
+
+fn session_json(session: &SessionReport) -> Value {
+    json!({
+        "seq": session.seq,
+        "session_id": session.session_id,
+        "events": session.events,
+        "stderr": session.stderr,
+        "denied_requests": session.denied,
+        "denied_log": session.denied_log,
+    })
+}
+
+/// The row of ORCH-10 that a session's return is, as data.
+fn return_name(cause: Return) -> &'static str {
+    match cause {
+        Return::AgentFailed => "agent_failure",
+        Return::Stalled => "stall",
+        Return::Looped => "loop",
+        Return::LimitReached => "limit",
+        Return::CaptureRejected => "capture_rejected",
+        Return::Unchanged => "unchanged",
+        Return::IntegrityFailed => "integrity_failed",
+        Return::VerifyFailed => "verify_failed",
+    }
+}
+
+/// What failed, for the terminal.
+fn return_text(cause: Return) -> &'static str {
+    match cause {
+        Return::AgentFailed => {
+            "the session failed: it returned the status `failed`, no result, or a result that \
+             the schema rejects (8.6)"
+        }
+        Return::Stalled => "the session stalled: its idle or its tool-call deadline passed (8.2)",
+        Return::Looped => "a loop of tool calls was detected in the session (8.7)",
+        Return::LimitReached => {
+            "the session reached a limit: a session limit, usage credits in use, or the plan's \
+             limit (BUD-7 to BUD-9)"
+        }
+        Return::CaptureRejected => "capture rejected a path or the subject (9.4)",
+        Return::Unchanged => "the session changed nothing (ORCH-6)",
+        Return::IntegrityFailed => "the integrity check failed (11.3)",
+        Return::VerifyFailed => "verify failed (11.2)",
     }
 }
 
@@ -806,6 +1067,9 @@ pub struct Inputs<'a> {
     pub triple: Option<HostTriple>,
     pub clock: &'a dyn Clock,
     pub ids: &'a mut dyn IdGen,
+    /// What a session of `implement` runs with. Without it a run stops at
+    /// `implement` and starts no session: a test of the claim alone.
+    pub sessions: Option<Sessions<'a>>,
 }
 
 /// What step 1 of the claim read, which step 2 inserts.
@@ -825,6 +1089,7 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
         triple,
         clock,
         ids,
+        sessions,
     } = inputs;
     // SEC-13: before anything else, the first step of ORCH-8 among it.
     let token = match &config.credentials.subscription_token_file {
@@ -834,6 +1099,13 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
             Err(error) => return Report::refused(target, error.to_string()),
         },
     };
+    // SEC-7: the sandbox fails closed. Where the level cannot be provided,
+    // no run starts, and no issue is claimed for a session that cannot run.
+    if let Some(sessions) = &sessions
+        && let Some(refused) = implement::level_refused(sessions.sandbox, config)
+    {
+        return Report::refused(target, format!("{refused}, so no run starts (SEC-7)"));
+    }
     let Some(github) = &config.github else {
         return Report::refused(
             target,
@@ -893,7 +1165,34 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
         (triple, clock, ids),
         &mut others,
     )
-    .await
+    .await;
+    // ORCH-8, step 3: a run at `implement` goes on at the start of its
+    // stage, the one that a complete claim leaves among them.
+    let outcome = match (outcome, &sessions) {
+        (
+            Ok(
+                Outcome::Claimed { run, .. }
+                | Outcome::Exists {
+                    run,
+                    stage: Stage::Implement,
+                },
+            ),
+            Some(sessions),
+        ) => {
+            let context = implement::Context {
+                app: &app,
+                store: &store,
+                config,
+                repository: &target.repository,
+                clock,
+                triple,
+                token: token.as_ref(),
+                sessions,
+            };
+            go_on(&context, run).await
+        }
+        (outcome, _) => outcome,
+    }
     .unwrap_or_else(Outcome::Failed);
     Report {
         target: target.to_string(),
@@ -1063,6 +1362,46 @@ async fn claim(
     claim.complete(row, state, writes).await
 }
 
+/// Goes on with the run `run` at the start of its stage, `implement`
+/// (ORCH-8, step 3): a new stage execution, with a `<seq>` that no activity
+/// of the run has.
+async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, String> {
+    let stored = |error: factory_store::StoreError| error.to_string();
+    let store = context.store;
+    let row = store
+        .run(run)
+        .map_err(stored)?
+        .ok_or_else(|| format!("the store has no run {}", run_id_text(run)))?;
+    let next_seq = store
+        .activities(run)
+        .map_err(stored)?
+        .last()
+        .map_or(0, |activity| activity.id.seq + 1);
+    let mut state = State::new(engine_config());
+    state.runs.insert(row.id, engine_run(&row, next_seq));
+    let (state, effects) = engine::step(
+        state,
+        Event::Resume {
+            run,
+            observed: Vec::new(),
+        },
+    );
+    let Some(id) = effects.iter().find_map(|effect| match effect {
+        Effect::StartActivity {
+            id,
+            stage: Stage::Implement,
+        } => Some(*id),
+        _ => None,
+    }) else {
+        return Err(format!(
+            "the engine started no session of run {} at the stage `{}`",
+            run_id_text(run),
+            row.stage.name()
+        ));
+    };
+    implement::run(context, row, state, id).await
+}
+
 /// The engine of `sf run` (8.8).
 fn engine_config() -> EngineConfig {
     EngineConfig {
@@ -1078,6 +1417,14 @@ fn engine_config() -> EngineConfig {
 /// within one `sf run` (ORCH-7), and a run in `claim` has no activity whose
 /// id a number could repeat.
 fn claiming(row: &RunRow) -> engine::Run {
+    engine_run(row, 0)
+}
+
+/// The engine's run of a row at `claim` or at `implement`, whose sequence
+/// numbers start at `next_seq`: what the row holds of those stages, and
+/// nothing of a later one, which such a row has none of. The feedback of a
+/// return is named on the row and read from its file (ORCH-10).
+fn engine_run(row: &RunRow, next_seq: u64) -> engine::Run {
     engine::Run {
         id: row.id,
         issue: row.issue,
@@ -1105,7 +1452,7 @@ fn claiming(row: &RunRow) -> engine::Run {
         pull_request: false,
         approval: None,
         reviews: std::collections::BTreeSet::new(),
-        next_seq: 0,
+        next_seq,
     }
 }
 
@@ -1616,6 +1963,76 @@ fn encode(claim: &Claim) -> Value {
     })
 }
 
+/// The snapshot of the run row, as [`encode`] wrote it, with its two
+/// hashes.
+///
+/// # Errors
+///
+/// Where the bytes are not what [`encode`] writes.
+pub(crate) fn decode(stored: &StoredSnapshot) -> Result<Snapshot, String> {
+    let value: Value = serde_json::from_slice(&stored.bytes)
+        .map_err(|error| format!("the snapshot of the run row cannot be read: {error}"))?;
+    let unread = |what: &str| format!("the snapshot of the run row has no {what}");
+    let number = |value: &Value, what: &str| {
+        value
+            .as_u64()
+            .and_then(|number| usize::try_from(number).ok())
+            .ok_or_else(|| unread(what))
+    };
+    let removed = |value: &Value| -> Result<Removed, String> {
+        Ok(Removed {
+            html_comments: number(&value["html_comments"], "count of HTML comments")?,
+            characters: number(&value["characters"], "count of characters")?,
+        })
+    };
+    let text = |value: &Value, what: &str| {
+        value
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| unread(what))
+    };
+    let sanitised = |value: &Value, what: &str| -> Result<Sanitised, String> {
+        Ok(Sanitised {
+            text: text(&value["text"], what)?,
+            removed: removed(&value["removed"])?,
+            unclosed: value["unclosed"].as_bool().ok_or_else(|| unread(what))?,
+        })
+    };
+    let comments = value["comments"]
+        .as_array()
+        .ok_or_else(|| unread("comments"))?
+        .iter()
+        .map(|comment| {
+            let content = &comment["content"];
+            let content = match content.get("over_cap") {
+                Some(bytes) => Content::OverCap {
+                    bytes: number(bytes, "size of a comment")?,
+                },
+                None => Content::Text {
+                    text: text(&content["text"], "comment")?,
+                    unclosed: content["unclosed"]
+                        .as_bool()
+                        .ok_or_else(|| unread("comment"))?,
+                },
+            };
+            Ok(SnapshotComment {
+                author: text(&comment["author"], "author of a comment")?,
+                created_at: text(&comment["created_at"], "time of a comment")?,
+                removed: removed(&comment["removed"])?,
+                content,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(Snapshot {
+        title: sanitised(&value["title"], "title")?,
+        body: sanitised(&value["body"], "body")?,
+        comments,
+        left_out: number(&value["left_out"], "count of comments left out")?,
+        snapshot_sha256: stored.snapshot_sha256.clone(),
+        title_body_sha256: stored.title_body_sha256.clone(),
+    })
+}
+
 /// `sf run <target>`: runs the command, writes the report to stdout, as
 /// JSON where `json` holds, and exits as CLI-3 says.
 pub fn main(target: &str, json: bool) -> ExitCode {
@@ -1645,6 +2062,13 @@ pub fn main(target: &str, json: bool) -> ExitCode {
         Err(error) => return fail(format!("cannot start the runtime: {error}")),
     };
     let mut ids = Uuid7::new(SystemClock);
+    // A level that this host cannot provide fails the session and nothing
+    // before it, so that the token is still read first (SEC-7, SEC-13).
+    let backend =
+        sandbox_exec::backend(sandbox_exec::level(&config)).map_err(|error| error.to_string());
+    let git = factory_git::GitCli::new(
+        sandbox_exec::on_the_path("git").unwrap_or_else(|| PathBuf::from("/usr/bin/git")),
+    );
     let report = runtime.block_on(run(
         &config,
         &target,
@@ -1654,6 +2078,17 @@ pub fn main(target: &str, json: bool) -> ExitCode {
             triple: HostTriple::THIS,
             clock: &SystemClock,
             ids: &mut ids,
+            sessions: Some(Sessions {
+                sandbox: backend.as_ref().map(AsRef::as_ref).map_err(String::as_str),
+                connect: implement::resolve,
+                git: &git,
+                remote: &implement::github_remote,
+                agent: implement::Agent::Claude {
+                    tested: factory_agent::claude::TESTED_RANGE,
+                },
+                idle: crate::session::IDLE,
+                batch_interval: crate::session::BATCH_INTERVAL,
+            }),
         },
     ));
     if json {

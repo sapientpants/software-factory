@@ -744,3 +744,26 @@ async fn a_recursive_tree_lists_every_entry_below_it_by_its_path() {
         assert_eq!(paths(&flat), ["a", "e"], "{query}");
     }
 }
+
+#[tokio::test]
+async fn a_commit_under_a_given_sha_is_the_head_and_names_its_tree() {
+    let world = world().await;
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    world
+        .fake
+        .commit_as(SCRATCH, sha, &[("README.md", Entry::File(b"hello\n"))]);
+
+    let reference = body(
+        &world
+            .get(&format!("/repos/{SCRATCH}/git/ref/heads/main"))
+            .await,
+    );
+    assert_eq!(reference["object"]["sha"], sha);
+    assert_eq!(world.fake.branch(SCRATCH, "main").as_deref(), Some(sha));
+    let tree = body(
+        &world
+            .get(&format!("/repos/{SCRATCH}/git/trees/{sha}"))
+            .await,
+    );
+    assert_eq!(tree["tree"][0]["path"], "README.md");
+}

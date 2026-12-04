@@ -108,6 +108,17 @@ impl Git {
         commit
     }
 
+    /// Commits a tree of `files` as [`Git::commit`] does, with the commit
+    /// under `sha`.
+    pub(super) fn commit_as(&mut self, sha: &str, files: &[(&str, Entry<'_>)]) {
+        let made_up = self.commit(files);
+        if let Some(commit) = self.objects.remove(&made_up) {
+            self.objects.insert(sha.to_owned(), commit);
+        }
+        let branch = self.default_branch().to_owned();
+        self.branches.insert(branch, sha.to_owned());
+    }
+
     fn tree(&mut self, directory: &BTreeMap<&str, Draft<'_>>) -> String {
         let mut entries = Vec::new();
         for (name, draft) in directory {

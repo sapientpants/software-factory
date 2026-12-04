@@ -167,6 +167,15 @@ impl Store for SqliteStore {
         })
     }
 
+    fn activities(&self, run: RunId) -> Result<Vec<ActivityRow>, StoreError> {
+        self.call(move |db| {
+            let mut statement =
+                db.prepare("SELECT * FROM activities WHERE run_id = ?1 ORDER BY seq")?;
+            let rows = statement.query_map([codec::run_id(run)], read_activity)?;
+            rows.map(|row| row?).collect()
+        })
+    }
+
     fn spend(&self, run: RunId) -> Result<Vec<SpendRecord>, StoreError> {
         self.call(move |db| {
             let mut statement = db.prepare("SELECT * FROM spend WHERE run_id = ?1 ORDER BY id")?;
@@ -214,6 +223,7 @@ fn commit(tx: &Transaction<'_>, transition: &Transition) -> Result<(), StoreErro
         Some(ActivityWrite::Start(activity)) => start_activity(tx, run, activity)?,
         Some(ActivityWrite::End { id, end }) => end_activity(tx, run, *id, end)?,
         Some(ActivityWrite::Abandon { id, at }) => abandon_activity(tx, run, *id, *at)?,
+        Some(ActivityWrite::Process { id, process }) => record_process(tx, run, *id, *process)?,
         None => {}
     }
     for record in &transition.spend {
@@ -453,6 +463,31 @@ fn abandon_activity(
         (codec::run_id(id.run), id.seq, at.0),
     )?;
     if abandoned == 0 {
+        return Err(StoreError::ActivityNotLive(id));
+    }
+    Ok(())
+}
+
+/// Writes the first process of a live row that holds none yet (AG-15).
+fn record_process(
+    tx: &Transaction<'_>,
+    run: RunId,
+    id: ActivityId,
+    process: ProcessRecord,
+) -> Result<(), StoreError> {
+    same_run(run, id.run)?;
+    let recorded = tx.execute(
+        "UPDATE activities SET pid = ?3, pgid = ?4, process_start = ?5
+         WHERE run_id = ?1 AND seq = ?2 AND state = 'live' AND pid IS NULL",
+        (
+            codec::run_id(id.run),
+            id.seq,
+            process.pid,
+            process.pgid,
+            process.start_time,
+        ),
+    )?;
+    if recorded == 0 {
         return Err(StoreError::ActivityNotLive(id));
     }
     Ok(())

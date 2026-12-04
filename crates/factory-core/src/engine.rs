@@ -1570,7 +1570,8 @@ impl Step<'_> {
 
 /// The return of ORCH-10 for an outcome of an implementer session that
 /// returned no result to capture, if it is one.
-fn session_return(outcome: &ActivityOutcome) -> Option<Return> {
+#[must_use]
+pub fn session_return(outcome: &ActivityOutcome) -> Option<Return> {
     match outcome {
         ActivityOutcome::Failed => Some(Return::AgentFailed),
         ActivityOutcome::Stalled => Some(Return::Stalled),

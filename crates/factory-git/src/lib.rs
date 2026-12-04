@@ -27,6 +27,7 @@ pub use diff::{Change, Mode, Side};
 pub use factory_core::integrity::Entry;
 pub use factory_sandbox::SandboxInstance;
 pub use names::{Branch, Oid, Remote};
+pub use tree::{Entry as TreeEntry, Tree as Listing};
 
 /// The git operations of the host (9.2, WS-8).
 pub trait Git: Send + Sync {
@@ -99,6 +100,24 @@ pub trait Git: Send + Sync {
         repository: &Path,
         commit: &Oid,
     ) -> impl Future<Output = Result<Oid, Error>> + Send;
+
+    /// The entries of the tree of `commit` in the bare repository
+    /// `repository`, at every depth, by path: what the host reads of a
+    /// commit as data, the instruction set at the policy commit among it
+    /// (AG-2b, INV-2).
+    fn listing(
+        &self,
+        repository: &Path,
+        commit: &Oid,
+    ) -> impl Future<Output = Result<Listing, Error>> + Send;
+
+    /// The bytes of the blob `blob` of the bare repository `repository`, read
+    /// from its object database as data (INV-2).
+    fn read_blob(
+        &self,
+        repository: &Path,
+        blob: &Oid,
+    ) -> impl Future<Output = Result<Vec<u8>, Error>> + Send;
 
     /// Builds a candidate's tree from the workspace by steps 1 to 3 of 9.4,
     /// once `subject` passes the subject rule of 9.4: the scan, the staging

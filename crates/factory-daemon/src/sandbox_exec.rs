@@ -413,6 +413,29 @@ impl Layout {
         })
     }
 
+    /// Creates the directories of the stage execution `id` below `parent`, a
+    /// directory below the data directory: `exec/<seq>/` of a run (9.1),
+    /// with the target directory `target` where the stage execution shares
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// Where a directory cannot be created, or the root exists already.
+    pub fn create_at(parent: &Path, id: &str, target: Option<&Path>) -> Result<Self, Error> {
+        let layout = Self::new_in(parent, id, target);
+        match layout.create_dirs() {
+            Ok(()) => Ok(layout),
+            Err(CreateError::Taken) => Err(Error::Host {
+                what: format!("create {}", layout.root.display()),
+                source: std::io::ErrorKind::AlreadyExists.into(),
+            }),
+            Err(CreateError::Failed(error)) => {
+                let _ = layout.remove();
+                Err(error)
+            }
+        }
+    }
+
     /// Removes the root and what it holds, the new home and the new target
     /// directory among them, also where a worker left a directory that its
     /// owner cannot write. The target directory that `--target` names lies

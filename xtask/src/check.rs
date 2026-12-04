@@ -48,7 +48,8 @@ fn steps() -> Vec<Step> {
         // The sandbox tests of 19.4 at level `process`, a step of their own:
         // those of the backend, those of the staging step of capture, which
         // runs in an instance of it (9.4), and those of `sf sandbox exec`,
-        // which joins it with the egress proxy (CLI-6).
+        // which joins it with the egress proxy (CLI-6), and that of `sf run`,
+        // which runs an implementer session in it (7.3).
         // They are ignored unless the variable says the level, so the run
         // above runs none of them (DEV-2a). A check that creates a sandbox
         // does not run in a worker's (SEC-6b), so there the step is not run
@@ -67,6 +68,8 @@ fn steps() -> Vec<Step> {
                 "factory-daemon",
                 "--test",
                 "sandbox",
+                "--test",
+                "run_implement",
             ],
         )
         .with_variable(SANDBOX_TESTS.0, SANDBOX_TESTS.1)
@@ -719,7 +722,7 @@ mod tests {
         assert_eq!(
             sandbox,
             "SF_SANDBOX_TESTS='process' cargo nextest run --locked --package factory-sandbox \
-             --package factory-git --package factory-daemon --test sandbox"
+             --package factory-git --package factory-daemon --test sandbox --test run_implement"
         );
         assert!(!on_the_mac.contains(&sandbox), "{on_the_mac:?}");
         // The plain test run sets no variable, so it runs none of the

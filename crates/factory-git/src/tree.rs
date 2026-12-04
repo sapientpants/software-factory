@@ -10,13 +10,13 @@ use crate::capture::{Rejection, TreePath};
 
 /// An entry of a tree, as `ls-tree -r -t -l` lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Entry {
+pub struct Entry {
     /// The mode, as git prints it: `100644`, `040000` and so on.
-    pub(crate) mode: String,
+    pub mode: String,
     /// The object name.
-    pub(crate) oid: String,
+    pub oid: String,
     /// The size of a blob; 0 for a tree or a commit.
-    pub(crate) size: u64,
+    pub size: u64,
 }
 
 impl Entry {
@@ -26,7 +26,7 @@ impl Entry {
 }
 
 /// The entries of a tree at every depth, by path.
-pub(crate) type Tree = BTreeMap<Vec<u8>, Entry>;
+pub type Tree = BTreeMap<Vec<u8>, Entry>;
 
 /// Every entry whose mode is not one that a candidate may hold: a regular
 /// file, an executable file or a symbolic link, beside the trees that hold

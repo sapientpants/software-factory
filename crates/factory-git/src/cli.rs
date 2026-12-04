@@ -12,9 +12,10 @@ use std::process::ExitStatus;
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 
-use crate::capture::{Candidate, CaptureDirs, Captured, Limits, Rejection, Trees};
+use crate::capture::{Candidate, CaptureDirs, Captured, LISTING_CAP, Limits, Rejection, Trees};
 use crate::diff::Change;
 use crate::names::{Branch, Oid, Remote, absolute};
+use crate::tree::Tree as Listing;
 use crate::{Error, Git};
 use factory_core::integrity::Entry;
 
@@ -387,6 +388,26 @@ impl Git for GitCli {
 
     async fn tree_of(&self, repository: &Path, commit: &Oid) -> Result<Oid, Error> {
         GitCli::tree_of(self, repository, commit).await
+    }
+
+    async fn listing(&self, repository: &Path, commit: &Oid) -> Result<Listing, Error> {
+        let dir = option("--git-dir=", absolute(repository)?);
+        self.entries(&dir, &[], commit).await
+    }
+
+    async fn read_blob(&self, repository: &Path, blob: &Oid) -> Result<Vec<u8>, Error> {
+        let dir = option("--git-dir=", absolute(repository)?);
+        let args: [&OsStr; 4] = [
+            dir.as_os_str(),
+            "cat-file".as_ref(),
+            "blob".as_ref(),
+            blob.as_str().as_ref(),
+        ];
+        Ok(self
+            .raw(&args, &[], None, LISTING_CAP)
+            .await?
+            .checked()?
+            .stdout)
     }
 
     async fn capture(

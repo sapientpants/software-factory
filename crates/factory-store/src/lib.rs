@@ -132,10 +132,10 @@ pub struct ProcessRecord {
     pub start_time: u64,
 }
 
-/// A stage execution that starts: committed as live (ORCH-6), after its
-/// first process is spawned and before the first exec of the stage's
-/// commands in it, so that the row holds the pid that the stop sequence
-/// signals (AG-15).
+/// A stage execution that starts: committed as live (ORCH-6) before the
+/// first exec of the stage's commands. Where its first process is not
+/// spawned yet, the row takes it with [`ActivityWrite::Process`], so that it
+/// holds the pid that the stop sequence signals (AG-15).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewActivity {
     pub id: ActivityId,
@@ -171,6 +171,13 @@ pub enum ActivityWrite {
     End { id: ActivityId, end: ActivityEnd },
     /// The live row is marked abandoned (ORCH-8).
     Abandon { id: ActivityId, at: Timestamp },
+    /// The live row takes its first process, once that is spawned, where it
+    /// was committed without one: the row is live before anything of the
+    /// stage execution is started (AG-15, ORCH-6).
+    Process {
+        id: ActivityId,
+        process: ProcessRecord,
+    },
 }
 
 /// A record of usage, written from a `UsageBatch` (ORCH-4).
@@ -314,7 +321,7 @@ pub trait Store {
     /// [`StoreError::ActiveRunExists`] where a claim meets a non-terminal run
     /// of the issue, [`StoreError::RunMissing`] where the run has no row,
     /// [`StoreError::ActivityNotLive`] where an end or an abandon finds no
-    /// live row, [`StoreError::OtherRun`] where a record is of another run
+    /// live row, or a process finds no live row that lacks one, [`StoreError::OtherRun`] where a record is of another run
     /// than the event, and [`StoreError::Sqlite`] otherwise. Nothing of the
     /// transition is then in the store.
     fn commit(&self, transition: Transition) -> Result<(), StoreError>;
@@ -364,6 +371,15 @@ pub trait Store {
     ///
     /// As [`Store::activity`].
     fn live_activities(&self) -> Result<Vec<ActivityRow>, StoreError>;
+
+    /// Every activity of a run, live, ended or abandoned, in the order of
+    /// their sequence numbers: a new stage execution takes a `<seq>` that
+    /// none of them has (ORCH-8).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::activity`].
+    fn activities(&self, run: RunId) -> Result<Vec<ActivityRow>, StoreError>;
 
     /// The `spend` rows of a run, in the order written.
     ///

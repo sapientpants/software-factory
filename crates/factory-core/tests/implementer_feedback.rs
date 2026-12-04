@@ -123,3 +123,35 @@ fn the_fence_closes_on_the_line_after_the_output() {
     let text = Feedback::Gate(GateFeedback::new("x", Exit::Code(1), "", None, "log")).render();
     assert!(text.contains("```text\n```\n"), "{text}");
 }
+
+/// ORCH-10: a capture that rejects gives each rejection, in a fence that no
+/// path can close, and says that nothing was committed.
+#[test]
+fn a_rejected_capture_lists_each_rejection_in_a_fence() {
+    let text = Feedback::CaptureRejected {
+        rejections: vec![
+            "big.bin: 6000000 bytes, over the limit of a file".into(),
+            "a```b: not a regular file or symbolic link".into(),
+        ],
+    }
+    .render();
+    assert!(text.contains("big.bin: 6000000 bytes"), "{text}");
+    assert!(text.contains("````text\n"), "{text}");
+    assert!(text.contains("nothing was committed"), "{text}");
+    assert!(!text.contains("cut short"), "{text}");
+}
+
+/// ORCH-10: a capture that made the tree it started from says that the
+/// session changed nothing, and gives the feedback that it had been given.
+#[test]
+fn an_unchanged_capture_says_so_with_the_feedback_that_was_given() {
+    let text = Feedback::Unchanged {
+        given: Some("A gate failed.\n".into()),
+    }
+    .render();
+    assert!(text.contains("changed nothing"), "{text}");
+    assert!(text.contains("A gate failed."), "{text}");
+    let text = Feedback::Unchanged { given: None }.render();
+    assert!(text.contains("changed nothing"), "{text}");
+    assert!(text.contains("was given no feedback"), "{text}");
+}

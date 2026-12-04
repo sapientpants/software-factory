@@ -1,8 +1,9 @@
-//! `sf run` from the claim into `implement` (7.3, ORCH-10, ORCH-11), with
-//! the fake agent against `fake-github` (19.4): the run directory, the
-//! session's input from the policy commit, the `activities` row and the
-//! `spend` rows, the setup commands, the egress proxy, and each way in which
-//! a session ends.
+//! `sf run` from the claim into `implement` and `capture` (7.3, 9.4,
+//! ORCH-10, ORCH-11), with the fake agent against `fake-github` (19.4): the
+//! run directory, the session's input from the policy commit, the
+//! `activities` row and the `spend` rows, the setup commands, the egress
+//! proxy, each way in which a session ends, and the candidate that capture
+//! builds or the return that it makes.
 //!
 //! The binary has a harness of its own. Run with [`ROLE`] set it is the
 //! fake agent, and run as `<binary> __supervise ...` or `<binary>
@@ -63,6 +64,14 @@ const SCRATCH: &str = "sapientpants/sf-scratch";
 const HOST: HostTriple = HostTriple::X86_64UnknownLinuxGnu;
 const RUN: RunId = RunId(0x0190_0000_0000_7000_8000_0000_0000_0001);
 const MODEL: &str = "claude-opus-5-5";
+
+/// A setup command that adds a file to the workspace, which capture then
+/// takes into a candidate.
+const ADD_FILE: &str = "printf 'pub fn new() {}\\n' > src/new.rs";
+
+/// The `<cli>/<version>` of the fake agent, which a candidate's trailer
+/// names (5.6).
+const FAKE_CLI: &str = "fake-agent/1.0.0";
 
 const TOOLCHAIN: &str = "[toolchain]\nchannel = \"1.100.0\"\n";
 
@@ -374,6 +383,7 @@ impl World {
         let agent = Agent::Driver {
             driver: &fake,
             mounts: Vec::new(),
+            cli: FAKE_CLI,
         };
         self.run_on(config, number, Ok(&backend), agent, idle).await
     }
@@ -515,6 +525,9 @@ struct OnTheHost {
     pids: PathBuf,
     shim: Option<PathBuf>,
     reaped: std::sync::Mutex<Vec<SandboxRecord>>,
+    /// How long each command of a staging git waits before it starts, so
+    /// that a capture runs into its timeout (9.4).
+    staging_delay: Option<u64>,
 }
 
 impl OnTheHost {
@@ -524,6 +537,7 @@ impl OnTheHost {
             pids: fake.join("pids"),
             shim: None,
             reaped: std::sync::Mutex::default(),
+            staging_delay: None,
         }
     }
 }
@@ -532,6 +546,7 @@ struct Instance {
     pids: Passthrough,
     policy: SandboxPolicy,
     shim: Option<PathBuf>,
+    staging_delay: Option<u64>,
 }
 
 impl Sandbox for OnTheHost {
@@ -554,6 +569,7 @@ impl Sandbox for OnTheHost {
                 pids: Passthrough::new(&self.pids),
                 policy: policy.clone(),
                 shim: self.shim.clone(),
+                staging_delay: self.staging_delay,
             });
             Ok(instance)
         })
@@ -582,14 +598,27 @@ impl SandboxInstance for Instance {
     }
 
     fn command(&self, spec: &ExecSpec) -> Result<factory_proc::Command, factory_sandbox::Error> {
-        let work = self
+        // A capture shows each path at the path that it has on the host, and
+        // its commands run in `/` (WS-8).
+        let cwd = self
             .policy
             .mounts
             .iter()
             .find(|mount| mount.sandbox == Path::new(factory_daemon::sandbox_exec::WORK))
-            .unwrap();
-        let mut command = factory_proc::Command::new(&spec.program);
-        command.args(&spec.args).current_dir(&work.host);
+            .map_or_else(|| spec.dir.clone(), |work| work.host.clone());
+        let mut command = match self.staging_delay {
+            Some(seconds) if spec.program.ends_with("git") => {
+                let mut command = factory_proc::Command::new("/bin/sh");
+                command
+                    .arg("-c")
+                    .arg(format!("sleep {seconds}; exec \"$@\""))
+                    .arg("sh")
+                    .arg(&spec.program);
+                command
+            }
+            _ => factory_proc::Command::new(&spec.program),
+        };
+        command.args(&spec.args).current_dir(&cwd);
         for (key, value) in &spec.env {
             command.env(key, value);
         }
@@ -686,9 +715,33 @@ fn implemented(status: &str, questions: &[&str]) -> Value {
 fn session(report: &Report) -> &SessionReport {
     match &report.outcome {
         Outcome::Implemented { session, .. }
-        | Outcome::Returned { session, .. }
+        | Outcome::Captured {
+            session: Some((_, session)),
+            ..
+        }
+        | Outcome::Returned {
+            session: Some(session),
+            ..
+        }
         | Outcome::Halted {
             halt: Halt::NeedsHuman { session, .. },
+            ..
+        } => session,
+        other => panic!("{other:?}\n{}", report.text()),
+    }
+}
+
+/// The session of a run whose session ended with `success`, after which
+/// capture built a candidate or found nothing changed (ORCH-10).
+fn succeeded(report: &Report) -> &SessionReport {
+    match &report.outcome {
+        Outcome::Captured {
+            session: Some((_, session)),
+            ..
+        }
+        | Outcome::Returned {
+            cause: Return::Unchanged,
+            session: Some(session),
             ..
         } => session,
         other => panic!("{other:?}\n{}", report.text()),
@@ -763,19 +816,28 @@ fn activity(seq: u64) -> ActivityId {
 
 // The tests.
 
-fn a_session_that_succeeds_leaves_the_run_at_capture_with_its_records() {
+fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
     within(async {
-        let world = World::new("ok", &[]);
+        let world = World::new("ok", &[ADD_FILE]);
         let number = world.approved();
         world.script(&[echo(), turn("msg_1"), result(&implemented("success", &[]))]);
         let config = world.config("");
 
         let report = world.run(&config, number).await;
 
-        let Outcome::Implemented { stage, summary, .. } = &report.outcome else {
+        let Outcome::Captured {
+            stage,
+            seq,
+            candidate,
+            tree,
+            session: Some((summary, _)),
+            ..
+        } = &report.outcome
+        else {
             panic!("{:?}\n{}", report.outcome, report.text());
         };
-        assert_eq!(*stage, Stage::Capture);
+        assert_eq!(*stage, Stage::Integrity);
+        assert_eq!(*seq, 1);
         assert_eq!(summary, "Did the thing.");
         let dirs = world.run_dir();
         // 9.1, 9.2: `host.git` and the workspace, from `base_sha`.
@@ -791,6 +853,95 @@ fn a_session_that_succeeds_leaves_the_run_at_capture_with_its_records() {
         assert_eq!(
             std::fs::read_to_string(dirs.workspace().join("src/lib.rs")).unwrap(),
             "pub fn it() {}\n"
+        );
+        // 9.4, 5.6: the candidate in `host.git`, with `base_sha` as its
+        // parent, the App's bot as author and committer at the journalled
+        // date, the session's subject and the host's trailers.
+        let host = |args: &[&str]| {
+            let mut all = vec!["--git-dir=host.git"];
+            all.extend_from_slice(args);
+            git(&dirs.root, &all)
+        };
+        assert_eq!(
+            host(&["rev-parse", &format!("{}^{{tree}}", candidate.0)]),
+            tree.0
+        );
+        assert_eq!(
+            host(&["show", "-s", "--format=%P", &candidate.0]),
+            world.head
+        );
+        assert_eq!(
+            host(&["show", &format!("{}:src/new.rs", candidate.0)]),
+            "pub fn new() {}"
+        );
+        let bot = world.fake.bot(APP).unwrap().id();
+        let identity = format!(
+            "sf-scratch-app[bot] <{bot}+sf-scratch-app[bot]@users.noreply.github.com> 1764000000"
+        );
+        assert_eq!(
+            host(&[
+                "show",
+                "-s",
+                "--format=%an <%ae> %at%n%cn <%ce> %ct",
+                &candidate.0
+            ]),
+            format!("{identity}\n{identity}")
+        );
+        let run_text = run::run_id_text(RUN);
+        assert_eq!(
+            host(&["show", "-s", "--format=%B", &candidate.0]),
+            format!(
+                "Do the thing\n\nFactory-Issue: {number}\nFactory-Run: {run_text}\n\
+                 Factory-Agent: {FAKE_CLI} {MODEL}\n\
+                 Co-authored-by: sapientpants <305936+sapientpants@users.noreply.github.com>\n"
+            )
+        );
+        // ORCH-6: on the row by its SHA and its tree, before any push.
+        let row = world.store().run(RUN).unwrap().unwrap();
+        assert_eq!(
+            row.candidate,
+            Some(factory_store::Candidate {
+                sha: candidate.clone(),
+                tree: tree.clone(),
+            })
+        );
+        assert_eq!(row.captured_tree.as_ref(), Some(tree));
+        assert_eq!(row.pushed_head, None);
+        assert!(
+            !writes(&world)
+                .iter()
+                .any(|write| write.contains("/git/") && !write.ends_with("/git/refs")),
+            "{:?}",
+            writes(&world)
+        );
+        // The capture is a stage execution of its own, ended with the
+        // candidate, and its event holds the parents, the dates and the
+        // message (ORCH-6).
+        let capture = world.store().activity(activity(1)).unwrap().unwrap();
+        assert_eq!(capture.kind, Stage::Capture);
+        assert!(
+            matches!(&capture.state, ActivityState::Ended(end)
+                if end.outcome == ActivityOutcome::Captured(candidate.clone())),
+            "{capture:?}"
+        );
+        let captured = events(&world)
+            .into_iter()
+            .rev()
+            .find(|(kind, _)| kind == "activity_ended")
+            .unwrap()
+            .1;
+        assert_eq!(captured["stage"], "capture");
+        assert_eq!(captured["outcome"], "captured");
+        assert_eq!(captured["next"], "integrity");
+        assert_eq!(captured["candidate"]["sha"], candidate.0.as_str());
+        assert_eq!(captured["candidate"]["parents"][0], world.head.as_str());
+        assert_eq!(captured["candidate"]["author_date"], 1_764_000_000);
+        assert_eq!(captured["candidate"]["committer_date"], 1_764_000_000);
+        assert!(
+            captured["candidate"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Do the thing\n\nFactory-Issue: ")
         );
         // AG-2a: the instruction set at the policy commit, in the system
         // prompt file of the stage execution.
@@ -830,7 +981,7 @@ fn a_session_that_succeeds_leaves_the_run_at_capture_with_its_records() {
         assert_eq!(spend[0].activity, activity(0));
         assert_eq!(spend[0].usage.input_tokens, 100);
         let run = store.run(RUN).unwrap().unwrap();
-        assert_eq!(run.stage, Stage::Capture);
+        assert_eq!(run.stage, Stage::Integrity);
         assert_eq!(run.spend.input_tokens, 100);
         assert_eq!(run.feedback, None);
         // 9.1: the notes of the result, and the result itself.
@@ -849,8 +1000,9 @@ fn a_session_that_succeeds_leaves_the_run_at_capture_with_its_records() {
         let text = report.text();
         let session = session(&report);
         for part in [
-            "status `success`".to_owned(),
-            "`capture`".to_owned(),
+            format!("built the candidate {}", candidate.0),
+            "`integrity`".to_owned(),
+            format!("tree: {}", tree.0),
             "summary: Did the thing.".to_owned(),
             format!("session: {} (stage execution 0)", session.uuid),
             format!("events: {}", dirs.root.join("events.jsonl").display()),
@@ -867,8 +1019,11 @@ fn a_session_that_succeeds_leaves_the_run_at_capture_with_its_records() {
         }
         let json = json(&report);
         assert_eq!(json["ok"], false);
-        assert_eq!(json["outcome"], "implemented");
-        assert_eq!(json["stage"], "capture");
+        assert_eq!(json["outcome"], "captured");
+        assert_eq!(json["stage"], "integrity");
+        assert_eq!(json["seq"], 1);
+        assert_eq!(json["candidate"], candidate.0.as_str());
+        assert_eq!(json["tree"], tree.0.as_str());
         assert_eq!(json["summary"], "Did the thing.");
         assert_eq!(json["session"]["seq"], 0);
         assert_eq!(json["session"]["session_id"], session.uuid.as_str());
@@ -1177,9 +1332,7 @@ fn run_again_after_a_return_a_fresh_session_has_the_feedback_in_its_handoff() {
         world.script(&[echo(), result(&implemented("success", &[]))]);
         let second = world.run(&config, number).await;
 
-        let Outcome::Implemented { session, .. } = &second.outcome else {
-            panic!("{:?}\n{}", second.outcome, second.text());
-        };
+        let session = succeeded(&second);
         assert_ne!(session.uuid, first_session);
         assert_eq!(session.seq, 1);
         let lines = recorded(&dirs);
@@ -1206,7 +1359,8 @@ fn run_again_after_a_return_a_fresh_session_has_the_feedback_in_its_handoff() {
         assert!(prompts[1].contains("Next: polish the thing."));
         assert!(dirs.workspace().join("left.txt").exists());
         // Each session has an activity of its own, with the whole of its
-        // limits: the second ended in `success`.
+        // limits: the second ended in `success`, and the capture that
+        // followed it has one too.
         let store = world.store();
         let rows = store.activities(RUN).unwrap();
         let outcomes: Vec<_> = rows
@@ -1217,8 +1371,12 @@ fn run_again_after_a_return_a_fresh_session_has_the_feedback_in_its_handoff() {
             })
             .collect();
         assert_eq!(
-            outcomes,
+            outcomes[..2],
             [ActivityOutcome::Failed, ActivityOutcome::Succeeded]
+        );
+        assert!(
+            matches!(outcomes[2], ActivityOutcome::Captured(_)),
+            "{outcomes:?}"
         );
         // The session ids are in the events that made the rows live.
         let config_dirs: Vec<_> = [0, 1]
@@ -1325,6 +1483,7 @@ fn a_level_that_the_host_cannot_provide_claims_nothing() {
                 Agent::Driver {
                     driver: &fake,
                     mounts: Vec::new(),
+                    cli: FAKE_CLI,
                 },
                 Duration::from_secs(3_600),
             )
@@ -1356,6 +1515,7 @@ fn a_level_that_the_host_cannot_provide_claims_nothing() {
                 Agent::Driver {
                     driver: &fake,
                     mounts: Vec::new(),
+                    cli: FAKE_CLI,
                 },
                 Duration::from_secs(3_600),
             )
@@ -1372,10 +1532,7 @@ fn a_level_that_the_host_cannot_provide_claims_nothing() {
         std::fs::create_dir_all(&stale).unwrap();
         std::fs::write(stale.join("left"), "").unwrap();
         let report = world.run(&config, number).await;
-        let Outcome::Implemented { session, .. } = &report.outcome else {
-            panic!("{:?}\n{}", report.outcome, report.text());
-        };
-        assert_eq!(session.seq, 0);
+        assert_eq!(succeeded(&report).seq, 0);
         assert!(!stale.join("left").exists());
     });
 }
@@ -1400,6 +1557,7 @@ fn a_session_that_cannot_start_ends_its_activity_as_abandoned() {
                 Agent::Driver {
                     driver: &fake,
                     mounts: Vec::new(),
+                    cli: FAKE_CLI,
                 },
                 Duration::from_secs(3_600),
             )
@@ -1434,13 +1592,361 @@ fn a_workspace_that_is_gone_is_created_again_from_base_sha() {
         world.script(&[echo(), result(&implemented("success", &[]))]);
         let report = world.run(&config, number).await;
 
+        succeeded(&report);
+        assert_eq!(git(&dirs.workspace(), &["rev-parse", "HEAD"]), world.head);
+    });
+}
+
+// Capture (9.4, ORCH-10, ORCH-11).
+
+/// A setup command that leaves a FIFO in the workspace, which the scan of
+/// capture rejects (9.4 step 1).
+const ADD_FIFO: &str = "/usr/bin/mkfifo pipe";
+
+/// A setup command that adds a line to a file at each session, so that each
+/// round changes the workspace.
+const ADD_LINE: &str = "echo round >> rounds.txt";
+
+/// [`implemented`] with `subject` as the commit subject.
+fn implemented_with_subject(subject: &str) -> Value {
+    let mut result = implemented("success", &[]);
+    result["commit_subject"] = json!(subject);
+    result
+}
+
+/// The run row.
+fn run_row(world: &World) -> factory_store::RunRow {
+    world.store().run(RUN).unwrap().unwrap()
+}
+
+/// The number of commits in the run's `host.git`, reachable or not.
+fn commits(dirs: &RunDir) -> usize {
+    git(
+        &dirs.root,
+        &[
+            "--git-dir=host.git",
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objecttype)",
+        ],
+    )
+    .lines()
+    .filter(|kind| *kind == "commit")
+    .count()
+}
+
+fn a_rejected_path_returns_to_implement_and_moves_the_verify_counter() {
+    within(async {
+        let world = World::new("cap-rej", &[ADD_FIFO]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let config = world.config("");
+
+        let report = world.run(&config, number).await;
+
+        let (cause, feedback) = returned(&report);
+        assert_eq!(cause, Return::CaptureRejected);
+        let dirs = world.run_dir();
+        assert_eq!(feedback, dirs.feedback().join("1-capture.md"));
+        let text = std::fs::read_to_string(&feedback).unwrap();
         assert!(
-            matches!(report.outcome, Outcome::Implemented { .. }),
-            "{:?}\n{}",
-            report.outcome,
+            text.contains("pipe: not a regular file, directory or symbolic link"),
+            "{text}"
+        );
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::Implement);
+        assert_eq!(row.candidate, None);
+        assert_eq!(row.captured_tree, None);
+        assert_eq!(row.feedback.as_deref(), Some("1-capture.md"));
+        assert_eq!(row.rounds.verify, 1);
+        assert_eq!(commits(&dirs), 1);
+        let capture = world.store().activity(activity(1)).unwrap().unwrap();
+        assert!(
+            matches!(&capture.state, ActivityState::Ended(end)
+                if end.outcome == ActivityOutcome::GateFailed),
+            "{capture:?}"
+        );
+        let json = json(&report);
+        assert_eq!(json["reason"], "capture_rejected");
+        assert!(json["session"].is_object(), "{json}");
+        assert!(
+            report
+                .text()
+                .contains("capture rejected a path or the subject"),
+            "{}",
             report.text()
         );
-        assert_eq!(git(&dirs.workspace(), &["rev-parse", "HEAD"]), world.head);
+    });
+}
+
+fn a_subject_that_breaks_the_rule_returns_to_implement_with_the_rule() {
+    within(async {
+        let world = World::new("cap-subj", &[ADD_FILE]);
+        let number = world.approved();
+        world.script(&[
+            echo(),
+            result(&implemented_with_subject("Do the thing [skip ci]")),
+        ]);
+        let config = world.config("");
+
+        let report = world.run(&config, number).await;
+
+        let (cause, feedback) = returned(&report);
+        assert_eq!(cause, Return::CaptureRejected);
+        let text = std::fs::read_to_string(&feedback).unwrap();
+        assert!(text.contains("the skip token [skip ci]"), "{text}");
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::Implement);
+        assert_eq!(row.candidate, None);
+        assert_eq!(row.rounds.verify, 1);
+        assert_eq!(commits(&world.run_dir()), 1);
+    });
+}
+
+fn a_session_that_changed_nothing_returns_with_the_feedback_it_was_given() {
+    within(async {
+        let world = World::new("cap-same", &[]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("failed", &[]))]);
+        let config = world.config("");
+        let (_, given) = returned(&world.run(&config, number).await);
+        let given = std::fs::read_to_string(given).unwrap();
+
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let report = world.run(&config, number).await;
+
+        let (cause, feedback) = returned(&report);
+        assert_eq!(cause, Return::Unchanged);
+        let dirs = world.run_dir();
+        assert_eq!(feedback, dirs.feedback().join("2-capture.md"));
+        let text = std::fs::read_to_string(&feedback).unwrap();
+        assert!(text.contains("changed nothing"), "{text}");
+        assert!(text.contains(given.trim_end()), "{text}");
+        // No commit is made, and no counter moves (ORCH-10).
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::Implement);
+        assert_eq!(row.candidate, None);
+        assert_eq!(row.captured_tree, None);
+        assert_eq!(row.rounds, factory_core::engine::Rounds::default());
+        assert_eq!(row.feedback.as_deref(), Some("2-capture.md"));
+        assert_eq!(commits(&dirs), 1);
+        assert_eq!(json(&report)["reason"], "unchanged");
+    });
+}
+
+fn a_capture_over_its_timeout_stops_the_run_and_the_next_starts_capture_over() {
+    within(async {
+        let world = World::new("cap-time", &[ADD_FILE]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let slow = world.config("[limits.capture]\ntimeout_secs = 1\n");
+        let fake = FakeAgent {
+            program: std::env::current_exe().unwrap(),
+            script: world.fake_dir().join("script"),
+            pids: world.fake_dir().join("pids"),
+        };
+        let backend = OnTheHost {
+            staging_delay: Some(3),
+            ..OnTheHost::new(&world.fake_dir())
+        };
+
+        let report = world
+            .run_on(
+                &slow,
+                number,
+                Ok(&backend),
+                Agent::Driver {
+                    driver: &fake,
+                    mounts: Vec::new(),
+                    cli: FAKE_CLI,
+                },
+                Duration::from_secs(3_600),
+            )
+            .await;
+
+        let Outcome::Halted {
+            stage: Stage::Capture,
+            halt: Halt::CaptureTimedOut { seconds: 1 },
+            ..
+        } = &report.outcome
+        else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert!(
+            report.text().contains("`capture` starts over"),
+            "{}",
+            report.text()
+        );
+        assert_eq!(json(&report)["reason"], "capture_timed_out");
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::Capture);
+        assert_eq!(row.candidate, None);
+        assert!(matches!(
+            world.store().activity(activity(1)).unwrap().unwrap().state,
+            ActivityState::Abandoned { .. }
+        ));
+
+        // A run directory without its workspace has nothing to capture, and
+        // the run keeps its stage.
+        let dirs = world.run_dir();
+        let aside = dirs.root.join("workspace.aside");
+        std::fs::rename(dirs.workspace(), &aside).unwrap();
+        let report = world.run(&world.config(""), number).await;
+        let Outcome::Failed(why) = &report.outcome else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert!(why.contains("nothing to capture"), "{why}");
+        assert_eq!(run_row(&world).stage, Stage::Capture);
+        std::fs::rename(&aside, dirs.workspace()).unwrap();
+
+        let report = world.run(&world.config(""), number).await;
+
+        let Outcome::Captured { seq, session, .. } = &report.outcome else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(*seq, 2);
+        // No session ran in this `sf run`.
+        assert_eq!(*session, None);
+        assert!(run_row(&world).candidate.is_some());
+    });
+}
+
+fn killed_during_capture_the_next_run_reaps_it_and_captures_again() {
+    within(async {
+        let world = World::new("cap-kill", &[ADD_FILE]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.for_sf_run(number);
+
+        world.sf_run_process(Some("capture-live")).await;
+
+        {
+            let store = world.store();
+            let live = store.live_activities().unwrap();
+            assert_eq!(live.len(), 1, "{live:?}");
+            assert_eq!(live[0].id, activity(1));
+            assert_eq!(live[0].kind, Stage::Capture);
+            assert_eq!(store.run(RUN).unwrap().unwrap().candidate, None);
+        }
+        let written = writes(&world);
+
+        let report = world.run(&world.config(""), number).await;
+
+        assert_eq!(report.reaped.len(), 1, "{}", report.text());
+        assert_eq!(report.reaped[0].activity, activity(1));
+        let Outcome::Captured { seq, candidate, .. } = &report.outcome else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(*seq, 2);
+        assert_eq!(run_row(&world).candidate.unwrap().sha, *candidate);
+        assert!(matches!(
+            world.store().activity(activity(1)).unwrap().unwrap().state,
+            ActivityState::Abandoned { .. }
+        ));
+        assert_eq!(writes(&world), written);
+    });
+}
+
+fn killed_between_the_steps_of_a_capture_return_moves_the_counter_once() {
+    within(async {
+        let world = World::new("cap-kret", &[ADD_FIFO]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.for_sf_run(number);
+
+        world.sf_run_process(Some("capture-return-feedback")).await;
+
+        let dirs = world.run_dir();
+        assert!(dirs.feedback().join("1-capture.md").exists());
+        {
+            let row = run_row(&world);
+            assert_eq!(row.stage, Stage::Capture);
+            assert_eq!(row.rounds.verify, 0);
+        }
+
+        let report = world.run(&world.config(""), number).await;
+
+        let (cause, feedback) = returned(&report);
+        assert_eq!(cause, Return::CaptureRejected);
+        assert_eq!(feedback, dirs.feedback().join("2-capture.md"));
+        let row = run_row(&world);
+        assert_eq!(row.rounds.verify, 1);
+        assert_eq!(row.feedback.as_deref(), Some("2-capture.md"));
+    });
+}
+
+/// 19.4: a capture that was cut off after a return is made again, and no
+/// earlier candidate reaches a gate.
+fn a_capture_cut_off_after_a_return_is_made_again_from_the_last_tree() {
+    within(async {
+        let world = World::new("cap-again", &[ADD_LINE]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let config = world.config("");
+        let Outcome::Captured {
+            candidate: first,
+            tree: first_tree,
+            ..
+        } = world.run(&config, number).await.outcome
+        else {
+            panic!("no first candidate");
+        };
+        // The return of a failed gate as step 3 of ORCH-10 writes it: at
+        // `implement`, with no candidate and with the tree that the
+        // workspace was captured from.
+        {
+            use factory_store::{NewEvent, RunWrite, Transition};
+            let store = world.store();
+            let mut row = store.run(RUN).unwrap().unwrap();
+            row.stage = Stage::Implement;
+            row.candidate = None;
+            row.rounds.verify += 1;
+            store
+                .commit(
+                    Transition::event(NewEvent {
+                        run: RUN,
+                        at: Timestamp(9),
+                        kind: "returned".to_owned(),
+                        detail: "{}".to_owned(),
+                    })
+                    .with_run(RunWrite::Update(row)),
+                )
+                .unwrap();
+        }
+        world.for_sf_run(number);
+
+        world.sf_run_process(Some("capture-live")).await;
+
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::Capture);
+        assert_eq!(row.candidate, None);
+        assert_eq!(row.captured_tree.as_ref(), Some(&first_tree));
+
+        let report = world.run(&config, number).await;
+
+        let Outcome::Captured {
+            candidate, tree, ..
+        } = &report.outcome
+        else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_ne!(*candidate, first);
+        let dirs = world.run_dir();
+        assert_eq!(
+            git(
+                &dirs.root,
+                &[
+                    "--git-dir=host.git",
+                    "show",
+                    &format!("{}:rounds.txt", candidate.0)
+                ]
+            ),
+            "round\nround"
+        );
+        let row = run_row(&world);
+        assert_eq!(row.candidate.unwrap().sha, *candidate);
+        assert_eq!(row.captured_tree.as_ref(), Some(tree));
+        assert_eq!(row.rounds.verify, 1);
     });
 }
 
@@ -1577,10 +2083,7 @@ fn every_live_activity_of_the_store_is_reaped_before_a_stage_starts() {
 
         let report = world.run(&config, number).await;
 
-        let Outcome::Implemented { session, .. } = &report.outcome else {
-            panic!("{:?}\n{}", report.outcome, report.text());
-        };
-        assert_eq!(session.seq, 0);
+        assert_eq!(succeeded(&report).seq, 0);
         assert_eq!(report.reaped.len(), 1, "{:?}", report.reaped);
         let reaped = &report.reaped[0];
         assert_eq!(reaped.activity, ActivityId { run: other, seq: 3 });
@@ -1689,6 +2192,7 @@ fn sigint_during_the_session_stops_it_and_records_it_as_ended() {
                 Agent::Driver {
                     driver: &fake,
                     mounts: Vec::new(),
+                    cli: FAKE_CLI,
                 },
                 Duration::from_secs(3_600),
                 &shutdown,
@@ -1736,10 +2240,7 @@ fn sigint_during_the_session_stops_it_and_records_it_as_ended() {
         // Run again, a fresh session is told that the last one was cut off.
         world.script(&[echo(), result(&implemented("success", &[]))]);
         let again = world.run(&config, number).await;
-        let Outcome::Implemented { session, .. } = &again.outcome else {
-            panic!("{:?}\n{}", again.outcome, again.text());
-        };
-        assert_eq!(session.seq, 1);
+        assert_eq!(succeeded(&again).seq, 1);
         assert_eq!(again.reaped, []);
         let prompts = prompts(&dirs);
         assert!(!prompts[0].contains(CUT_OFF));
@@ -1776,6 +2277,7 @@ fn sigint_during_a_setup_command_stops_it_and_starts_no_session() {
                 Agent::Driver {
                     driver: &fake,
                     mounts: Vec::new(),
+                    cli: FAKE_CLI,
                 },
                 Duration::from_secs(3_600),
                 &shutdown,
@@ -1828,6 +2330,7 @@ fn sigint_before_the_claim_claims_nothing() {
                 Agent::Driver {
                     driver: &fake,
                     mounts: Vec::new(),
+                    cli: FAKE_CLI,
                 },
                 Duration::from_secs(3_600),
                 &shutdown,
@@ -1992,6 +2495,7 @@ fn be_sf_run(dir: &Path) -> ExitCode {
                 agent: Agent::Driver {
                     driver: &fake,
                     mounts: Vec::new(),
+                    cli: FAKE_CLI,
                 },
                 idle: Duration::from_secs(3_600),
                 batch_interval: Duration::ZERO,
@@ -2050,9 +2554,13 @@ fn killed_during_implement_leaves_no_worker_and_the_next_run_reaps_it() {
 
         assert_eq!(report.reaped.len(), 1, "{}", report.text());
         assert_eq!(report.reaped[0].activity, activity(0));
-        let Outcome::Implemented { session, .. } = &report.outcome else {
-            panic!("{:?}\n{}", report.outcome, report.text());
-        };
+        // The file that the first session left is captured.
+        assert!(
+            matches!(report.outcome, Outcome::Captured { .. }),
+            "{}",
+            report.text()
+        );
+        let session = succeeded(&report);
         // A new stage execution: a new `<seq>`, home and session id.
         assert_eq!(session.seq, 1);
         assert_ne!(json!(session.uuid), killed_session);
@@ -2135,12 +2643,15 @@ mod linux {
         within(async {
             let installed = Path::new(&std::env::var_os("HOME").expect("HOME is set"))
                 .join(format!(".sf-run-implement-{}", std::process::id()));
-            let dir = Path::new("/tmp").join(format!("sfi-{}-bwrap", std::process::id()));
+            // Capture shows the run's directories at the paths that they have
+            // on the host, and the sandbox shows none below `/tmp` (SEC-6c).
+            let dir = Path::new("/var/tmp").join(format!("sfi-{}-bwrap", std::process::id()));
             let world = World::in_dirs(
                 dir,
                 installed.clone(),
                 &[
                     "test \"$SF_SANDBOX\" = process && test -n \"$SF_BASE_SHA\" && test \"$PWD\" = /work",
+                    super::ADD_FILE,
                 ],
             );
             let number = world.approved();
@@ -2171,10 +2682,16 @@ mod linux {
                 )
                 .await;
 
-            let Outcome::Implemented { stage, session, .. } = &report.outcome else {
+            let Outcome::Captured {
+                stage,
+                candidate,
+                session: Some((_, session)),
+                ..
+            } = &report.outcome
+            else {
                 panic!("{:?}\n{}", report.outcome, report.text());
             };
-            assert_eq!(*stage, Stage::Capture);
+            assert_eq!(*stage, Stage::Integrity);
             assert_eq!(session.denied, 0);
             let dirs = world.run_dir();
             assert_eq!(git(&dirs.workspace(), &["rev-parse", "HEAD"]), world.head);
@@ -2186,7 +2703,26 @@ mod linux {
             let sandbox: serde_json::Value = serde_json::from_str(&row.sandbox).unwrap();
             assert_eq!(sandbox["level"], "process");
             assert!(row.process.is_some_and(|process| process.start_time > 0));
-            assert_eq!(json(&report)["outcome"], "implemented");
+            // The capture, in an instance of its own at the same level (9.4).
+            let capture = store
+                .activity(factory_core::engine::ActivityId { run: RUN, seq: 1 })
+                .unwrap()
+                .unwrap();
+            assert_eq!(capture.kind, Stage::Capture);
+            let sandbox: serde_json::Value = serde_json::from_str(&capture.sandbox).unwrap();
+            assert_eq!(sandbox["level"], "process");
+            assert_eq!(
+                git(
+                    &dirs.root,
+                    &[
+                        "--git-dir=host.git",
+                        "show",
+                        &format!("{}:src/new.rs", candidate.0)
+                    ]
+                ),
+                "pub fn new() {}"
+            );
+            assert_eq!(json(&report)["outcome"], "captured");
             let _ = std::fs::remove_dir_all(&installed);
         });
     }
@@ -2200,8 +2736,36 @@ mod linux {
 /// The tests that run on every host.
 const TESTS: &[(&str, fn())] = &[
     (
-        "a_session_that_succeeds_leaves_the_run_at_capture_with_its_records",
-        a_session_that_succeeds_leaves_the_run_at_capture_with_its_records,
+        "a_rejected_path_returns_to_implement_and_moves_the_verify_counter",
+        a_rejected_path_returns_to_implement_and_moves_the_verify_counter,
+    ),
+    (
+        "a_subject_that_breaks_the_rule_returns_to_implement_with_the_rule",
+        a_subject_that_breaks_the_rule_returns_to_implement_with_the_rule,
+    ),
+    (
+        "a_session_that_changed_nothing_returns_with_the_feedback_it_was_given",
+        a_session_that_changed_nothing_returns_with_the_feedback_it_was_given,
+    ),
+    (
+        "a_capture_over_its_timeout_stops_the_run_and_the_next_starts_capture_over",
+        a_capture_over_its_timeout_stops_the_run_and_the_next_starts_capture_over,
+    ),
+    (
+        "killed_during_capture_the_next_run_reaps_it_and_captures_again",
+        killed_during_capture_the_next_run_reaps_it_and_captures_again,
+    ),
+    (
+        "killed_between_the_steps_of_a_capture_return_moves_the_counter_once",
+        killed_between_the_steps_of_a_capture_return_moves_the_counter_once,
+    ),
+    (
+        "a_capture_cut_off_after_a_return_is_made_again_from_the_last_tree",
+        a_capture_cut_off_after_a_return_is_made_again_from_the_last_tree,
+    ),
+    (
+        "a_session_that_succeeds_is_captured_as_a_candidate_with_its_records",
+        a_session_that_succeeds_is_captured_as_a_candidate_with_its_records,
     ),
     (
         "a_failed_setup_command_stops_the_run_and_starts_no_session",

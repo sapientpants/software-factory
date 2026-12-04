@@ -81,10 +81,12 @@ pub enum Agent<'a> {
     /// [`claude::TESTED_RANGE`], or the range that a test gives.
     Claude { tested: &'a [&'a str] },
     /// Another driver, the fake agent's in a test (13.3), with what the
-    /// sandbox shows it besides what every session is shown.
+    /// sandbox shows it besides what every session is shown, and the
+    /// `<cli>/<version>` that the trailer `Factory-Agent` names it by (5.6).
     Driver {
         driver: &'a dyn AgentDriver,
         mounts: Vec<Mount>,
+        cli: &'a str,
     },
 }
 
@@ -207,7 +209,7 @@ impl RunDir {
     }
 
     /// Creates what is missing of the directories that the host writes.
-    fn create(&self) -> Result<(), String> {
+    pub(super) fn create(&self) -> Result<(), String> {
         use std::os::unix::fs::DirBuilderExt as _;
 
         let mut builder = std::fs::DirBuilder::new();
@@ -637,7 +639,7 @@ pub(crate) fn level_refused(
 
 /// Removes what lies at `path`, where anything does. What is left makes the
 /// create that follows fail.
-fn remove(path: &Path) {
+pub(super) fn remove(path: &Path) {
     let _ = std::fs::remove_dir_all(path);
 }
 
@@ -688,7 +690,7 @@ struct Ran {
 }
 
 /// The proxy's records, written as they come to the run's logs (SEC-10b).
-struct DeniedLog {
+pub(super) struct DeniedLog {
     run: engine::RunId,
     denied: PathBuf,
     unreachable: PathBuf,
@@ -710,6 +712,18 @@ fn append(path: &Path, value: &Value) {
         .open(path)
     {
         let _ = writeln!(file, "{value}");
+    }
+}
+
+impl DeniedLog {
+    /// The log of the run `run`, in the logs of `dirs`.
+    pub(super) fn new(run: engine::RunId, dirs: &RunDir) -> Self {
+        Self {
+            run,
+            denied: dirs.denied(),
+            unreachable: dirs.unreachable(),
+            count: Mutex::new(0),
+        }
     }
 }
 
@@ -754,12 +768,7 @@ async fn in_the_instance(
     prepared: &Prepared,
 ) -> Result<Ran, Failed> {
     let sessions = context.sessions;
-    let log = Arc::new(DeniedLog {
-        run: row.id,
-        denied: dirs.denied(),
-        unreachable: dirs.unreachable(),
-        count: Mutex::new(0),
-    });
+    let log = Arc::new(DeniedLog::new(row.id, dirs));
     let proxy = Proxy::new(
         prepared.list.clone(),
         sessions.connect,
@@ -1337,7 +1346,7 @@ fn end(
                 run: row.id,
                 cause,
                 feedback: feedback_file.ok_or("a return without its feedback")?,
-                session: report,
+                session: Some(report),
             })
         }
         (Some(Rest::Stopped(Stop::NeedsHuman)), _) => Ok(Outcome::Halted {
@@ -1380,7 +1389,7 @@ fn end(
 }
 
 /// The name of an outcome, as the journal records it.
-fn outcome_name(outcome: &ActivityOutcome) -> &'static str {
+pub(super) fn outcome_name(outcome: &ActivityOutcome) -> &'static str {
     match outcome {
         ActivityOutcome::Succeeded => "succeeded",
         ActivityOutcome::Captured(_) => "captured",

@@ -6,9 +6,9 @@
 //! failing lines, a remediation hint where one is known, and the path of
 //! the full log in the read-only handoff view. The failing lines are the
 //! last 100 lines of the output *(tunable)* (10.4). The outcomes of a
-//! session that returned no result say what ended it (BUD-7, ORCH-10). The
-//! feedback of capture and of the integrity check joins this type with
-//! those stages.
+//! session that returned no result say what ended it (BUD-7, ORCH-10), and
+//! those of capture what it rejected or that nothing changed (9.4). The
+//! feedback of the integrity check joins this type with that stage.
 
 use crate::outbound::longest_backtick_run;
 
@@ -121,6 +121,12 @@ pub enum Feedback {
     Loop { note: String },
     /// A limit of the session was reached.
     Limit(Limit),
+    /// Capture rejected the round's change set or its subject (9.4): each
+    /// rejection with its reason, the paths among them as the host read them.
+    CaptureRejected { rejections: Vec<String> },
+    /// Capture made the tree that the workspace was last created or captured
+    /// from (ORCH-6), with the feedback that the session had been given.
+    Unchanged { given: Option<String> },
 }
 
 /// What tells the next session that the work of the last was not captured.
@@ -155,6 +161,29 @@ impl Feedback {
                     Limit::PlanWindow => "the limit of the plan's usage window",
                 };
                 format!("The last session was stopped at {limit}.\n\n{CUT_SHORT}")
+            }
+            Self::CaptureRejected { rejections } => {
+                let mut text = String::from(
+                    "Capture rejected the change set of the last session, so nothing was \
+                     committed. The workspace is as it left it. Each rejection, with its \
+                     reason:\n\n",
+                );
+                text.push_str(&fenced(&rejections.join("\n")));
+                text
+            }
+            Self::Unchanged { given } => {
+                let mut text = String::from(
+                    "The last session changed nothing: capture made the tree that the \
+                     workspace was last created or captured from, so there is no candidate.\n\n",
+                );
+                match given {
+                    Some(given) => {
+                        text.push_str("It had been given this feedback:\n\n");
+                        text.push_str(&fenced(given));
+                    }
+                    None => text.push_str("It was given no feedback.\n"),
+                }
+                text
             }
         }
     }

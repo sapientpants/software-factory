@@ -261,10 +261,9 @@ pub(super) async fn run(
     let dirs = RunDir::new(context.config.data_dir.as_path(), row.id);
     dirs.create()?;
     let prepared = prepare(context, &row, &dirs, id).await?;
-    let session_id = prepared.spec.session_id.to_string();
     let report = SessionReport {
         seq: id.seq,
-        session_id: session_id.clone(),
+        uuid: prepared.spec.session_id.to_string(),
         events: dirs.events(),
         stderr: prepared.spec.logs.stderr.clone(),
         denied: 0,
@@ -1228,7 +1227,7 @@ fn end(
     let outcome_name = outcome_name(&ran.outcome);
     let mut detail = json!({
         "seq": id.seq,
-        "session_id": report.session_id,
+        "session_id": report.uuid,
         "outcome": outcome_name,
         "chain_digest": ran.chain_digest,
         "denied": ran.denied,

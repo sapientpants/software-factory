@@ -799,7 +799,7 @@ fn a_session_that_succeeds_leaves_the_run_at_capture_with_its_records() {
             "status `success`".to_owned(),
             "`capture`".to_owned(),
             "summary: Did the thing.".to_owned(),
-            format!("session: {} (stage execution 0)", session.session_id),
+            format!("session: {} (stage execution 0)", session.uuid),
             format!("events: {}", dirs.root.join("events.jsonl").display()),
             format!(
                 "stderr: {}",
@@ -818,7 +818,7 @@ fn a_session_that_succeeds_leaves_the_run_at_capture_with_its_records() {
         assert_eq!(json["stage"], "capture");
         assert_eq!(json["summary"], "Did the thing.");
         assert_eq!(json["session"]["seq"], 0);
-        assert_eq!(json["session"]["session_id"], session.session_id.as_str());
+        assert_eq!(json["session"]["session_id"], session.uuid.as_str());
         assert_eq!(json["session"]["denied_requests"], 0);
         assert_eq!(json["session"]["events"], dirs.events().to_str().unwrap());
         assert_eq!(json["session"]["stderr"], session.stderr.to_str().unwrap());
@@ -831,7 +831,7 @@ fn a_session_that_succeeds_leaves_the_run_at_capture_with_its_records() {
         // The journal: the instruction set with the row made live (AG-2b),
         // the batch with its one call, and the end.
         let started = event(&world, "activity_started");
-        assert_eq!(started["session_id"], session.session_id.as_str());
+        assert_eq!(started["session_id"], session.uuid.as_str());
         assert_eq!(started["instructions"]["files"][0]["path"], "AGENTS.md");
         assert_eq!(started["instructions"]["files"][1]["path"], "docs/guide.md");
         assert_eq!(started["instructions"]["left_out"][0]["path"], "NOTES.md");
@@ -1115,7 +1115,7 @@ fn run_again_after_a_return_a_fresh_session_has_the_feedback_in_its_handoff() {
         let config = world.config("");
         let first = world.run(&config, number).await;
         let (_, feedback_file) = returned(&first);
-        let first_session = session(&first).session_id.clone();
+        let first_session = session(&first).uuid.clone();
         let feedback_text = std::fs::read_to_string(&feedback_file).unwrap();
         // The workspace stays as the last session left it (INV-11).
         let dirs = world.run_dir();
@@ -1127,7 +1127,7 @@ fn run_again_after_a_return_a_fresh_session_has_the_feedback_in_its_handoff() {
         let Outcome::Implemented { session, .. } = &second.outcome else {
             panic!("{:?}\n{}", second.outcome, second.text());
         };
-        assert_ne!(session.session_id, first_session);
+        assert_ne!(session.uuid, first_session);
         assert_eq!(session.seq, 1);
         let lines = recorded(&dirs);
         let prompts: Vec<String> = lines

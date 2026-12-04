@@ -220,7 +220,9 @@ pub enum Outcome {
 pub struct SessionReport {
     /// The stage execution's `<seq>`.
     pub seq: u64,
-    pub session_id: String,
+    /// The session's id, the UUID of `--session-id` (AG-1), which names it in
+    /// `events.jsonl` (AG-6). It is no credential.
+    pub uuid: String,
     /// `events.jsonl` of the run (AG-6).
     pub events: PathBuf,
     /// The log of the session's stderr (AG-13).
@@ -580,7 +582,7 @@ fn session_lines(text: &mut String, session: &SessionReport) {
     let _ = writeln!(
         text,
         "  session: {} (stage execution {})",
-        session.session_id, session.seq
+        session.uuid, session.seq
     );
     let _ = writeln!(text, "  events: {}", session.events.display());
     let _ = writeln!(text, "  stderr: {}", session.stderr.display());
@@ -595,7 +597,7 @@ fn session_lines(text: &mut String, session: &SessionReport) {
 fn session_json(session: &SessionReport) -> Value {
     json!({
         "seq": session.seq,
-        "session_id": session.session_id,
+        "session_id": session.uuid,
         "events": session.events,
         "stderr": session.stderr,
         "denied_requests": session.denied,

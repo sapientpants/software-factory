@@ -26,7 +26,14 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util.workspace = true
 
+[features]
+# The failpoints of 19.2, for the test that kills `sf run` after each
+# external write of `claim` (19.4). No release has them.
+failpoints = []
+
 [dev-dependencies]
+# Its own failpoints, for the test `run_killed`.
+factory-daemon = { path = ".", features = ["failpoints"] }
 factory-testkit = { path = "../factory-testkit" }
 tokio = { workspace = true, features = ["net"] }
 
@@ -45,4 +52,10 @@ harness = false
 # start.
 [[test]]
 name = "session"
+harness = false
+
+# A harness of its own: the binary is also the `sf run` that its tests kill
+# with SIGKILL after each external write of `claim` (19.4).
+[[test]]
+name = "run_killed"
 harness = false

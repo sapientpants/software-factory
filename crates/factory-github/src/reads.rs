@@ -1,7 +1,10 @@
 //! The reads of a repository that the claim makes with an installation
 //! token: its labels (GH-3a), the rules on the name of a branch (GH-22), the
-//! permission of an account (SEC-1), and the bot account of the App (SEC-2).
+//! permission of an account (SEC-1), the bot account of the App (SEC-2), and
+//! for the writes of the claim the head of a branch by its exact name and the
+//! labels of an issue (8.2).
 
+use factory_core::engine::Sha;
 use factory_core::readiness::{Account, Authority};
 use http::StatusCode;
 use http::header::LINK;
@@ -9,6 +12,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
 use crate::app::{App, Repository};
+use crate::commit::escape;
 use crate::gateway::{Error, Request, Response};
 
 /// The entries that a page of a list is asked for.
@@ -41,6 +45,17 @@ struct RestAccount {
 struct Permission {
     permission: String,
     user: Option<RestAccount>,
+}
+
+/// The answer of `GET /repos/{o}/{r}/git/ref/heads/{branch}`.
+#[derive(Deserialize)]
+struct Reference {
+    object: Target,
+}
+
+#[derive(Deserialize)]
+struct Target {
+    sha: String,
 }
 
 /// The name of the work branch of the issue `number` (5.6).
@@ -132,6 +147,48 @@ impl App {
             authority.record(id, same && writes);
         }
         Ok(())
+    }
+
+    /// The commit at the head of the branch `branch`, read by its exact
+    /// name, or `None` where GitHub answers 404: there is no such branch
+    /// (P-1).
+    ///
+    /// # Errors
+    ///
+    /// As [`App::token`], and [`Error::Status`] for any other status that
+    /// is no success.
+    pub async fn branch_head(
+        &self,
+        repository: &Repository,
+        branch: &str,
+    ) -> Result<Option<Sha>, Error> {
+        let path = format!("{}/git/ref/heads/{}", repository.path(), escape(branch));
+        let response = self.get(repository, path).await?;
+        if response.status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let reference: Reference = response.json()?;
+        Ok(Some(Sha(reference.object.sha)))
+    }
+
+    /// The names of the labels that the issue `number` carries.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::token`].
+    pub async fn issue_labels(
+        &self,
+        repository: &Repository,
+        number: u64,
+    ) -> Result<Vec<String>, Error> {
+        #[derive(Deserialize)]
+        struct Label {
+            name: String,
+        }
+        let labels: Vec<Label> = self
+            .list(repository, &format!("issues/{number}/labels"))
+            .await?;
+        Ok(labels.into_iter().map(|label| label.name).collect())
     }
 
     /// Sends a `GET` of `path` with a token of `repository`.

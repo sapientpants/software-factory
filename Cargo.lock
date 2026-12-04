@@ -586,6 +586,7 @@ version = "0.1.0"
 dependencies = [
  "factory-agent",
  "factory-core",
+ "factory-daemon",
  "factory-github",
  "factory-net",
  "factory-proc",

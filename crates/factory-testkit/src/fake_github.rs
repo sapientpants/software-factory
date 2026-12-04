@@ -23,6 +23,11 @@
 //! | `GET /repos/{o}/{r}/git/ref/heads/{branch}` | | the ref, with the SHA of the commit at its head, as in P-47; `404 Not Found` for a branch that is not there, which was not observed |
 //! | `GET /repos/{o}/{r}/git/trees/{sha}` | | the tree, or that of a commit with the commit's SHA, each entry with its `mode` and `type`, as in P-47; `404 Not Found` for any other SHA, as in P-47. With `recursive`, every entry below it too, each by its path from the tree, as GitHub documents the parameter, which was not observed |
 //! | `GET /repos/{o}/{r}/git/blobs/{sha}` | | the blob in base64, with a line break after every 60 characters, as in P-47; `404 Not Found` for any other SHA, which was not observed |
+//! | `POST /repos/{o}/{r}/git/refs` | an installation token that holds `contents: write`, as for each write below | `201` with the ref; a `422` with the message that P-1 saw for each fault: `Object does not exist` before anything else, `Reference already exists`, and `Reference update failed` for a tree or a blob and for a name that collides with another branch's. Under a rule of type `creation`, or `required_status_checks` without `do_not_enforce_on_create`, `422 Reference update failed` whether the ref exists or not, as in P-45. A token without the permission gets `403 Resource not accessible by integration`, and a request without a credential `401 Requires authentication` (P-1) |
+//! | `PATCH /repos/{o}/{r}/git/refs/heads/{branch}` | | the ref at `sha`, with `force`; a rule of type `update`, or of type `non_fast_forward` for a forced update, refuses it with a `422` that names the rule, as in P-45. Without `force` an update to another commit is refused, since the fake keeps no history to tell a fast-forward by, which was not observed |
+//! | `GET /repos/{o}/{r}/issues/{n}/labels` | | the labels that the issue carries, as GitHub documents it, which was not observed |
+//! | `POST /repos/{o}/{r}/issues/{n}/labels` | `issues: write` | adds each label that the issue lacks, as the App's bot, and creates a label that the repository lacks, as in P-25; `200` with the issue's labels |
+//! | `DELETE /repos/{o}/{r}/issues/{n}/labels/{name}` | `issues: write` | removes the label as the App's bot, `200` with the labels left; `404 Label does not exist` for a label that the issue does not carry, as GitHub documents it, which was not observed |
 //! | `POST /graphql` | | a query of one issue, with its labels, its edit history, its events and its comments, each list in pages as in P-8. An issue that is not there is null, with an error of type `NOT_FOUND`, as GitHub answered the adapter's query on 2026-12-01, sent with the operator's token. And a query of the `node` of a comment, with its `bodyHTML` rendered after what P-15 saw (`render.rs`); a node that is not there is null, with an error of type `NOT_FOUND` |
 //!
 //! A list of the REST API comes in pages of 30, or of `per_page` up to 100,
@@ -33,7 +38,10 @@
 //! of the App it names, and that it is no longer valid than the ten
 //! minutes GitHub accepts. Every response names the API version that the
 //! request named, in `X-GitHub-Api-Version-Selected`, as GitHub did in P-5.
-//! Every request is recorded, credentials as their kind alone.
+//! Every request is recorded, credentials as their kind alone. A test may
+//! give one request of a method and a path an answer in place of its own
+//! ([`FakeGitHub::refuse_once`]), or the next requests whatever they are
+//! ([`FakeGitHub::refuse_next`]).
 
 mod git;
 mod graphql;
@@ -64,7 +72,7 @@ use crate::app_key::MadeUpKey;
 
 pub use self::git::{DEFAULT_BRANCH, Entry};
 use self::graphql::{Failed, Node, Query};
-pub use self::repository::{Actor, Change};
+pub use self::repository::{Actor, Change, LabelChange};
 use self::repository::{Issue, Repository};
 
 /// How long an installation token is valid, as in P-5.
@@ -148,6 +156,9 @@ struct State {
     now: SystemTime,
     /// Answers that the next requests get in place of their own, in order.
     refusals: std::collections::VecDeque<Refusal>,
+    /// Answers that the next request of a method and a path gets in place
+    /// of its own, each once, in order.
+    targeted: Vec<(Method, String, Refusal)>,
     /// The repositories, as `owner/repo`.
     repositories: BTreeMap<String, Repository>,
     /// The accounts, by their login in REST: the last that a test named by
@@ -192,6 +203,7 @@ impl Default for State {
             next_id: 0,
             now: UNIX_EPOCH,
             refusals: std::collections::VecDeque::new(),
+            targeted: Vec::new(),
             repositories: BTreeMap::new(),
             accounts: BTreeMap::new(),
         }
@@ -368,6 +380,51 @@ impl FakeGitHub {
         state.repository(repository).git.commit(files)
     }
 
+    /// The head of `branch` of `repository`, where it is there.
+    #[must_use]
+    pub fn branch(&self, repository: &str, branch: &str) -> Option<String> {
+        let state = lock(&self.state);
+        let head = state.repositories.get(repository)?.git.head(branch)?;
+        Some(head.to_owned())
+    }
+
+    /// Makes `branch` of `repository` a branch at `sha`, as a push by
+    /// someone else would.
+    pub fn set_branch(&self, repository: &str, branch: &str, sha: &str) {
+        let mut state = lock(&self.state);
+        state.repository(repository).git.set_branch(branch, sha);
+    }
+
+    /// Deletes `branch` of `repository`, as the operator would.
+    pub fn delete_branch(&self, repository: &str, branch: &str) {
+        let mut state = lock(&self.state);
+        state.repository(repository).git.delete_branch(branch);
+    }
+
+    /// The labels that the issue `number` carries.
+    #[must_use]
+    pub fn issue_labels(&self, repository: &str, number: u64) -> Vec<String> {
+        let state = lock(&self.state);
+        state
+            .repositories
+            .get(repository)
+            .and_then(|repository| repository.issues.get(&number))
+            .map(|issue| issue.labels().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Each change of a label of the issue `number`, the oldest first.
+    #[must_use]
+    pub fn label_changes(&self, repository: &str, number: u64) -> Vec<LabelChange> {
+        let state = lock(&self.state);
+        state
+            .repositories
+            .get(repository)
+            .and_then(|repository| repository.issues.get(&number))
+            .map(Issue::label_changes)
+            .unwrap_or_default()
+    }
+
     /// Makes `branch` the default branch of `repository`.
     pub fn set_default_branch(&self, repository: &str, branch: &str) {
         let mut state = lock(&self.state);
@@ -416,19 +473,7 @@ impl FakeGitHub {
         if let Some(actor) = actor {
             state.know(actor);
         }
-        let state = &mut *state;
-        let (now, next) = (state.now, &mut state.next_id);
-        if let Some(issue) = state
-            .repositories
-            .get_mut(repository)
-            .and_then(|repository| repository.issues.get_mut(&number))
-        {
-            let id = || {
-                *next += 1;
-                *next
-            };
-            issue.change(actor, now, id, change);
-        }
+        change_issue(&mut state, repository, number, actor, change);
     }
 
     /// Gives each of the next `times` requests `refusal` in place of its own
@@ -439,6 +484,17 @@ impl FakeGitHub {
         state
             .refusals
             .extend(std::iter::repeat_n(refusal.clone(), times));
+    }
+
+    /// Gives the next request of `method` to `path`, its path without its
+    /// query, `refusal` in place of its own answer, after it was recorded:
+    /// once for each call, in the order of the calls.
+    pub fn refuse_once(&self, method: &str, path: &str, refusal: &Refusal) {
+        let mut state = lock(&self.state);
+        let method = Method::from_bytes(method.as_bytes()).unwrap_or(Method::GET);
+        state
+            .targeted
+            .push((method, path.to_owned(), refusal.clone()));
     }
 
     /// The fake's clock: the whole second at which it started, moved on
@@ -553,7 +609,15 @@ async fn answer(request: Request<Incoming>, state: &Mutex<State>) -> Answer {
         credential: credential.clone(),
         body: body.clone(),
     });
-    let refusal = state.refusals.pop_front();
+    let bare = path.split('?').next().unwrap_or(&path);
+    let targeted = state
+        .targeted
+        .iter()
+        .position(|(method, target, _)| *method == parts.method && target == bare);
+    let refusal = match targeted {
+        Some(at) => Some(state.targeted.remove(at).2),
+        None => state.refusals.pop_front(),
+    };
     let (status, value) = match &refusal {
         Some(refusal) => error(
             StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
@@ -698,6 +762,41 @@ fn route(
             number,
             body,
         ),
+        (&Method::POST, ["repos", owner, repo, "git", "refs"]) => {
+            let name = format!("{owner}/{repo}");
+            match writer(state, token.as_ref(), bearer, &name, "contents") {
+                Ok(_) => create_ref(state, &name, body),
+                Err(refused) => refused,
+            }
+        }
+        (&Method::PATCH, ["repos", owner, repo, "git", "refs", "heads", branch @ ..]) => {
+            let name = format!("{owner}/{repo}");
+            match writer(state, token.as_ref(), bearer, &name, "contents") {
+                Ok(_) => update_ref(state, &name, &branch.join("/"), body),
+                Err(refused) => refused,
+            }
+        }
+        (&Method::GET, ["repos", owner, repo, "issues", number, "labels"]) => {
+            let name = format!("{owner}/{repo}");
+            match issue_labels(state, &name, number) {
+                Some(labels) => read_as(token.as_ref(), &name, (StatusCode::OK, labels)),
+                None => read_as(token.as_ref(), &name, not_found()),
+            }
+        }
+        (&Method::POST, ["repos", owner, repo, "issues", number, "labels"]) => {
+            let name = format!("{owner}/{repo}");
+            match writer(state, token.as_ref(), bearer, &name, "issues") {
+                Ok(bot) => add_labels(state, &name, number, &bot, body),
+                Err(refused) => refused,
+            }
+        }
+        (&Method::DELETE, ["repos", owner, repo, "issues", number, "labels", label]) => {
+            let name = format!("{owner}/{repo}");
+            match writer(state, token.as_ref(), bearer, &name, "issues") {
+                Ok(bot) => remove_label(state, &name, number, &bot, &percent_decoded(label)),
+                Err(refused) => refused,
+            }
+        }
         (&Method::GET, ["repos", owner, repo, rest @ ..]) => read(
             state,
             token.as_ref(),
@@ -768,11 +867,306 @@ fn read(
             }),
         _ => return not_found(),
     };
+    read_as(token, name, (status, value))
+}
+
+/// `answer` to a read of the repository `name` with `token`: there is no
+/// such repository for a token of another.
+fn read_as(token: Option<&Issued>, name: &str, answer: (StatusCode, Value)) -> (StatusCode, Value) {
     match token {
         None => error(StatusCode::UNAUTHORIZED, "Bad credentials"),
         Some(token) if !token.repositories.iter().any(|known| known == name) => not_found(),
-        Some(_) => (status, value),
+        Some(_) => answer,
     }
+}
+
+/// The bot account that writes to the repository `name` with `token`,
+/// whose installation must hold `permission` at `write`; or the answer
+/// that refuses the write. A request with no credential gets `401 Requires
+/// authentication`, as in P-1, and a token without the permission `403
+/// Resource not accessible by integration`, which was not observed.
+fn writer(
+    state: &State,
+    token: Option<&Issued>,
+    bearer: Option<&str>,
+    name: &str,
+    permission: &str,
+) -> Result<Actor, (StatusCode, Value)> {
+    let Some(token) = token else {
+        return Err(match bearer {
+            None => error(StatusCode::UNAUTHORIZED, "Requires authentication"),
+            Some(_) => error(StatusCode::UNAUTHORIZED, "Bad credentials"),
+        });
+    };
+    if !token.repositories.iter().any(|known| known == name) {
+        return Err(not_found());
+    }
+    let installation = state
+        .installations
+        .iter()
+        .find(|installation| installation.id == token.installation);
+    let writes = installation.is_some_and(|installation| {
+        installation.permissions.get(permission).map(String::as_str) == Some("write")
+    });
+    if !writes {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "Resource not accessible by integration",
+        ));
+    }
+    installation
+        .and_then(|installation| state.apps.iter().find(|app| app.id == installation.app))
+        .map(|app| app.bot.clone())
+        .ok_or_else(not_found)
+}
+
+/// The types of rule that refused the create of a new ref in P-45, with
+/// `required_status_checks` only where it does not set
+/// `do_not_enforce_on_create`. `required_linear_history` refused it only at
+/// a commit with merge commits behind it, which the fake makes none of.
+fn refuses_create(rule: &Value) -> bool {
+    match rule.get("type").and_then(Value::as_str) {
+        Some("creation") => true,
+        Some("required_status_checks") => !rule
+            .pointer("/parameters/do_not_enforce_on_create")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// The JSON of the ref `branch` at `sha`.
+fn ref_json(name: &str, branch: &str, sha: &str) -> Value {
+    let base = format!("https://api.github.com/repos/{name}");
+    json!({
+        "ref": format!("refs/heads/{branch}"),
+        "url": format!("{base}/git/refs/heads/{branch}"),
+        "object": { "sha": sha, "type": "commit", "url": format!("{base}/git/commits/{sha}") },
+    })
+}
+
+/// `POST /repos/{o}/{r}/git/refs`, as P-1 and P-45 saw GitHub answer it.
+fn create_ref(state: &mut State, name: &str, body: Option<&Value>) -> (StatusCode, Value) {
+    let unprocessable = |message: &str| error(StatusCode::UNPROCESSABLE_ENTITY, message);
+    let field = |key: &str| body.and_then(|body| body.get(key)).and_then(Value::as_str);
+    let Some(reference) = field("ref") else {
+        return unprocessable("Invalid request.\n\n\"ref\" wasn't supplied.");
+    };
+    let Some(sha) = field("sha") else {
+        return unprocessable("Invalid request.\n\n\"sha\" wasn't supplied.");
+    };
+    let Some(branch) = reference.strip_prefix("refs/heads/") else {
+        return unprocessable("Reference name must start with 'refs/'.");
+    };
+    if sha.len() != 40 || !sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return unprocessable(&format!(
+            "Invalid request.\n\nAt least 40 characters are required; only {} were supplied.",
+            sha.len()
+        ));
+    }
+    let repository = state.repository(name);
+    if !repository.git.is_commit(sha) {
+        // A SHA of no object is reported before an existing ref and before
+        // a rule, and a tree or a blob as `Reference update failed` (P-1).
+        let refused = repository.git.create_branch(branch, sha).err();
+        return unprocessable(refused.unwrap_or("Reference update failed"));
+    }
+    let ruled = repository
+        .rules
+        .get(branch)
+        .is_some_and(|rules| rules.iter().any(refuses_create));
+    if ruled {
+        return unprocessable("Reference update failed");
+    }
+    match repository.git.create_branch(branch, sha) {
+        Ok(()) => (StatusCode::CREATED, ref_json(name, branch, sha)),
+        Err(message) => unprocessable(message),
+    }
+}
+
+/// `PATCH /repos/{o}/{r}/git/refs/heads/{branch}` with `sha` and `force`.
+/// GitHub's documentation has a `force` of false refuse an update that is
+/// no fast-forward; the fake has no history to tell one by, so it moves the
+/// ref only with `force`. A rule of type `update`, or of type
+/// `non_fast_forward` for a forced update, refuses it with the message that
+/// names the rule, as in P-45.
+fn update_ref(
+    state: &mut State,
+    name: &str,
+    branch: &str,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let unprocessable = |message: &str| error(StatusCode::UNPROCESSABLE_ENTITY, message);
+    let Some(sha) = body
+        .and_then(|body| body.get("sha"))
+        .and_then(Value::as_str)
+    else {
+        return unprocessable("Invalid request.\n\n\"sha\" wasn't supplied.");
+    };
+    let force = body
+        .and_then(|body| body.get("force"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let repository = state.repository(name);
+    if repository.git.head(branch).is_none() {
+        return unprocessable("Reference does not exist");
+    }
+    if !repository.git.is_commit(sha) {
+        return unprocessable("Object does not exist");
+    }
+    let rules = repository.rules.get(branch).cloned().unwrap_or_default();
+    let ruled = |kind: &str| {
+        rules
+            .iter()
+            .any(|rule| rule.get("type").and_then(Value::as_str) == Some(kind))
+    };
+    if ruled("update") {
+        return unprocessable(
+            "Repository rule violations found\n\nCannot update this protected ref.\n\n",
+        );
+    }
+    if force && ruled("non_fast_forward") {
+        return unprocessable(
+            "Repository rule violations found\n\nCannot force-push to this branch\n\n",
+        );
+    }
+    if !force && repository.git.head(branch) != Some(sha) {
+        return unprocessable("Update is not a fast forward");
+    }
+    repository.git.set_branch(branch, sha);
+    (StatusCode::OK, ref_json(name, branch, sha))
+}
+
+/// The labels of the issue `number` of the repository `name` as REST lists
+/// them, or `None` for an issue that is not there.
+fn issue_labels(state: &State, name: &str, number: &str) -> Option<Value> {
+    let number = number.parse::<u64>().ok()?;
+    let issue = state.repositories.get(name)?.issues.get(&number)?;
+    let label = |name: &String| json!({ "name": name, "color": "ededed", "default": false, "description": null });
+    Some(issue.labels().iter().map(label).collect())
+}
+
+/// `POST /repos/{o}/{r}/issues/{n}/labels`: adds each label of `labels`
+/// that the issue does not carry, as `bot`, and answers with every label
+/// of the issue, as GitHub documents it. A label that the repository lacks
+/// is created, as in P-25.
+fn add_labels(
+    state: &mut State,
+    name: &str,
+    number: &str,
+    bot: &Actor,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let Some(labels) = body
+        .and_then(|body| body.get("labels"))
+        .and_then(Value::as_array)
+        .map(|labels| {
+            labels
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+    else {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid request.\n\n\"labels\" wasn't supplied.",
+        );
+    };
+    let Ok(number) = number.parse::<u64>() else {
+        return not_found();
+    };
+    if !state
+        .repositories
+        .get(name)
+        .is_some_and(|repository| repository.issues.contains_key(&number))
+    {
+        return not_found();
+    }
+    for label in &labels {
+        let repository = state.repository(name);
+        if !repository.labels.contains(label) {
+            repository.labels.push(label.clone());
+        }
+        change_issue(state, name, number, Some(bot), Change::Label(label));
+    }
+    issue_labels(state, name, &number.to_string())
+        .map_or_else(not_found, |labels| (StatusCode::OK, labels))
+}
+
+/// `DELETE /repos/{o}/{r}/issues/{n}/labels/{name}`: removes the label as
+/// `bot`, and answers with the labels left, as GitHub documents it; `404
+/// Label does not exist` where the issue does not carry it, which GitHub
+/// documents and no probe observed.
+fn remove_label(
+    state: &mut State,
+    name: &str,
+    number: &str,
+    bot: &Actor,
+    label: &str,
+) -> (StatusCode, Value) {
+    let Ok(number) = number.parse::<u64>() else {
+        return not_found();
+    };
+    let carries = state
+        .repositories
+        .get(name)
+        .and_then(|repository| repository.issues.get(&number))
+        .map(|issue| issue.labels().iter().any(|known| known == label));
+    match carries {
+        None => return not_found(),
+        Some(false) => return error(StatusCode::NOT_FOUND, "Label does not exist"),
+        Some(true) => {}
+    }
+    change_issue(state, name, number, Some(bot), Change::Unlabel(label));
+    issue_labels(state, name, &number.to_string())
+        .map_or_else(not_found, |labels| (StatusCode::OK, labels))
+}
+
+/// Makes `change` to the issue `number` of `name` as `actor`, at the
+/// fake's time. An `actor` of none is one that GitHub does not name.
+fn change_issue(
+    state: &mut State,
+    name: &str,
+    number: u64,
+    actor: Option<&Actor>,
+    change: Change<'_>,
+) {
+    let (now, next) = (state.now, &mut state.next_id);
+    if let Some(issue) = state
+        .repositories
+        .get_mut(name)
+        .and_then(|repository| repository.issues.get_mut(&number))
+    {
+        let id = || {
+            *next += 1;
+            *next
+        };
+        issue.change(actor, now, id, change);
+    }
+}
+
+/// A segment of a path with its percent escapes decoded.
+fn percent_decoded(segment: &str) -> String {
+    let hex = |pair: &[u8]| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok();
+    let mut decoded = Vec::with_capacity(segment.len());
+    let mut rest = segment.as_bytes();
+    while let Some((&first, tail)) = rest.split_first() {
+        let escape = (first == b'%')
+            .then(|| tail.get(..2).and_then(hex))
+            .flatten();
+        match (escape, tail.get(2..)) {
+            (Some(byte), Some(after)) => {
+                decoded.push(byte);
+                rest = after;
+            }
+            _ => {
+                decoded.push(first);
+                rest = tail;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
 }
 
 /// The prefix of the node id of a comment, before its id in REST.

@@ -136,6 +136,16 @@ impl Store for SqliteStore {
         })
     }
 
+    fn issue_runs(&self, issue: IssueKey) -> Result<Vec<RunRow>, StoreError> {
+        self.call(move |db| {
+            let mut statement = db.prepare(
+                "SELECT * FROM runs WHERE repo_id = ?1 AND issue = ?2 ORDER BY claimed_at, run_id",
+            )?;
+            let rows = statement.query_map((issue.repo.0, issue.number), read_run)?;
+            rows.map(|row| row?).collect()
+        })
+    }
+
     fn activity(&self, id: ActivityId) -> Result<Option<ActivityRow>, StoreError> {
         self.call(move |db| {
             db.query_row(

@@ -1101,3 +1101,48 @@ fn each_stage_has_its_name_of_7_3() {
         assert_eq!(stage.name(), name);
     }
 }
+
+#[test]
+fn each_write_and_each_outcome_of_a_write_has_the_name_the_journal_records() {
+    let sha = Sha("1".repeat(40));
+    let writes = [
+        (
+            Write::CreateBranch {
+                base_sha: sha.clone(),
+            },
+            "create_branch",
+        ),
+        (Write::SetState(PublicState::InProgress), "set_state"),
+        (Write::RemoveReady, "remove_ready"),
+        (Write::RemoveState, "remove_state"),
+        (Write::CreateStatusComment, "create_status_comment"),
+        (Write::UpdateStatusComment, "update_status_comment"),
+        (
+            Write::PostEscalation(EscalationCategory::Infrastructure),
+            "post_escalation",
+        ),
+        (
+            Write::Push {
+                candidate: sha.clone(),
+            },
+            "push",
+        ),
+        (Write::UpsertPullRequest, "upsert_pull_request"),
+        (Write::MarkReady, "mark_ready"),
+        (Write::Merge { head: sha }, "merge"),
+        (Write::ClosePullRequest, "close_pull_request"),
+    ];
+    for (write, name) in writes {
+        assert_eq!(write.name(), name);
+    }
+    let outcomes = [
+        (WriteOutcome::Succeeded, "succeeded"),
+        (WriteOutcome::Failed, "failed"),
+        (WriteOutcome::ForeignRef, "foreign_ref"),
+        (WriteOutcome::ForeignCommit, "foreign_commit"),
+        (WriteOutcome::Hit, "hit"),
+    ];
+    for (outcome, name) in outcomes {
+        assert_eq!(outcome.name(), name);
+    }
+}

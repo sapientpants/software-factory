@@ -71,7 +71,8 @@ pub struct RunRow {
     /// run waits on one stage at a time, so one column holds the deadlines of
     /// 18.1.
     pub deadline: Option<Timestamp>,
-    /// The work branch, once its create is journalled.
+    /// The work branch, once the run holds its ref: its create succeeded or
+    /// its replay found it (8.2).
     pub branch: Option<String>,
     /// The number of the pull request, once it exists.
     pub pull_request: Option<u64>,
@@ -340,6 +341,15 @@ pub trait Store {
     ///
     /// As [`Store::run`].
     fn active_runs(&self) -> Result<Vec<RunRow>, StoreError>;
+
+    /// Every run of an issue, terminal or not, in the order of their
+    /// claims: the claim reads it for the ref that a cancelled run left
+    /// (8.2).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::run`].
+    fn issue_runs(&self, issue: IssueKey) -> Result<Vec<RunRow>, StoreError>;
 
     /// The activity row of this id.
     ///

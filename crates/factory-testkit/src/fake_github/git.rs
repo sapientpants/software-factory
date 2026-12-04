@@ -137,6 +137,50 @@ impl Git {
         self.store(Object::Tree(entries))
     }
 
+    /// The head of `branch`, where it is there.
+    pub(super) fn head(&self, branch: &str) -> Option<&str> {
+        self.branches.get(branch).map(String::as_str)
+    }
+
+    /// Makes `branch` a branch at `sha`, whatever was there.
+    pub(super) fn set_branch(&mut self, branch: &str, sha: &str) {
+        self.branches.insert(branch.to_owned(), sha.to_owned());
+    }
+
+    /// Removes `branch`.
+    pub(super) fn delete_branch(&mut self, branch: &str) {
+        self.branches.remove(branch);
+    }
+
+    /// What `POST /repos/{o}/{r}/git/refs` makes of a new branch `branch`
+    /// at `sha`, as P-1 saw GitHub answer: `Ok` where the branch was made,
+    /// and otherwise the `message` of the 422. A SHA of no object is
+    /// reported before an existing ref, and a tree or a blob, or a branch
+    /// whose name collides with another's, as `Reference update failed`.
+    pub(super) fn create_branch(&mut self, branch: &str, sha: &str) -> Result<(), &'static str> {
+        match self.objects.get(sha) {
+            None => return Err("Object does not exist"),
+            Some(Object::Tree(_) | Object::Blob(_)) => return Err("Reference update failed"),
+            Some(Object::Commit { .. }) => {}
+        }
+        if self.branches.contains_key(branch) {
+            return Err("Reference already exists");
+        }
+        let collides = self.branches.keys().any(|known| {
+            known.starts_with(&format!("{branch}/")) || branch.starts_with(&format!("{known}/"))
+        });
+        if collides {
+            return Err("Reference update failed");
+        }
+        self.set_branch(branch, sha);
+        Ok(())
+    }
+
+    /// Whether `sha` is a commit.
+    pub(super) fn is_commit(&self, sha: &str) -> bool {
+        matches!(self.objects.get(sha), Some(Object::Commit { .. }))
+    }
+
     /// `GET /repos/{o}/{r}/git/ref/heads/{branch}`: the ref, or `None` for
     /// a branch that is not there.
     pub(super) fn reference(&self, base: &str, branch: &str) -> Option<Value> {

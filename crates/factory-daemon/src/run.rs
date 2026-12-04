@@ -1,6 +1,7 @@
 //! `sf run <owner/repo#n>` (CLI-3, 8.8), as far as this build has made it:
-//! the start of ORCH-8, step 1 of the claim and its run row (8.2). It is the
-//! first join of the engine, the store and the GitHub adapter.
+//! the start of ORCH-8 and the claim (8.2) without its status comment, which
+//! is M1b's (ORCH-7). It is the first join of the engine, the store and the
+//! GitHub adapter.
 //!
 //! - Before anything else the value of the subscription token is read, and
 //!   a value that is too short ends the command (SEC-13).
@@ -9,8 +10,10 @@
 //!   from the store alone.
 //! - The labels of the repository are read (GH-3a), which `sf run` does at
 //!   its start.
-//! - Where the store holds a non-terminal run of the issue, nothing is
-//!   claimed anew: this build reports the run and its stage.
+//! - Where the store holds a non-terminal run of the issue at the stage
+//!   `claim`, the claim is completed (ORCH-8, step 3). Where it holds one at
+//!   another stage, nothing is claimed anew: this build reports the run and
+//!   its stage.
 //! - Otherwise step 1 of 8.2 is made in its order: the rules on the name of
 //!   the work branch (GH-22); the issue as GH-21 reads it, held to rules 1,
 //!   2, 6 and 7 of 5.3 under SEC-1; the snapshot, with the tier, the risk
@@ -26,10 +29,19 @@
 //! - Step 2 inserts the run row with what the claim read, in one transaction
 //!   with its event (ORCH-3, ORCH-6). The run's state is the engine's: the row
 //!   is made from what [`engine::step`] makes of [`Event::Claim`].
+//! - Steps 3 and 4 are the writes that [`engine::step`] returns, each made
+//!   by `sf run` itself in the order returned, through the serial queue of
+//!   GH-13 and under its key of 8.5, with no outbox (ORCH-7). The attempt of
+//!   the create is on the row before the create is sent. The result of each
+//!   write is an [`Event::WriteCompleted`], committed with the row in one
+//!   transaction, and the row leaves `claim` only when every write has its
+//!   result. A Transient failure that the gateway's retries did not end
+//!   reaches no engine (8.6): the command ends, the row keeps `claim`, and
+//!   the next `sf run` completes the claim.
 //!
-//! The writes of the claim, steps 3 to 5, are not built: `sf run` reports
-//! that the claim stops there and exits with a failure. The reaping of step 2
-//! of ORCH-8 is not built either.
+//! A claim that is complete leaves the run at `implement`, whose session this
+//! build does not start: `sf run` reports that and exits. The reaping of
+//! step 2 of ORCH-8 is not built.
 
 use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
@@ -44,7 +56,8 @@ use factory_core::base_tree::{self, Fault};
 use factory_core::config::OperatorConfig;
 use factory_core::ecosystem::HostTriple;
 use factory_core::engine::{
-    self, Clock, EngineConfig, Event, IdGen, IssueKey, Mode, RunId, Sha, Stage, State, Timestamp,
+    self, Clock, Effect, EngineConfig, Event, IdGen, IssueKey, Mode, PublicState, Rest, RunId,
+    RunStatus, Sha, Stage, State, Timestamp, Write, WriteOutcome,
 };
 use factory_core::issue::{ClaimRule, IdFault, Reason, claim_rules};
 use factory_core::labels::{self, Missing as MissingLabel};
@@ -56,7 +69,7 @@ use factory_core::readiness::{
 use factory_core::snapshot::{Content, Removed, Sanitised, Snapshot, snapshot};
 use factory_github::app::{App, Repository};
 use factory_github::commit::PolicyFault;
-use factory_github::gateway::{Backoff, Gateway};
+use factory_github::gateway::{Backoff, Failure, Gateway};
 use factory_github::key::AppKey;
 use factory_github::reads::{BranchRule, work_branch};
 use factory_github::timer::{SystemTimer, Timer};
@@ -65,6 +78,7 @@ use factory_store::{
 };
 use serde_json::{Value, json};
 
+use crate::failpoint;
 use crate::host::{self, Directories};
 use crate::sandbox_exec;
 
@@ -140,12 +154,45 @@ pub enum Outcome {
     Failed(String),
     /// Step 1 of the claim ended (8.2).
     Ended(Ended),
-    /// The run row was inserted (step 2 of 8.2). The writes of the claim are
-    /// not built.
-    Claimed { run: RunId, stage: Stage },
-    /// The store holds a non-terminal run of the issue, so nothing was
-    /// claimed anew. Going on with it is not built.
+    /// The claim is complete: the ref and the labels are written, and the
+    /// run stands at `implement` (8.2), whose session this build does not
+    /// start.
+    Claimed {
+        run: RunId,
+        stage: Stage,
+        branch: String,
+    },
+    /// A write of the claim stopped the run (ORCH-11): the row keeps its
+    /// stage, or is closed as `cancelled` for a ref that the run did not
+    /// make (8.2).
+    Stopped {
+        run: RunId,
+        stage: Stage,
+        status: RunStatus,
+        stop: WriteStop,
+    },
+    /// The store holds a non-terminal run of the issue past its claim, so
+    /// nothing was claimed anew. Going on with it is not built.
     Exists { run: RunId, stage: Stage },
+}
+
+/// Why a write of the claim stopped the run.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WriteStop {
+    /// A Deterministic failure (8.6): a 401, a 403, a 422 or another
+    /// status that no retry helps, with what GitHub said.
+    Failed { error: String },
+    /// GitHub refused the create while the ref is absent (8.2): its
+    /// message, and what a second read of the rules on the name of the work
+    /// branch listed, or why that read failed (GH-22).
+    CreateRefused {
+        branch: String,
+        message: String,
+        rules: Result<Vec<BranchRule>, String>,
+    },
+    /// The ref exists and this run did not make it (8.2): the run is closed
+    /// as `cancelled` and the issue keeps `state:ready` (ORCH-11).
+    ForeignRef { branch: String, sha: Sha },
 }
 
 /// What `sf run` reports (CLI-3).
@@ -205,15 +252,24 @@ impl Report {
                     let _ = writeln!(text, "{way_on}");
                 }
             }
-            Outcome::Claimed { run, stage } => {
+            Outcome::Claimed { run, stage, branch } => {
                 let _ = writeln!(
                     text,
-                    "sf run: {target} is claimed as run {}, at the stage `{}`. The writes of the \
-                     claim, the ref, the labels and the status comment, are not built, so the \
-                     run stops here.",
+                    "sf run: {target} is claimed as run {}: the ref `{branch}` is created and \
+                     the issue carries `state:in-progress`. The run stands at the stage `{}`, \
+                     whose session this build does not start, so it stops here.",
                     run_id_text(*run),
                     stage.name(),
                 );
+            }
+            Outcome::Stopped {
+                run, stage, stop, ..
+            } => {
+                let _ = writeln!(text, "sf run: {}", stop.headline(target, *run, *stage));
+                for item in stop.items() {
+                    let _ = writeln!(text, "  - {}", item.text);
+                }
+                let _ = writeln!(text, "{}", stop.way_on());
             }
             Outcome::Exists { run, stage } => {
                 let _ = writeln!(
@@ -231,6 +287,7 @@ impl Report {
     /// The report as data (CLI-3).
     #[must_use]
     pub fn json(&self) -> String {
+        let target = &self.target;
         let others: Vec<Value> = self
             .others
             .iter()
@@ -264,12 +321,44 @@ impl Report {
                 }
                 value
             }
-            Outcome::Claimed { run, stage } => json!({
+            Outcome::Claimed { run, stage, branch } => json!({
                 "outcome": "claimed",
                 "run": run_id_text(*run),
                 "stage": stage.name(),
-                "text": "the writes of the claim are not built, so the run stops here",
+                "branch": branch,
+                "text": "the claim is complete; the session of `implement` is not built, so the \
+                         run stops here",
             }),
+            Outcome::Stopped {
+                run,
+                stage,
+                status,
+                stop,
+            } => {
+                let mut value = json!({
+                    "outcome": if *status == RunStatus::Cancelled { "cancelled" } else { "stopped" },
+                    "run": run_id_text(*run),
+                    "stage": stage.name(),
+                    "reason": stop.kind(),
+                    "text": stop.headline(target, *run, *stage),
+                    "way_on": stop.way_on(),
+                    "items": stop.items().into_iter().map(Item::json).collect::<Vec<_>>(),
+                });
+                match stop {
+                    WriteStop::Failed { error } => value["error"] = json!(error),
+                    WriteStop::CreateRefused {
+                        branch, message, ..
+                    } => {
+                        value["branch"] = json!(branch);
+                        value["error"] = json!(message);
+                    }
+                    WriteStop::ForeignRef { branch, sha } => {
+                        value["branch"] = json!(branch);
+                        value["sha"] = json!(sha.0);
+                    }
+                }
+                value
+            }
             Outcome::Exists { run, stage } => json!({
                 "outcome": "exists",
                 "run": run_id_text(*run),
@@ -377,6 +466,82 @@ impl Ended {
                 .map(|missing| Item::new("missing", missing.clone()))
                 .collect(),
             Self::Rules(rules) => rules.iter().map(claim_rule_item).collect(),
+        }
+    }
+}
+
+impl WriteStop {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Failed { .. } => "write_failed",
+            Self::CreateRefused { .. } => "create_refused",
+            Self::ForeignRef { .. } => "foreign_ref",
+        }
+    }
+
+    fn headline(&self, target: &str, run: RunId, stage: Stage) -> String {
+        let run = run_id_text(run);
+        match self {
+            Self::Failed { error } => format!(
+                "the claim of {target}, run {run}, stops at the stage `{}`: {error}. It is a \
+                 Deterministic failure (8.6), and the run keeps its stage (ORCH-11)",
+                stage.name()
+            ),
+            Self::CreateRefused {
+                branch, message, ..
+            } => format!(
+                "the claim of {target}, run {run}, stops at the stage `{}`: GitHub refused to \
+                 create the ref `{branch}`, which does not exist, with `{message}` (8.2). It is a \
+                 Deterministic failure (8.6), and the run keeps its stage (ORCH-11)",
+                stage.name()
+            ),
+            Self::ForeignRef { branch, sha } => format!(
+                "run {run} of {target} is cancelled: the ref `{branch}` exists, at {}, and this \
+                 run did not make it (8.2). The issue keeps `state:ready` (ORCH-11)",
+                sha.0
+            ),
+        }
+    }
+
+    fn way_on(&self) -> String {
+        match self {
+            Self::Failed { .. } => "Remove the cause, and run `sf run` again (ORCH-11).".to_owned(),
+            Self::CreateRefused { branch, .. } => {
+                let parent = branch.split('/').next().unwrap_or(branch);
+                format!(
+                    "GitHub says the same of a rule on the name of the work branch, and of a \
+                     branch `{parent}` or a branch under `{branch}/` (8.2, GH-22). Remove the \
+                     cause, and run `sf run` again (ORCH-11)."
+                )
+            }
+            Self::ForeignRef { branch, .. } => format!(
+                "Take from the branch `{branch}` what is to be kept, delete it, and run `sf run` \
+                 again: until then every claim of the issue meets it (ORCH-11)."
+            ),
+        }
+    }
+
+    fn items(&self) -> Vec<Item> {
+        match self {
+            Self::CreateRefused {
+                rules: Ok(rules), ..
+            } if rules.is_empty() => vec![Item::new(
+                "no_branch_rule",
+                "a second read of the rules lists none for the name of the work branch (GH-22)"
+                    .to_owned(),
+            )],
+            Self::CreateRefused {
+                rules: Ok(rules), ..
+            } => rules.iter().map(rule_item).collect(),
+            Self::CreateRefused {
+                rules: Err(error), ..
+            } => vec![Item::new(
+                "branch_rules_unread",
+                format!(
+                    "a second read of the rules on the name of the work branch failed: {error}"
+                ),
+            )],
+            Self::Failed { .. } | Self::ForeignRef { .. } => Vec::new(),
         }
     }
 }
@@ -792,10 +957,34 @@ async fn claim(
         return Ok(Outcome::Ended(Ended::Labels(missing)));
     }
     if let Some(row) = store.active_run(issue).map_err(stored)? {
-        return Ok(Outcome::Exists {
-            run: row.id,
-            stage: row.stage,
-        });
+        if row.stage != Stage::Claim {
+            return Ok(Outcome::Exists {
+                run: row.id,
+                stage: row.stage,
+            });
+        }
+        // ORCH-8, step 3: the claim is completed first. The create is a
+        // replay where the attempt was on the row when this `sf run`
+        // started (ORCH-7).
+        let replay = row.ref_attempted;
+        let mut state = State::new(engine_config());
+        state.runs.insert(row.id, claiming(&row));
+        let (state, writes) = engine::step(
+            state,
+            Event::Resume {
+                run: row.id,
+                observed: Vec::new(),
+            },
+        );
+        let claim = Claiming {
+            app,
+            store,
+            repository,
+            issue,
+            clock,
+            replay,
+        };
+        return claim.complete(row, state, writes).await;
     }
     let read = match read(app, config, target, triple).await? {
         Ok(read) => read,
@@ -804,13 +993,8 @@ async fn claim(
     // Step 2: the engine makes the run, and the row holds it.
     let run = ids.run_id();
     let at = clock.now();
-    let engine = EngineConfig {
-        caps: engine::RoundCaps::default(),
-        merge_strategy: engine::MergeStrategy::Human,
-        mode: Mode::Foreground,
-    };
-    let (state, _writes) = engine::step(
-        State::new(engine),
+    let (state, writes) = engine::step(
+        State::new(engine_config()),
         Event::Claim {
             run,
             issue,
@@ -864,11 +1048,358 @@ async fn claim(
         })
         .to_string(),
     };
-    let stage = row.stage;
     store
-        .commit(Transition::event(event).with_run(RunWrite::Insert(row)))
+        .commit(Transition::event(event).with_run(RunWrite::Insert(row.clone())))
         .map_err(stored)?;
-    Ok(Outcome::Claimed { run, stage })
+    // Steps 3 and 4.
+    let claim = Claiming {
+        app,
+        store,
+        repository,
+        issue,
+        clock,
+        replay: false,
+    };
+    claim.complete(row, state, writes).await
+}
+
+/// The engine of `sf run` (8.8).
+fn engine_config() -> EngineConfig {
+    EngineConfig {
+        caps: engine::RoundCaps::default(),
+        merge_strategy: engine::MergeStrategy::Human,
+        mode: Mode::Foreground,
+    }
+}
+
+/// The engine's run of a row whose recorded stage is `claim`: what the
+/// claim holds, and nothing of a later stage, which such a row has none of.
+/// The sequence numbers start again at 0: through M1 an effect id lives
+/// within one `sf run` (ORCH-7), and a run in `claim` has no activity whose
+/// id a number could repeat.
+fn claiming(row: &RunRow) -> engine::Run {
+    engine::Run {
+        id: row.id,
+        issue: row.issue,
+        claimed_at: row.claimed_at,
+        base_sha: row.base_sha.clone(),
+        attempt: row.attempt,
+        stage: row.stage,
+        status: row.status,
+        escalation: None,
+        rest: None,
+        rounds: row.rounds,
+        restarts: 0,
+        abandoned: 0,
+        activity: None,
+        awaiting: None,
+        awaited: None,
+        queued: std::collections::VecDeque::new(),
+        cancelling: false,
+        candidate: None,
+        feedback: None,
+        hit: false,
+        flagged: false,
+        head: None,
+        pushed: std::collections::BTreeSet::new(),
+        pull_request: false,
+        approval: None,
+        reviews: std::collections::BTreeSet::new(),
+        next_seq: 0,
+    }
+}
+
+/// The labels that step 4 of 8.2 removes from an issue that carries
+/// `labels`: every `state:*` label but `state:in-progress`, and
+/// `needs:clarification`, in the order the issue carries them.
+fn removed_at_claim(labels: &[String]) -> Vec<&str> {
+    labels
+        .iter()
+        .map(String::as_str)
+        .filter(|label| {
+            (label.starts_with("state:") && *label != IN_PROGRESS)
+                || *label == "needs:clarification"
+        })
+        .collect()
+}
+
+/// The label of [`PublicState::InProgress`].
+const IN_PROGRESS: &str = "state:in-progress";
+
+/// What a write came to: its outcome for the engine, the detail of its
+/// result event, and what stopped the run, where it did.
+struct Written {
+    outcome: WriteOutcome,
+    detail: Value,
+    stop: Option<WriteStop>,
+}
+
+impl Written {
+    fn succeeded(detail: Value) -> Self {
+        Self {
+            outcome: WriteOutcome::Succeeded,
+            detail,
+            stop: None,
+        }
+    }
+
+    fn failed(error: &factory_github::gateway::Error) -> Self {
+        let error = error.to_string();
+        Self {
+            outcome: WriteOutcome::Failed,
+            detail: json!({ "error": error }),
+            stop: Some(WriteStop::Failed { error }),
+        }
+    }
+}
+
+/// A failure of a call to GitHub: a Transient one, which reaches no engine
+/// and ends the command (8.6), or the result of the write.
+fn deterministic(what: &str, error: &factory_github::gateway::Error) -> Result<Written, String> {
+    match error.failure() {
+        Failure::Permanent => Ok(Written::failed(error)),
+        Failure::Transient | Failure::RateLimited { .. } => Err(format!(
+            "{what} met a failure that the retries of GH-14 did not end: {error}. The run keeps \
+             the stage `claim`, and the next `sf run` completes the claim (ORCH-7)"
+        )),
+    }
+}
+
+/// The claim's writes of one run, as `sf run` makes them (ORCH-7).
+struct Claiming<'a> {
+    app: &'a App,
+    store: &'a SqliteStore,
+    repository: &'a Repository,
+    issue: IssueKey,
+    clock: &'a dyn Clock,
+    /// Whether the attempt of the create was on the row when this `sf run`
+    /// started (8.2, ORCH-7).
+    replay: bool,
+}
+
+impl Claiming<'_> {
+    /// Makes each write that `step` returns, in its order, and commits the
+    /// result event of each with the row (ORCH-3, ORCH-7), until the engine
+    /// asks for none; then reports where the run is.
+    async fn complete(
+        &self,
+        mut row: RunRow,
+        mut state: State,
+        writes: Vec<Effect>,
+    ) -> Result<Outcome, String> {
+        let stored = |error: factory_store::StoreError| error.to_string();
+        let mut pending: std::collections::VecDeque<Effect> = writes.into();
+        let mut stop = None;
+        while let Some(effect) = pending.pop_front() {
+            let Effect::Write { id, write } = effect else {
+                continue;
+            };
+            let written = self.make(&mut row, &write).await?;
+            let (next, more) = engine::step(
+                state,
+                Event::WriteCompleted {
+                    effect: id,
+                    outcome: written.outcome,
+                },
+            );
+            state = next;
+            pending.extend(more);
+            if matches!(write, Write::CreateBranch { .. })
+                && written.outcome == WriteOutcome::Succeeded
+            {
+                // The row records the work branch once the run holds its
+                // ref, so that a cancel of the run is known to leave it
+                // (8.2).
+                row.branch = Some(work_branch(self.issue.number));
+            }
+            let run = state
+                .runs
+                .get(&row.id)
+                .ok_or_else(|| "the engine lost the run of the claim".to_owned())?;
+            row.stage = run.stage;
+            row.status = run.status;
+            row.attempt = run.attempt;
+            row.rounds = run.rounds;
+            let mut detail = json!({
+                "effect": id.seq,
+                "write": write.name(),
+                "outcome": written.outcome.name(),
+            });
+            if let (Value::Object(detail), Value::Object(more)) = (&mut detail, written.detail) {
+                detail.extend(more);
+            }
+            let event = NewEvent {
+                run: row.id,
+                at: self.clock.now(),
+                kind: "write_completed".to_owned(),
+                detail: detail.to_string(),
+            };
+            self.store
+                .commit(Transition::event(event).with_run(RunWrite::Update(row.clone())))
+                .map_err(stored)?;
+            if written.stop.is_some() {
+                stop = written.stop;
+            }
+        }
+        let run = state
+            .runs
+            .get(&row.id)
+            .ok_or_else(|| "the engine lost the run of the claim".to_owned())?;
+        match (run.rest, stop) {
+            (Some(Rest::Claimed), _) => Ok(Outcome::Claimed {
+                run: run.id,
+                stage: run.stage,
+                branch: work_branch(self.issue.number),
+            }),
+            (Some(Rest::Stopped(_)), Some(stop)) => Ok(Outcome::Stopped {
+                run: run.id,
+                stage: run.stage,
+                status: run.status,
+                stop,
+            }),
+            (rest, _) => Err(format!(
+                "the engine left the run of the claim at the stage `{}`, at rest as {rest:?}",
+                run.stage.name()
+            )),
+        }
+    }
+
+    /// Makes one write of the claim.
+    async fn make(&self, row: &mut RunRow, write: &Write) -> Result<Written, String> {
+        match write {
+            Write::CreateBranch { base_sha } => self.create_branch(row, base_sha).await,
+            Write::SetState(PublicState::InProgress) => self.set_in_progress().await,
+            other => Err(format!(
+                "the engine asked for {other:?} during the claim, which this build does not make"
+            )),
+        }
+    }
+
+    /// Step 3 of 8.2.
+    async fn create_branch(&self, row: &mut RunRow, base_sha: &Sha) -> Result<Written, String> {
+        let branch = work_branch(self.issue.number);
+        if !row.ref_attempted {
+            // 8.5: the attempt is journalled before the create is sent.
+            row.ref_attempted = true;
+            let event = NewEvent {
+                run: row.id,
+                at: self.clock.now(),
+                kind: "write_attempted".to_owned(),
+                detail:
+                    json!({ "write": "create_branch", "branch": branch, "base_sha": base_sha.0 })
+                        .to_string(),
+            };
+            self.store
+                .commit(Transition::event(event).with_run(RunWrite::Update(row.clone())))
+                .map_err(|error| error.to_string())?;
+        }
+        let created = self
+            .app
+            .create_ref(self.repository, &branch, base_sha)
+            .await;
+        failpoint::hit("create-ref");
+        let created = match created {
+            Ok(created) => created,
+            Err(error) => return deterministic("the create of the ref", &error),
+        };
+        let Some(message) = created.refused else {
+            return Ok(Written::succeeded(json!({ "branch": branch })));
+        };
+        // A 422: the read of the ref by its exact name decides (8.2).
+        let replay = self.replay || created.after_transient;
+        let head = match self.app.branch_head(self.repository, &branch).await {
+            Ok(head) => head,
+            Err(error) => return deterministic("the read of the ref", &error),
+        };
+        let Some(sha) = head else {
+            // GH-22: a second read of the rules, whatever it lists.
+            let rules = self
+                .app
+                .branch_rules(self.repository, &branch)
+                .await
+                .map_err(|error| error.to_string());
+            let listed = rules.as_ref().map_or_else(
+                |error| json!({ "error": error }),
+                |rules| json!(rules.iter().map(|rule| &rule.kind).collect::<Vec<_>>()),
+            );
+            return Ok(Written {
+                outcome: WriteOutcome::Failed,
+                detail: json!({ "branch": branch, "message": message, "rules": listed }),
+                stop: Some(WriteStop::CreateRefused {
+                    branch,
+                    message,
+                    rules,
+                }),
+            });
+        };
+        if replay && sha == *base_sha {
+            return Ok(Written::succeeded(
+                json!({ "branch": branch, "message": message, "replay": true }),
+            ));
+        }
+        if self.left_by_a_cancelled_run()? {
+            if let Err(error) = self.app.force_ref(self.repository, &branch, base_sha).await {
+                return deterministic("the force-update of the ref", &error);
+            }
+            failpoint::hit("force-ref");
+            return Ok(Written::succeeded(
+                json!({ "branch": branch, "message": message, "forced_from": sha.0 }),
+            ));
+        }
+        Ok(Written {
+            outcome: WriteOutcome::ForeignRef,
+            detail: json!({ "branch": branch, "message": message, "sha": sha.0 }),
+            stop: Some(WriteStop::ForeignRef { branch, sha }),
+        })
+    }
+
+    /// Whether a `cancelled` run of this store left the work branch of the
+    /// issue (8.2): one whose row records the branch, which it does once the
+    /// run holds its ref. A run that was closed at its claim for a ref it
+    /// did not make left none (ORCH-11).
+    fn left_by_a_cancelled_run(&self) -> Result<bool, String> {
+        let runs = self
+            .store
+            .issue_runs(self.issue)
+            .map_err(|error| error.to_string())?;
+        Ok(runs
+            .iter()
+            .any(|run| run.status == RunStatus::Cancelled && run.branch.is_some()))
+    }
+
+    /// Step 4 of 8.2, with the endpoints of GH-1: the issue's labels are
+    /// read, `state:in-progress` is added where the issue lacks it, and each
+    /// label that the step removes is removed where the issue carries it, so
+    /// that a replay changes no label twice (INV-7).
+    async fn set_in_progress(&self) -> Result<Written, String> {
+        let number = self.issue.number;
+        let labels = match self.app.issue_labels(self.repository, number).await {
+            Ok(labels) => labels,
+            Err(error) => return deterministic("the read of the issue's labels", &error),
+        };
+        let mut added = Vec::new();
+        if !labels.iter().any(|label| label == IN_PROGRESS) {
+            if let Err(error) = self
+                .app
+                .add_labels(self.repository, number, &[IN_PROGRESS])
+                .await
+            {
+                return deterministic("the add of `state:in-progress`", &error);
+            }
+            failpoint::hit("add-label");
+            added.push(IN_PROGRESS);
+        }
+        let removed = removed_at_claim(&labels);
+        for label in &removed {
+            if let Err(error) = self.app.remove_label(self.repository, number, label).await {
+                return deterministic(&format!("the removal of `{label}`"), &error);
+            }
+            failpoint::hit("remove-label");
+        }
+        Ok(Written::succeeded(
+            json!({ "added": added, "removed": removed }),
+        ))
+    }
 }
 
 /// Step 1 of 8.2, in its order, after the read of the labels of GH-3a:

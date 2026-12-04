@@ -144,8 +144,11 @@ fn dependencies_follow_the_spec_table() {
             if !workspace.contains_key(&dependency.name) {
                 continue;
             }
+            // A dev-dependency on the crate itself turns on a feature for
+            // its tests and makes no edge between crates (SPEC 19.1).
             let ok = permitted.contains(&dependency.name.as_str())
-                || (dependency.dev && dependency.name == TESTKIT);
+                || (dependency.dev && dependency.name == TESTKIT)
+                || (dependency.dev && dependency.name == *name);
             if !ok {
                 violations.push(format!("{name} -> {}", dependency.name));
             }

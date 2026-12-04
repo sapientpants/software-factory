@@ -522,18 +522,20 @@ async fn the_other_runs_are_named_also_where_github_does_not_answer() {
 // The claim and its row.
 
 #[tokio::test]
-async fn a_claim_inserts_the_row_with_what_the_claim_read_and_writes_nothing_to_github() {
+async fn a_claim_inserts_the_row_creates_the_ref_and_changes_the_labels() {
     let world = World::new("claimed");
     let number = world.approved("Fix the thing", &format!("<!-- hidden -->\n{BODY}"));
     world.change(number, Change::Label("risk:high"));
     // The labels of a class come after the approval, but the claim reads
     // them under SEC-1 all the same.
     let report = world.run(number).await;
+    let branch = format!("factory/issue-{number}");
     assert_eq!(
         report.outcome,
         Outcome::Claimed {
             run: RUN,
-            stage: Stage::Claim
+            stage: Stage::Implement,
+            branch: branch.clone(),
         },
         "{}",
         report.text()
@@ -541,24 +543,40 @@ async fn a_claim_inserts_the_row_with_what_the_claim_read_and_writes_nothing_to_
     assert!(
         report
             .text()
-            .contains("are not built, so the run stops here"),
+            .contains("whose session this build does not start"),
         "{}",
         report.text()
     );
     assert_eq!(report.exit_code(), std::process::ExitCode::FAILURE);
-    assert_eq!(world.writes(), Vec::<String>::new());
+    // Steps 3 and 4, in their order, and no status comment (ORCH-7).
+    assert_eq!(
+        world.writes(),
+        [
+            format!("POST /repos/{SCRATCH}/git/refs"),
+            format!("POST /repos/{SCRATCH}/issues/{number}/labels"),
+            format!("DELETE /repos/{SCRATCH}/issues/{number}/labels/state%3Aready"),
+        ]
+    );
+    assert_eq!(
+        world.fake.branch(SCRATCH, &branch),
+        Some(world.head.clone())
+    );
+    assert_eq!(
+        world.fake.issue_labels(SCRATCH, number),
+        ["risk:high", "state:in-progress"]
+    );
 
     let head = world.head.clone();
     let store = world.store();
     let row = store.active_run(world.issue(number)).unwrap().unwrap();
     assert_eq!(row.id, RUN);
-    assert_eq!(row.stage, Stage::Claim);
+    assert_eq!(row.stage, Stage::Implement);
     assert_eq!(row.status, RunStatus::Active);
     assert_eq!(row.claimed_at, CLAIMED_AT);
     assert_eq!(row.base_sha, Sha(head.clone()));
     assert_eq!(row.policy_sha, Sha(head));
-    assert!(!row.ref_attempted);
-    assert_eq!(row.branch, None);
+    assert!(row.ref_attempted);
+    assert_eq!(row.branch, Some(branch.clone()));
     assert_eq!(row.snapshot.snapshot_sha256.len(), 64);
     assert_eq!(row.snapshot.title_body_sha256.len(), 64);
     let snapshot: Value = serde_json::from_slice(&row.snapshot.bytes).unwrap();
@@ -570,13 +588,14 @@ async fn a_claim_inserts_the_row_with_what_the_claim_read_and_writes_nothing_to_
     assert_eq!(snapshot["classes"]["labels"], json!(["risk:high"]));
     let data = json(&report);
     assert_eq!(data["outcome"], "claimed");
-    assert_eq!(data["stage"], "claim");
+    assert_eq!(data["stage"], "implement");
+    assert_eq!(data["branch"], branch);
     assert_eq!(data["run"], "01900000-0000-7000-8000-000000000001");
     assert_eq!(data["ok"], false);
 }
 
 #[tokio::test]
-async fn a_second_run_finds_the_row_and_claims_nothing_anew() {
+async fn a_second_run_finds_the_row_past_its_claim_and_claims_nothing_anew() {
     let world = World::new("second");
     let number = world.approved("Title", BODY);
     world.run(number).await;
@@ -586,7 +605,7 @@ async fn a_second_run_finds_the_row_and_claims_nothing_anew() {
         report.outcome,
         Outcome::Exists {
             run: RUN,
-            stage: Stage::Claim
+            stage: Stage::Implement
         }
     );
     assert_eq!(report.others, []);
@@ -1008,4 +1027,356 @@ async fn a_failing_line_of_the_criteria_is_named_by_its_number() {
         ]
     );
     world.nothing_written(number);
+}
+
+// The writes of the claim (8.2, steps 3 and 4).
+
+/// Ids that rise from 1, for a test that claims an issue more than once.
+struct Rising(u128);
+
+impl IdGen for Rising {
+    fn run_id(&mut self) -> RunId {
+        self.0 += 1;
+        RunId(self.0)
+    }
+}
+
+impl World {
+    /// `sf run` on `number`, with run ids from `ids`.
+    async fn run_ids(&self, number: u64, ids: &mut dyn IdGen) -> Report {
+        let target = Target::parse(&format!("{SCRATCH}#{number}")).unwrap();
+        run::run(
+            &self.config(EVERYTHING, TOKEN),
+            &target,
+            Inputs {
+                api: self.fake.url(),
+                timer: self.timer.clone(),
+                triple: Some(HOST),
+                clock: &FixedClock,
+                ids,
+            },
+        )
+        .await
+    }
+
+    /// A row of the issue `number` at `stage`, at the head of the default
+    /// branch, as a `sf run` that was cut off left it.
+    fn left_at(&self, number: u64, stage: Stage, ref_attempted: bool) -> RunRow {
+        std::fs::create_dir_all(self.data_dir()).unwrap();
+        let repo = RepoId(self.fake.repository_id(SCRATCH));
+        let row = RunRow {
+            base_sha: Sha(self.head.clone()),
+            policy_sha: Sha(self.head.clone()),
+            ref_attempted,
+            claimed_at: CLAIMED_AT,
+            ..other_row(1, IssueKey { repo, number }, stage)
+        };
+        let row = RunRow { id: RUN, ..row };
+        insert(&self.store(), row.clone()).unwrap();
+        row
+    }
+
+    fn row(&self, run: RunId) -> RunRow {
+        self.store().run(run).unwrap().unwrap()
+    }
+}
+
+fn stop(report: &Report) -> &run::WriteStop {
+    match &report.outcome {
+        Outcome::Stopped { stop, .. } => stop,
+        other => panic!("{other:?}\n{}", report.text()),
+    }
+}
+
+#[tokio::test]
+async fn a_replayed_create_takes_the_ref_at_base_sha_and_changes_no_label_twice() {
+    let world = World::new("replay");
+    let number = world.approved("Title", BODY);
+    let branch = format!("factory/issue-{number}");
+    // The last `sf run` journalled the attempt, created the ref and added
+    // the label, and was cut off before either result was committed.
+    world.left_at(number, Stage::Claim, true);
+    world.fake.set_branch(SCRATCH, &branch, &world.head);
+    world.fake.change_issue(
+        SCRATCH,
+        number,
+        world.fake.bot(APP).as_ref(),
+        Change::Label("state:in-progress"),
+    );
+    let report = world.run(number).await;
+    assert!(
+        matches!(report.outcome, Outcome::Claimed { .. }),
+        "{}",
+        report.text()
+    );
+    // The create was sent again and met the ref, which the read found at
+    // `base_sha`; the label was not added again.
+    assert_eq!(
+        world.writes(),
+        [
+            format!("POST /repos/{SCRATCH}/git/refs"),
+            format!("DELETE /repos/{SCRATCH}/issues/{number}/labels/state%3Aready"),
+        ]
+    );
+    let added: Vec<_> = world
+        .fake
+        .label_changes(SCRATCH, number)
+        .into_iter()
+        .filter(|change| change.added && change.label == "state:in-progress")
+        .collect();
+    assert_eq!(added.len(), 1);
+    let row = world.row(RUN);
+    assert_eq!(row.stage, Stage::Implement);
+    assert_eq!(
+        world.fake.branch(SCRATCH, &branch),
+        Some(world.head.clone())
+    );
+}
+
+#[tokio::test]
+async fn a_ref_that_the_run_did_not_make_cancels_the_run_and_keeps_ready() {
+    let world = World::new("foreign");
+    let number = world.approved("Title", BODY);
+    let branch = format!("factory/issue-{number}");
+    // A ref at `base_sha` that answers the first create of the run is
+    // foreign too (8.2).
+    world.fake.set_branch(SCRATCH, &branch, &world.head);
+    let mut ids = Rising(0);
+    let report = world.run_ids(number, &mut ids).await;
+    assert_eq!(
+        stop(&report),
+        &run::WriteStop::ForeignRef {
+            branch: branch.clone(),
+            sha: Sha(world.head.clone()),
+        }
+    );
+    let text = report.text();
+    assert!(
+        text.contains(&format!("the ref `{branch}` exists")),
+        "{text}"
+    );
+    assert!(text.contains("keeps `state:ready`"), "{text}");
+    assert_eq!(json(&report)["outcome"], "cancelled");
+    assert_eq!(json(&report)["reason"], "foreign_ref");
+    assert_eq!(json(&report)["branch"], branch);
+    let row = world.row(RunId(1));
+    assert_eq!(row.status, RunStatus::Cancelled);
+    assert_eq!(row.stage, Stage::Claim);
+    // The row records no branch: its cancel left no ref (8.2).
+    assert_eq!(row.branch, None);
+    // No label changed, and no `state:needs-human` (ORCH-11).
+    assert_eq!(world.fake.issue_labels(SCRATCH, number), ["state:ready"]);
+    assert_eq!(world.writes(), [format!("POST /repos/{SCRATCH}/git/refs")]);
+    assert_eq!(world.store().active_run(world.issue(number)).unwrap(), None);
+
+    // The next claim meets it again: a run closed so left no ref.
+    let report = world.run_ids(number, &mut ids).await;
+    assert!(
+        matches!(stop(&report), run::WriteStop::ForeignRef { .. }),
+        "{report:?}"
+    );
+    assert_eq!(world.row(RunId(2)).status, RunStatus::Cancelled);
+    // Once the operator deleted the branch, the claim goes through.
+    world.fake.delete_branch(SCRATCH, &branch);
+    let report = world.run_ids(number, &mut ids).await;
+    assert!(
+        matches!(report.outcome, Outcome::Claimed { .. }),
+        "{}",
+        report.text()
+    );
+}
+
+#[tokio::test]
+async fn a_ref_that_a_cancelled_run_left_is_force_updated() {
+    let world = World::new("cancelled-ref");
+    let number = world.approved("Title", BODY);
+    let branch = format!("factory/issue-{number}");
+    let old = world.fake.commit(SCRATCH, &committed());
+    let head = world.fake.commit(SCRATCH, &committed());
+    world.fake.set_branch(SCRATCH, &branch, &old);
+    std::fs::create_dir_all(world.data_dir()).unwrap();
+    let repo = RepoId(world.fake.repository_id(SCRATCH));
+    let cancelled = RunRow {
+        status: RunStatus::Cancelled,
+        ref_attempted: true,
+        branch: Some(branch.clone()),
+        ..other_row(9, IssueKey { repo, number }, Stage::Implement)
+    };
+    insert(&world.store(), cancelled).unwrap();
+    let report = world.run(number).await;
+    assert!(
+        matches!(report.outcome, Outcome::Claimed { .. }),
+        "{}",
+        report.text()
+    );
+    assert_eq!(world.fake.branch(SCRATCH, &branch), Some(head.clone()));
+    let patch = world
+        .fake
+        .requests()
+        .into_iter()
+        .find(|request| request.method == "PATCH")
+        .unwrap();
+    assert_eq!(
+        patch.path,
+        format!("/repos/{SCRATCH}/git/refs/heads/{branch}")
+    );
+    assert_eq!(patch.body, Some(json!({ "sha": head, "force": true })));
+}
+
+#[tokio::test]
+async fn a_create_refused_while_the_ref_is_absent_reports_a_second_read_of_the_rules() {
+    // A branch `factory` collides with every work branch, and GitHub lists
+    // no rule (P-1).
+    let world = World::new("refused");
+    let number = world.approved("Title", BODY);
+    world.fake.set_branch(SCRATCH, "factory", &world.head);
+    let report = world.run(number).await;
+    let run::WriteStop::CreateRefused { message, rules, .. } = stop(&report) else {
+        panic!("{report:?}");
+    };
+    assert_eq!(message, "Reference update failed");
+    assert_eq!(rules, &Ok(Vec::new()));
+    assert_eq!(
+        items(&report),
+        ["a second read of the rules lists none for the name of the work branch (GH-22)"]
+    );
+    let text = report.text();
+    assert!(text.contains("a branch `factory`"), "{text}");
+    assert_eq!(json(&report)["outcome"], "stopped");
+    assert_eq!(json(&report)["reason"], "create_refused");
+    let row = world.row(RUN);
+    assert_eq!(row.stage, Stage::Claim);
+    assert_eq!(row.status, RunStatus::Active);
+    assert!(row.ref_attempted);
+    assert_eq!(world.fake.issue_labels(SCRATCH, number), ["state:ready"]);
+    let reads = world
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|request| request.path.contains("/rules/branches/"))
+        .count();
+    assert_eq!(reads, 2);
+
+    // A rule that a ruleset gained after the claim's first read is named.
+    let world = World::new("refused-rule");
+    let number = world.approved("Title", BODY);
+    world.left_at(number, Stage::Claim, false);
+    world.fake.add_rule(
+        SCRATCH,
+        &format!("factory/issue-{number}"),
+        json!({ "type": "creation", "ruleset_id": 77, "ruleset_source_type": "Repository",
+                "ruleset_source": SCRATCH }),
+    );
+    let report = world.run(number).await;
+    let run::WriteStop::CreateRefused { rules, .. } = stop(&report) else {
+        panic!("{report:?}");
+    };
+    assert_eq!(rules.as_ref().unwrap()[0].kind, "creation");
+    assert_eq!(
+        items(&report),
+        [format!(
+            "a rule of type `creation`, of ruleset 77 of the Repository `{SCRATCH}`"
+        )]
+    );
+    assert_eq!(world.row(RUN).stage, Stage::Claim);
+}
+
+#[tokio::test]
+async fn a_401_a_403_and_a_422_from_another_call_leave_the_stage_and_the_next_run_completes_it() {
+    for (status, message) in [
+        (401, "Bad credentials"),
+        (403, "Resource not accessible by integration"),
+        (422, "Validation Failed"),
+    ] {
+        let world = World::new(&format!("refused-{status}"));
+        let number = world.approved("Title", BODY);
+        let add = format!("/repos/{SCRATCH}/issues/{number}/labels");
+        world.fake.refuse_once(
+            "POST",
+            &add,
+            &factory_testkit::fake_github::Refusal::new(status, &[], message),
+        );
+        let report = world.run(number).await;
+        let run::WriteStop::Failed { error } = stop(&report) else {
+            panic!("{report:?}");
+        };
+        assert!(error.contains(&status.to_string()), "{error}");
+        assert!(error.contains(message), "{error}");
+        assert!(
+            report.text().contains("Deterministic failure"),
+            "{}",
+            report.text()
+        );
+        let row = world.row(RUN);
+        assert_eq!(row.stage, Stage::Claim, "{status}");
+        assert_eq!(row.status, RunStatus::Active);
+        assert_eq!(world.fake.issue_labels(SCRATCH, number), ["state:ready"]);
+
+        // The cause is gone: the next `sf run` completes the claim, and the
+        // create is a replay that takes the ref it made.
+        let report = world.run(number).await;
+        assert!(
+            matches!(report.outcome, Outcome::Claimed { .. }),
+            "{}",
+            report.text()
+        );
+        assert_eq!(
+            world.fake.issue_labels(SCRATCH, number),
+            ["state:in-progress"]
+        );
+        assert_eq!(world.row(RUN).stage, Stage::Implement);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_read_of_the_ref_after_a_422_is_a_deterministic_failure() {
+    let world = World::new("ref-read");
+    let number = world.approved("Title", BODY);
+    let branch = branch_of(number);
+    world.fake.set_branch(SCRATCH, &branch, &world.head);
+    world.fake.refuse_once(
+        "GET",
+        &format!("/repos/{SCRATCH}/git/ref/heads/{branch}"),
+        &factory_testkit::fake_github::Refusal::new(403, &[], "Forbidden"),
+    );
+    let report = world.run(number).await;
+    assert!(
+        matches!(stop(&report), run::WriteStop::Failed { .. }),
+        "{report:?}"
+    );
+    assert_eq!(world.row(RUN).stage, Stage::Claim);
+    assert_eq!(world.row(RUN).status, RunStatus::Active);
+}
+
+#[tokio::test]
+async fn a_transient_failure_that_outlasts_the_retries_ends_the_command_with_the_stage() {
+    let world = World::new("transient");
+    let number = world.approved("Title", BODY);
+    let add = format!("/repos/{SCRATCH}/issues/{number}/labels");
+    for _ in 0..6 {
+        world.fake.refuse_once(
+            "POST",
+            &add,
+            &factory_testkit::fake_github::Refusal::new(502, &[], "Bad Gateway"),
+        );
+    }
+    let report = world.run(number).await;
+    let Outcome::Failed(why) = &report.outcome else {
+        panic!("{report:?}");
+    };
+    assert!(
+        why.contains("the next `sf run` completes the claim"),
+        "{why}"
+    );
+    assert_eq!(world.row(RUN).stage, Stage::Claim);
+    let report = world.run(number).await;
+    assert!(
+        matches!(report.outcome, Outcome::Claimed { .. }),
+        "{}",
+        report.text()
+    );
+}
+
+fn branch_of(number: u64) -> String {
+    format!("factory/issue-{number}")
 }

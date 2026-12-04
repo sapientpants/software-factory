@@ -420,6 +420,20 @@ pub enum WriteOutcome {
     Hit,
 }
 
+impl WriteOutcome {
+    /// The name of the outcome, as the journal records it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::ForeignRef => "foreign_ref",
+            Self::ForeignCommit => "foreign_commit",
+            Self::Hit => "hit",
+        }
+    }
+}
+
 /// How a stage execution ended (ORCH-4). What each means depends on the
 /// stage; an outcome that the stage cannot have leaves the state as it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -654,6 +668,27 @@ pub enum Write {
     },
     /// Close the pull request.
     ClosePullRequest,
+}
+
+impl Write {
+    /// The name of the write, as the journal records it.
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::CreateBranch { .. } => "create_branch",
+            Self::SetState(_) => "set_state",
+            Self::RemoveReady => "remove_ready",
+            Self::RemoveState => "remove_state",
+            Self::CreateStatusComment => "create_status_comment",
+            Self::UpdateStatusComment => "update_status_comment",
+            Self::PostEscalation(_) => "post_escalation",
+            Self::Push { .. } => "push",
+            Self::UpsertPullRequest => "upsert_pull_request",
+            Self::MarkReady => "mark_ready",
+            Self::Merge { .. } => "merge",
+            Self::ClosePullRequest => "close_pull_request",
+        }
+    }
 }
 
 /// An effect that [`step`] returns (ORCH-3).

@@ -2,6 +2,7 @@
 
 pub mod contract;
 pub mod doctor;
+pub mod failpoint;
 pub mod host;
 pub mod run;
 pub mod sandbox_exec;

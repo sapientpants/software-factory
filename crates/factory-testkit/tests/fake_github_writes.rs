@@ -1,0 +1,522 @@
+//! The writes of the claim in `fake-github` against what it says it answers
+//! (19.4): the create of a ref and its 422s as probes P-1 and P-45 saw
+//! GitHub answer them, the force-update of a ref, and the labels of an
+//! issue, each with each credential; and the refusal that a test gives one
+//! call. The adapter's own tests use the fake; these hold the fake to its
+//! table, so that a wrong fake fails here first.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "the helpers of the tests, which clippy does not see as test code (19.3)"
+)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use factory_github::gateway::{Auth, Backoff, Gateway, Request, Response};
+use factory_github::key::AppKey;
+use factory_testkit::app_key::MadeUpKey;
+use factory_testkit::fake_github::{Actor, Change, Entry, FakeGitHub, LabelChange, Refusal};
+use factory_testkit::timer::FakeTimer;
+use http::StatusCode;
+use serde_json::{Value, json};
+
+const APP: u64 = 1;
+const SCRATCH: &str = "sapientpants/sf-scratch";
+const OTHER: &str = "sapientpants/other";
+const BRANCH: &str = "factory/issue-7";
+const NO_OBJECT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+struct World {
+    fake: FakeGitHub,
+    key: AppKey,
+    gateway: Gateway,
+    /// The commit at the head of the default branch of the scratch
+    /// repository.
+    head: String,
+    /// The SHA of the blob of its one file.
+    blob: String,
+    /// An issue of the operator's that carries `state:ready`.
+    issue: u64,
+}
+
+async fn world() -> World {
+    let key = MadeUpKey::generate();
+    let fake = FakeGitHub::start().unwrap();
+    fake.add_app(APP, "app-a", &key, &[]);
+    let head = fake.commit(SCRATCH, &[("README.md", Entry::File(b"x\n"))]);
+    let backoff = Backoff {
+        attempts: 1,
+        ..Backoff::DEFAULT
+    };
+    let gateway = Gateway::new(fake.url(), Arc::new(FakeTimer::new(0.0)), backoff).unwrap();
+    let operator = Actor::user("sapientpants", 305_936);
+    let issue = fake.open_issue(SCRATCH, Some(&operator), "Title", "Body.");
+    fake.change_issue(
+        SCRATCH,
+        issue,
+        Some(&operator),
+        Change::Label("state:ready"),
+    );
+    let key = AppKey::from_pem(key.private_pem.as_bytes()).unwrap();
+    let mut world = World {
+        fake,
+        key,
+        gateway,
+        head,
+        blob: String::new(),
+        issue,
+    };
+    // The SHA of the blob of `README.md`, read from the tree.
+    let token = world.token(&[("contents", "read")]).await;
+    let path = format!("/repos/{SCRATCH}/git/trees/{}", world.head);
+    let tree = body(&world.send(Request::get(path, token)).await);
+    world.blob = tree["tree"][0]["sha"].as_str().unwrap().to_owned();
+    world
+}
+
+impl World {
+    async fn send(&self, request: Request) -> Response {
+        // A fake that does not answer fails the test, and does not hang it.
+        tokio::time::timeout(Duration::from_secs(5), self.gateway.send(&request))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// A token of a new installation on the scratch repository that grants
+    /// `permissions`.
+    async fn token(&self, permissions: &[(&str, &str)]) -> Auth {
+        self.token_on(SCRATCH, permissions).await
+    }
+
+    async fn token_on(&self, repository: &str, permissions: &[(&str, &str)]) -> Auth {
+        let installation = self.fake.install(APP, &[repository], permissions);
+        let jwt = Auth::Bearer(self.key.jwt(APP, self.fake.now()).unwrap());
+        let path = format!("/app/installations/{installation}/access_tokens");
+        let minted = body(&self.send(Request::post(path, jwt, json!({}))).await);
+        Auth::Bearer(minted["token"].as_str().unwrap().to_owned())
+    }
+
+    async fn writer(&self) -> Auth {
+        self.token(&[("contents", "write"), ("issues", "write")])
+            .await
+    }
+
+    async fn create(&self, auth: Auth, body: Value) -> Response {
+        let path = format!("/repos/{SCRATCH}/git/refs");
+        self.send(Request::post(path, auth, body)).await
+    }
+
+    async fn create_at(&self, sha: &str) -> Response {
+        let body = json!({ "ref": format!("refs/heads/{BRANCH}"), "sha": sha });
+        self.create(self.writer().await, body).await
+    }
+
+    async fn update(&self, sha: &str, force: bool) -> Response {
+        let path = format!("/repos/{SCRATCH}/git/refs/heads/{BRANCH}");
+        let body = json!({ "sha": sha, "force": force });
+        self.send(Request::patch(path, self.writer().await, body))
+            .await
+    }
+
+    fn labels_path(&self) -> String {
+        format!("/repos/{SCRATCH}/issues/{}/labels", self.issue)
+    }
+
+    fn changes(&self) -> Vec<LabelChange> {
+        self.fake.label_changes(SCRATCH, self.issue)
+    }
+}
+
+fn body(response: &Response) -> Value {
+    serde_json::from_slice(&response.body).unwrap()
+}
+
+/// The status and GitHub's `message` of `response`.
+fn refused(response: &Response) -> (StatusCode, String) {
+    let message = body(response)["message"].as_str().unwrap_or("").to_owned();
+    (response.status, message)
+}
+
+fn unprocessable(message: &str) -> (StatusCode, String) {
+    (StatusCode::UNPROCESSABLE_ENTITY, message.to_owned())
+}
+
+fn names(response: &Response) -> Vec<String> {
+    body(response)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|label| label["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_ref_is_created_and_then_refused_as_it_exists() {
+    let world = world().await;
+    let created = world.create_at(&world.head).await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    assert_eq!(body(&created)["ref"], format!("refs/heads/{BRANCH}"));
+    assert_eq!(body(&created)["object"]["sha"], world.head);
+    assert_eq!(world.fake.branch(SCRATCH, BRANCH), Some(world.head.clone()));
+    let again = world.create_at(&world.head).await;
+    assert_eq!(refused(&again), unprocessable("Reference already exists"));
+    // A SHA of no object is reported before the existing ref (P-1).
+    let nothing = world.create_at(NO_OBJECT).await;
+    assert_eq!(refused(&nothing), unprocessable("Object does not exist"));
+}
+
+#[tokio::test]
+async fn each_fault_of_the_name_or_the_object_gets_its_message() {
+    let world = world().await;
+    let auth = world.writer().await;
+    let faults = [
+        (
+            json!({ "sha": world.head }),
+            "Invalid request.\n\n\"ref\" wasn't supplied.",
+        ),
+        (
+            json!({ "ref": format!("refs/heads/{BRANCH}") }),
+            "Invalid request.\n\n\"sha\" wasn't supplied.",
+        ),
+        (
+            json!({ "ref": BRANCH, "sha": world.head }),
+            "Reference name must start with 'refs/'.",
+        ),
+    ];
+    for (request, message) in faults {
+        let response = world.create(auth.clone(), request).await;
+        assert_eq!(refused(&response), unprocessable(message));
+    }
+    let short = world
+        .create(
+            auth.clone(),
+            json!({ "ref": format!("refs/heads/{BRANCH}"), "sha": "abc123" }),
+        )
+        .await;
+    let (status, message) = refused(&short);
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(message.contains("only 6 were supplied"), "{message}");
+    let hex = "g".repeat(40);
+    let (_, message) = refused(&world.create_at(&hex).await);
+    assert!(message.contains("only 40 were supplied"), "{message}");
+    let nothing = world.create_at(NO_OBJECT).await;
+    assert_eq!(refused(&nothing), unprocessable("Object does not exist"));
+    // A blob is no commit.
+    let blob = world.create_at(&world.blob).await;
+    assert_eq!(refused(&blob), unprocessable("Reference update failed"));
+    assert_eq!(world.fake.branch(SCRATCH, BRANCH), None);
+}
+
+#[tokio::test]
+async fn a_branch_whose_name_collides_refuses_the_create_both_ways() {
+    let world = world().await;
+    world.fake.set_branch(SCRATCH, "factory", &world.head);
+    let response = world.create_at(&world.head).await;
+    assert_eq!(refused(&response), unprocessable("Reference update failed"));
+    world.fake.delete_branch(SCRATCH, "factory");
+    assert_eq!(world.fake.branch(SCRATCH, "factory"), None);
+    world
+        .fake
+        .set_branch(SCRATCH, &format!("{BRANCH}/sub"), &world.head);
+    let response = world.create_at(&world.head).await;
+    assert_eq!(refused(&response), unprocessable("Reference update failed"));
+    // A name that the ref's is only a prefix of does not collide.
+    world.fake.delete_branch(SCRATCH, &format!("{BRANCH}/sub"));
+    world
+        .fake
+        .set_branch(SCRATCH, &format!("{BRANCH}0"), &world.head);
+    assert_eq!(
+        world.create_at(&world.head).await.status,
+        StatusCode::CREATED
+    );
+}
+
+#[tokio::test]
+async fn the_rules_that_refused_a_create_in_p45_refuse_it_and_the_others_do_not() {
+    for (rule, refuses) in [
+        (json!({ "type": "creation" }), true),
+        (json!({ "type": "required_status_checks" }), true),
+        (
+            json!({ "type": "required_status_checks",
+                    "parameters": { "do_not_enforce_on_create": false } }),
+            true,
+        ),
+        (
+            json!({ "type": "required_status_checks",
+                    "parameters": { "do_not_enforce_on_create": true } }),
+            false,
+        ),
+        (json!({ "type": "deletion" }), false),
+        (json!({ "type": "update" }), false),
+    ] {
+        let world = world().await;
+        world.fake.add_rule(SCRATCH, BRANCH, rule.clone());
+        let response = world.create_at(&world.head).await;
+        if refuses {
+            assert_eq!(
+                refused(&response),
+                unprocessable("Reference update failed"),
+                "{rule}"
+            );
+            // A SHA of no object is still reported as such.
+            let nothing = world.create_at(NO_OBJECT).await;
+            assert_eq!(refused(&nothing), unprocessable("Object does not exist"));
+        } else {
+            assert_eq!(response.status, StatusCode::CREATED, "{rule}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_write_is_refused_without_a_credential_or_its_permission() {
+    let world = world().await;
+    let request = json!({ "ref": format!("refs/heads/{BRANCH}"), "sha": world.head });
+    let none = world.create(Auth::None, request.clone()).await;
+    assert_eq!(
+        refused(&none),
+        (
+            StatusCode::UNAUTHORIZED,
+            "Requires authentication".to_owned()
+        )
+    );
+    let bad = world
+        .create(Auth::Bearer("ghs_made_up".to_owned()), request.clone())
+        .await;
+    assert_eq!(
+        refused(&bad),
+        (StatusCode::UNAUTHORIZED, "Bad credentials".to_owned())
+    );
+    let elsewhere = world
+        .token_on(OTHER, &[("contents", "write"), ("issues", "write")])
+        .await;
+    let other = world.create(elsewhere.clone(), request.clone()).await;
+    assert_eq!(other.status, StatusCode::NOT_FOUND);
+    let reader = world
+        .token(&[("contents", "read"), ("issues", "write")])
+        .await;
+    let forbidden = world.create(reader, request.clone()).await;
+    assert_eq!(
+        refused(&forbidden),
+        (
+            StatusCode::FORBIDDEN,
+            "Resource not accessible by integration".to_owned()
+        )
+    );
+    // The labels ask for `issues: write`, and `contents` does not do.
+    let contents = world
+        .token(&[("contents", "write"), ("issues", "read")])
+        .await;
+    let add = Request::post(world.labels_path(), contents, json!({ "labels": ["x"] }));
+    assert_eq!(world.send(add).await.status, StatusCode::FORBIDDEN);
+    let read = world
+        .send(Request::get(world.labels_path(), elsewhere))
+        .await;
+    assert_eq!(read.status, StatusCode::NOT_FOUND);
+    assert_eq!(world.fake.branch(SCRATCH, BRANCH), None);
+    assert_eq!(world.changes().len(), 1);
+}
+
+#[tokio::test]
+async fn a_force_update_moves_the_ref_and_a_rule_refuses_it_by_name() {
+    let world = world().await;
+    let other = world.fake.commit(SCRATCH, &[("b.md", Entry::File(b"b\n"))]);
+    let missing = world.update(&world.head, true).await;
+    assert_eq!(refused(&missing), unprocessable("Reference does not exist"));
+    world.fake.set_branch(SCRATCH, BRANCH, &other);
+    let nothing = world.update(NO_OBJECT, true).await;
+    assert_eq!(refused(&nothing), unprocessable("Object does not exist"));
+    // Without `force`, the fake moves the ref nowhere else.
+    let unforced = world.update(&world.head, false).await;
+    assert_eq!(
+        refused(&unforced),
+        unprocessable("Update is not a fast forward")
+    );
+    assert_eq!(world.update(&other, false).await.status, StatusCode::OK);
+    let forced = world.update(&world.head, true).await;
+    assert_eq!(forced.status, StatusCode::OK);
+    assert_eq!(body(&forced)["object"]["sha"], world.head);
+    assert_eq!(world.fake.branch(SCRATCH, BRANCH), Some(world.head.clone()));
+
+    world
+        .fake
+        .add_rule(SCRATCH, BRANCH, json!({ "type": "non_fast_forward" }));
+    let (status, message) = refused(&world.update(&other, true).await);
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        message.contains("Cannot force-push to this branch"),
+        "{message}"
+    );
+    // An update to the head it has already is no force-push.
+    assert_eq!(
+        world.update(&world.head, false).await.status,
+        StatusCode::OK
+    );
+    world
+        .fake
+        .add_rule(SCRATCH, BRANCH, json!({ "type": "update" }));
+    let (_, message) = refused(&world.update(&world.head, false).await);
+    assert!(
+        message.contains("Cannot update this protected ref"),
+        "{message}"
+    );
+    assert_eq!(world.fake.branch(SCRATCH, BRANCH), Some(world.head.clone()));
+    let unsupplied = Request::patch(
+        format!("/repos/{SCRATCH}/git/refs/heads/{BRANCH}"),
+        world.writer().await,
+        json!({ "force": true }),
+    );
+    assert_eq!(
+        refused(&world.send(unsupplied).await),
+        unprocessable("Invalid request.\n\n\"sha\" wasn't supplied.")
+    );
+}
+
+#[tokio::test]
+async fn labels_are_added_and_removed_as_the_apps_bot_and_listed() {
+    let world = world().await;
+    let auth = world.writer().await;
+    let listed = world
+        .send(Request::get(world.labels_path(), auth.clone()))
+        .await;
+    assert_eq!(names(&listed), ["state:ready"]);
+    let add = Request::post(
+        world.labels_path(),
+        auth.clone(),
+        json!({ "labels": ["state:in-progress", "state:ready"] }),
+    );
+    let added = world.send(add).await;
+    assert_eq!(added.status, StatusCode::OK);
+    assert_eq!(names(&added), ["state:ready", "state:in-progress"]);
+    // Each label that the repository lacked is created (P-25): the
+    // operator's `state:ready` was applied without one.
+    let labels = world
+        .send(Request::get(
+            format!("/repos/{SCRATCH}/labels"),
+            auth.clone(),
+        ))
+        .await;
+    assert_eq!(names(&labels), ["state:in-progress", "state:ready"]);
+    let path = format!("{}/state%3Aready", world.labels_path());
+    let removed = world
+        .send(Request::delete(path.clone(), auth.clone()))
+        .await;
+    assert_eq!(removed.status, StatusCode::OK);
+    assert_eq!(names(&removed), ["state:in-progress"]);
+    let again = world.send(Request::delete(path, auth.clone())).await;
+    assert_eq!(
+        refused(&again),
+        (StatusCode::NOT_FOUND, "Label does not exist".to_owned())
+    );
+    assert_eq!(
+        world.fake.issue_labels(SCRATCH, world.issue),
+        ["state:in-progress"]
+    );
+    let bot = Some("app-a".to_owned());
+    assert_eq!(
+        world.changes(),
+        [
+            LabelChange {
+                added: true,
+                label: "state:ready".to_owned(),
+                actor: Some("sapientpants".to_owned()),
+            },
+            LabelChange {
+                added: true,
+                label: "state:in-progress".to_owned(),
+                actor: bot.clone(),
+            },
+            LabelChange {
+                added: false,
+                label: "state:ready".to_owned(),
+                actor: bot,
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_label_name_is_read_with_its_escapes_decoded() {
+    let world = world().await;
+    let auth = world.writer().await;
+    for name in ["50%", "a%zz", "b%2"] {
+        let add = Request::post(
+            world.labels_path(),
+            auth.clone(),
+            json!({ "labels": [name] }),
+        );
+        assert_eq!(world.send(add).await.status, StatusCode::OK);
+    }
+    // `%25` is `%`; an escape that is not two hex digits is taken as it is.
+    for path in ["50%25", "a%25zz", "b%252"] {
+        let delete = Request::delete(format!("{}/{path}", world.labels_path()), auth.clone());
+        assert_eq!(world.send(delete).await.status, StatusCode::OK, "{path}");
+    }
+    assert_eq!(
+        world.fake.issue_labels(SCRATCH, world.issue),
+        ["state:ready"]
+    );
+}
+
+#[tokio::test]
+async fn the_labels_of_an_issue_that_is_not_there_are_not_found() {
+    let world = world().await;
+    let auth = world.writer().await;
+    for number in ["99", "x"] {
+        let path = format!("/repos/{SCRATCH}/issues/{number}/labels");
+        let read = world.send(Request::get(path.clone(), auth.clone())).await;
+        assert_eq!(read.status, StatusCode::NOT_FOUND, "{number}");
+        let add = Request::post(path.clone(), auth.clone(), json!({ "labels": ["x"] }));
+        assert_eq!(
+            world.send(add).await.status,
+            StatusCode::NOT_FOUND,
+            "{number}"
+        );
+        let delete = Request::delete(format!("{path}/x"), auth.clone());
+        assert_eq!(
+            world.send(delete).await.status,
+            StatusCode::NOT_FOUND,
+            "{number}"
+        );
+    }
+    let unsupplied = Request::post(world.labels_path(), auth, json!({}));
+    assert_eq!(
+        refused(&world.send(unsupplied).await),
+        unprocessable("Invalid request.\n\n\"labels\" wasn't supplied.")
+    );
+    assert_eq!(world.fake.issue_labels(SCRATCH, 99), Vec::<String>::new());
+    assert_eq!(world.fake.label_changes(SCRATCH, 99), []);
+}
+
+#[tokio::test]
+async fn a_refusal_for_one_call_answers_that_call_once_and_no_other() {
+    let world = world().await;
+    let auth = world.writer().await;
+    world.fake.refuse_once(
+        "POST",
+        &world.labels_path(),
+        &Refusal::new(403, &[], "Forbidden for the test"),
+    );
+    // Another method of the same path, and another path, are answered.
+    let read = world
+        .send(Request::get(
+            format!("{}?per_page=100", world.labels_path()),
+            auth.clone(),
+        ))
+        .await;
+    assert_eq!(read.status, StatusCode::OK);
+    let add = || {
+        Request::post(
+            world.labels_path(),
+            auth.clone(),
+            json!({ "labels": ["x"] }),
+        )
+    };
+    let first = world.send(add()).await;
+    assert_eq!(
+        refused(&first),
+        (StatusCode::FORBIDDEN, "Forbidden for the test".to_owned())
+    );
+    assert_eq!(world.send(add()).await.status, StatusCode::OK);
+}

@@ -307,6 +307,41 @@ fn every_non_terminal_run_of_the_store_is_listed_in_the_order_claimed() {
     assert_eq!(listed, [1, 3]);
 }
 
+#[test]
+fn every_run_of_an_issue_is_listed_terminal_or_not_in_the_order_claimed() {
+    let scratch = Scratch::new("issue-runs");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    assert_eq!(store.issue_runs(ISSUE).unwrap(), []);
+    let at = |id: u128, at: u64| RunRow {
+        claimed_at: Timestamp(at),
+        ..claimed(id)
+    };
+    claim(&store, at(2, 2_000)).unwrap();
+    let cancelled = RunRow {
+        status: RunStatus::Cancelled,
+        ..at(2, 2_000)
+    };
+    store
+        .commit(Transition::event(event(2, "cancel")).with_run(RunWrite::Update(cancelled)))
+        .unwrap();
+    claim(&store, at(1, 3_000)).unwrap();
+    let elsewhere = RunRow {
+        issue: IssueKey {
+            repo: RepoId(78),
+            number: ISSUE.number,
+        },
+        ..claimed(3)
+    };
+    claim(&store, elsewhere).unwrap();
+    let listed: Vec<(u128, RunStatus)> = store
+        .issue_runs(ISSUE)
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.id.0, row.status))
+        .collect();
+    assert_eq!(listed, [(2, RunStatus::Cancelled), (1, RunStatus::Active)]);
+}
+
 /// The number of rows of `events`, read with SQLite itself: the store has no
 /// call that reads an event (ORCH-2).
 fn event_count(dir: &Path) -> rusqlite::Result<u64> {

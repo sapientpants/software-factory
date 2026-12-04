@@ -78,6 +78,16 @@ impl Actor {
     }
 }
 
+/// A change of a label of an issue, as its event records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelChange {
+    /// Whether the label was added, and not removed.
+    pub added: bool,
+    pub label: String,
+    /// The login of the actor, as GraphQL gives it.
+    pub actor: Option<String>,
+}
+
 /// A change of an issue. One that changes nothing leaves no trace (P-8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change<'a> {
@@ -239,6 +249,31 @@ impl Issue {
             minimised: false,
         });
         &self.comments[self.comments.len() - 1]
+    }
+
+    /// The labels that the issue carries, in the order they were added.
+    pub(super) fn labels(&self) -> &[String] {
+        &self.labels
+    }
+
+    /// Each change of a label, the oldest first.
+    pub(super) fn label_changes(&self) -> Vec<LabelChange> {
+        self.events
+            .iter()
+            .filter_map(|event| {
+                let added = match event.kind.0 {
+                    "LabeledEvent" => true,
+                    "UnlabeledEvent" => false,
+                    _ => return None,
+                };
+                let actor = event.actor.as_ref().map(|actor| actor.login.clone());
+                Some(LabelChange {
+                    added,
+                    label: event.label.clone()?,
+                    actor,
+                })
+            })
+            .collect()
     }
 
     /// The comment whose id is `id`.

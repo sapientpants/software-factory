@@ -3,5 +3,6 @@
 pub mod app_key;
 pub mod fake_agent;
 pub mod fake_github;
+pub mod kill;
 pub mod passthrough;
 pub mod timer;

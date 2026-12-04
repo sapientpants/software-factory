@@ -245,6 +245,24 @@ impl Request {
         }
     }
 
+    /// A `PATCH` of `body` to `path`.
+    #[must_use]
+    pub fn patch(path: impl Into<String>, auth: Auth, body: serde_json::Value) -> Self {
+        Self {
+            method: Method::PATCH,
+            ..Self::post(path, auth, body)
+        }
+    }
+
+    /// A `DELETE` of `path`, with no body.
+    #[must_use]
+    pub fn delete(path: impl Into<String>, auth: Auth) -> Self {
+        Self {
+            method: Method::DELETE,
+            ..Self::get(path, auth)
+        }
+    }
+
     /// The GraphQL query `document` with `variables`, which MUST hold no
     /// mutation: it does not go through the serial queue.
     #[must_use]
@@ -276,6 +294,10 @@ pub struct Response {
     pub headers: HeaderMap,
     /// The body.
     pub body: Vec<u8>,
+    /// Whether an earlier attempt of the request ended in a Transient
+    /// failure (8.6): a mutation may then have taken effect unseen, as 8.2
+    /// says of the create of the ref.
+    pub after_transient: bool,
 }
 
 impl Response {
@@ -423,6 +445,7 @@ impl Gateway {
     ) -> Result<Response, Error> {
         let attempts = self.backoff.attempts.max(1);
         let mut ended = (0, Failure::Transient, String::new());
+        let mut after_transient = false;
         for attempt in 1..=attempts {
             if let Some(last) = queue.as_deref_mut() {
                 if let Some(sent) = *last {
@@ -435,9 +458,15 @@ impl Gateway {
                 *last = Some(self.timer.now());
             }
             let (wait, failure, last) = match self.once(request, attempt).await? {
-                Outcome::Done(response) => return Ok(response),
+                Outcome::Done(response) => {
+                    return Ok(Response {
+                        after_transient,
+                        ..response
+                    });
+                }
                 Outcome::Retry(wait, failure, last) => (wait, failure, last),
             };
+            after_transient |= failure == Failure::Transient;
             ended = (attempt, failure, last);
             if attempt == attempts || wait > self.backoff.longest_wait {
                 break;
@@ -484,6 +513,7 @@ impl Gateway {
             status: parts.status,
             headers: parts.headers,
             body,
+            after_transient: false,
         };
         Ok(self.classify(response, request.query, attempt))
     }

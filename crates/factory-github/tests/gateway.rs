@@ -556,3 +556,58 @@ async fn a_query_whose_status_is_no_success_and_one_without_its_data_fail() {
         Error::Invalid(_)
     ));
 }
+
+#[tokio::test]
+async fn a_response_after_a_transient_failure_says_so_and_a_rate_limit_does_not() {
+    // 8.2: a create whose earlier attempt ended in a Transient failure may
+    // have taken effect unseen, so its answer is read as a replay's.
+    let server = MockServer::start().await;
+    first(&server, 1, ResponseTemplate::new(502)).await;
+    then_ok(&server).await;
+    let (retried, _) = gateway(&server, 0.5);
+    assert!(retried.send(&write("/x")).await.unwrap().after_transient);
+    assert!(!retried.send(&write("/x")).await.unwrap().after_transient);
+
+    let server = MockServer::start().await;
+    first(
+        &server,
+        1,
+        ResponseTemplate::new(429).insert_header("retry-after", "3"),
+    )
+    .await;
+    then_ok(&server).await;
+    let (limited, _) = gateway(&server, 0.5);
+    assert!(!limited.send(&write("/x")).await.unwrap().after_transient);
+}
+
+#[tokio::test]
+async fn a_patch_and_a_delete_are_mutations_with_their_methods() {
+    let server = MockServer::start().await;
+    Mock::given(method("PATCH"))
+        .and(path("/x"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path("/x"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (gateway, timer) = gateway(&server, 0.5);
+    let auth = || Auth::Bearer("t".to_owned());
+    let patch = Request::patch("/x", auth(), json!({ "force": true }));
+    let delete = Request::delete("/x", auth());
+    assert!(patch.is_mutation() && delete.is_mutation());
+    assert_eq!(gateway.send(&patch).await.unwrap().status, 200);
+    assert_eq!(gateway.send(&delete).await.unwrap().status, 200);
+    // The two were spaced as mutations are (GH-13).
+    assert_eq!(timer.sleeps(), [gateway::MUTATION_SPACING]);
+    let received = server.received_requests().await.unwrap();
+    assert_eq!(
+        received[0].body_json::<serde_json::Value>().unwrap(),
+        json!({ "force": true })
+    );
+    assert!(received[1].body.is_empty());
+}

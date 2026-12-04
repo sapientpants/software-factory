@@ -150,7 +150,7 @@ enum Found {
 
 /// `text` with every byte that is not unreserved in a path, `/` aside,
 /// written as `%XX`.
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {

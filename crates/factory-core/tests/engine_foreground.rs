@@ -451,6 +451,32 @@ fn an_abandoned_stage_execution_stops_and_starts_over_at_the_next_start() {
 }
 
 #[test]
+fn an_interrupted_stage_execution_stops_and_starts_over_with_nothing_counted() {
+    for stage in [
+        Stage::Implement,
+        Stage::Capture,
+        Stage::Integrity,
+        Stage::Verify,
+    ] {
+        let mut h = Harness::implementing();
+        h.reach(stage);
+        let before = h.run().clone();
+        let activity = h.activity();
+        h.end(ActivityOutcome::Interrupted);
+        h.assert_stopped(Stop::Interrupted, stage);
+        // No round, no restart and no feedback: the shutdown is no failure
+        // (19.3, ORCH-8).
+        assert_eq!(h.run().rounds, before.rounds, "{stage:?}");
+        assert_eq!(h.run().restarts, before.restarts, "{stage:?}");
+        assert_eq!(h.run().feedback, before.feedback, "{stage:?}");
+        assert_eq!(h.run().candidate, before.candidate, "{stage:?}");
+        let effects = h.resume(&[]).to_vec();
+        assert_eq!(started(&effects), [stage]);
+        assert_ne!(h.activity(), activity, "a new stage execution");
+    }
+}
+
+#[test]
 fn a_failed_write_stops_the_stage_and_the_next_start_asks_again() {
     let mut h = Harness::implementing();
     h.reach(Stage::Publish);

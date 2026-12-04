@@ -1,16 +1,17 @@
-//! Process groups, supervisor shim, stop sequence, line codec and timeouts (SPEC 19.1).
+//! Process groups, supervisor shim, stop sequence, line codec, timeouts and the sweep for survivors (SPEC 19.1).
 //!
 //! [`Command::spawn`] starts a command as the leader of a process group of
 //! its own, with a cleared environment (AG-11). The [`Process`] it returns
 //! reads stdout as capped lines and drains stderr beside it (AG-13), stops
 //! the group by the sequence of AG-12, and leaves no process of the group
 //! behind. [`supervise`] is the shim of AG-16, which the binary `sf` runs as
-//! `sf __supervise`.
+//! `sf __supervise`. [`sweep`] finds what a stage execution left (AG-18).
 
 mod codec;
 mod command;
 mod process;
 pub mod supervise;
+pub mod sweep;
 
 pub use codec::Line;
 pub use command::{Command, MAX_LINE_LENGTH, Supervisor};
@@ -42,4 +43,10 @@ pub enum Error {
     /// A signal could not be sent to the group.
     #[error("cannot signal the process group: {0}")]
     Signal(std::io::Error),
+    /// The table of processes could not be read (AG-18).
+    #[error("cannot list the processes of this host: {0}")]
+    Processes(std::io::Error),
+    /// Processes were left after the sweep had killed them (AG-18).
+    #[error("processes {0:?} are left after the sweep")]
+    Survivors(Vec<u32>),
 }

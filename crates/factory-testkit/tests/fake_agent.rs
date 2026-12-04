@@ -14,7 +14,7 @@ use factory_agent::session::SessionId;
 use factory_core::policy::Model;
 use factory_proc::{Command, DRAIN, Line, Process, StopTimes, StoppedBy};
 use factory_sandbox::{Error, ExecSpec, Level, SandboxInstance as _};
-use factory_testkit::fake_agent::{FAILED, FakeAgent};
+use factory_testkit::fake_agent::{FAILED, FakeAgent, SUPERVISOR};
 use factory_testkit::passthrough::Passthrough;
 use serde_json::{Value, json};
 
@@ -213,6 +213,59 @@ fn an_instance_takes_nothing_for_its_process_that_is_no_other_process() {
         let outcome = scratch.instance().live();
         assert!(matches!(outcome, Err(Error::Host { .. })), "{pid}");
     }
+}
+
+#[test]
+fn it_kills_its_supervisor_mid_session_and_goes_on() {
+    within(async {
+        // A process that stands in for `sf`, which supervises the session.
+        let mut supervisor = Command::new("/bin/sleep");
+        supervisor.arg("30");
+        let mut supervisor = supervisor
+            .spawn(tokio::io::sink())
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        let scratch = Scratch::new("supervisor", "before\n!kill-supervisor\nafter\n!exit 0\n");
+        let mut command = Command::new(PROGRAM);
+        command
+            .args([scratch.file("script"), scratch.file("pids")])
+            .env(SUPERVISOR, supervisor.id().to_string());
+        let mut process = command
+            .spawn(tokio::io::sink())
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(next(&mut process).await, Some(text("before")));
+        assert_eq!(next(&mut process).await, Some(text("after")));
+        assert!(process.wait().await.unwrap().success());
+        let status = supervisor.wait().await.unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(9),
+            "{status:?}"
+        );
+    });
+}
+
+#[test]
+fn it_kills_no_supervisor_that_is_none() {
+    within(async {
+        // Only values that no guard can make a pid: the others are the unit
+        // tests' alone, which kill nothing.
+        for pid in ["", "x"] {
+            let scratch = Scratch::new("no-supervisor", "!kill-supervisor\nafter\n");
+            let mut command = Command::new(PROGRAM);
+            command
+                .args([scratch.file("script"), scratch.file("pids")])
+                .env(SUPERVISOR, pid);
+            let mut process = command
+                .spawn(tokio::io::sink())
+                .await
+                .unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(next(&mut process).await, None, "{pid}");
+            let status = process.wait().await.unwrap();
+            assert_eq!(status.code(), Some(i32::from(FAILED)), "{pid}");
+        }
+    });
 }
 
 #[test]

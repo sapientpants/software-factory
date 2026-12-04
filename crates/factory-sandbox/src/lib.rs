@@ -49,6 +49,14 @@ impl Level {
         }
     }
 
+    /// The level that `text` names as [`Level::as_str`] writes it.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        [Self::None, Self::Process, Self::Hardened]
+            .into_iter()
+            .find(|level| level.as_str() == text)
+    }
+
     /// What a backend must provide for the level (13.3).
     pub fn requires(self) -> SandboxCaps {
         let process = SandboxCaps {
@@ -444,6 +452,10 @@ mod tests {
             [Level::None, Level::Process, Level::Hardened].map(Level::as_str),
             ["none", "process", "hardened"]
         );
+        for level in [Level::None, Level::Process, Level::Hardened] {
+            assert_eq!(Level::parse(level.as_str()), Some(level));
+        }
+        assert_eq!(Level::parse("Process"), None);
     }
 
     #[test]

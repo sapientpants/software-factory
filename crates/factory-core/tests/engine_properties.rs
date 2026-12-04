@@ -73,7 +73,7 @@ enum Outcome {
 }
 
 /// The outcomes that `Outcome::Other` picks from.
-const OTHERS: [ActivityOutcome; 8] = [
+const OTHERS: [ActivityOutcome; 9] = [
     ActivityOutcome::Unchanged,
     ActivityOutcome::Flagged,
     ActivityOutcome::Hit,
@@ -82,6 +82,7 @@ const OTHERS: [ActivityOutcome; 8] = [
     ActivityOutcome::Looped,
     ActivityOutcome::LimitReached,
     ActivityOutcome::SetupFailed,
+    ActivityOutcome::Interrupted,
 ];
 
 const OBSERVATIONS: [Observation; 11] = [
@@ -113,7 +114,7 @@ fn action() -> impl Strategy<Value = Action> {
         4 => Just(Outcome::GateFailed),
         1 => Just(Outcome::NeedsHuman),
         1 => Just(Outcome::Failed),
-        3 => (0u8..8).prop_map(Outcome::Other),
+        3 => (0u8..9).prop_map(Outcome::Other),
         1 => Just(Outcome::Mismatched),
     ];
     let written = prop_oneof![

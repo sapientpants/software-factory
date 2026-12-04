@@ -224,6 +224,7 @@ impl World {
                 clock: &FixedClock,
                 ids: &mut OneId,
                 sessions: None,
+                shutdown: tokio_util::sync::CancellationToken::new(),
             },
         )
         .await
@@ -513,6 +514,7 @@ async fn the_other_runs_are_named_also_where_github_does_not_answer() {
             clock: &FixedClock,
             ids: &mut OneId,
             sessions: None,
+            shutdown: tokio_util::sync::CancellationToken::new(),
         },
     )
     .await;
@@ -1057,6 +1059,7 @@ impl World {
                 clock: &FixedClock,
                 ids,
                 sessions: None,
+                shutdown: tokio_util::sync::CancellationToken::new(),
             },
         )
         .await

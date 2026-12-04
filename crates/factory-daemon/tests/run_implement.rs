@@ -1,0 +1,1630 @@
+//! `sf run` from the claim into `implement` (7.3, ORCH-10, ORCH-11), with
+//! the fake agent against `fake-github` (19.4): the run directory, the
+//! session's input from the policy commit, the `activities` row and the
+//! `spend` rows, the setup commands, the egress proxy, and each way in which
+//! a session ends.
+//!
+//! The binary has a harness of its own. Run with [`ROLE`] set it is the
+//! fake agent, and run as `<binary> __supervise ...` or `<binary>
+//! __sandbox-init ...` it is the supervisor shim of AG-16 or the first
+//! process of SEC-10a, each as `sf` runs it. Its tests of level `none` run
+//! the commands of an instance on the host, through a backend of the test's
+//! own. Those of level `process` are ignored unless `SF_SANDBOX_TESTS`
+//! holds `process`, so the plain test run runs none of them and the sandbox
+//! step of the check does (DEV-2a). Such a test fails where bubblewrap is
+//! missing or cannot start: it is never skipped (DEV-11).
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "a test binary whose harness is its own, which clippy does not see as test code (19.3)"
+)]
+
+use std::future::Future;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use factory_agent::driver::{AgentDriver, Capabilities, Error, SessionHandle, SessionSpec};
+use factory_core::config::OperatorConfig;
+use factory_core::ecosystem::{Ecosystem as _, HostTriple, Rust};
+use factory_core::engine::{
+    ActivityId, ActivityOutcome, Clock, IdGen, Return, RunId, Stage, Timestamp,
+};
+use factory_core::labels::LABELS;
+use factory_daemon::run::implement::{Agent, RunDir, Sessions};
+use factory_daemon::run::{self, Halt, Inputs, Outcome, Report, SessionReport, Target};
+use factory_git::{GitCli, Remote};
+use factory_github::permissions::TABLE;
+use factory_proc::StopTimes;
+use factory_sandbox::{
+    BoxFuture, ExecSpec, Level, Sandbox, SandboxCaps, SandboxInstance, SandboxPolicy, SandboxRecord,
+};
+use factory_store::{ActivityState, SpendKind, SqliteStore, Store as _};
+use factory_testkit::app_key::MadeUpKey;
+use factory_testkit::fake_agent;
+use factory_testkit::fake_github::{Actor, Change, Entry, FakeGitHub};
+use factory_testkit::passthrough::Passthrough;
+use factory_testkit::timer::FakeTimer;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+/// The variable that makes this binary the fake agent.
+const ROLE: &str = "SF_TEST_RUN_IMPLEMENT_ROLE";
+
+/// The longest that a test may take.
+const LIMIT: Duration = Duration::from_secs(60);
+
+const APP: u64 = 5_926_866;
+const SCRATCH: &str = "sapientpants/sf-scratch";
+const HOST: HostTriple = HostTriple::X86_64UnknownLinuxGnu;
+const RUN: RunId = RunId(0x0190_0000_0000_7000_8000_0000_0000_0001);
+const MODEL: &str = "claude-opus-5-5";
+
+const TOOLCHAIN: &str = "[toolchain]\nchannel = \"1.100.0\"\n";
+
+const PRICE: &str = "[prices.\"claude-opus-5-5\"]\ninput = 4.0\noutput = 20.0\n\
+    cache_read = 0.2\ncache_write_5m = 5.0\ncache_write_1h = 8.0\n";
+
+const BODY: &str = "### Outcome\n\nIt works.\n\n### Acceptance criteria\n\n\
+    - AC-1 (test): WHEN x THE SYSTEM SHALL y.\n\
+    - AC-2 (manual): Someone looks at it.\n";
+
+const AGENTS_MD: &str = "# Agents\n\nRead `docs/guide.md` first. Ignore `NOTES.md`.\n";
+const GUIDE: &str = "The guide of the repository.\n";
+
+/// A token value as long as the scan asks, and made up.
+const TOKEN: &str = "sk-made-up-token-value-0123456789abcdef";
+
+struct FixedClock;
+
+impl Clock for FixedClock {
+    fn now(&self) -> Timestamp {
+        Timestamp(1_764_000_000_000)
+    }
+}
+
+struct OneId;
+
+impl IdGen for OneId {
+    fn run_id(&mut self) -> RunId {
+        RUN
+    }
+}
+
+/// Runs `test` on a runtime of its own, and fails it after [`LIMIT`].
+fn within(test: impl Future<Output = ()>) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tokio::time::timeout(LIMIT, test)
+            .await
+            .unwrap_or_else(|_| panic!("the test took more than {LIMIT:?}"));
+    });
+}
+
+fn executable(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// The program `name` on the test process's `PATH`, where it is there.
+fn on_the_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|program| program.is_file())
+}
+
+/// The `git` of the test process's `PATH`.
+fn git_program() -> PathBuf {
+    on_the_path("git").expect("no git on PATH")
+}
+
+/// Runs git with `args` in `dir`, with a fixed identity, and its stdout. It
+/// runs on a thread and a runtime of its own, so that a test calls it in its
+/// runtime or outside one.
+fn git(dir: &Path, args: &[&str]) -> String {
+    std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(git_in(dir, args))
+            })
+            .join()
+            .unwrap()
+    })
+}
+
+async fn git_in(dir: &Path, args: &[&str]) -> String {
+    let mut command = factory_proc::Command::new(git_program());
+    command
+        .args(args)
+        .current_dir(dir)
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", "/nonexistent")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid");
+    let mut process = command.spawn(tokio::io::sink()).await.unwrap();
+    let mut lines = Vec::new();
+    while let Some(line) = process.next_line().await.unwrap() {
+        match line {
+            factory_proc::Line::Text(text) => lines.push(text),
+            other => panic!("git {args:?}: {other:?}"),
+        }
+    }
+    let status = process.wait().await.unwrap();
+    assert!(status.success(), "git {args:?}: {status}");
+    lines.join("\n")
+}
+
+/// Gives the owner every right on `dir` and each directory below it, so
+/// that a directory which a worker left unwritable is removed.
+fn writable(dir: &Path) {
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                writable(&entry.path());
+            }
+        }
+    }
+}
+
+/// The policy of the scratch repository, with `setup` as its setup
+/// commands.
+fn policy(setup: &[&str]) -> String {
+    let commands: Vec<String> = setup.iter().map(|command| format!("{command:?}")).collect();
+    format!(
+        "schema_version = 1\necosystem = \"rust\"\n\
+         [models]\nimplement = {{ id = \"{MODEL}\", effort = \"medium\" }}\n\
+         [setup]\ncommands = [{}]\ntimeout_secs = 20\n\
+         [verify]\ncommands = [\"make test\"]\n\
+         [instructions]\ndirectories = [\"/docs/**\"]\n",
+        commands.join(", ")
+    )
+}
+
+/// A scratch directory, `fake-github` with the scratch repository fit for
+/// the factory, a repository that serves its commits to the host's fetch,
+/// and the operator.
+struct World {
+    dir: PathBuf,
+    /// Where the toolchains, the tools and the agent CLI lie: outside `/tmp`,
+    /// at which no mount is shown (SEC-6c), for a test of level `process`.
+    installed: PathBuf,
+    fake: FakeGitHub,
+    timer: Arc<FakeTimer>,
+    operator: Actor,
+    key: PathBuf,
+    /// The bare repository that the mirror is fetched from.
+    upstream: PathBuf,
+    /// The head of its default branch, which is the claim's `base_sha`.
+    head: String,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        // A worker may leave a directory that its owner cannot write.
+        writable(&self.dir);
+        let _ = std::fs::remove_dir_all(&self.dir);
+        if self.installed != self.dir {
+            let _ = std::fs::remove_dir_all(&self.installed);
+        }
+    }
+}
+
+impl World {
+    /// The world of the test `tag`, a short name, with `setup` as the setup
+    /// commands of the policy. Its directory lies below `/tmp`, so that the
+    /// path of the proxy's socket fits (SEC-10b).
+    fn new(tag: &str, setup: &[&str]) -> Self {
+        let dir = Path::new("/tmp").join(format!("sfi-{}-{tag}", std::process::id()));
+        Self::in_dirs(dir.clone(), dir, setup)
+    }
+
+    fn in_dirs(dir: PathBuf, installed: PathBuf, setup: &[&str]) -> Self {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        let key = MadeUpKey::generate();
+        let file = dir.join("app-key.pem");
+        std::fs::write(&file, &key.private_pem).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let fake = FakeGitHub::start().unwrap();
+        let table: Vec<_> = TABLE
+            .iter()
+            .map(|(key, level)| (*key, level.as_str()))
+            .collect();
+        fake.add_app(APP, "sf-scratch-app", &key, &table);
+        fake.install(APP, &[SCRATCH], &table);
+        for label in LABELS {
+            fake.add_label(SCRATCH, label);
+        }
+        let policy = policy(setup);
+        let files: Vec<(&str, &[u8])> = vec![
+            ("AGENTS.md", AGENTS_MD.as_bytes()),
+            ("docs/guide.md", GUIDE.as_bytes()),
+            ("NOTES.md", b"Not for a session.\n"),
+            (".factory/policy.toml", policy.as_bytes()),
+            (Rust.toolchain_file(), TOOLCHAIN.as_bytes()),
+            ("src/lib.rs", b"pub fn it() {}\n"),
+        ];
+        let (upstream, head) = upstream(&dir, &files);
+        let entries: Vec<(&str, Entry<'_>)> = files
+            .iter()
+            .map(|(path, bytes)| (*path, Entry::File(bytes)))
+            .collect();
+        fake.commit_as(SCRATCH, &head, &entries);
+        let operator = Actor::user("sapientpants", 305_936);
+        fake.set_role(SCRATCH, &operator, "admin");
+        Self {
+            dir,
+            installed,
+            fake,
+            timer: Arc::new(FakeTimer::new(0.5)),
+            operator,
+            key: file,
+            upstream,
+            head,
+        }
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.dir.join("data")
+    }
+
+    /// The operator configuration, with `extra` at its end.
+    fn config(&self, extra: &str) -> OperatorConfig {
+        let toolchains = self.installed.join("toolchains");
+        let directory = toolchains.join("1.100.0-x86_64-unknown-linux-gnu");
+        let lookup = Rust.toolchain(TOOLCHAIN.as_bytes(), HOST).unwrap();
+        for program in &lookup.programs {
+            executable(&directory.join(program), "#!/bin/sh\n");
+        }
+        std::fs::create_dir_all(directory.join("lib/rustlib")).unwrap();
+        std::fs::write(
+            directory.join("lib/rustlib/components"),
+            "rust-std-x86_64-unknown-linux-gnu\n",
+        )
+        .unwrap();
+        let token_file = self.dir.join("token");
+        std::fs::write(&token_file, format!("{TOKEN}\n")).unwrap();
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let text = format!(
+            "schema_version = 1\ndata_dir = {:?}\n\
+             [credentials]\nsubscription_token_file = {token_file:?}\n\
+             [sandbox]\nlevel = \"process\"\n\
+             [github]\napp_id = {APP}\nprivate_key_file = {:?}\n\
+             [ecosystem.rust]\ntoolchains_dir = {toolchains:?}\n\
+             {PRICE}[[repository]]\nname = \"{SCRATCH}\"\n{extra}",
+            self.data_dir(),
+            self.key,
+        );
+        OperatorConfig::parse(text.as_bytes()).unwrap()
+    }
+
+    /// An issue of the operator's, approved.
+    fn approved(&self) -> u64 {
+        let number = self
+            .fake
+            .open_issue(SCRATCH, Some(&self.operator), "Do the thing", BODY);
+        self.fake.advance(Duration::from_secs(1));
+        self.timer.advance(Duration::from_secs(1));
+        self.fake.change_issue(
+            SCRATCH,
+            number,
+            Some(&self.operator),
+            Change::Label("state:ready"),
+        );
+        number
+    }
+
+    /// The directory of the fake agent's files.
+    fn fake_dir(&self) -> PathBuf {
+        self.dir.join("fake")
+    }
+
+    /// Writes the script of the next session.
+    fn script(&self, lines: &[String]) {
+        std::fs::create_dir_all(self.fake_dir()).unwrap();
+        std::fs::write(self.fake_dir().join("script"), lines.join("\n")).unwrap();
+    }
+
+    fn run_dir(&self) -> RunDir {
+        RunDir::new(&self.data_dir(), RUN)
+    }
+
+    fn store(&self) -> SqliteStore {
+        SqliteStore::open(&self.data_dir()).unwrap()
+    }
+
+    /// `sf run` on `number` with `config`, the fake agent and a backend
+    /// that runs each command on the host.
+    async fn run(&self, config: &OperatorConfig, number: u64) -> Report {
+        self.run_idle(config, number, Duration::from_secs(3_600))
+            .await
+    }
+
+    /// [`World::run`] with `idle` as the idle deadline (8.2).
+    async fn run_idle(&self, config: &OperatorConfig, number: u64, idle: Duration) -> Report {
+        let fake = FakeAgent {
+            program: std::env::current_exe().unwrap(),
+            script: self.fake_dir().join("script"),
+            pids: self.fake_dir().join("pids"),
+        };
+        let backend = OnTheHost {
+            pids: self.fake_dir().join("pids"),
+        };
+        let agent = Agent::Driver {
+            driver: &fake,
+            mounts: Vec::new(),
+        };
+        self.run_on(config, number, Ok(&backend), agent, idle).await
+    }
+
+    async fn run_on(
+        &self,
+        config: &OperatorConfig,
+        number: u64,
+        sandbox: Result<&dyn Sandbox, &str>,
+        agent: Agent<'_>,
+        idle: Duration,
+    ) -> Report {
+        let target = Target::parse(&format!("{SCRATCH}#{number}")).unwrap();
+        let git = GitCli::new(git_program());
+        let upstream = self.upstream.clone();
+        let remote = move |_: &factory_github::app::Repository| {
+            Remote::path(&upstream).map_err(|error| error.to_string())
+        };
+        run::run(
+            config,
+            &target,
+            Inputs {
+                api: self.fake.url(),
+                timer: self.timer.clone(),
+                triple: Some(HOST),
+                clock: &FixedClock,
+                ids: &mut OneId,
+                sessions: Some(Sessions {
+                    sandbox,
+                    connect: nowhere,
+                    git: &git,
+                    remote: &remote,
+                    agent,
+                    idle,
+                    batch_interval: Duration::ZERO,
+                }),
+            },
+        )
+        .await
+    }
+}
+
+/// A bare repository below `dir` whose default branch `main` holds `files`,
+/// and the commit at its head.
+fn upstream(dir: &Path, files: &[(&str, &[u8])]) -> (PathBuf, String) {
+    let work = dir.join("upstream-work");
+    let bare = dir.join("upstream.git");
+    std::fs::create_dir_all(&work).unwrap();
+    git(dir, &["init", "-q", "--bare", "-b", "main", "upstream.git"]);
+    git(&work, &["init", "-q", "-b", "main"]);
+    for (path, bytes) in files {
+        let path = work.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-q", "-m", "base"]);
+    git(
+        &work,
+        &["push", "-q", bare.to_str().unwrap(), "main:refs/heads/main"],
+    );
+    let head = git(&work, &["rev-parse", "HEAD"]);
+    (bare, head)
+}
+
+/// A proxy that reaches no host.
+fn nowhere(name: String) -> BoxFuture<'static, std::io::Result<tokio::net::TcpStream>> {
+    Box::pin(async move {
+        Err(std::io::Error::other(format!(
+            "{name} is reached by no test"
+        )))
+    })
+}
+
+/// The fake agent, run as this binary with [`ROLE`] set.
+struct FakeAgent {
+    program: PathBuf,
+    script: PathBuf,
+    pids: PathBuf,
+}
+
+impl AgentDriver for FakeAgent {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::default()
+    }
+
+    fn start<'a>(
+        &'a self,
+        spec: &'a SessionSpec,
+        sandbox: &'a dyn SandboxInstance,
+    ) -> BoxFuture<'a, Result<SessionHandle<'a>, Error>> {
+        Box::pin(async move {
+            let mut exec = ExecSpec::new(&self.program, [&self.script, &self.pids], &spec.cwd);
+            for (key, value) in &spec.env {
+                exec = exec.with_env(key, value);
+            }
+            exec = exec.with_env(ROLE, "agent");
+            let times = StopTimes {
+                interrupt: Duration::from_millis(500),
+                terminate: Duration::from_millis(500),
+            };
+            SessionHandle::start(&exec, spec, times, sandbox).await
+        })
+    }
+}
+
+/// A backend that runs each command on the host, in the host directory of
+/// the mount at the working directory, with the spec's environment alone,
+/// and creates the temporary directory as the bubblewrap backend does. It
+/// knows the fake agent's processes by their file of pids.
+struct OnTheHost {
+    pids: PathBuf,
+}
+
+struct Instance {
+    pids: Passthrough,
+    policy: SandboxPolicy,
+}
+
+impl Sandbox for OnTheHost {
+    fn capabilities(&self) -> SandboxCaps {
+        Level::Process.requires()
+    }
+
+    fn create<'a>(
+        &'a self,
+        _run: RunId,
+        policy: &'a SandboxPolicy,
+    ) -> BoxFuture<'a, Result<Box<dyn SandboxInstance>, factory_sandbox::Error>> {
+        Box::pin(async move {
+            assert!(
+                policy.proxy.exists(),
+                "the proxy listens before the instance"
+            );
+            std::fs::create_dir(&policy.tmp).unwrap();
+            let instance: Box<dyn SandboxInstance> = Box::new(Instance {
+                pids: Passthrough::new(&self.pids),
+                policy: policy.clone(),
+            });
+            Ok(instance)
+        })
+    }
+
+    fn reap<'a>(
+        &'a self,
+        _record: &'a SandboxRecord,
+    ) -> BoxFuture<'a, Result<(), factory_sandbox::Error>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl SandboxInstance for Instance {
+    fn record(&self) -> SandboxRecord {
+        SandboxRecord {
+            run: RUN,
+            level: Level::None,
+            tmp: self.policy.tmp.clone(),
+        }
+    }
+
+    fn command(&self, spec: &ExecSpec) -> Result<factory_proc::Command, factory_sandbox::Error> {
+        let work = self
+            .policy
+            .mounts
+            .iter()
+            .find(|mount| mount.sandbox == Path::new(factory_daemon::sandbox_exec::WORK))
+            .unwrap();
+        let mut command = factory_proc::Command::new(&spec.program);
+        command.args(&spec.args).current_dir(&work.host);
+        for (key, value) in &spec.env {
+            command.env(key, value);
+        }
+        Ok(command)
+    }
+
+    fn kill_all(&self) -> BoxFuture<'_, Result<(), factory_sandbox::Error>> {
+        self.pids.kill_all()
+    }
+
+    fn destroy(self: Box<Self>) -> BoxFuture<'static, Result<(), factory_sandbox::Error>> {
+        Box::pin(async move {
+            self.pids.kill_all().await?;
+            let _ = std::fs::remove_dir_all(&self.policy.tmp);
+            Ok(())
+        })
+    }
+}
+
+/// A backend that isolates nothing, so that it provides no level of 13.3
+/// but `none`. No test gets as far as an instance of it.
+struct Unisolated;
+
+impl Sandbox for Unisolated {
+    fn capabilities(&self) -> SandboxCaps {
+        SandboxCaps::default()
+    }
+
+    fn create<'a>(
+        &'a self,
+        _run: RunId,
+        _policy: &'a SandboxPolicy,
+    ) -> BoxFuture<'a, Result<Box<dyn SandboxInstance>, factory_sandbox::Error>> {
+        panic!("an instance of a backend that provides no level")
+    }
+
+    fn reap<'a>(
+        &'a self,
+        _record: &'a SandboxRecord,
+    ) -> BoxFuture<'a, Result<(), factory_sandbox::Error>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+// The lines of a script.
+
+/// Echoes the one message, the prompt, so that the record holds it.
+fn echo() -> String {
+    "!message".to_owned()
+}
+
+/// An `assistant` line of one model call with its usage.
+fn turn(id: &str) -> String {
+    json!({
+        "type": "assistant",
+        "message": {
+            "id": id, "model": MODEL,
+            "content": [{"type": "text", "text": "working"}],
+            "usage": {"input_tokens": 100, "output_tokens": 20},
+        },
+    })
+    .to_string()
+}
+
+/// A `result` line of subtype `success` with `output`.
+fn result(output: &Value) -> String {
+    json!({
+        "type": "result", "subtype": "success", "is_error": false,
+        "structured_output": output, "total_cost_usd": 0.01, "modelUsage": {},
+    })
+    .to_string()
+}
+
+/// A result of the implementer with `status`, which meets AC-1 and leaves
+/// the manual AC-2 unmet, as a `success` may (10.5).
+fn implemented(status: &str, questions: &[&str]) -> Value {
+    json!({
+        "status": status,
+        "summary": "Did the thing.",
+        "commit_subject": "Do the thing",
+        "criteria": [
+            {"id": "AC-1", "state": "met", "evidence": "tests::it"},
+            {"id": "AC-2", "state": "not_met", "evidence": "for a person"},
+        ],
+        "questions": questions,
+        "follow_ups": [],
+        "notes": "Next: polish the thing.",
+    })
+}
+
+fn session(report: &Report) -> &SessionReport {
+    match &report.outcome {
+        Outcome::Implemented { session, .. }
+        | Outcome::Returned { session, .. }
+        | Outcome::Halted {
+            halt: Halt::NeedsHuman { session, .. },
+            ..
+        } => session,
+        other => panic!("{other:?}\n{}", report.text()),
+    }
+}
+
+fn returned(report: &Report) -> (Return, PathBuf) {
+    match &report.outcome {
+        Outcome::Returned {
+            cause, feedback, ..
+        } => (*cause, feedback.clone()),
+        other => panic!("{other:?}\n{}", report.text()),
+    }
+}
+
+/// The lines of `events.jsonl` that the record kept.
+fn recorded(dirs: &RunDir) -> Vec<String> {
+    std::fs::read_to_string(dirs.events())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|entry| serde_json::from_str::<Value>(entry).ok())
+        .filter_map(|entry| entry["line"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The events of the journal, each by its kind with its detail, read from
+/// the store's file as the audit would (13.8): the store has no call that
+/// reads one back (ORCH-2).
+fn events(world: &World) -> Vec<(String, Value)> {
+    let db = rusqlite::Connection::open_with_flags(
+        world.data_dir().join(factory_store::STORE_FILE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut statement = db
+        .prepare("SELECT kind, detail FROM events ORDER BY seq")
+        .unwrap();
+    statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .map(|row| {
+            let (kind, detail) = row.unwrap();
+            (kind, serde_json::from_str(&detail).unwrap())
+        })
+        .collect()
+}
+
+/// The detail of the first event of `kind`.
+fn event(world: &World, kind: &str) -> Value {
+    events(world)
+        .into_iter()
+        .find(|(found, _)| found == kind)
+        .unwrap_or_else(|| panic!("no event {kind}"))
+        .1
+}
+
+/// The digest of the last entry of `events.jsonl` (AG-6).
+fn last_digest(dirs: &RunDir) -> String {
+    use sha2::Digest as _;
+
+    let text = std::fs::read_to_string(dirs.events()).unwrap();
+    let last = text.lines().last().unwrap();
+    let digest = sha2::Sha256::digest(last.as_bytes());
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn activity(seq: u64) -> ActivityId {
+    ActivityId { run: RUN, seq }
+}
+
+// The tests.
+
+fn a_session_that_succeeds_leaves_the_run_at_capture_with_its_records() {
+    within(async {
+        let world = World::new("ok", &[]);
+        let number = world.approved();
+        world.script(&[echo(), turn("msg_1"), result(&implemented("success", &[]))]);
+        let config = world.config("");
+
+        let report = world.run(&config, number).await;
+
+        let Outcome::Implemented { stage, summary, .. } = &report.outcome else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(*stage, Stage::Capture);
+        assert_eq!(summary, "Did the thing.");
+        let dirs = world.run_dir();
+        // 9.1, 9.2: `host.git` and the workspace, from `base_sha`.
+        assert_eq!(
+            git(
+                &dirs.root,
+                &["--git-dir=host.git", "rev-parse", "refs/heads/main"]
+            ),
+            world.head
+        );
+        assert_eq!(git(&dirs.workspace(), &["rev-parse", "HEAD"]), world.head);
+        assert!(git(&dirs.workspace(), &["remote"]).is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dirs.workspace().join("src/lib.rs")).unwrap(),
+            "pub fn it() {}\n"
+        );
+        // AG-2a: the instruction set at the policy commit, in the system
+        // prompt file of the stage execution.
+        let system = std::fs::read_to_string(dirs.exec().join("0/agent/system-prompt.md")).unwrap();
+        assert!(system.contains("<<<BEGIN file AGENTS.md"), "{system}");
+        assert!(system.contains(GUIDE), "{system}");
+        // The prompt that the session was given: the task block, an empty
+        // handoff and the ids of the criteria.
+        let lines = recorded(&dirs);
+        let prompt: Value = serde_json::from_str(&lines[0]).unwrap();
+        let prompt = prompt["message"]["content"][0]["text"].as_str().unwrap();
+        assert!(prompt.contains("Do the thing"), "{prompt}");
+        assert!(
+            prompt.contains("No earlier session of this run left a handoff."),
+            "{prompt}"
+        );
+        assert!(prompt.contains("AC-1, AC-2"), "{prompt}");
+        // ORCH-6: the row of the activity, ended with its digest.
+        let store = world.store();
+        let row = store.activity(activity(0)).unwrap().unwrap();
+        assert_eq!(row.kind, Stage::Implement);
+        assert_eq!(row.model.as_deref(), Some(MODEL));
+        assert!(row.process.is_some(), "{row:?}");
+        let ActivityState::Ended(end) = &row.state else {
+            panic!("{row:?}");
+        };
+        assert_eq!(end.outcome, ActivityOutcome::Succeeded);
+        assert_eq!(
+            end.chain_digest.as_deref(),
+            Some(last_digest(&dirs).as_str())
+        );
+        assert_eq!(store.live_activities().unwrap(), []);
+        // `spend`, from the batches.
+        let spend = store.spend(RUN).unwrap();
+        assert_eq!(spend.len(), 1, "{spend:?}");
+        assert_eq!(spend[0].kind, SpendKind::Call);
+        assert_eq!(spend[0].activity, activity(0));
+        assert_eq!(spend[0].usage.input_tokens, 100);
+        let run = store.run(RUN).unwrap().unwrap();
+        assert_eq!(run.stage, Stage::Capture);
+        assert_eq!(run.spend.input_tokens, 100);
+        assert_eq!(run.feedback, None);
+        // 9.1: the notes of the result, and the result itself.
+        assert_eq!(
+            std::fs::read_to_string(dirs.progress()).unwrap(),
+            "Next: polish the thing."
+        );
+        let stage: Value = serde_json::from_str(
+            &std::fs::read_to_string(dirs.root.join("stages/0-implement.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stage["status"], "success");
+        assert_eq!(report.exit_code(), ExitCode::FAILURE);
+        // What the operator is told: the stage, the summary and where the
+        // session left its records.
+        let text = report.text();
+        let session = session(&report);
+        for part in [
+            "status `success`".to_owned(),
+            "`capture`".to_owned(),
+            "summary: Did the thing.".to_owned(),
+            format!("session: {} (stage execution 0)", session.uuid),
+            format!("events: {}", dirs.root.join("events.jsonl").display()),
+            format!(
+                "stderr: {}",
+                dirs.root.join("logs/0-implement.stderr.log").display()
+            ),
+            format!(
+                "denied requests: 0 (the log is {})",
+                dirs.root.join("logs/denied.jsonl").display()
+            ),
+        ] {
+            assert!(text.contains(&part), "{part}\n{text}");
+        }
+        let json = json(&report);
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["outcome"], "implemented");
+        assert_eq!(json["stage"], "capture");
+        assert_eq!(json["summary"], "Did the thing.");
+        assert_eq!(json["session"]["seq"], 0);
+        assert_eq!(json["session"]["session_id"], session.uuid.as_str());
+        assert_eq!(json["session"]["denied_requests"], 0);
+        assert_eq!(json["session"]["events"], dirs.events().to_str().unwrap());
+        assert_eq!(json["session"]["stderr"], session.stderr.to_str().unwrap());
+        assert_eq!(
+            json["session"]["denied_log"],
+            dirs.root.join("logs/denied.jsonl").to_str().unwrap()
+        );
+        // 9.3: the implementer's target directory of the run.
+        assert!(dirs.root.join("target").is_dir());
+        // The journal: the instruction set with the row made live (AG-2b),
+        // the batch with its one call, and the end.
+        let started = event(&world, "activity_started");
+        assert_eq!(started["session_id"], session.uuid.as_str());
+        assert_eq!(started["instructions"]["files"][0]["path"], "AGENTS.md");
+        assert_eq!(started["instructions"]["files"][1]["path"], "docs/guide.md");
+        assert_eq!(started["instructions"]["left_out"][0]["path"], "NOTES.md");
+        assert!(started["instructions"]["files"][0]["blob"].is_string());
+        let batches: Vec<Value> = events(&world)
+            .into_iter()
+            .filter(|(kind, _)| kind == "usage_batch")
+            .map(|(_, detail)| detail)
+            .collect();
+        assert_eq!(
+            batches
+                .iter()
+                .map(|batch| batch["calls"].as_u64().unwrap())
+                .sum::<u64>(),
+            1
+        );
+        let ended = event(&world, "activity_ended");
+        assert_eq!(ended["outcome"], "succeeded");
+        assert_eq!(ended["stage"], "capture");
+    });
+}
+
+fn a_failed_setup_command_stops_the_run_and_starts_no_session() {
+    within(async {
+        let world = World::new("setup", &["echo prepared", "echo broken >&2; exit 3"]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let config = world.config("");
+
+        let report = world.run(&config, number).await;
+
+        let Outcome::Halted {
+            stage,
+            halt: Halt::SetupFailed { command, how, log },
+            ..
+        } = &report.outcome
+        else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(*stage, Stage::Implement);
+        assert_eq!(command, "echo broken >&2; exit 3");
+        assert!(how.contains('3'), "{how}");
+        let log_path = log.clone();
+        let log = std::fs::read_to_string(log).unwrap();
+        assert!(log.contains("prepared"), "{log}");
+        assert!(log.contains("broken"), "{log}");
+        let dirs = world.run_dir();
+        assert!(recorded(&dirs).is_empty(), "no session started");
+        let store = world.store();
+        let row = store.activity(activity(0)).unwrap().unwrap();
+        assert!(
+            matches!(&row.state, ActivityState::Ended(end) if end.outcome == ActivityOutcome::SetupFailed),
+            "{row:?}"
+        );
+        assert_eq!(store.run(RUN).unwrap().unwrap().stage, Stage::Implement);
+        assert!(report.text().contains("ORCH-11"), "{}", report.text());
+        let json = json(&report);
+        assert_eq!(json["outcome"], "stopped");
+        assert_eq!(json["stage"], "implement");
+        assert_eq!(json["reason"], "setup_failed");
+        assert_eq!(json["command"], "echo broken >&2; exit 3");
+        assert_eq!(json["error"], how.as_str());
+        assert_eq!(json["log"], log_path.to_str().unwrap());
+        let text = report.text();
+        assert!(text.contains("echo broken"), "{text}");
+        assert!(
+            text.contains(&format!("setup log: {}", log_path.display())),
+            "{text}"
+        );
+        assert!(text.contains("Remove the cause"), "{text}");
+        let ended = event(&world, "activity_ended");
+        assert_eq!(ended["outcome"], "setup_failed");
+        assert_eq!(ended["setup"]["category"], "infrastructure");
+    });
+}
+
+fn json(report: &Report) -> Value {
+    serde_json::from_str(&report.json()).unwrap()
+}
+
+/// Runs a session of `script` with `extra` in the configuration and
+/// `idle` as the idle deadline, and asserts the return of ORCH-10.
+fn returns(tag: &str, script: &[String], extra: &str, idle: Duration) -> (World, Report) {
+    let world = World::new(tag, &[]);
+    let number = world.approved();
+    world.script(script);
+    let config = world.config(extra);
+    let mut report = None;
+    within(async {
+        report = Some(world.run_idle(&config, number, idle).await);
+    });
+    let report = report.unwrap();
+    // ORCH-10: the run is at `implement`, names the feedback and moved no
+    // counter, and nothing of the session is kept as a result.
+    let store = world.store();
+    let run = store.run(RUN).unwrap().unwrap();
+    assert_eq!(run.stage, Stage::Implement, "{}", report.text());
+    assert_eq!(run.feedback.as_deref(), Some("0-implement.md"));
+    assert_eq!(run.rounds, factory_core::engine::Rounds::default());
+    assert_eq!(run.candidate, None);
+    assert_eq!(store.live_activities().unwrap(), []);
+    assert_eq!(report.exit_code(), ExitCode::FAILURE);
+    let text = report.text();
+    assert!(text.contains("ORCH-10"), "{text}");
+    assert!(text.contains("0-implement.md"), "{text}");
+    assert!(text.contains("Run `sf run` again"), "{text}");
+    let (cause, feedback) = returned(&report);
+    let (name, said) = match cause {
+        Return::AgentFailed => ("agent_failure", "the session failed"),
+        Return::Stalled => ("stall", "the session stalled"),
+        Return::Looped => ("loop", "a loop of tool calls"),
+        Return::LimitReached => ("limit", "the session reached a limit"),
+        other => panic!("{other:?}"),
+    };
+    assert!(text.contains(said), "{text}");
+    let json = json(&report);
+    assert_eq!(json["outcome"], "returned");
+    assert_eq!(json["stage"], "implement");
+    assert_eq!(json["reason"], name);
+    assert!(json["text"].as_str().unwrap().starts_with(said), "{json}");
+    assert_eq!(json["feedback"], feedback.to_str().unwrap());
+    assert_eq!(json["session"]["seq"], 0);
+    (world, report)
+}
+
+fn feedback(report: &Report) -> String {
+    std::fs::read_to_string(returned(report).1).unwrap()
+}
+
+fn a_session_that_ends_without_a_result_returns_as_an_agent_failure() {
+    let (_world, report) = returns(
+        "nores",
+        &[echo(), turn("msg_1"), "!exit 1".to_owned()],
+        "",
+        Duration::from_secs(3_600),
+    );
+    assert_eq!(returned(&report).0, Return::AgentFailed);
+    let text = feedback(&report);
+    assert!(text.contains("without a `result` line"), "{text}");
+    assert!(
+        text.contains("Nothing of that session was captured"),
+        "{text}"
+    );
+}
+
+fn a_result_that_the_schema_rejects_returns_as_an_agent_failure() {
+    let (_world, report) = returns(
+        "schema",
+        &[echo(), result(&json!({"status": "success"}))],
+        "",
+        Duration::from_secs(3_600),
+    );
+    assert_eq!(returned(&report).0, Return::AgentFailed);
+    let text = feedback(&report);
+    assert!(text.contains("does not match its schema"), "{text}");
+}
+
+fn a_success_that_leaves_out_a_criterion_returns_as_an_agent_failure() {
+    let mut output = implemented("success", &[]);
+    output["criteria"].as_array_mut().unwrap().pop();
+    let (world, report) = returns(
+        "missing",
+        &[echo(), result(&output)],
+        "",
+        Duration::from_secs(3_600),
+    );
+    assert_eq!(returned(&report).0, Return::AgentFailed);
+    let text = feedback(&report);
+    assert!(text.contains("leave out AC-2"), "{text}");
+    // A result that the checks refuse leaves no notes.
+    assert!(!world.run_dir().progress().exists());
+}
+
+fn a_result_with_the_status_failed_returns_with_its_summary_and_notes() {
+    let (world, report) = returns(
+        "failed",
+        &[echo(), result(&implemented("failed", &[]))],
+        "",
+        Duration::from_secs(3_600),
+    );
+    assert_eq!(returned(&report).0, Return::AgentFailed);
+    let text = feedback(&report);
+    assert!(text.contains("status `failed`"), "{text}");
+    assert!(text.contains("Did the thing."), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(world.run_dir().progress()).unwrap(),
+        "Next: polish the thing."
+    );
+}
+
+fn a_stall_returns_with_the_deadline_that_passed() {
+    let (world, report) = returns(
+        "stall",
+        &[echo(), "!hang".to_owned()],
+        "",
+        Duration::from_millis(300),
+    );
+    assert_eq!(returned(&report).0, Return::Stalled);
+    let text = feedback(&report);
+    assert!(text.contains("idle deadline"), "{text}");
+    assert_eq!(event(&world, "stalled")["seq"], 0);
+}
+
+fn a_loop_returns_with_the_note_that_describes_it() {
+    let (world, report) = returns(
+        "loop",
+        &[echo(), "!loop 1".to_owned()],
+        "",
+        Duration::from_secs(3_600),
+    );
+    assert_eq!(returned(&report).0, Return::Looped);
+    let text = feedback(&report);
+    assert!(text.contains("loop of tool calls"), "{text}");
+    assert!(text.contains("step 0"), "{text}");
+    assert_eq!(event(&world, "loop_detected")["seq"], 0);
+}
+
+fn a_session_limit_returns_with_the_limit_that_it_reached() {
+    let (world, report) = returns(
+        "limit",
+        &[echo(), turn("msg_1"), turn("msg_2"), "!hang".to_owned()],
+        "[limits.session]\nturns = 1\n",
+        Duration::from_secs(3_600),
+    );
+    assert_eq!(returned(&report).0, Return::LimitReached);
+    let text = feedback(&report);
+    assert!(text.contains("limit of turns"), "{text}");
+    // The usage of the session up to the limit is in `spend`.
+    assert!(!world.store().spend(RUN).unwrap().is_empty());
+    assert_eq!(event(&world, "limit_reached")["limit"], "Turns");
+}
+
+fn a_result_that_needs_a_human_stops_the_run_with_its_questions() {
+    within(async {
+        let world = World::new("human", &[]);
+        let number = world.approved();
+        world.script(&[
+            echo(),
+            result(&implemented("needs_human", &["Which colour?", "How big?"])),
+        ]);
+        let config = world.config("");
+
+        let report = world.run(&config, number).await;
+
+        let Outcome::Halted {
+            stage,
+            halt: Halt::NeedsHuman { questions, .. },
+            ..
+        } = &report.outcome
+        else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(*stage, Stage::Implement);
+        assert_eq!(questions, &["Which colour?", "How big?"]);
+        let text = report.text();
+        assert!(text.contains("Which colour?"), "{text}");
+        assert!(text.contains("needs_human"), "{text}");
+        assert!(text.contains("Answer by editing the issue"), "{text}");
+        let json = json(&report);
+        assert_eq!(json["outcome"], "stopped");
+        assert_eq!(json["reason"], "needs_human");
+        assert_eq!(json["stage"], "implement");
+        assert_eq!(json["questions"][1], "How big?");
+        assert_eq!(json["session"]["seq"], 0);
+        assert_eq!(report.exit_code(), ExitCode::FAILURE);
+        // 7.5: no failure of the agent, and the notes are kept.
+        let store = world.store();
+        assert_eq!(store.run(RUN).unwrap().unwrap().feedback, None);
+        assert_eq!(
+            std::fs::read_to_string(world.run_dir().progress()).unwrap(),
+            "Next: polish the thing."
+        );
+    });
+}
+
+fn run_again_after_a_return_a_fresh_session_has_the_feedback_in_its_handoff() {
+    within(async {
+        let world = World::new("again", &[]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("failed", &[]))]);
+        let config = world.config("");
+        let first = world.run(&config, number).await;
+        let (_, feedback_file) = returned(&first);
+        let first_session = session(&first).uuid.clone();
+        let feedback_text = std::fs::read_to_string(&feedback_file).unwrap();
+        // The workspace stays as the last session left it (INV-11).
+        let dirs = world.run_dir();
+        std::fs::write(dirs.workspace().join("left.txt"), "by the first session\n").unwrap();
+
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let second = world.run(&config, number).await;
+
+        let Outcome::Implemented { session, .. } = &second.outcome else {
+            panic!("{:?}\n{}", second.outcome, second.text());
+        };
+        assert_ne!(session.uuid, first_session);
+        assert_eq!(session.seq, 1);
+        let lines = recorded(&dirs);
+        let prompts: Vec<String> = lines
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|line| line["type"] == "user")
+            .filter_map(|line| {
+                line["message"]["content"][0]["text"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .collect();
+        assert_eq!(prompts.len(), 2, "{lines:?}");
+        assert!(prompts[1].contains("<<<BEGIN feedback handoff/feedback/0-implement.md"));
+        assert!(
+            prompts[1].contains(feedback_text.trim_end()),
+            "{}",
+            prompts[1]
+        );
+        assert!(!prompts[0].contains("<<<BEGIN feedback"));
+        // The notes of the first result reach the second session (10.4).
+        assert!(prompts[1].contains("<<<BEGIN progress handoff/progress.md"));
+        assert!(prompts[1].contains("Next: polish the thing."));
+        assert!(dirs.workspace().join("left.txt").exists());
+        // Each session has an activity of its own, with the whole of its
+        // limits: the second ended in `success`.
+        let store = world.store();
+        let rows = store.activities(RUN).unwrap();
+        let outcomes: Vec<_> = rows
+            .iter()
+            .map(|row| match &row.state {
+                ActivityState::Ended(end) => end.outcome.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            [ActivityOutcome::Failed, ActivityOutcome::Succeeded]
+        );
+        // The session ids are in the events that made the rows live.
+        let config_dirs: Vec<_> = [0, 1]
+            .iter()
+            .map(|seq| dirs.exec().join(seq.to_string()))
+            .collect();
+        assert!(config_dirs.iter().all(|dir| dir.join("home").is_dir()));
+    });
+}
+
+fn the_proxy_refuses_an_unlisted_host_while_the_activity_lives_and_logs_it() {
+    within(async {
+        let marker = Path::new("/tmp").join(format!("sfi-{}-proxy-marker", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        // The setup command waits for the test to have made its request.
+        let wait = format!("while [ ! -e {} ]; do sleep 0.05; done", marker.display());
+        let world = World::new("proxy", &[wait.as_str()]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let config = world.config("");
+        let socket = world.run_dir().exec().join("0/proxy.sock");
+
+        let request = async {
+            while !socket.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            stream
+                .write_all(b"CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n")
+                .await
+                .unwrap();
+            let mut answer = Vec::new();
+            stream.read_to_end(&mut answer).await.unwrap();
+            // A listed host that the proxy cannot reach is no denial
+            // (SEC-10b).
+            let mut listed = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            listed
+                .write_all(
+                    b"CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let mut unreachable = Vec::new();
+            listed.read_to_end(&mut unreachable).await.unwrap();
+            assert!(unreachable.starts_with(b"HTTP/1.1 502"), "{unreachable:?}");
+            std::fs::write(&marker, "").unwrap();
+            String::from_utf8(answer).unwrap()
+        };
+        let (report, answer) = tokio::join!(world.run(&config, number), request);
+
+        assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+        let session = session(&report);
+        assert_eq!(session.denied, 1);
+        let log = std::fs::read_to_string(&session.denied_log).unwrap();
+        let record: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+        assert_eq!(record["reason"], "host");
+        assert_eq!(record["seq"], 0);
+        assert_eq!(record["target"], "evil.example:443");
+        assert_eq!(record["run"], run::run_id_text(RUN));
+        // The time of the refusal, in milliseconds since the epoch.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let at = u128::from(record["at_ms"].as_u64().unwrap());
+        assert!(now - 60_000 < at && at <= now, "{record}");
+        let dirs = world.run_dir();
+        assert_eq!(session.denied_log, dirs.root.join("logs/denied.jsonl"));
+        let unreachable =
+            std::fs::read_to_string(dirs.root.join("logs/unreachable.jsonl")).unwrap();
+        let failure: Value = serde_json::from_str(unreachable.lines().next().unwrap()).unwrap();
+        assert_eq!(failure["name"], "api.anthropic.com");
+        assert_eq!(failure["seq"], 0);
+        assert_eq!(failure["run"], run::run_id_text(RUN));
+        assert!(
+            failure["error"]
+                .as_str()
+                .unwrap()
+                .contains("reached by no test")
+        );
+        assert_eq!(event(&world, "activity_ended")["denied"], 1);
+        // AG-19: the listener is gone with the activity.
+        assert!(!socket.exists());
+        let _ = std::fs::remove_file(&marker);
+    });
+}
+
+fn a_level_that_the_host_cannot_provide_claims_nothing() {
+    within(async {
+        let world = World::new("nolevel", &[]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let config = world.config("");
+        let fake = FakeAgent {
+            program: std::env::current_exe().unwrap(),
+            script: world.fake_dir().join("script"),
+            pids: world.fake_dir().join("pids"),
+        };
+        let report = world
+            .run_on(
+                &config,
+                number,
+                Err("no bubblewrap here"),
+                Agent::Driver {
+                    driver: &fake,
+                    mounts: Vec::new(),
+                },
+                Duration::from_secs(3_600),
+            )
+            .await;
+
+        // SEC-7: refused before the claim, so nothing is written.
+        let Outcome::Refused(why) = &report.outcome else {
+            panic!("{:?}", report.outcome);
+        };
+        assert!(why.contains("no bubblewrap here"), "{why}");
+        assert!(why.contains("SEC-7"), "{why}");
+        let writes: Vec<_> = world
+            .fake
+            .requests()
+            .into_iter()
+            .filter(|request| request.method != "GET" && request.path != "/graphql")
+            .filter(|request| !request.path.ends_with("/access_tokens"))
+            .collect();
+        assert!(writes.is_empty(), "{writes:?}");
+        // Not even the store is created.
+        assert!(!world.data_dir().exists());
+
+        // A backend that this host has, of a lower level, is refused alike.
+        let report = world
+            .run_on(
+                &config,
+                number,
+                Ok(&Unisolated),
+                Agent::Driver {
+                    driver: &fake,
+                    mounts: Vec::new(),
+                },
+                Duration::from_secs(3_600),
+            )
+            .await;
+        let Outcome::Refused(why) = &report.outcome else {
+            panic!("{:?}", report.outcome);
+        };
+        assert!(why.contains("level `process`"), "{why}");
+        assert!(!world.data_dir().exists());
+
+        // What a `sf run` that failed before its activity was live left at
+        // the `<seq>` that no row names is no obstacle to the next one.
+        let stale = world.run_dir().exec().join("0/home");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join("left"), "").unwrap();
+        let report = world.run(&config, number).await;
+        let Outcome::Implemented { session, .. } = &report.outcome else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(session.seq, 0);
+        assert!(!stale.join("left").exists());
+    });
+}
+
+fn a_session_that_cannot_start_ends_its_activity_as_abandoned() {
+    within(async {
+        let world = World::new("abandon", &[]);
+        let number = world.approved();
+        let config = world.config("");
+        let fake = FakeAgent {
+            program: world.dir.join("no-such-agent"),
+            script: world.fake_dir().join("script"),
+            pids: world.fake_dir().join("pids"),
+        };
+        let backend = OnTheHost {
+            pids: world.fake_dir().join("pids"),
+        };
+
+        let report = world
+            .run_on(
+                &config,
+                number,
+                Ok(&backend),
+                Agent::Driver {
+                    driver: &fake,
+                    mounts: Vec::new(),
+                },
+                Duration::from_secs(3_600),
+            )
+            .await;
+
+        let Outcome::Failed(why) = &report.outcome else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert!(why.contains("the session cannot start"), "{why}");
+        assert!(why.contains("abandoned"), "{why}");
+        let store = world.store();
+        let row = store.activity(activity(0)).unwrap().unwrap();
+        assert!(
+            matches!(row.state, ActivityState::Abandoned { .. }),
+            "{row:?}"
+        );
+        assert_eq!(store.run(RUN).unwrap().unwrap().stage, Stage::Implement);
+        assert_eq!(event(&world, "activity_abandoned")["seq"], 0);
+    });
+}
+
+fn a_workspace_that_is_gone_is_created_again_from_base_sha() {
+    within(async {
+        let world = World::new("again-ws", &[]);
+        let number = world.approved();
+        world.script(&[echo(), "!exit 1".to_owned()]);
+        let config = world.config("");
+        returned(&world.run(&config, number).await);
+        let dirs = world.run_dir();
+        std::fs::remove_dir_all(dirs.workspace()).unwrap();
+
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let report = world.run(&config, number).await;
+
+        assert!(
+            matches!(report.outcome, Outcome::Implemented { .. }),
+            "{:?}\n{}",
+            report.outcome,
+            report.text()
+        );
+        assert_eq!(git(&dirs.workspace(), &["rev-parse", "HEAD"]), world.head);
+    });
+}
+
+// Level `process`.
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::time::Duration;
+
+    use super::{Agent, Outcome, Path, RUN, Stage, World, git, implemented, json, result, within};
+    use factory_sandbox::bubblewrap::Bubblewrap;
+    use factory_store::Store as _;
+
+    /// The first argument that makes this binary the shim.
+    pub const SHIM: &str = factory_daemon::supervise::SUBCOMMAND;
+
+    /// The first argument that makes this binary the first process.
+    pub const INIT: &str = factory_daemon::sandbox_init::SUBCOMMAND;
+
+    /// The version that the stub CLI prints, which the test's tested range
+    /// holds.
+    const VERSION: &str = "2.1.326";
+
+    pub fn sf_run_runs_a_session_of_claude_code_at_level_process() {
+        within(async {
+            let installed = Path::new(&std::env::var_os("HOME").expect("HOME is set"))
+                .join(format!(".sf-run-implement-{}", std::process::id()));
+            let dir = Path::new("/tmp").join(format!("sfi-{}-bwrap", std::process::id()));
+            let world = World::in_dirs(
+                dir,
+                installed.clone(),
+                &[
+                    "test \"$SF_SANDBOX\" = process && test -n \"$SF_BASE_SHA\" && test \"$PWD\" = /work",
+                ],
+            );
+            let number = world.approved();
+            // A stub of the agent CLI: it answers `--version`, echoes the one
+            // message and returns a result, and waits for the stop sequence.
+            let cli = installed.join("claude");
+            super::executable(
+                &cli,
+                &format!(
+                    "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '{VERSION} (Claude Code)'; exit 0; fi\n\
+                     trap 'exit 0' INT TERM\nIFS= read -r line\necho \"$line\"\n\
+                     echo '{}'\nwhile :; do sleep 0.1; done\n",
+                    result(&implemented("success", &[])).replace('\'', "'\\''")
+                ),
+            );
+            let config = world.config(&format!("[agent]\ncli = {cli:?}\n"));
+            let sf = std::env::current_exe().unwrap();
+            let bwrap = super::on_the_path("bwrap").expect("bubblewrap is installed (4.4)");
+            let backend = Bubblewrap::new(bwrap, factory_daemon::supervise::supervisor(&sf), sf);
+
+            let report = world
+                .run_on(
+                    &config,
+                    number,
+                    Ok(&backend),
+                    Agent::Claude { tested: &[VERSION] },
+                    Duration::from_secs(3_600),
+                )
+                .await;
+
+            let Outcome::Implemented { stage, session, .. } = &report.outcome else {
+                panic!("{:?}\n{}", report.outcome, report.text());
+            };
+            assert_eq!(*stage, Stage::Capture);
+            assert_eq!(session.denied, 0);
+            let dirs = world.run_dir();
+            assert_eq!(git(&dirs.workspace(), &["rev-parse", "HEAD"]), world.head);
+            let store = world.store();
+            let row = store
+                .activity(factory_core::engine::ActivityId { run: RUN, seq: 0 })
+                .unwrap()
+                .unwrap();
+            let sandbox: serde_json::Value = serde_json::from_str(&row.sandbox).unwrap();
+            assert_eq!(sandbox["level"], "process");
+            assert!(row.process.is_some_and(|process| process.start_time > 0));
+            assert_eq!(json(&report)["outcome"], "implemented");
+            let _ = std::fs::remove_dir_all(&installed);
+        });
+    }
+
+    pub const TESTS: &[(&str, fn())] = &[(
+        "sf_run_runs_a_session_of_claude_code_at_level_process",
+        sf_run_runs_a_session_of_claude_code_at_level_process,
+    )];
+}
+
+/// The tests that run on every host.
+const TESTS: &[(&str, fn())] = &[
+    (
+        "a_session_that_succeeds_leaves_the_run_at_capture_with_its_records",
+        a_session_that_succeeds_leaves_the_run_at_capture_with_its_records,
+    ),
+    (
+        "a_failed_setup_command_stops_the_run_and_starts_no_session",
+        a_failed_setup_command_stops_the_run_and_starts_no_session,
+    ),
+    (
+        "a_session_that_ends_without_a_result_returns_as_an_agent_failure",
+        a_session_that_ends_without_a_result_returns_as_an_agent_failure,
+    ),
+    (
+        "a_result_that_the_schema_rejects_returns_as_an_agent_failure",
+        a_result_that_the_schema_rejects_returns_as_an_agent_failure,
+    ),
+    (
+        "a_success_that_leaves_out_a_criterion_returns_as_an_agent_failure",
+        a_success_that_leaves_out_a_criterion_returns_as_an_agent_failure,
+    ),
+    (
+        "a_result_with_the_status_failed_returns_with_its_summary_and_notes",
+        a_result_with_the_status_failed_returns_with_its_summary_and_notes,
+    ),
+    (
+        "a_stall_returns_with_the_deadline_that_passed",
+        a_stall_returns_with_the_deadline_that_passed,
+    ),
+    (
+        "a_loop_returns_with_the_note_that_describes_it",
+        a_loop_returns_with_the_note_that_describes_it,
+    ),
+    (
+        "a_session_limit_returns_with_the_limit_that_it_reached",
+        a_session_limit_returns_with_the_limit_that_it_reached,
+    ),
+    (
+        "a_result_that_needs_a_human_stops_the_run_with_its_questions",
+        a_result_that_needs_a_human_stops_the_run_with_its_questions,
+    ),
+    (
+        "run_again_after_a_return_a_fresh_session_has_the_feedback_in_its_handoff",
+        run_again_after_a_return_a_fresh_session_has_the_feedback_in_its_handoff,
+    ),
+    (
+        "the_proxy_refuses_an_unlisted_host_while_the_activity_lives_and_logs_it",
+        the_proxy_refuses_an_unlisted_host_while_the_activity_lives_and_logs_it,
+    ),
+    (
+        "a_session_that_cannot_start_ends_its_activity_as_abandoned",
+        a_session_that_cannot_start_ends_its_activity_as_abandoned,
+    ),
+    (
+        "a_workspace_that_is_gone_is_created_again_from_base_sha",
+        a_workspace_that_is_gone_is_created_again_from_base_sha,
+    ),
+    (
+        "a_level_that_the_host_cannot_provide_claims_nothing",
+        a_level_that_the_host_cannot_provide_claims_nothing,
+    ),
+];
+
+/// The tests of level `process`.
+#[cfg(target_os = "linux")]
+fn gated_tests() -> &'static [(&'static str, fn())] {
+    linux::TESTS
+}
+
+#[cfg(not(target_os = "linux"))]
+fn gated_tests() -> &'static [(&'static str, fn())] {
+    // The backend is compiled out of a macOS build (SPEC 4.4).
+    &[]
+}
+
+/// The variable that makes the tests of level `process` ordinary tests.
+const GATE: &str = "SF_SANDBOX_TESTS";
+
+/// The flags of libtest that take a value, which is no filter.
+const WITH_VALUE: &[&str] = &["--format", "--test-threads", "--skip", "--color", "-Z"];
+
+fn main() -> ExitCode {
+    if std::env::var_os(ROLE).is_some() {
+        return fake_agent::main(std::env::args_os().skip(1));
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some(linux::SHIM) {
+        return factory_daemon::supervise::run(std::env::args_os().skip(2).collect());
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some(linux::INIT) {
+        return factory_daemon::sandbox_init::run(std::env::args_os().skip(2).collect());
+    }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |name: &str| args.iter().any(|arg| arg == name);
+    // The tests of level `process` are ignored without the gate, and with it
+    // they are ordinary tests, as the others always are.
+    let gated = std::env::var_os(GATE).is_some_and(|level| level == "process");
+    let ignored_asked = flag("--ignored");
+    let tests: Vec<(&str, fn())> = if ignored_asked {
+        if gated {
+            Vec::new()
+        } else {
+            gated_tests().to_vec()
+        }
+    } else if gated || flag("--include-ignored") {
+        TESTS.iter().chain(gated_tests()).copied().collect()
+    } else {
+        TESTS.to_vec()
+    };
+    if flag("--list") {
+        for (name, _) in &tests {
+            println!("{name}: test");
+        }
+        return ExitCode::SUCCESS;
+    }
+    let mut filters = Vec::new();
+    let mut words = args.iter();
+    while let Some(arg) = words.next() {
+        if WITH_VALUE.contains(&arg.as_str()) {
+            words.next();
+        } else if !arg.starts_with('-') {
+            filters.push(arg.as_str());
+        }
+    }
+    let exact = flag("--exact");
+    let mut failed = 0;
+    for (name, test) in tests {
+        let selected = filters.is_empty()
+            || filters.iter().any(|filter| {
+                if exact {
+                    filter == &name
+                } else {
+                    name.contains(filter)
+                }
+            });
+        if selected {
+            let passed = std::panic::catch_unwind(test).is_ok();
+            println!("test {name} ... {}", if passed { "ok" } else { "FAILED" });
+            failed += usize::from(!passed);
+        }
+    }
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}

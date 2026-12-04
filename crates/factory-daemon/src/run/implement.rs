@@ -1,0 +1,1363 @@
+//! The stage `implement` of `sf run` (7.3): one implementer session in a
+//! sandbox instance, as one stage execution, with its setup commands as its
+//! first step (WS-4).
+//!
+//! - The run directory is created as 9.1 says, below the data directory:
+//!   `host.git` from the mirror (WS-10) and the workspace from `base_sha`
+//!   (WS-1), each once. A later session of the run finds the workspace as the
+//!   last one left it (INV-11).
+//! - The policy, the role prompt and the instruction set are read from the
+//!   policy commit in `host.git` (AG-2a, INV-10), and the toolchain and the
+//!   check tools that it names are looked up on the host (WS-7, WS-7a).
+//! - The `activities` row is committed as live, with the session id in its
+//!   event, before anything is started in the instance, and it takes the
+//!   first process once that is spawned (AG-15, ORCH-6, 8.5).
+//! - The egress proxy listens at `exec/<seq>/proxy.sock` while the activity
+//!   lives (SEC-10b, AG-19), and the records of its denied-request log are
+//!   kept in `logs/denied.jsonl` of the run directory, a JSON object to a
+//!   line.
+//! - The session is supervised as ORCH-4 says. Each `UsageBatch` is
+//!   journalled with its `spend` rows as it comes, and the end of the
+//!   activity is committed with the `runs` row once the instance is
+//!   destroyed and its sweep is empty (AG-18).
+//! - The host writes the notes of a result to `handoff/progress.md`, and the
+//!   feedback of a return to `implement` to a file of `handoff/feedback/`
+//!   that the row then names (ORCH-10).
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use factory_agent::claude::{self, ClaudeDriver, HostFiles};
+use factory_agent::driver::{AgentDriver, Logs, Role, SessionSpec};
+use factory_agent::session::{self, SessionId, Token};
+use factory_core::config::OperatorConfig;
+use factory_core::ecosystem::HostTriple;
+use factory_core::engine::{
+    self, ActivityId, ActivityOutcome, Clock, Effect, Event, Rest, Stage, State, Stop,
+};
+use factory_core::implementer::{
+    self, Feedback, FeedbackFile, Handoff, ImplementerResult, Status, check_result,
+};
+use factory_core::issue::{self, Criterion, SectionName};
+use factory_core::usage::{SpendKind, UsageBatch};
+use factory_git::{Branch, Git as _, GitCli, Oid, Remote};
+use factory_github::app::{App, Repository};
+use factory_net::proxy::{self, Allowlist, Denial, Failure, Proxy};
+use factory_proc::{Line, Process, Signalled, StopTimes};
+use factory_sandbox::{Access, BoxFuture, ExecSpec, Mount, Sandbox, SandboxInstance};
+use factory_store::{
+    ActivityEnd, ActivityWrite, NewActivity, NewEvent, ProcessRecord, RunRow, RunWrite,
+    SpendRecord, SqliteStore, Store as _, Transition,
+};
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt as _;
+use tokio::sync::mpsc::unbounded_channel;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use super::at_commit::{self, Governing};
+use super::{Halt, Outcome, SessionReport, run_id_text};
+use crate::host::{self, Directories};
+use crate::sandbox_exec::{self, AGENT, Given, HOME, Layout, WORK};
+use crate::session::{self as supervision, Prices, Supervision};
+
+/// How a listed name is reached: [`proxy::resolve`], or a test's own
+/// function (SEC-10b).
+pub type Connector = fn(String) -> BoxFuture<'static, std::io::Result<tokio::net::TcpStream>>;
+
+/// [`proxy::resolve`] as a [`Connector`].
+pub fn resolve(name: String) -> BoxFuture<'static, std::io::Result<tokio::net::TcpStream>> {
+    Box::pin(proxy::resolve(name))
+}
+
+/// The agent that a session of `implement` runs.
+pub enum Agent<'a> {
+    /// Claude Code at `[agent] cli`, held to the tested range of AG-5:
+    /// [`claude::TESTED_RANGE`], or the range that a test gives.
+    Claude { tested: &'a [&'a str] },
+    /// Another driver, the fake agent's in a test (13.3), with what the
+    /// sandbox shows it besides what every session is shown.
+    Driver {
+        driver: &'a dyn AgentDriver,
+        mounts: Vec<Mount>,
+    },
+}
+
+/// What `sf run` runs a session of `implement` with.
+pub struct Sessions<'a> {
+    /// The backend of the configured level, or why this host has none
+    /// (SEC-7).
+    pub sandbox: Result<&'a dyn Sandbox, &'a str>,
+    /// How the proxy reaches a listed name (SEC-10b).
+    pub connect: Connector,
+    /// The host's git (WS-8).
+    pub git: &'a GitCli,
+    /// The remote that the mirror of a repository is fetched from: its
+    /// address on GitHub, or a repository of a test's own.
+    pub remote: &'a (dyn Fn(&Repository) -> Result<Remote, String> + Sync),
+    pub agent: Agent<'a>,
+    /// The idle deadline of a session (8.2): [`supervision::IDLE`], but in a test.
+    pub idle: Duration,
+    /// The shortest time between two batches of usage (ORCH-4):
+    /// [`supervision::BATCH_INTERVAL`], but in a test.
+    pub batch_interval: Duration,
+}
+
+/// The remote of `repository` on GitHub, over HTTPS. The fetch carries no
+/// credential: the scratch repository of M1a is public (BOOT-2), and the
+/// installation token reaches git through the credential helper of 9.4,
+/// which arrives with the push.
+///
+/// # Errors
+///
+/// Where the address is no remote.
+pub fn github_remote(repository: &Repository) -> Result<Remote, String> {
+    Remote::https(&format!("https://github.com/{repository}.git"))
+        .map_err(|error| error.to_string())
+}
+
+/// Where the sandbox shows the run's handoff view, read-only (9.1).
+pub const HANDOFF: &str = "/handoff";
+
+/// The files of a run directory (9.1).
+#[derive(Debug, Clone)]
+pub struct RunDir {
+    pub root: PathBuf,
+}
+
+impl RunDir {
+    /// The run directory of `run` below `data_dir`. Its name is the run's
+    /// id (WS-2).
+    #[must_use]
+    pub fn new(data_dir: &Path, run: engine::RunId) -> Self {
+        Self {
+            root: data_dir.join("runs").join(run_id_text(run)),
+        }
+    }
+
+    #[must_use]
+    pub fn workspace(&self) -> PathBuf {
+        self.root.join("workspace")
+    }
+
+    #[must_use]
+    pub fn host_git(&self) -> PathBuf {
+        self.root.join("host.git")
+    }
+
+    #[must_use]
+    pub fn handoff(&self) -> PathBuf {
+        self.root.join("handoff")
+    }
+
+    /// `handoff/progress.md`, from the notes of the last result.
+    #[must_use]
+    pub fn progress(&self) -> PathBuf {
+        self.handoff().join("progress.md")
+    }
+
+    /// `handoff/feedback/`.
+    #[must_use]
+    pub fn feedback(&self) -> PathBuf {
+        self.handoff().join("feedback")
+    }
+
+    #[must_use]
+    pub fn logs(&self) -> PathBuf {
+        self.root.join("logs")
+    }
+
+    /// The denied-request log of every stage execution of the run (SEC-10b).
+    #[must_use]
+    pub fn denied(&self) -> PathBuf {
+        self.logs().join("denied.jsonl")
+    }
+
+    /// The listed hosts that the proxy could not reach, which are no denial
+    /// (SEC-10b).
+    #[must_use]
+    pub fn unreachable(&self) -> PathBuf {
+        self.logs().join("unreachable.jsonl")
+    }
+
+    /// The target directory of the implementer's stage executions (9.3).
+    #[must_use]
+    pub fn target(&self) -> PathBuf {
+        self.root.join("target")
+    }
+
+    #[must_use]
+    pub fn exec(&self) -> PathBuf {
+        self.root.join("exec")
+    }
+
+    #[must_use]
+    pub fn events(&self) -> PathBuf {
+        self.root.join("events.jsonl")
+    }
+
+    #[must_use]
+    pub fn stages(&self) -> PathBuf {
+        self.root.join("stages")
+    }
+
+    /// Creates what is missing of the directories that the host writes.
+    fn create(&self) -> Result<(), String> {
+        use std::os::unix::fs::DirBuilderExt as _;
+
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        for dir in [
+            self.root.clone(),
+            self.feedback(),
+            self.logs(),
+            self.target(),
+            self.exec(),
+            self.stages(),
+        ] {
+            builder
+                .create(&dir)
+                .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+        }
+        Ok(())
+    }
+}
+
+/// What the stage is run with: the parts of `sf run` that it uses.
+pub(super) struct Context<'a> {
+    pub(super) app: &'a App,
+    pub(super) store: &'a SqliteStore,
+    pub(super) config: &'a OperatorConfig,
+    pub(super) repository: &'a Repository,
+    pub(super) clock: &'a dyn Clock,
+    pub(super) triple: Option<HostTriple>,
+    pub(super) token: Option<&'a Token>,
+    pub(super) sessions: &'a Sessions<'a>,
+}
+
+/// The name of the file of a stage execution: `<seq>-implement`.
+fn named(seq: u64, suffix: &str) -> String {
+    format!("{seq}-implement{suffix}")
+}
+
+/// Runs the stage execution `id` of `implement` for the run of `row`, whose
+/// engine is `state`, and says where the run is once it has ended.
+///
+/// # Errors
+///
+/// What failed on the host, the store or GitHub, with no outcome of the
+/// session. Where it fails after the row is live, the activity is ended as
+/// abandoned once its instance is destroyed, and the run keeps its stage.
+pub(super) async fn run(
+    context: &Context<'_>,
+    mut row: RunRow,
+    state: State,
+    id: ActivityId,
+) -> Result<Outcome, String> {
+    let dirs = RunDir::new(context.config.data_dir.as_path(), row.id);
+    dirs.create()?;
+    let prepared = prepare(context, &row, &dirs, id).await?;
+    let report = SessionReport {
+        seq: id.seq,
+        uuid: prepared.spec.session_id.to_string(),
+        events: dirs.events(),
+        stderr: prepared.spec.logs.stderr.clone(),
+        denied: 0,
+        denied_log: dirs.denied(),
+    };
+    let ran = in_the_instance(context, &dirs, &row, id, &prepared).await;
+    let ran = match ran {
+        Ok(ran) => ran,
+        Err(Failed::Live(error)) => return Err(error),
+        Err(Failed::Ended(error)) => {
+            let live = context
+                .store
+                .activity(id)
+                .map_err(|error| error.to_string())?
+                .is_some();
+            if !live {
+                return Err(format!(
+                    "{error}. No session started, and the run keeps the stage `implement` \
+                     (ORCH-11)"
+                ));
+            }
+            abandon(context, &mut row, state, id)?;
+            return Err(format!(
+                "{error}. The activity is ended as abandoned, the run keeps the stage \
+                 `implement`, and the next `sf run` starts it over (ORCH-8)"
+            ));
+        }
+    };
+    let report = SessionReport {
+        denied: ran.denied,
+        ..report
+    };
+    end(context, row, state, id, &dirs, ran, report)
+}
+
+/// What the stage execution is started with.
+struct Prepared {
+    spec: SessionSpec,
+    policy: factory_sandbox::SandboxPolicy,
+    layout: Layout,
+    /// The driver that a Claude session is started by, where the agent is
+    /// Claude Code.
+    claude: Option<ClaudeDriver>,
+    /// The Acceptance criteria section of the snapshot, which the result
+    /// is checked against (10.5).
+    acceptance: String,
+    model: String,
+    setup: Vec<String>,
+    setup_timeout: Duration,
+    setup_env: Vec<(OsString, OsString)>,
+    list: Allowlist,
+    limits: factory_agent::driver::Limits,
+    /// The instruction set of the policy commit as the journal records it:
+    /// each file with its path and blob, and what was left out (AG-2b).
+    instructions: Value,
+}
+
+/// Everything before the instance: the run directory, the policy commit,
+/// the toolchain, the agent and the session's input.
+async fn prepare(
+    context: &Context<'_>,
+    row: &RunRow,
+    dirs: &RunDir,
+    id: ActivityId,
+) -> Result<Prepared, String> {
+    let sessions = context.sessions;
+    let git = sessions.git;
+    repositories(context, row, dirs).await?;
+    let policy_sha = Oid::parse(&row.policy_sha.0).map_err(|error| error.to_string())?;
+    let governing = at_commit::read(git, &dirs.host_git(), &policy_sha).await?;
+    let Governing {
+        policy,
+        toolchain_file,
+        role_prompt,
+        instructions,
+    } = governing;
+    let model = policy.models.implement.clone().ok_or_else(|| {
+        format!(
+            "the policy at {} names no model for `implement`, so no session starts (BUD-3)",
+            row.policy_sha.0
+        )
+    })?;
+    let ecosystem = policy.ecosystem.ecosystem();
+    let triple = context
+        .triple
+        .ok_or("this build has no host triple of 4.4, so no toolchain is found")?;
+    let paths = host::resolve(
+        ecosystem,
+        triple,
+        Directories::of(context.config, policy.ecosystem),
+        toolchain_file.as_deref(),
+        &policy.tools,
+    )
+    .map_err(|missing| {
+        let missing: Vec<String> = missing.iter().map(ToString::to_string).collect();
+        format!(
+            "this host lacks what the policy at {} names, which went missing after the claim \
+             (WS-7a): {}",
+            row.policy_sha.0,
+            missing.join("; ")
+        )
+    })?;
+    let given = Given {
+        toolchain: Some(paths.toolchain),
+        tools: paths.tools,
+    };
+    let token = context.token.ok_or(
+        "the operator configuration names no `[credentials] subscription_token_file`, so no \
+         agent session starts (16.4)",
+    )?;
+    // AG-5: no session starts on a version outside the tested range.
+    let (claude, cli_mounts) = match &sessions.agent {
+        Agent::Claude { tested } => {
+            let agent =
+                sandbox_exec::agent_host(context.config).map_err(|error| error.to_string())?;
+            sandbox_exec::agent_version(&agent)
+                .await
+                .map_err(|error| error.to_string())?
+                .held_to(tested)
+                .map_err(|untested| untested.to_string())?;
+            let driver = ClaudeDriver::untested(
+                agent.cli.path.clone(),
+                context.config.credentials.mode,
+                HostFiles::in_dir(Path::new(AGENT)),
+            );
+            let mount = Mount {
+                host: agent.cli.file.clone(),
+                sandbox: agent.cli.path.clone(),
+                access: Access::ReadOnly,
+            };
+            (Some(driver), vec![mount])
+        }
+        Agent::Driver { mounts, .. } => (None, mounts.clone()),
+    };
+
+    let snapshot = super::decode(&row.snapshot)?;
+    let sections = issue::parse(&snapshot.body.text)
+        .map_err(|_| "the snapshot's body repeats a section name (WI-1a)".to_owned())?;
+    let section = sections
+        .get(SectionName::AcceptanceCriteria)
+        .ok_or("the snapshot's body has no Acceptance criteria section (WI-4)")?;
+    let criteria: Vec<Criterion<'_>> = issue::criteria(section.text)
+        .map_err(|_| "the Acceptance criteria of the snapshot fail WI-3".to_owned())?;
+    let progress = read_if_there(&dirs.progress());
+    let feedback = match &row.feedback {
+        None => None,
+        Some(name) => Some((name.clone(), read_text(&dirs.feedback().join(name))?)),
+    };
+    let handoff = Handoff {
+        plan: None,
+        progress: progress.as_deref(),
+        feedback: feedback
+            .as_ref()
+            .map(|(name, text)| FeedbackFile { name, text }),
+        cut_off: false,
+    };
+    let prompt = implementer::prompt(&snapshot, &criteria, &handoff);
+    let system_prompt = implementer::system_prompt(
+        implementer::role_prompt(role_prompt.as_deref()),
+        &instructions,
+    );
+
+    let seq = id.seq.to_string();
+    // No row names this `<seq>` (ORCH-8), so what lies at it was left by a
+    // `sf run` that failed before its activity was live.
+    remove(&dirs.exec().join(&seq));
+    let layout = Layout::create_at(&dirs.exec(), &seq, Some(&dirs.target()))
+        .map_err(|error| error.to_string())?;
+    let mut setup_env =
+        sandbox_exec::environment(ecosystem, &given).map_err(|error| error.to_string())?;
+    setup_env.push(("SF_BASE_SHA".into(), row.base_sha.0.clone().into()));
+    let mut env = BTreeMap::new();
+    for (key, value) in setup_env.iter().cloned().chain(session::environment(token)) {
+        env.insert(
+            key.to_string_lossy().into_owned(),
+            value.to_string_lossy().into_owned(),
+        );
+    }
+    let mut limits = supervision::implement_limits(&context.config.limits.session, &policy.limits);
+    limits.idle = sessions.idle;
+    let session_id =
+        SessionId::random().map_err(|error| format!("cannot create a session id: {error}"))?;
+    let spec = SessionSpec {
+        session_id,
+        role: Role::Implementer,
+        cwd: WORK.into(),
+        system_prompt,
+        prompt,
+        result_schema: implementer::result_schema(),
+        tools: claude::tools(Role::Implementer)
+            .iter()
+            .map(|tool| (*tool).to_owned())
+            .collect(),
+        model: model.clone(),
+        limits,
+        env,
+        logs: Logs {
+            events: dirs.events(),
+            stderr: dirs.logs().join(named(id.seq, ".stderr.log")),
+        },
+    };
+    let created = |what: &str, path: &Path| {
+        let what = format!("cannot create {what} {}", path.display());
+        move |error: std::io::Error| format!("{what}: {error}")
+    };
+    std::fs::create_dir(&layout.agent).map_err(created("the directory", &layout.agent))?;
+    claude::write_host_files(&layout.agent, &spec)
+        .map_err(created("the host's files of the session in", &layout.agent))?;
+    let configuration = session::create_config_dir(&layout.home)
+        .map_err(created("the configuration directory in", &layout.home))?;
+    let mut policy_mounts = sandbox_exec::policy(&dirs.workspace(), &layout, &given);
+    policy_mounts.mounts.push(Mount {
+        host: layout.home.join(session::CONFIG_DIR),
+        sandbox: Path::new(HOME).join(session::CONFIG_DIR),
+        access: Access::ReadWrite,
+    });
+    policy_mounts
+        .mounts
+        .extend(configuration.iter().map(|entry| Mount {
+            host: layout.home.join(entry),
+            sandbox: Path::new(HOME).join(entry),
+            access: Access::ReadOnly,
+        }));
+    policy_mounts.mounts.push(Mount {
+        host: layout.agent.clone(),
+        sandbox: AGENT.into(),
+        access: Access::ReadOnly,
+    });
+    // The implementer's handoff view (9.1).
+    policy_mounts.mounts.push(Mount {
+        host: dirs.handoff(),
+        sandbox: HANDOFF.into(),
+        access: Access::ReadOnly,
+    });
+    policy_mounts.mounts.extend(cli_mounts);
+    let list =
+        sandbox_exec::allowlist(ecosystem, context.config).map_err(|error| error.to_string())?;
+    Ok(Prepared {
+        acceptance: section.text.to_owned(),
+        spec,
+        policy: policy_mounts,
+        layout,
+        claude,
+        model: model.id,
+        setup: policy.setup.commands.clone(),
+        setup_timeout: Duration::from_secs(policy.setup.timeout_secs.get()),
+        setup_env,
+        list,
+        limits,
+        instructions: instructions_json(&instructions),
+    })
+}
+
+/// The instruction set as the journal records it (AG-2b).
+fn instructions_json(set: &factory_core::instructions::InstructionSet) -> Value {
+    let path = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    json!({
+        "files": set.files.iter().map(|file| json!({
+            "path": path(&file.path),
+            "blob": file.blob,
+        })).collect::<Vec<_>>(),
+        "left_out": set.left_out.iter().map(|left| json!({
+            "path": path(&left.path),
+            "reason": format!("{:?}", left.reason),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// Creates the mirror, `host.git` and the workspace where the run directory
+/// lacks them (WS-1, WS-10). Each is made under another name and renamed
+/// once it is whole, so that one which a killed `sf run` left half made is
+/// made again.
+async fn repositories(context: &Context<'_>, row: &RunRow, dirs: &RunDir) -> Result<(), String> {
+    let git = context.sessions.git;
+    let host_git = dirs.host_git();
+    let workspace = dirs.workspace();
+    if host_git.exists() && workspace.exists() {
+        return Ok(());
+    }
+    let repository = context.repository;
+    let default = context
+        .app
+        .default_branch(repository)
+        .await
+        .map_err(|error| format!("the default branch of {repository} cannot be read: {error}"))?;
+    let default = Branch::new(&default).map_err(|error| error.to_string())?;
+    let mirror = context
+        .config
+        .data_dir
+        .as_path()
+        .join("mirrors")
+        .join(repository.owner())
+        .join(format!("{}.git", repository.name()));
+    let remote = (context.sessions.remote)(repository)?;
+    git.fetch_mirror(&mirror, &remote)
+        .await
+        .map_err(|error| format!("the mirror of {repository} cannot be fetched: {error}"))?;
+    let base = Oid::parse(&row.base_sha.0).map_err(|error| error.to_string())?;
+    if !host_git.exists() {
+        let new = dirs.root.join("host.git.new");
+        remove(&new);
+        git.create_host_repository(&mirror, &default, &new)
+            .await
+            .map_err(|error| format!("`host.git` cannot be created: {error}"))?;
+        rename(&new, &host_git)?;
+    }
+    if !workspace.exists() {
+        let new = dirs.root.join("workspace.new");
+        remove(&new);
+        git.create_workspace(&mirror, &default, &base, &new)
+            .await
+            .map_err(|error| format!("the workspace cannot be created at {}: {error}", base))?;
+        rename(&new, &workspace)?;
+    }
+    Ok(())
+}
+
+/// Why `sandbox` cannot provide the level of `config`, where it cannot
+/// (SEC-7).
+pub(crate) fn level_refused(
+    sandbox: Result<&dyn Sandbox, &str>,
+    config: &OperatorConfig,
+) -> Option<String> {
+    let level = sandbox_exec::level(config).as_str();
+    match sandbox {
+        Err(why) => Some(format!(
+            "the sandbox level `{level}` of the operator configuration cannot be provided on \
+             this host: {why}"
+        )),
+        Ok(sandbox) if !sandbox.capabilities().provides(sandbox_exec::level(config)) => {
+            Some(format!(
+                "the sandbox level `{level}` of the operator configuration cannot be provided \
+                 on this host"
+            ))
+        }
+        Ok(_) => None,
+    }
+}
+
+/// Removes what lies at `path`, where anything does. What is left makes the
+/// create that follows fail.
+fn remove(path: &Path) {
+    let _ = std::fs::remove_dir_all(path);
+}
+
+fn rename(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::rename(from, to).map_err(|error| {
+        format!(
+            "cannot rename {} to {}: {error}",
+            from.display(),
+            to.display()
+        )
+    })
+}
+
+fn read_text(path: &Path) -> Result<String, String> {
+    std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read {}: {error}", path.display()))
+}
+
+/// The text of the host-written file at `path`, where it can be read.
+fn read_if_there(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path).ok()
+}
+
+/// Why the stage execution failed on the host.
+enum Failed {
+    /// Its instance may hold processes: the row stays live, and the next
+    /// `sf run` reaps it (ORCH-8).
+    Live(String),
+    /// Its instance is destroyed and swept: the row may be ended.
+    Ended(String),
+}
+
+/// How the stage execution ran.
+struct Ran {
+    outcome: ActivityOutcome,
+    /// What the next session is told, where the run returns (ORCH-10).
+    feedback: Option<Feedback>,
+    /// The result, where the session returned one that the checks admit.
+    result: Option<ImplementerResult>,
+    /// The structured result as the session returned it.
+    output: Option<Value>,
+    usage: factory_store::Usage,
+    chain_digest: Option<String>,
+    /// The setup command that failed, with how and its log (WS-4).
+    setup_failed: Option<(String, String, PathBuf)>,
+    /// How many requests the proxy refused.
+    denied: usize,
+}
+
+/// The proxy's records, written as they come to the run's logs (SEC-10b).
+struct DeniedLog {
+    run: engine::RunId,
+    denied: PathBuf,
+    unreachable: PathBuf,
+    count: Mutex<usize>,
+}
+
+fn unix_millis(time: SystemTime) -> u128 {
+    time.duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+fn append(path: &Path, value: &Value) {
+    // A record that cannot be written is lost, and the count still holds
+    // it: the proxy goes on refusing.
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{value}");
+    }
+}
+
+impl proxy::Log for DeniedLog {
+    fn denied(&self, denial: Denial) {
+        *self.count.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        append(
+            &self.denied,
+            &json!({
+                "at_ms": unix_millis(denial.time),
+                "run": run_id_text(self.run),
+                "seq": denial.activity.map(|activity| activity.seq),
+                "method": denial.sent.as_ref().map(|sent| &sent.method),
+                "target": denial.sent.as_ref().map(|sent| &sent.target),
+                "reason": denial.reason.as_str(),
+            }),
+        );
+    }
+
+    fn failed(&self, failure: Failure) {
+        append(
+            &self.unreachable,
+            &json!({
+                "at_ms": unix_millis(failure.time),
+                "run": run_id_text(self.run),
+                "seq": failure.activity.map(|activity| activity.seq),
+                "name": failure.name,
+                "error": failure.error,
+            }),
+        );
+    }
+}
+
+/// Stands the proxy, creates the instance, commits the row as live, runs the
+/// setup commands and the session, and destroys the instance; the proxy is
+/// closed once the activity has ended (AG-19).
+async fn in_the_instance(
+    context: &Context<'_>,
+    dirs: &RunDir,
+    row: &RunRow,
+    id: ActivityId,
+    prepared: &Prepared,
+) -> Result<Ran, Failed> {
+    let sessions = context.sessions;
+    let log = Arc::new(DeniedLog {
+        run: row.id,
+        denied: dirs.denied(),
+        unreachable: dirs.unreachable(),
+        count: Mutex::new(0),
+    });
+    let proxy = Proxy::new(
+        prepared.list.clone(),
+        sessions.connect,
+        Arc::clone(&log) as Arc<dyn proxy::Log>,
+    )
+    .activity(id);
+    let bound = proxy
+        .bind(&prepared.layout.proxy)
+        .map_err(|error| Failed::Ended(error.to_string()))?;
+    let sandbox = sessions
+        .sandbox
+        .map_err(|why| Failed::Ended(format!("this host has no sandbox: {why}")))?;
+    let instance = match sandbox.create(row.id, &prepared.policy).await {
+        Ok(instance) => instance,
+        Err(error) => {
+            let _ = prepared.layout.remove();
+            return Err(Failed::Ended(format!(
+                "the sandbox instance cannot be created: {error}"
+            )));
+        }
+    };
+    let live = CancellationToken::new();
+    let work = async {
+        let ran = steps(context, dirs, id, prepared, instance.as_ref()).await;
+        // AG-18: the instance is destroyed and swept before anything else.
+        let destroyed = instance.destroy().await;
+        live.cancel();
+        match (ran, destroyed) {
+            (_, Err(error)) => Err(Failed::Live(format!(
+                "the sandbox instance of the activity is not swept: {error}. Its row stays \
+                 live, and the next `sf run` reaps it (ORCH-8)"
+            ))),
+            (Ok(ran), Ok(())) => Ok(ran),
+            (Err(error), Ok(())) => Err(Failed::Ended(error)),
+        }
+    };
+    let ((), ran) = tokio::join!(bound.serve(live.clone()), work);
+    let count = *log.count.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = std::fs::remove_file(&prepared.layout.proxy);
+    ran.map(|ran| Ran {
+        denied: count,
+        ..ran
+    })
+}
+
+/// The steps of the activity in its instance.
+async fn steps(
+    context: &Context<'_>,
+    dirs: &RunDir,
+    id: ActivityId,
+    prepared: &Prepared,
+    instance: &dyn SandboxInstance,
+) -> Result<Ran, String> {
+    let store = context.store;
+    let clock = context.clock;
+    let record = instance.record();
+    let session_id = prepared.spec.session_id.to_string();
+    // ORCH-6, AG-15, 8.5: live before the first exec, with the session id.
+    store
+        .commit(
+            Transition::event(NewEvent {
+                run: id.run,
+                at: clock.now(),
+                kind: "activity_started".to_owned(),
+                detail: json!({
+                    "seq": id.seq,
+                    "stage": Stage::Implement.name(),
+                    "session_id": session_id,
+                    "model": prepared.model,
+                    "instructions": prepared.instructions,
+                })
+                .to_string(),
+            })
+            .with_activity(ActivityWrite::Start(NewActivity {
+                id,
+                kind: Stage::Implement,
+                sandbox: json!({
+                    "level": record.level.as_str(),
+                    "tmp": record.tmp,
+                })
+                .to_string(),
+                process: None,
+                model: Some(prepared.model.clone()),
+                started_at: clock.now(),
+            })),
+        )
+        .map_err(|error| error.to_string())?;
+    let mut spawned = false;
+    let mut first = |process: &Process| -> Result<(), String> {
+        if std::mem::replace(&mut spawned, true) {
+            return Ok(());
+        }
+        store
+            .commit(
+                Transition::event(NewEvent {
+                    run: id.run,
+                    at: clock.now(),
+                    kind: "activity_spawned".to_owned(),
+                    detail: json!({ "seq": id.seq }).to_string(),
+                })
+                .with_activity(ActivityWrite::Process {
+                    id,
+                    process: process_record(process),
+                }),
+            )
+            .map_err(|error| error.to_string())
+    };
+    // WS-4: the setup commands are the first step of the activity.
+    if let Some(failed) = setup(dirs, id, prepared, instance, &mut first).await? {
+        return Ok(Ran {
+            outcome: ActivityOutcome::SetupFailed,
+            feedback: None,
+            result: None,
+            output: None,
+            usage: factory_store::Usage::default(),
+            chain_digest: None,
+            setup_failed: Some(failed),
+            denied: 0,
+        });
+    }
+    session(context, id, prepared, instance, &mut first).await
+}
+
+/// The pid that the stop sequence signals, the group and the start time of
+/// a process (AG-15).
+fn process_record(process: &Process) -> ProcessRecord {
+    let pid = match process.signalled() {
+        Signalled::Process(pid) => pid,
+        Signalled::Group(_) => process.id(),
+    };
+    ProcessRecord {
+        pid,
+        pgid: process.group(),
+        start_time: start_time(pid),
+    }
+}
+
+/// The start time of `pid` in clock ticks after the boot, field 22 of
+/// `/proc/<pid>/stat`, which tells a pid that was used again from the one
+/// journalled. Where it cannot be read, 0.
+fn start_time(pid: u32) -> u64 {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(0, |stat| stat_start_time(&stat))
+}
+
+/// Field 22 of a `/proc/<pid>/stat`. The name in parentheses may hold
+/// spaces; the fields after it do not.
+fn stat_start_time(stat: &str) -> u64 {
+    stat.rsplit_once(')')
+        .and_then(|(_, rest)| rest.split_whitespace().nth(19))
+        .and_then(|field| field.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Runs the setup commands one after another under the setup timeout, each
+/// with its output in the log of the setup. The first that fails, with how
+/// it failed and the log, where one does.
+async fn setup(
+    dirs: &RunDir,
+    id: ActivityId,
+    prepared: &Prepared,
+    instance: &dyn SandboxInstance,
+    first: &mut impl FnMut(&Process) -> Result<(), String>,
+) -> Result<Option<(String, String, PathBuf)>, String> {
+    if prepared.setup.is_empty() {
+        return Ok(None);
+    }
+    let log = dirs.logs().join(named(id.seq, ".setup.log"));
+    let ends = Instant::now() + prepared.setup_timeout;
+    let mut file = tokio::fs::File::create(&log)
+        .await
+        .map_err(|error| format!("cannot create {}: {error}", log.display()))?;
+    for command in &prepared.setup {
+        let mut exec = ExecSpec::new("/bin/sh", ["-c", command.as_str()], WORK);
+        exec.env.clone_from(&prepared.setup_env);
+        let mut spawn = instance.command(&exec).map_err(|error| error.to_string())?;
+        spawn.raw_stdout();
+        let stderr = file
+            .try_clone()
+            .await
+            .map_err(|error| format!("cannot write {}: {error}", log.display()))?;
+        let mut process = spawn
+            .spawn(stderr)
+            .await
+            .map_err(|error| format!("the setup command `{command}` cannot start: {error}"))?;
+        first(&process)?;
+        let status = loop {
+            tokio::select! {
+                line = process.next_line() => match line.map_err(|error| error.to_string())? {
+                    Some(Line::Bytes(bytes)) => {
+                        file.write_all(&bytes).await.map_err(|error| error.to_string())?;
+                    }
+                    Some(_) => {}
+                    None => break Some(process.wait().await.map_err(|error| error.to_string())?),
+                },
+                () = tokio::time::sleep_until(ends) => {
+                    process.stop(StopTimes::AG_12, |_| false).await.map_err(|error| error.to_string())?;
+                    break None;
+                }
+            }
+        };
+        let failed = match status {
+            None => Some(format!(
+                "it ran into the setup timeout of {} s",
+                prepared.setup_timeout.as_secs()
+            )),
+            Some(status) if status.success() => None,
+            Some(status) => Some(format!("it exited with {status}")),
+        };
+        // AG-18: a process that the command left is killed before the next
+        // command, or the session, starts.
+        instance
+            .kill_all()
+            .await
+            .map_err(|error| format!("the sweep after `{command}` failed: {error}"))?;
+        if let Some(how) = failed {
+            file.flush().await.map_err(|error| error.to_string())?;
+            return Ok(Some((command.clone(), how, log)));
+        }
+    }
+    file.flush().await.map_err(|error| error.to_string())?;
+    Ok(None)
+}
+
+/// The session, supervised as ORCH-4 says, with its events journalled as
+/// they come and the end held for the transaction that ends the activity.
+async fn session(
+    context: &Context<'_>,
+    id: ActivityId,
+    prepared: &Prepared,
+    instance: &dyn SandboxInstance,
+    first: &mut impl FnMut(&Process) -> Result<(), String>,
+) -> Result<Ran, String> {
+    let sessions = context.sessions;
+    let spec = &prepared.spec;
+    let driver: &dyn AgentDriver = match (&prepared.claude, &sessions.agent) {
+        (Some(claude), _) => claude,
+        (None, Agent::Driver { driver, .. }) => *driver,
+        (None, Agent::Claude { .. }) => return Err("no driver of Claude Code".to_owned()),
+    };
+    let started = Instant::now();
+    let handle = driver
+        .start(spec, instance)
+        .await
+        .map_err(|error| format!("the session cannot start: {error}"))?;
+    first(handle.process())?;
+    let table = &context.config.prices;
+    let prices = Prices::new(table, &spec.model.id).ok_or_else(|| {
+        format!(
+            "the price table has no row for `{}`, the model of `implement` (BUD-3)",
+            spec.model.id
+        )
+    })?;
+    let supervision = Supervision {
+        activity: id,
+        started,
+        limits: prepared.limits,
+        prices,
+        batch_interval: sessions.batch_interval,
+    };
+    // The claim held the section to WI-3, so it parses.
+    let criteria = issue::criteria(&prepared.acceptance).unwrap_or_default();
+    let mut checked = None;
+    let judge = |value: &Value| match check_result(value, &criteria) {
+        Ok(result) => {
+            let outcome = match result.status {
+                Status::Success => ActivityOutcome::Succeeded,
+                Status::NeedsHuman => ActivityOutcome::NeedsHuman,
+                Status::Failed => ActivityOutcome::Failed,
+            };
+            checked = Some(Ok(result));
+            outcome
+        }
+        Err(error) => {
+            checked = Some(Err(error));
+            ActivityOutcome::Failed
+        }
+    };
+    let (sender, mut receiver) = unbounded_channel();
+    let supervised = async {
+        let supervised = supervision.run(handle, &sender, judge).await;
+        drop(sender);
+        supervised
+    };
+    let journal = async {
+        let mut error = None;
+        while let Some(event) = receiver.recv().await {
+            if error.is_none()
+                && let Err(failed) = journal(context, id, &event)
+            {
+                error = Some(failed);
+            }
+        }
+        error
+    };
+    let (supervised, journalled) = tokio::join!(supervised, journal);
+    let supervised =
+        supervised.map_err(|error| format!("the session failed on the host: {error}"))?;
+    if let Some(error) = journalled {
+        return Err(error);
+    }
+    let output = match &supervised.session.outcome {
+        factory_agent::driver::Outcome::Completed(output) => Some(output.clone()),
+        _ => None,
+    };
+    // The feedback of a result with the status `failed` is made at its
+    // return, from the result (ORCH-10).
+    let (result, feedback) = match (supervised.feedback, checked) {
+        (Some(feedback), checked) => (checked.and_then(Result::ok), Some(feedback)),
+        (None, Some(Err(error))) => (
+            None,
+            Some(Feedback::AgentFailure {
+                summary: error.to_string(),
+            }),
+        ),
+        (None, checked) => (checked.and_then(Result::ok), None),
+    };
+    Ok(Ran {
+        outcome: supervised.outcome,
+        feedback,
+        result,
+        output,
+        usage: supervised.usage,
+        chain_digest: Some(supervised.session.chain_digest),
+        setup_failed: None,
+        denied: 0,
+    })
+}
+
+/// Journals an event of the session as it comes (ORCH-3, ORCH-6). The end of
+/// the activity is committed with the run row, after the sweep.
+fn journal(context: &Context<'_>, id: ActivityId, event: &Event) -> Result<(), String> {
+    let at = context.clock.now();
+    let (kind, detail, spend) = match event {
+        Event::UsageBatch { batch, .. } => usage_batch(id, at, batch),
+        Event::LimitReached { limit, .. } => (
+            "limit_reached",
+            json!({ "seq": id.seq, "limit": format!("{limit:?}") }),
+            Vec::new(),
+        ),
+        Event::LoopDetected { .. } => ("loop_detected", json!({ "seq": id.seq }), Vec::new()),
+        Event::Stalled { .. } => ("stalled", json!({ "seq": id.seq }), Vec::new()),
+        _ => return Ok(()),
+    };
+    context
+        .store
+        .commit(
+            Transition::event(NewEvent {
+                run: id.run,
+                at,
+                kind: kind.to_owned(),
+                detail: detail.to_string(),
+            })
+            .with_spend(spend),
+        )
+        .map_err(|error| error.to_string())
+}
+
+/// The event of a batch, with what it carries of the plan's window (BUD-9),
+/// and its `spend` rows (ORCH-6).
+fn usage_batch(
+    id: ActivityId,
+    at: engine::Timestamp,
+    batch: &UsageBatch,
+) -> (&'static str, Value, Vec<SpendRecord>) {
+    let spend = batch
+        .records
+        .iter()
+        .map(|record| SpendRecord {
+            activity: id,
+            at,
+            model: record.model.clone(),
+            kind: record.kind,
+            usage: record.usage,
+        })
+        .collect();
+    let windows: Vec<Value> = batch
+        .rate_limits
+        .iter()
+        .map(|limit| {
+            json!({
+                "status": limit.status,
+                "window": limit.window,
+                "resets_at": limit.resets_at,
+                "credits": limit.credits,
+                "credits_in_use": limit.credits_in_use,
+                "windows": limit.windows.iter().map(|window| json!({
+                    "name": window.name,
+                    "utilisation_millionths": window.utilisation_millionths,
+                    "resets_at": window.resets_at,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    let calls = batch
+        .records
+        .iter()
+        .filter(|record| record.kind == SpendKind::Call)
+        .count();
+    (
+        "usage_batch",
+        json!({ "seq": id.seq, "records": batch.records.len(), "calls": calls, "rate_limits": windows }),
+        spend,
+    )
+}
+
+/// The end of an activity that failed on the host after its instance was
+/// destroyed: the row is abandoned, and the run stops in its stage (ORCH-8).
+fn abandon(
+    context: &Context<'_>,
+    row: &mut RunRow,
+    state: State,
+    id: ActivityId,
+) -> Result<(), String> {
+    let (state, _) = engine::step(state, Event::ActivityAbandoned { activity: id });
+    if let Some(run) = state.runs.get(&row.id) {
+        row.stage = run.stage;
+        row.status = run.status;
+    }
+    context
+        .store
+        .commit(
+            Transition::event(NewEvent {
+                run: id.run,
+                at: context.clock.now(),
+                kind: "activity_abandoned".to_owned(),
+                detail: json!({ "seq": id.seq }).to_string(),
+            })
+            .with_activity(ActivityWrite::Abandon {
+                id,
+                at: context.clock.now(),
+            })
+            .with_run(RunWrite::Update(row.clone())),
+        )
+        .map_err(|error| error.to_string())
+}
+
+/// Writes what the host keeps of the session, steps the engine on the end
+/// of the activity, and commits the end with the run row (ORCH-3, ORCH-10).
+fn end(
+    context: &Context<'_>,
+    mut row: RunRow,
+    state: State,
+    id: ActivityId,
+    dirs: &RunDir,
+    ran: Ran,
+    report: SessionReport,
+) -> Result<Outcome, String> {
+    let write = |path: &Path, text: &str| {
+        std::fs::write(path, text)
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))
+    };
+    if let Some(output) = &ran.output {
+        let stage = dirs.stages().join(named(id.seq, ".json"));
+        write(&stage, &format!("{output:#}\n"))?;
+    }
+    // 9.1: the host writes `progress.md` from the notes of each result.
+    if let Some(result) = &ran.result {
+        write(&dirs.progress(), &result.notes)?;
+    }
+    let (state, effects) = engine::step(
+        state,
+        Event::ActivityEnded {
+            activity: id,
+            outcome: ran.outcome.clone(),
+            chain_digest: ran.chain_digest.clone(),
+        },
+    );
+    let run = state
+        .runs
+        .get(&row.id)
+        .ok_or("the engine lost the run of the session")?;
+    // ORCH-10, step 1: the feedback, before the transaction that names it.
+    let mut feedback_file = None;
+    // A return with no feedback of the supervisor's or of the checks is that
+    // of a result with the status `failed` (8.6).
+    let feedback = ran.feedback.clone().or_else(|| {
+        ran.result.as_ref().map(|result| Feedback::AgentFailure {
+            summary: format!(
+                "it returned the status `failed`, with the summary: {}",
+                result.summary
+            ),
+        })
+    });
+    if run.rest == Some(Rest::Returned)
+        && let Some(feedback) = &feedback
+    {
+        let name = named(id.seq, ".md");
+        let path = dirs.feedback().join(&name);
+        write(&path, &feedback.render())?;
+        row.feedback = Some(name);
+        feedback_file = Some(path);
+    }
+    row.stage = run.stage;
+    row.status = run.status;
+    row.attempt = run.attempt;
+    row.rounds = run.rounds;
+    let outcome_name = outcome_name(&ran.outcome);
+    let mut detail = json!({
+        "seq": id.seq,
+        "session_id": report.uuid,
+        "outcome": outcome_name,
+        "chain_digest": ran.chain_digest,
+        "denied": ran.denied,
+        "stage": run.stage.name(),
+    });
+    if let Some(name) = &row.feedback
+        && feedback_file.is_some()
+    {
+        detail["feedback"] = json!(name);
+    }
+    if let Some((command, how, log)) = &ran.setup_failed {
+        // WS-4: a setup failure fails the activity with `infrastructure`.
+        detail["setup"] = json!({
+            "command": command,
+            "failed": how,
+            "log": log,
+            "category": "infrastructure",
+        });
+    }
+    context
+        .store
+        .commit(
+            Transition::event(NewEvent {
+                run: row.id,
+                at: context.clock.now(),
+                kind: "activity_ended".to_owned(),
+                detail: detail.to_string(),
+            })
+            .with_activity(ActivityWrite::End {
+                id,
+                end: ActivityEnd {
+                    at: context.clock.now(),
+                    outcome: ran.outcome.clone(),
+                    usage: ran.usage,
+                    chain_digest: ran.chain_digest.clone(),
+                },
+            })
+            .with_run(RunWrite::Update(row.clone())),
+        )
+        .map_err(|error| error.to_string())?;
+    let next = effects.iter().find_map(|effect| match effect {
+        Effect::StartActivity { stage, .. } => Some(*stage),
+        _ => None,
+    });
+    match (run.rest, next) {
+        (Some(Rest::Returned), _) => {
+            let cause = engine::session_return(&ran.outcome)
+                .ok_or("the engine returned the run for no cause")?;
+            Ok(Outcome::Returned {
+                run: row.id,
+                cause,
+                feedback: feedback_file.ok_or("a return without its feedback")?,
+                session: report,
+            })
+        }
+        (Some(Rest::Stopped(Stop::NeedsHuman)), _) => Ok(Outcome::Halted {
+            run: row.id,
+            stage: run.stage,
+            halt: Halt::NeedsHuman {
+                questions: ran
+                    .result
+                    .map(|result| result.questions)
+                    .unwrap_or_default(),
+                session: report,
+            },
+        }),
+        (Some(Rest::Stopped(Stop::SetupFailed)), _) => {
+            let (command, how, log) = ran
+                .setup_failed
+                .ok_or("a setup that failed without its command")?;
+            Ok(Outcome::Halted {
+                run: row.id,
+                stage: run.stage,
+                halt: Halt::SetupFailed { command, how, log },
+            })
+        }
+        (_, Some(stage)) => Ok(Outcome::Implemented {
+            run: row.id,
+            stage,
+            summary: ran.result.map(|result| result.summary).unwrap_or_default(),
+            session: report,
+        }),
+        (rest, None) => Err(format!(
+            "the engine left the run at the stage `{}`, at rest as {rest:?}",
+            run.stage.name()
+        )),
+    }
+}
+
+/// The name of an outcome, as the journal records it.
+fn outcome_name(outcome: &ActivityOutcome) -> &'static str {
+    match outcome {
+        ActivityOutcome::Succeeded => "succeeded",
+        ActivityOutcome::Captured(_) => "captured",
+        ActivityOutcome::Unchanged => "unchanged",
+        ActivityOutcome::Flagged => "flagged",
+        ActivityOutcome::GateFailed => "gate_failed",
+        ActivityOutcome::Hit => "hit",
+        ActivityOutcome::WorkflowChange => "workflow_change",
+        ActivityOutcome::NeedsHuman => "needs_human",
+        ActivityOutcome::Failed => "failed",
+        ActivityOutcome::Stalled => "stalled",
+        ActivityOutcome::Looped => "looped",
+        ActivityOutcome::LimitReached => "limit_reached",
+        ActivityOutcome::SetupFailed => "setup_failed",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{start_time, stat_start_time};
+
+    #[test]
+    fn the_start_time_is_field_22_of_the_stat_whatever_the_name_holds() {
+        let stat = "42 (a (b) c) S 1 42 42 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 1 0 98765 1000 \
+                    100 18446744073709551615";
+        assert_eq!(stat_start_time(stat), 98_765);
+        assert_eq!(stat_start_time("42 (x) S"), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_start_time_of_this_process_is_read_from_proc() {
+        let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+        assert_eq!(start_time(std::process::id()), stat_start_time(&stat));
+        assert!(start_time(std::process::id()) > 1);
+    }
+
+    #[test]
+    fn a_process_that_is_not_there_has_no_start_time() {
+        assert_eq!(start_time(u32::MAX), 0);
+    }
+}

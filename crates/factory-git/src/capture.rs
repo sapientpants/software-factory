@@ -940,7 +940,7 @@ impl GitCli {
     }
 
     /// The entries of the tree `name` at every depth.
-    async fn entries(
+    pub(crate) async fn entries(
         &self,
         dir: &OsStr,
         env: &[(&str, &OsStr)],

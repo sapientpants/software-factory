@@ -380,6 +380,15 @@ impl FakeGitHub {
         state.repository(repository).git.commit(files)
     }
 
+    /// Commits a tree of `files` as [`FakeGitHub::commit`] does, under the
+    /// SHA `sha` in the place of a made-up one: that of a commit of a real
+    /// repository with the same files, which a test serves the host's fetch
+    /// from, since `fake-github` speaks no Git transport.
+    pub fn commit_as(&self, repository: &str, sha: &str, files: &[(&str, Entry<'_>)]) {
+        let mut state = lock(&self.state);
+        state.repository(repository).git.commit_as(sha, files);
+    }
+
     /// The head of `branch` of `repository`, where it is there.
     #[must_use]
     pub fn branch(&self, repository: &str, branch: &str) -> Option<String> {

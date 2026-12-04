@@ -170,6 +170,7 @@ fn be_sf_run(dir: &Path) -> ExitCode {
             triple: Some(HOST),
             clock: &FixedClock,
             ids: &mut OneId,
+            sessions: None,
         },
     ));
     println!("{}", report.json());

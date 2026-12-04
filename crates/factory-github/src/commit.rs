@@ -210,6 +210,17 @@ impl App {
             .collect())
     }
 
+    /// The name of the default branch of `repository`, which the host clones
+    /// `host.git` and the workspace of (WS-1, WS-10).
+    ///
+    /// # Errors
+    ///
+    /// As [`App::token`].
+    pub async fn default_branch(&self, repository: &Repository) -> Result<String, Error> {
+        let info: RepositoryInfo = self.get(repository, repository.path()).await?.json()?;
+        Ok(info.default_branch)
+    }
+
     /// The commit at the head of the default branch of `repository`, read
     /// once: the claim's `base_sha` and `policy_sha` (8.2).
     ///
@@ -218,17 +229,17 @@ impl App {
     /// As [`App::token`], and [`Error::Invalid`] where the ref names no
     /// commit.
     pub async fn default_head(&self, repository: &Repository) -> Result<Sha, Error> {
-        let info: RepositoryInfo = self.get(repository, repository.path()).await?.json()?;
+        let default_branch = self.default_branch(repository).await?;
         let path = format!(
             "{}/git/ref/heads/{}",
             repository.path(),
-            escape(&info.default_branch)
+            escape(&default_branch)
         );
         let reference: Reference = self.get(repository, path).await?.json()?;
         if reference.object.kind != "commit" {
             return Err(Error::Invalid(format!(
                 "the head of `{}` is a {}, not a commit",
-                info.default_branch, reference.object.kind
+                default_branch, reference.object.kind
             )));
         }
         Ok(Sha(reference.object.sha))

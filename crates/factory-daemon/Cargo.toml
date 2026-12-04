@@ -11,6 +11,9 @@ license.workspace = true
 # The session of the agent form of `sf sandbox exec` (CLI-6).
 factory-agent = { path = "../factory-agent" }
 factory-core = { path = "../factory-core" }
+# The mirror, `host.git` and the workspace of a run, and what the host reads
+# of the policy commit (9.2, AG-2b).
+factory-git = { path = "../factory-git" }
 # The App check of `sf doctor` (CLI-1, GH-11b).
 factory-github = { path = "../factory-github" }
 factory-net = { path = "../factory-net" }
@@ -35,6 +38,10 @@ failpoints = []
 # Its own failpoints, for the test `run_killed`.
 factory-daemon = { path = ".", features = ["failpoints"] }
 factory-testkit = { path = "../factory-testkit" }
+# The journal as the audit reads it, in `run_implement` (13.8).
+rusqlite.workspace = true
+# The digest of the last entry of `events.jsonl` (AG-6), in `run_implement`.
+sha2.workspace = true
 tokio = { workspace = true, features = ["net"] }
 
 [lints]
@@ -58,4 +65,10 @@ harness = false
 # with SIGKILL after each external write of `claim` (19.4).
 [[test]]
 name = "run_killed"
+harness = false
+
+# A harness of its own: the binary is also the fake agent, and the supervisor
+# shim and the first process of its tests of level `process` (DEV-2a).
+[[test]]
+name = "run_implement"
 harness = false

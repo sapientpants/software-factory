@@ -48,16 +48,21 @@
 //! [`implement`] says. A session that returns a result with the status
 //! `success` leaves the run at `capture`, and `sf run` goes on there, as it
 //! does on a run of the store at `capture`: one capture, as its module
-//! `capture` says. A capture that builds a candidate leaves the run at `integrity`,
-//! which this build does not start. A session that returns no result to
-//! capture, a capture that rejects, and one that finds nothing changed
-//! return the run to `implement` (ORCH-10); a failed setup command, a result
-//! with the status `needs_human`, a capture that runs into its timeout and
-//! one that cannot run stop it (ORCH-11). Each is reported, and `sf run`
-//! exits with a failure. A stage execution that a reap or a shutdown cut off
-//! starts again as a new one, whose handoff says so where it is a session's
-//! (ORCH-8). The read of GitHub of ORCH-9 on a run that exists is not
-//! built.
+//! `capture` says. A capture that builds a candidate leaves the run at
+//! `integrity`, and `sf run` goes on there, as it does on a run of the store
+//! at `integrity`: the path rules and the literal-token scan, as its module
+//! `integrity` says. A check that passes or flags leaves the run at
+//! `verify`, which this build does not start. A session that returns no
+//! result to capture, a capture that rejects, one that finds nothing changed
+//! and an integrity `fail` return the run to `implement` (ORCH-10); a failed
+//! setup command, a result with the status `needs_human`, a capture that
+//! runs into its timeout, one that cannot run, a hit of the scan and a
+//! workflow change in a `type:ci` issue stop it (ORCH-11). A run whose row
+//! records a hit reports it again and starts no stage (SEC-13). Each is
+//! reported, and `sf run` exits with a failure. A stage execution that a
+//! reap or a shutdown cut off starts again as a new one, whose handoff says
+//! so where it is a session's (ORCH-8). The read of GitHub of ORCH-9 on a
+//! run that exists is not built.
 //!
 //! SIGINT and SIGTERM cancel [`Inputs::shutdown`] (19.3). Before an activity
 //! is live, what `sf run` was doing is dropped, as a kill would end it, and
@@ -82,6 +87,7 @@ use factory_core::engine::{
     self, Clock, Effect, EngineConfig, Event, IdGen, IssueKey, Mode, PublicState, Rest, Return,
     RunId, RunStatus, Sha, Stage, State, Timestamp, Write, WriteOutcome,
 };
+use factory_core::integrity::Listing;
 use factory_core::issue::{ClaimRule, IdFault, Reason, claim_rules};
 use factory_core::labels::{self, Missing as MissingLabel};
 use factory_core::literal_scan::Scan;
@@ -109,6 +115,7 @@ use crate::sandbox_exec;
 mod at_commit;
 mod capture;
 pub mod implement;
+mod integrity;
 pub mod reap;
 
 use implement::Sessions;
@@ -204,7 +211,7 @@ pub enum Outcome {
         stop: WriteStop,
     },
     /// The store holds a non-terminal run of the issue at a stage past
-    /// `capture`, so nothing was claimed anew. Going on from that stage is
+    /// `integrity`, so nothing was claimed anew. Going on from that stage is
     /// not built.
     Exists { run: RunId, stage: Stage },
     /// The session of `implement` returned a result with the status
@@ -217,19 +224,18 @@ pub enum Outcome {
         summary: String,
         session: SessionReport,
     },
-    /// A capture built the candidate, journalled on the run row before any
-    /// push, and the run stands at the stage that follows, `integrity`,
-    /// which this build does not start (9.4, ORCH-6).
-    Captured {
+    /// The integrity check passed or flagged the candidate, and the run
+    /// stands at the stage that follows, `verify`, which this build does not
+    /// start (11.3, VAL-3).
+    Checked {
         run: RunId,
         stage: Stage,
-        /// The stage execution of the capture.
-        seq: u64,
         candidate: Sha,
         tree: Sha,
-        /// The session whose work was captured, with the summary of its
-        /// result, where this `sf run` ran it.
-        session: Option<(String, SessionReport)>,
+        /// Each rule that flagged the candidate, with its listing (VAL-3).
+        flags: Vec<Flag>,
+        /// The capture that built the candidate, where this `sf run` made it.
+        captured: Option<Capture>,
     },
     /// The session returned no result to capture, or capture rejected or
     /// found nothing changed, and the run returned to `implement` with its
@@ -260,6 +266,26 @@ pub enum Outcome {
         /// recorded as ended, where one was live.
         seq: Option<u64>,
     },
+}
+
+/// A rule of 11.3 that flagged the candidate, with the listing that the
+/// pull request will name (VAL-3, VAL-3b).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Flag {
+    /// The rule, by its name.
+    pub rule: &'static str,
+    pub listing: Listing,
+}
+
+/// A capture that built the candidate, journalled on the run row before
+/// any push (9.4, ORCH-6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capture {
+    /// The stage execution of the capture.
+    pub seq: u64,
+    /// The session whose work was captured, with the summary of its result,
+    /// where this `sf run` ran it.
+    pub session: Option<(String, SessionReport)>,
 }
 
 /// Where a session of `implement` left its records.
@@ -302,6 +328,18 @@ pub enum Halt {
     CaptureTimedOut { seconds: u64 },
     /// A capture could not run (8.6): what failed.
     CouldNotRun { error: String },
+    /// The literal-token scan found the value in the candidate (SEC-13):
+    /// the places, never the value. A run of the store whose row records a
+    /// hit is reported so again, and starts no stage.
+    Hit { places: Vec<String> },
+    /// The integrity check failed for a workflow change in a `type:ci`
+    /// issue (11.3, ORCH-11): the candidate, which lies in `host.git`, and
+    /// the paths of the workflow rule.
+    WorkflowChange {
+        candidate: Sha,
+        host_git: PathBuf,
+        paths: Vec<String>,
+    },
 }
 
 /// Why a write of the claim stopped the run.
@@ -346,7 +384,7 @@ impl Report {
     }
 
     /// The status to exit with. Every outcome of this build is a failure:
-    /// no run goes on past `capture` (CLI-3, ORCH-10, ORCH-11).
+    /// no run goes on past `integrity` (CLI-3, ORCH-10, ORCH-11).
     pub fn exit_code(&self) -> ExitCode {
         ExitCode::FAILURE
     }
@@ -431,25 +469,44 @@ impl Report {
                 let _ = writeln!(text, "  summary: {}", summary.escape_debug());
                 session_lines(&mut text, session);
             }
-            Outcome::Captured {
+            Outcome::Checked {
                 run,
                 stage,
-                seq,
                 candidate,
                 tree,
-                session,
+                flags,
+                captured,
             } => {
+                if let Some(captured) = captured {
+                    let _ = writeln!(
+                        text,
+                        "sf run: capture of run {} of {target} built the candidate {} (stage \
+                         execution {}), journalled before any push (8.5).",
+                        run_id_text(*run),
+                        candidate.0,
+                        captured.seq,
+                    );
+                }
+                let verdict = if flags.is_empty() {
+                    "passed"
+                } else {
+                    "flagged it, which the pull request will show (VAL-3)"
+                };
                 let _ = writeln!(
                     text,
-                    "sf run: capture of run {} of {target} built the candidate {} (stage \
-                     execution {seq}), journalled before any push (8.5). The run stands at the \
-                     stage `{}`, which this build does not start, so it stops here.",
-                    run_id_text(*run),
+                    "sf run: the integrity check of the candidate {} of run {} {verdict}. The \
+                     run stands at the stage `{}`, which this build does not start, so it stops \
+                     here.",
                     candidate.0,
+                    run_id_text(*run),
                     stage.name(),
                 );
                 let _ = writeln!(text, "  tree: {}", tree.0);
-                if let Some((summary, session)) = session {
+                for flag in flags {
+                    flag_lines(&mut text, flag);
+                }
+                if let Some((summary, session)) = captured.as_ref().and_then(|c| c.session.as_ref())
+                {
                     let _ = writeln!(text, "  summary: {}", summary.escape_debug());
                     session_lines(&mut text, session);
                 }
@@ -466,7 +523,9 @@ impl Report {
                     run_id_text(*run),
                     return_text(*cause),
                 );
-                if session.is_some() {
+                if *cause == Return::IntegrityFailed {
+                    let _ = write!(text, " The candidate is not published.");
+                } else if session.is_some() {
                     let _ = write!(text, " Nothing of the session is captured.");
                 }
                 let _ = writeln!(text);
@@ -557,6 +616,51 @@ impl Report {
                         );
                         let _ =
                             writeln!(text, "Remove the cause, and run `sf run` again (ORCH-11).");
+                    }
+                    Halt::Hit { places } => {
+                        let _ = writeln!(
+                            text,
+                            "sf run: run {run} of {target} stops at the stage `{}`: the \
+                             literal-token scan found the value of the subscription token in the \
+                             candidate (SEC-13). Nothing is pushed, and no stage of this run \
+                             starts again. Where it was found:",
+                            stage.name(),
+                        );
+                        for place in places {
+                            let _ = writeln!(text, "  - {place}");
+                        }
+                        let _ = writeln!(
+                            text,
+                            "Cancel the run and approve the issue again, and keep the token in \
+                             its file (SEC-13, D-56)."
+                        );
+                    }
+                    Halt::WorkflowChange {
+                        candidate,
+                        host_git,
+                        paths,
+                    } => {
+                        let _ = writeln!(
+                            text,
+                            "sf run: run {run} of {target} stops at the stage `{}`: the candidate \
+                             changes a workflow, which the App cannot push, in a `type:ci` issue \
+                             (11.3). The run keeps its stage (ORCH-11). The workflow paths:",
+                            stage.name(),
+                        );
+                        for path in paths {
+                            let _ = writeln!(text, "  - {path}");
+                        }
+                        let _ = writeln!(
+                            text,
+                            "  candidate: {} in {}",
+                            candidate.0,
+                            host_git.display()
+                        );
+                        let _ = writeln!(
+                            text,
+                            "Commit the workflow by hand, then cancel the run and approve the \
+                             issue again (ORCH-11)."
+                        );
                     }
                 }
             }
@@ -660,25 +764,34 @@ impl Report {
                 "text": "the session ended with `success`; the next stage is not built, so the \
                          run stops here",
             }),
-            Outcome::Captured {
+            Outcome::Checked {
                 run,
                 stage,
-                seq,
                 candidate,
                 tree,
-                session,
-            } => json!({
-                "outcome": "captured",
-                "run": run_id_text(*run),
-                "stage": stage.name(),
-                "seq": seq,
-                "candidate": candidate.0,
-                "tree": tree.0,
-                "summary": session.as_ref().map(|(summary, _)| summary),
-                "session": session.as_ref().map(|(_, session)| session_json(session)),
-                "text": "capture built the candidate; the next stage is not built, so the run \
-                         stops here",
-            }),
+                flags,
+                captured,
+            } => {
+                let session = captured.as_ref().and_then(|c| c.session.as_ref());
+                json!({
+                    "outcome": "checked",
+                    "run": run_id_text(*run),
+                    "stage": stage.name(),
+                    "candidate": candidate.0,
+                    "tree": tree.0,
+                    "capture_seq": captured.as_ref().map(|c| c.seq),
+                    "flags": flags.iter().map(|flag| json!({
+                        "rule": flag.rule,
+                        "summary": flag.listing.summary,
+                        "paths": flag.listing.paths,
+                        "left_out": flag.listing.left_out,
+                    })).collect::<Vec<_>>(),
+                    "summary": session.map(|(summary, _)| summary),
+                    "session": session.map(|(_, session)| session_json(session)),
+                    "text": "the integrity check passed or flagged the candidate; the next stage \
+                             is not built, so the run stops here",
+                })
+            }
             Outcome::Returned {
                 run,
                 cause,
@@ -727,6 +840,20 @@ impl Report {
                         value["reason"] = json!("could_not_run");
                         value["error"] = json!(error);
                     }
+                    Halt::Hit { places } => {
+                        value["reason"] = json!("hit");
+                        value["places"] = json!(places);
+                    }
+                    Halt::WorkflowChange {
+                        candidate,
+                        host_git,
+                        paths,
+                    } => {
+                        value["reason"] = json!("workflow_change");
+                        value["candidate"] = json!(candidate.0);
+                        value["host_git"] = json!(host_git);
+                        value["paths"] = json!(paths);
+                    }
                 }
                 value
             }
@@ -738,6 +865,22 @@ impl Report {
             report.extend(outcome);
         }
         report.to_string()
+    }
+}
+
+/// The lines of a flagged rule: its name, and its listing in the order of
+/// VAL-3b.
+fn flag_lines(text: &mut String, flag: &Flag) {
+    let _ = writeln!(text, "  flagged by the rule `{}`:", flag.rule);
+    for line in flag.listing.summary.iter().chain(&flag.listing.paths) {
+        let _ = writeln!(text, "    {line}");
+    }
+    if flag.listing.left_out > 0 {
+        let _ = writeln!(
+            text,
+            "    and {} more, which the journal holds",
+            flag.listing.left_out
+        );
     }
 }
 
@@ -1373,15 +1516,16 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
             &mut others,
         ) => outcome,
     };
-    // ORCH-8, step 3: a run at `implement` or at `capture` goes on at the
-    // start of its stage, the one that a complete claim leaves among them.
+    // ORCH-8, step 3: a run at `implement`, `capture` or `integrity` goes on
+    // at the start of its stage, the one that a complete claim leaves among
+    // them; one whose row records a hit reports it and starts nothing.
     let outcome = match (outcome, &sessions) {
         (
             Ok(
                 Outcome::Claimed { run, .. }
                 | Outcome::Exists {
                     run,
-                    stage: Stage::Implement | Stage::Capture,
+                    stage: Stage::Implement | Stage::Capture | Stage::Integrity,
                 },
             ),
             Some(sessions),
@@ -1575,6 +1719,7 @@ async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, 
     let stored = |error: factory_store::StoreError| error.to_string();
     let store = context.store;
     let mut implemented = None;
+    let mut captured: Option<Capture> = None;
     loop {
         let row = store
             .run(run)
@@ -1598,6 +1743,23 @@ async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, 
             Effect::StartActivity { id, stage } => Some((*id, *stage)),
             _ => None,
         });
+        let rest = state.runs.get(&run).and_then(|run| run.rest);
+        // SEC-13: a run that a hit stopped never goes on.
+        if rest == Some(Rest::Stopped(engine::Stop::Hit)) {
+            return Ok(Outcome::Halted {
+                run,
+                stage: row.stage,
+                halt: Halt::Hit {
+                    places: row
+                        .hit
+                        .as_deref()
+                        .unwrap_or_default()
+                        .lines()
+                        .map(str::to_owned)
+                        .collect(),
+                },
+            });
+        }
         match started {
             Some((id, Stage::Implement)) => match implement::run(context, row, state, id).await? {
                 Outcome::Implemented {
@@ -1608,12 +1770,26 @@ async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, 
                 } => implemented = Some((summary, session)),
                 outcome => return Ok(outcome),
             },
-            Some((id, Stage::Capture)) => {
-                let mut outcome = capture::run(context, row, state, id).await?;
-                match &mut outcome {
-                    Outcome::Captured { session, .. } => *session = implemented,
-                    Outcome::Returned { session, .. } => {
+            Some((id, Stage::Capture)) => match capture::run(context, row, state, id).await? {
+                capture::Ended::Candidate { seq } => {
+                    captured = Some(Capture {
+                        seq,
+                        session: implemented.take(),
+                    });
+                }
+                capture::Ended::Stopped(mut outcome) => {
+                    if let Outcome::Returned { session, .. } = outcome.as_mut() {
                         *session = implemented.map(|(_, session)| session);
+                    }
+                    return Ok(*outcome);
+                }
+            },
+            Some((id, Stage::Integrity)) => {
+                let mut outcome = integrity::run(context, row, state, id).await?;
+                match &mut outcome {
+                    Outcome::Checked { captured: slot, .. } => *slot = captured,
+                    Outcome::Returned { session, .. } => {
+                        *session = captured.and_then(|c| c.session).map(|(_, session)| session);
                     }
                     _ => {}
                 }
@@ -1648,11 +1824,12 @@ fn claiming(row: &RunRow) -> engine::Run {
     engine_run(row, 0)
 }
 
-/// The engine's run of a row at `claim`, `implement` or `capture`, whose
-/// sequence numbers start at `next_seq`: what the row holds of those
-/// stages, and nothing of a later one, which such a row has none of. Such a
-/// row holds no candidate (ORCH-6). The feedback of a return is named on the
-/// row and read from its file (ORCH-10).
+/// The engine's run of a row at `claim`, `implement`, `capture` or
+/// `integrity`, whose sequence numbers start at `next_seq`: what the row
+/// holds of those stages, and nothing of a later one, which such a row has
+/// none of. A row at `integrity` holds its candidate (ORCH-6), and one that
+/// a hit stopped records it (SEC-13). The feedback of a return is named on
+/// the row and read from its file (ORCH-10).
 fn engine_run(row: &RunRow, next_seq: u64) -> engine::Run {
     engine::Run {
         id: row.id,
@@ -1672,9 +1849,12 @@ fn engine_run(row: &RunRow, next_seq: u64) -> engine::Run {
         awaited: None,
         queued: std::collections::VecDeque::new(),
         cancelling: false,
-        candidate: None,
+        candidate: row
+            .candidate
+            .as_ref()
+            .map(|candidate| candidate.sha.clone()),
         feedback: None,
-        hit: false,
+        hit: row.hit.is_some(),
         flagged: false,
         head: None,
         pushed: std::collections::BTreeSet::new(),
@@ -2219,6 +2399,29 @@ pub(crate) fn approver(stored: &StoredSnapshot) -> Result<Approver, String> {
             id,
         }),
         _ => Err("the snapshot of the run row names no approver with a login and an id".to_owned()),
+    }
+}
+
+/// The type of the issue that the claim recorded in the snapshot of the run
+/// row (8.2): whether it is `type:ci` and whether it is `type:spec-delta`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IssueType {
+    pub(crate) ci: bool,
+    pub(crate) spec_delta: bool,
+}
+
+/// The type that [`encode`] wrote into the snapshot of the run row.
+///
+/// # Errors
+///
+/// Where the bytes hold no type.
+pub(crate) fn issue_type(stored: &StoredSnapshot) -> Result<IssueType, String> {
+    let value: Value = serde_json::from_slice(&stored.bytes)
+        .map_err(|error| format!("the snapshot of the run row cannot be read: {error}"))?;
+    let classes = &value["classes"];
+    match (classes["ci"].as_bool(), classes["spec_delta"].as_bool()) {
+        (Some(ci), Some(spec_delta)) => Ok(IssueType { ci, spec_delta }),
+        _ => Err("the snapshot of the run row records no type of the issue".to_owned()),
     }
 }
 

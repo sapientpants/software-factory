@@ -230,3 +230,21 @@ proptest! {
         prop_assert_eq!(both.search(&bytes), expected);
     }
 }
+
+#[test]
+fn a_redacted_text_holds_the_marker_in_the_place_of_each_value() {
+    let path = [b"leak-".as_slice(), VALUE, b"/a-", VALUE, b".txt"].concat();
+    assert_eq!(
+        scan().redact(&path),
+        b"leak-[credential]/a-[credential].txt".to_vec()
+    );
+    assert_eq!(scan().redact(b"src/lib.rs"), b"src/lib.rs".to_vec());
+}
+
+#[test]
+fn copies_that_overlap_are_redacted_as_one_place() {
+    let value = b"abababababababababababababababab";
+    let scan = Scan::new([value.as_slice()]).unwrap_or_else(|error| panic!("{error}"));
+    let text = [b"x".as_slice(), value, b"ab", b"y"].concat();
+    assert_eq!(scan.redact(&text), b"x[credential]y".to_vec());
+}

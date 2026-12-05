@@ -155,3 +155,37 @@ fn an_unchanged_capture_says_so_with_the_feedback_that_was_given() {
     assert!(text.contains("changed nothing"), "{text}");
     assert!(text.contains("was given no feedback"), "{text}");
 }
+
+/// ORCH-10, VAL-4: an integrity `fail` gives each rule that failed, each
+/// with its paths in a fence, and says that the candidate is not published.
+#[test]
+fn an_integrity_fail_names_each_rule_that_failed_with_its_paths() {
+    let text = Feedback::IntegrityFailed {
+        rules: vec![
+            (
+                "workflow".into(),
+                vec![".github/workflows/ci.yml (/.github/workflows/**)".into()],
+            ),
+            (
+                "deny list".into(),
+                vec![
+                    "CLAUDE.local.md (CLAUDE.local.md)".into(),
+                    "target/x (target/**)".into(),
+                ],
+            ),
+        ],
+    }
+    .render();
+    assert!(text.contains("The integrity check failed"), "{text}");
+    assert!(text.contains("workflow"), "{text}");
+    assert!(
+        text.contains("```text\n.github/workflows/ci.yml (/.github/workflows/**)\n```\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("CLAUDE.local.md (CLAUDE.local.md)\ntarget/x (target/**)\n"),
+        "{text}"
+    );
+    assert!(text.find("workflow") < text.find("deny list"), "{text}");
+    assert!(!text.contains("cut short"), "{text}");
+}

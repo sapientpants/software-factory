@@ -410,6 +410,29 @@ impl Git for GitCli {
             .stdout)
     }
 
+    async fn commit_message(&self, repository: &Path, commit: &Oid) -> Result<Vec<u8>, Error> {
+        let dir = option("--git-dir=", absolute(repository)?);
+        let args: [&OsStr; 4] = [
+            dir.as_os_str(),
+            "cat-file".as_ref(),
+            "commit".as_ref(),
+            commit.as_str().as_ref(),
+        ];
+        let object = self
+            .raw(&args, &[], None, LISTING_CAP)
+            .await?
+            .checked()?
+            .stdout;
+        // The header ends at the first blank line; a commit without a
+        // message has none.
+        Ok(object
+            .windows(2)
+            .position(|pair| pair == b"\n\n")
+            .and_then(|at| object.get(at + 2..))
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default())
+    }
+
     async fn capture(
         &self,
         dirs: CaptureDirs<'_>,

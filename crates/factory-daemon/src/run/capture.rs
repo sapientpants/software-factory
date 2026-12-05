@@ -73,8 +73,22 @@ struct Prepared {
     given: Option<String>,
 }
 
+/// How a stage execution of `capture` ended for `sf run`.
+pub(super) enum Ended {
+    /// It built the candidate, and the run stands at `integrity`, which
+    /// `sf run` goes on to: the `<seq>` of the capture.
+    Candidate { seq: u64 },
+    /// It built none, and this says where the run is.
+    Stopped(Box<Outcome>),
+}
+
+/// [`Ended::Stopped`] with `outcome`.
+fn stopped(outcome: Outcome) -> Ended {
+    Ended::Stopped(Box::new(outcome))
+}
+
 /// Runs the stage execution `id` of `capture` for the run of `row`, whose
-/// engine is `state`, and says where the run is once it has ended.
+/// engine is `state`, and says how it ended.
 ///
 /// # Errors
 ///
@@ -85,13 +99,13 @@ pub(super) async fn run(
     row: RunRow,
     state: State,
     id: ActivityId,
-) -> Result<Outcome, String> {
+) -> Result<Ended, String> {
     let dirs = RunDir::new(context.config.data_dir.as_path(), row.id);
     dirs.create()?;
     let prepared = tokio::select! {
         biased;
         () = context.shutdown.cancelled() => {
-            return Ok(Outcome::Interrupted { run: Some(row.id), stage: Some(row.stage), seq: None });
+            return Ok(stopped(Outcome::Interrupted { run: Some(row.id), stage: Some(row.stage), seq: None }));
         }
         prepared = prepare(context, &row, &dirs, id) => prepared?,
     };
@@ -414,11 +428,11 @@ async fn end(
     dirs: &RunDir,
     prepared: &Prepared,
     ran: Ran,
-) -> Result<Outcome, String> {
+) -> Result<Ended, String> {
     let mut detail = json!({ "seq": id.seq, "stage": Stage::Capture.name() });
     let mut candidate = None;
     let ending = match ran {
-        Ran::TimedOut => return abandon(context, row, state, id, prepared),
+        Ran::TimedOut => return abandon(context, row, state, id, prepared).map(stopped),
         Ran::Interrupted => Ending {
             error: None,
             outcome: ActivityOutcome::Interrupted,
@@ -571,33 +585,27 @@ async fn end(
                 ActivityOutcome::Unchanged => engine::Return::Unchanged,
                 _ => engine::Return::CaptureRejected,
             };
-            Ok(Outcome::Returned {
+            Ok(stopped(Outcome::Returned {
                 run: row.id,
                 cause,
                 feedback: feedback_file.ok_or("a return without its feedback")?,
                 session: None,
-            })
+            }))
         }
-        (Some(Rest::Stopped(Stop::Interrupted)), _) => Ok(Outcome::Interrupted {
+        (Some(Rest::Stopped(Stop::Interrupted)), _) => Ok(stopped(Outcome::Interrupted {
             run: Some(row.id),
             stage: Some(run.stage),
             seq: Some(id.seq),
-        }),
-        (Some(Rest::Stopped(Stop::CouldNotRun)), _) => Ok(Outcome::Halted {
+        })),
+        (Some(Rest::Stopped(Stop::CouldNotRun)), _) => Ok(stopped(Outcome::Halted {
             run: row.id,
             stage: run.stage,
             halt: Halt::CouldNotRun {
                 error: ending.error.unwrap_or_default(),
             },
-        }),
-        (None, Some(candidate)) => Ok(Outcome::Captured {
-            run: row.id,
-            stage: run.stage,
-            seq: id.seq,
-            candidate: candidate.sha,
-            tree: candidate.tree,
-            session: None,
-        }),
+        })),
+        // The run stands at `integrity`, which `sf run` goes on to.
+        (None, Some(_)) => Ok(Ended::Candidate { seq: id.seq }),
         (rest, _) => Err(format!(
             "the engine left the run at the stage `{}`, at rest as {rest:?}",
             run.stage.name()

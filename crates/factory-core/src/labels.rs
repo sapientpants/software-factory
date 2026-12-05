@@ -4,6 +4,21 @@
 /// `state:ready`, the approval (5.2).
 pub const READY: &str = "state:ready";
 
+/// `state:triage` (5.2).
+pub const TRIAGE: &str = "state:triage";
+
+/// `state:in-progress` (5.2).
+pub const IN_PROGRESS: &str = "state:in-progress";
+
+/// `state:in-review` (5.2).
+pub const IN_REVIEW: &str = "state:in-review";
+
+/// `state:needs-human` (5.2).
+pub const NEEDS_HUMAN: &str = "state:needs-human";
+
+/// `factory:restart` (5.2).
+pub const RESTART: &str = "factory:restart";
+
 /// `factory:hold` (5.2).
 pub const HOLD: &str = "factory:hold";
 

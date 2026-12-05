@@ -6,6 +6,9 @@
 //! candidate that capture builds or the return that it makes, what the
 //! integrity check makes of the candidate, with the cases of the
 //! literal-token scan (SEC-13), and the verify on an export of it (WS-14).
+//! And the rows of ORCH-9 that need a published run: a merge, a cancel that
+//! closes the pull request, a pull request closed without a merge, and the
+//! cancel of a run that a hit stopped.
 //!
 //! The binary has a harness of its own. Run with [`ROLE`] set it is the
 //! fake agent, and run as `<binary> __supervise ...` or `<binary>
@@ -48,7 +51,7 @@ use factory_sandbox::{
 use factory_store::{ActivityState, SpendKind, SqliteStore, Store as _};
 use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_agent;
-use factory_testkit::fake_github::{Actor, Change, Entry, FakeGitHub};
+use factory_testkit::fake_github::{Actor, Change, Entry, FakeGitHub, PullChange, PullState};
 use factory_testkit::passthrough::Passthrough;
 use factory_testkit::timer::FakeTimer;
 use serde_json::{Value, json};
@@ -2298,6 +2301,29 @@ fn a_run_that_a_hit_stopped_starts_no_stage_again() {
             assert_eq!(prompts(&world.run_dir()).len(), 1);
             nothing_published(&world);
         }
+
+        // ORCH-9, 19.4: the `sf run` that finds `state:triage` cancels it.
+        world.fake.change_issue(
+            SCRATCH,
+            number,
+            Some(&world.operator),
+            Change::Label("state:triage"),
+        );
+        let report = world.run(&config, number).await;
+        assert!(
+            matches!(report.outcome, Outcome::Cancelled { .. }),
+            "{:?}\n{}",
+            report.outcome,
+            report.text()
+        );
+        assert_eq!(report.exit_code(), ExitCode::SUCCESS);
+        assert_eq!(
+            run_row(&world).status,
+            factory_core::engine::RunStatus::Cancelled
+        );
+        assert_eq!(world.store().activities(RUN).unwrap().len(), activities);
+        assert_eq!(world.fake.issue_labels(SCRATCH, number), ["state:triage"]);
+        nothing_published(&world);
     });
 }
 
@@ -3477,6 +3503,7 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
 
         // ORCH-12: run again, it reports the pull request and writes nothing.
         let written = writes(&world);
+        let queries = requests_to(&world, "POST", "/graphql");
         let again = world.run(&config, number).await;
         let Outcome::Published {
             published,
@@ -3496,11 +3523,23 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
         );
         assert_eq!(writes(&world), written);
         assert_eq!(world.fake.pull_requests(SCRATCH).len(), 1);
+        // ORCH-9: before it reported, it read the issue in one query, the
+        // head of the work branch, and the pull request with its reviews.
+        assert_eq!(requests_to(&world, "POST", "/graphql"), queries + 1);
+        for end in [
+            format!("/git/ref/heads/{branch}"),
+            format!("/pulls/{}", pull.number),
+            format!("/pulls/{}/reviews", pull.number),
+        ] {
+            assert_eq!(requests_to(&world, "GET", &end), 1, "{end}");
+        }
     });
 }
 
 /// 19.4, ORCH-7: `sf run` killed with SIGKILL between verify and publish and
-/// after each external write of `publish`, and run again, publishes once:
+/// after each external write of `publish`, and run again, publishes once.
+/// Killed after the push, the head of the work branch is the candidate of
+/// the row, which the read of ORCH-9 takes for no foreign commit:
 /// the push finds the candidate pushed, and the lookup by the head branch
 /// finds the pull request, whose body it writes again. `fake-github` holds
 /// one pull request, with its label added once.
@@ -3571,8 +3610,9 @@ fn killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request() {
 }
 
 /// 8.5, ORCH-9, ORCH-11: a head of the work branch that the factory did not
-/// push is a foreign commit. Nothing is pushed over it, no pull request is
-/// written, and the run keeps the stage `publish`.
+/// push is a foreign commit, which the read of ORCH-9 finds before `publish`
+/// starts. Nothing is pushed over it, no pull request is written, and the
+/// run keeps the stage `publish`.
 fn a_foreign_commit_on_the_work_branch_stops_the_push() {
     within(async {
         let world = World::new("pub-for", &[ADD_FILE]);
@@ -3597,9 +3637,9 @@ fn a_foreign_commit_on_the_work_branch_stops_the_push() {
 
         let report = world.run(&world.config(""), number).await;
 
-        let Outcome::Stopped {
+        let Outcome::Found {
             stage,
-            stop: run::WriteStop::ForeignCommit { sha, .. },
+            found: run::Found::ForeignCommit { sha, .. },
             ..
         } = &report.outcome
         else {
@@ -3622,6 +3662,205 @@ fn a_foreign_commit_on_the_work_branch_stops_the_push() {
             "{text}"
         );
         assert!(text.contains("cancel the run"), "{text}");
+    });
+}
+
+/// A run of the issue of a new world `tag` that published, with the number
+/// of the issue and that of its pull request.
+async fn published(tag: &str) -> (World, u64, u64) {
+    let world = World::new(tag, &[ADD_FILE]);
+    let number = world.approved();
+    world.script(&[echo(), result(&implemented("success", &[]))]);
+    let report = world.run(&world.config(""), number).await;
+    let Outcome::Published { published, .. } = &report.outcome else {
+        panic!("{:?}\n{}", report.outcome, report.text());
+    };
+    let pull = published.pull_request;
+    (world, number, pull)
+}
+
+/// 7.7, ORCH-9: a merged pull request finishes the run, whoever merged it
+/// and whether or not the issue is closed, with no write of GitHub; `sf
+/// run` exits with 0. A head that the factory did not push is reported as a
+/// foreign merge. The issue that the merge closed is not claimed again.
+fn a_merged_pull_request_finishes_the_run_with_no_write() {
+    for foreign in [false, true] {
+        within(async {
+            let (world, number, pull) = published(&format!("done-{foreign}")).await;
+            let candidate = run_row(&world).candidate.unwrap().sha;
+            let mut merged = candidate.clone();
+            if foreign {
+                let tree = format!("{}^{{tree}}", candidate.0);
+                let commit = git(
+                    &world.upstream,
+                    &["commit-tree", "-p", &candidate.0, "-m", "a human's", &tree],
+                );
+                world
+                    .fake
+                    .set_branch(SCRATCH, &work_branch(number), &commit);
+                merged = factory_core::engine::Sha(commit);
+            }
+            world.fake.change_pull_request(
+                SCRATCH,
+                pull,
+                PullChange::Review(&world.operator, "APPROVED"),
+            );
+            // The merge closes the issue by its body's `Closes #n`.
+            world
+                .fake
+                .change_pull_request(SCRATCH, pull, PullChange::Merge);
+            let written = writes(&world);
+
+            let report = world.run(&world.config(""), number).await;
+
+            let Outcome::Finished {
+                pull_request,
+                head,
+                foreign_merge,
+                ..
+            } = &report.outcome
+            else {
+                panic!("{foreign}: {:?}\n{}", report.outcome, report.text());
+            };
+            assert_eq!(*pull_request, pull);
+            assert_eq!(head.as_ref(), Some(&merged));
+            assert_eq!(*foreign_merge, foreign);
+            assert_eq!(report.exit_code(), ExitCode::SUCCESS);
+            assert_eq!(json(&report)["outcome"], "done");
+            assert_eq!(
+                report.text().contains("foreign-merge"),
+                foreign,
+                "{}",
+                report.text()
+            );
+            assert_eq!(writes(&world), written, "{foreign}");
+            let row = run_row(&world);
+            assert_eq!(
+                (row.stage, row.status),
+                (Stage::Done, factory_core::engine::RunStatus::Done)
+            );
+            let done = event(&world, "done");
+            assert_eq!(done["foreign_merge"], foreign);
+            assert_eq!(done["reviews"][0]["state"], "APPROVED");
+
+            // Nothing is claimed in a later invocation either: the issue is
+            // closed (rule 1 of 5.3).
+            let again = world.run(&world.config(""), number).await;
+            assert!(
+                matches!(again.outcome, Outcome::Ended(run::Ended::Issue(_))),
+                "{:?}",
+                again.outcome
+            );
+            assert_eq!(writes(&world), written, "{foreign}");
+        });
+    }
+}
+
+/// 7.7, ORCH-9: a closed issue cancels a published run. The cancel closes
+/// the pull request and takes `state:in-progress` from the issue, each once
+/// also where `sf run` was killed after either and run again (ORCH-7).
+fn a_cancel_closes_the_pull_request_and_takes_the_state_label() {
+    for failpoint in [None, Some("close-pull-request"), Some("remove-state-label")] {
+        within(async {
+            let tag = failpoint.map_or("cancel", |name| &name[..6]);
+            let (world, number, pull) = published(&format!("c-{tag}")).await;
+            world
+                .fake
+                .change_issue(SCRATCH, number, Some(&world.operator), Change::Close);
+            if let Some(name) = failpoint {
+                world.for_sf_run(number);
+                let status = world.sf_run_process(Some(name)).await;
+                assert_eq!(
+                    std::os::unix::process::ExitStatusExt::signal(&status),
+                    Some(9),
+                    "{name}: {status:?}"
+                );
+                assert_eq!(
+                    run_row(&world).status,
+                    factory_core::engine::RunStatus::Active,
+                    "{name}"
+                );
+            }
+
+            let report = world.run(&world.config(""), number).await;
+
+            let Outcome::Cancelled {
+                pull_request,
+                removed,
+                ..
+            } = &report.outcome
+            else {
+                panic!("{failpoint:?}: {:?}\n{}", report.outcome, report.text());
+            };
+            assert_eq!(*pull_request, Some(pull));
+            assert_eq!(report.exit_code(), ExitCode::SUCCESS);
+            let pulls = world.fake.pull_requests(SCRATCH);
+            assert_eq!(pulls[0].state, PullState::Closed, "{failpoint:?}");
+            assert_eq!(pulls[0].labels, ["factory:origin"], "{failpoint:?}");
+            assert_eq!(
+                world.fake.issue_labels(SCRATCH, number),
+                Vec::<String>::new(),
+                "{failpoint:?}"
+            );
+            if failpoint != Some("remove-state-label") {
+                assert_eq!(removed, &["state:in-progress".to_owned()]);
+            }
+            assert_eq!(
+                requests_to(&world, "PATCH", &format!("/pulls/{pull}")),
+                1,
+                "{failpoint:?}"
+            );
+            assert_eq!(
+                requests_to(&world, "DELETE", "/labels/state%3Ain-progress"),
+                1,
+                "{failpoint:?}"
+            );
+            let row = run_row(&world);
+            assert_eq!(row.status, factory_core::engine::RunStatus::Cancelled);
+            assert_eq!(row.stage, Stage::Ci);
+            let text = report.text();
+            assert!(
+                text.contains(&format!("closed: pull request #{pull}")),
+                "{text}"
+            );
+            // The writes of the cancel are effects after the last stage
+            // execution of the run, so no effect id repeats an activity's.
+            if failpoint.is_none() {
+                let activities = world.store().activities(RUN).unwrap();
+                let last = activities.last().unwrap().id.seq;
+                let close = events(&world)
+                    .into_iter()
+                    .find(|(kind, detail)| {
+                        kind == "write_completed" && detail["write"] == "close_pull_request"
+                    })
+                    .unwrap()
+                    .1;
+                assert_eq!(close["effect"], last + 1);
+            }
+        });
+    }
+}
+
+/// ORCH-9, ORCH-11: a pull request closed by a human without a merge stops
+/// the run at its stage, and nothing is written.
+fn a_pull_request_closed_without_a_merge_stops_the_run() {
+    within(async {
+        let (world, number, pull) = published("pr-closed").await;
+        world
+            .fake
+            .change_pull_request(SCRATCH, pull, PullChange::Close);
+        let written = writes(&world);
+
+        let report = world.run(&world.config(""), number).await;
+
+        let Outcome::Found { stage, found, .. } = &report.outcome else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(*stage, Stage::Ci);
+        assert_eq!(found, &run::Found::PullRequestClosed { number: pull });
+        assert_eq!(report.exit_code(), ExitCode::FAILURE);
+        assert_eq!(writes(&world), written);
+        assert_eq!(run_row(&world).stage, Stage::Ci);
     });
 }
 
@@ -4232,6 +4471,18 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_foreign_commit_on_the_work_branch_stops_the_push",
         a_foreign_commit_on_the_work_branch_stops_the_push,
+    ),
+    (
+        "a_merged_pull_request_finishes_the_run_with_no_write",
+        a_merged_pull_request_finishes_the_run_with_no_write,
+    ),
+    (
+        "a_cancel_closes_the_pull_request_and_takes_the_state_label",
+        a_cancel_closes_the_pull_request_and_takes_the_state_label,
+    ),
+    (
+        "a_pull_request_closed_without_a_merge_stops_the_run",
+        a_pull_request_closed_without_a_merge_stops_the_run,
     ),
     (
         "a_push_that_github_refuses_stops_the_run_with_its_lines",

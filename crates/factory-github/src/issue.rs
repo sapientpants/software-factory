@@ -84,6 +84,17 @@ const FIRST: &str = concat!(
     account!()
 );
 
+/// The read of ORCH-9: the state, the title, the body and the labels of the
+/// issue, and none of the lists of GH-21. The title and the body come from
+/// the fields that the claim hashed (SEC-4).
+const FIELDS: &str = "query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { issue(number: $number) {
+    state title body
+    labels(first: 100) { pageInfo { hasNextPage } nodes { name } }
+  } }
+}
+";
+
 /// The page of the events before a cursor.
 const OLDER_EVENTS: &str = concat!(
     "query($owner: String!, $name: String!, $number: Int!, $before: String!) {
@@ -118,6 +129,25 @@ struct Data<T> {
 #[derive(Deserialize)]
 struct RepositoryData<T> {
     issue: T,
+}
+
+#[derive(Deserialize)]
+struct FieldsData {
+    state: String,
+    title: String,
+    body: String,
+    labels: Forward<Name>,
+}
+
+/// What the read of ORCH-9 takes of an issue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueFields {
+    /// Whether it is open.
+    pub open: bool,
+    pub title: String,
+    pub body: String,
+    /// The names of the labels that it carries.
+    pub labels: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -383,6 +413,36 @@ impl App {
                 read: joined(comments.nodes, Vec::new()),
             },
             older_comments,
+        })
+    }
+
+    /// The state, the title, the body and the labels of the issue `number`,
+    /// in one query and none of the lists of GH-21 (ORCH-9).
+    ///
+    /// # Errors
+    ///
+    /// As [`App::read_issue`].
+    pub async fn issue_fields(
+        &self,
+        repository: &Repository,
+        number: u64,
+    ) -> Result<IssueFields, Error> {
+        let read: FieldsData = self.query(repository, number, FIELDS, None).await?;
+        if read.labels.page_info.has_next_page {
+            return Err(Error::Invalid(format!(
+                "issue {number} of {repository} has more labels than one page holds"
+            )));
+        }
+        Ok(IssueFields {
+            open: read.state == "OPEN",
+            title: read.title,
+            body: read.body,
+            labels: read
+                .labels
+                .nodes
+                .into_iter()
+                .map(|label| label.name)
+                .collect(),
         })
     }
 

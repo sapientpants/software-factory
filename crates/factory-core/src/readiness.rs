@@ -406,8 +406,10 @@ const RISKS: [(&str, Risk); 3] = [
     ("risk:high", Risk::High),
 ];
 
-/// Whether `label` is a tier, risk or type label of 5.2.
-fn is_class(label: &str) -> bool {
+/// Whether `label` is a tier, risk or type label of 5.2, a set of which
+/// ORCH-9 compares with the one that the claim recorded.
+#[must_use]
+pub fn is_class(label: &str) -> bool {
     TIERS.iter().any(|(name, _)| *name == label)
         || RISKS.iter().any(|(name, _)| *name == label)
         || label == CI

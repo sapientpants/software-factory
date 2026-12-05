@@ -4,6 +4,7 @@
 
 use factory_core::snapshot::{
     BODY_CAP, COMMENT_CAP, Comment, Content, Removed, Snapshot, TOTAL_CAP, Texts, snapshot,
+    title_body_sha256,
 };
 use proptest::prelude::*;
 
@@ -322,6 +323,26 @@ fn an_edit_inside_an_html_comment_changes_the_title_and_body_hash_alone() {
     });
     assert_eq!(before.snapshot_sha256, after.snapshot_sha256);
     assert_ne!(before.title_body_sha256, after.title_body_sha256);
+}
+
+/// ORCH-9 hashes the title and the body that it reads as the claim did.
+#[test]
+fn the_title_and_body_hash_is_taken_alone_as_the_snapshot_takes_it() {
+    let taken = taken(&Texts {
+        title: "Fix the crash",
+        body: "Body <!-- hidden -->text",
+        comments: &[],
+        total_count: 0,
+        oldest_read: true,
+    });
+    assert_eq!(
+        title_body_sha256("Fix the crash", "Body <!-- hidden -->text"),
+        taken.title_body_sha256
+    );
+    assert_ne!(
+        title_body_sha256("Fix the crash", "Body <!-- hidden -->text "),
+        taken.title_body_sha256
+    );
 }
 
 #[test]

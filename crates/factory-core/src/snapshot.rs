@@ -127,12 +127,7 @@ pub fn snapshot(texts: &Texts<'_>) -> Result<Snapshot, BodyTooLarge> {
         None => texts.total_count.saturating_sub(read),
     };
     let snapshot_sha256 = snapshot_hash(&title.text, &body.text, &comments, left_out);
-    let title_body_sha256 = {
-        let mut hash = Framed::default();
-        hash.text(texts.title);
-        hash.text(texts.body);
-        hash.finish()
-    };
+    let title_body_sha256 = title_body_sha256(texts.title, texts.body);
     Ok(Snapshot {
         title,
         body,
@@ -141,6 +136,16 @@ pub fn snapshot(texts: &Texts<'_>) -> Result<Snapshot, BodyTooLarge> {
         snapshot_sha256,
         title_body_sha256,
     })
+}
+
+/// The `title_body_sha256` of a title and a body as read from GitHub, in
+/// lowercase hex (SEC-4): ORCH-9 compares it with that of the run row.
+#[must_use]
+pub fn title_body_sha256(title: &str, body: &str) -> String {
+    let mut hash = Framed::default();
+    hash.text(title);
+    hash.text(body);
+    hash.finish()
 }
 
 /// Whether the walk of SEC-4 goes on past the comments of `texts`, so that

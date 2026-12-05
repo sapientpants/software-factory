@@ -2,7 +2,9 @@
 //! lookup by the head branch, the create of a draft and the update of its
 //! body, each text through the search of the literal-token scan and the
 //! encoder (SEC-13, GH-5a), and the label of 5.6 with the calls of an
-//! issue's labels (GH-1).
+//! issue's labels (GH-1). And the reads of ORCH-9, the pull request by its
+//! number with its reviews and the fields of the issue, and the close of a
+//! cancel.
 
 #![expect(
     clippy::unwrap_used,
@@ -11,6 +13,7 @@
 
 use std::sync::Arc;
 
+use factory_core::engine::Sha;
 use factory_core::literal_scan::Scan;
 use factory_github::app::{App, Repository};
 use factory_github::gateway::{Backoff, Error, Gateway};
@@ -18,7 +21,7 @@ use factory_github::key::AppKey;
 use factory_github::permissions::TABLE;
 use factory_github::text::{Surface, Text};
 use factory_testkit::app_key::MadeUpKey;
-use factory_testkit::fake_github::{Entry, FakeGitHub};
+use factory_testkit::fake_github::{Actor, Change, Entry, FakeGitHub, PullChange};
 use factory_testkit::timer::FakeTimer;
 use http::StatusCode;
 
@@ -260,4 +263,114 @@ async fn a_draft_of_a_branch_that_is_not_there_is_refused() {
         matches!(&error, Error::Status { status, .. } if *status == StatusCode::UNPROCESSABLE_ENTITY),
         "{error}"
     );
+}
+
+/// A draft of `BRANCH` whose body closes the issue `issue`, and its number.
+async fn draft(w: &World, issue: u64) -> u64 {
+    let body = Text::new(format!("Closes #{issue}\n"));
+    w.app
+        .create_pull_request(&scratch(), BRANCH, "main", &Text::new("T"), &body)
+        .await
+        .unwrap()
+        .number
+}
+
+#[tokio::test]
+async fn a_pull_request_is_read_by_its_number_with_its_reviews() {
+    let w = world();
+    let head = w.fake.branch(SCRATCH, BRANCH).unwrap();
+    let number = draft(&w, 1).await;
+
+    let read = w.app.pull_request(&scratch(), number).await.unwrap();
+    assert_eq!(read.number, number);
+    assert!(read.open && !read.merged, "{read:?}");
+    assert_eq!(read.head, Some(Sha(head.clone())));
+    assert_eq!(w.app.reviews(&scratch(), number).await.unwrap(), []);
+
+    let operator = Actor::user("sapientpants", 305_936);
+    w.fake
+        .change_pull_request(SCRATCH, number, PullChange::Review(&operator, "APPROVED"));
+    let reviews = w.app.reviews(&scratch(), number).await.unwrap();
+    assert_eq!(reviews.len(), 1, "{reviews:?}");
+    assert_eq!(reviews[0].state, "APPROVED");
+    assert_eq!(reviews[0].commit, Some(Sha(head.clone())));
+    assert_eq!(reviews[0].login.as_deref(), Some("sapientpants"));
+
+    w.fake
+        .change_pull_request(SCRATCH, number, PullChange::Merge);
+    let read = w.app.pull_request(&scratch(), number).await.unwrap();
+    assert!(!read.open && read.merged, "{read:?}");
+    assert_eq!(read.head, Some(Sha(head)));
+}
+
+#[tokio::test]
+async fn a_close_closes_the_pull_request_once_and_finds_it_closed_after() {
+    let w = world();
+    let number = draft(&w, 1).await;
+
+    w.app.close_pull_request(&scratch(), number).await.unwrap();
+
+    let read = w.app.pull_request(&scratch(), number).await.unwrap();
+    assert!(!read.open && !read.merged, "{read:?}");
+    // 8.5: the pull request is read before the close, and a closed one is
+    // not closed again.
+    w.app.close_pull_request(&scratch(), number).await.unwrap();
+    let patches = w
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "PATCH")
+        .count();
+    assert_eq!(patches, 1);
+}
+
+#[tokio::test]
+async fn a_pull_request_that_is_not_there_is_an_error() {
+    let w = world();
+    let read = w.app.pull_request(&scratch(), 99).await;
+    assert!(
+        matches!(read, Err(Error::Status { status, .. }) if status == StatusCode::NOT_FOUND),
+        "{read:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_issue_is_read_with_its_state_title_body_and_labels_and_none_of_its_lists() {
+    let w = world();
+    let operator = Actor::user("sapientpants", 305_936);
+    let number = w
+        .fake
+        .open_issue(SCRATCH, Some(&operator), "Title", "Body.");
+    w.fake.change_issue(
+        SCRATCH,
+        number,
+        Some(&operator),
+        Change::Label("state:ready"),
+    );
+
+    let read = w.app.issue_fields(&scratch(), number).await.unwrap();
+    assert!(read.open);
+    assert_eq!(read.title, "Title");
+    assert_eq!(read.body, "Body.");
+    assert_eq!(read.labels, ["state:ready"]);
+    // One query, which asks for none of the lists of GH-21.
+    let queries: Vec<String> = w
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/graphql")
+        .map(|request| request.body.unwrap()["query"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(queries.len(), 1);
+    for list in ["userContentEdits", "timelineItems", "comments"] {
+        assert!(!queries[0].contains(list), "{}", queries[0]);
+    }
+
+    w.fake
+        .change_issue(SCRATCH, number, Some(&operator), Change::Body(""));
+    w.fake
+        .change_issue(SCRATCH, number, Some(&operator), Change::Close);
+    let read = w.app.issue_fields(&scratch(), number).await.unwrap();
+    assert!(!read.open);
+    assert_eq!(read.body, "");
 }

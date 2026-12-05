@@ -6,14 +6,21 @@
 //! are those of its issue, read and changed with the calls of
 //! [`crate::reads`] and [`crate::writes`] (GH-1).
 //!
+//! The read of ORCH-9 reads the pull request of a run by its number, with
+//! its reviews, and the cancel of ORCH-9 closes it, after a read: a pull
+//! request that is closed already is not closed again (8.5).
+//!
 //! The calls are `GET /repos/{o}/{r}/pulls` with `head` and `state`, `POST
-//! /repos/{o}/{r}/pulls` and `PATCH /repos/{o}/{r}/pulls/{n}`, as GitHub
-//! documents them. No probe wrote a pull request.
+//! /repos/{o}/{r}/pulls`, `GET` and `PATCH /repos/{o}/{r}/pulls/{n}`, and
+//! `GET /repos/{o}/{r}/pulls/{n}/reviews`, as GitHub documents them. No
+//! probe wrote or read a pull request.
 
 use std::fmt::Write as _;
 
 use serde::Deserialize;
 use serde_json::json;
+
+use factory_core::engine::Sha;
 
 use crate::app::{App, Repository};
 use crate::gateway::{Error, Request};
@@ -31,7 +38,134 @@ pub struct PullRequest {
     pub draft: bool,
 }
 
+/// A pull request as the read of ORCH-9 takes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestRead {
+    pub number: u64,
+    /// Whether it is open.
+    pub open: bool,
+    /// Whether it is merged.
+    pub merged: bool,
+    /// Its head: the head of its branch while it is open, and the one that
+    /// it had when it was closed or merged after.
+    pub head: Option<Sha>,
+}
+
+/// A review of a pull request (PR-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Review {
+    pub id: u64,
+    /// The login of its author, as REST gives it, where GitHub names one.
+    pub login: Option<String>,
+    /// `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED` or another state of
+    /// GitHub's, as it spells it.
+    pub state: String,
+    /// The head that it was submitted on.
+    pub commit: Option<Sha>,
+}
+
+/// The answer of `GET /repos/{o}/{r}/pulls/{n}`.
+#[derive(Deserialize)]
+struct Pull {
+    number: u64,
+    state: String,
+    #[serde(default)]
+    merged: bool,
+    head: Head,
+}
+
+#[derive(Deserialize)]
+struct Head {
+    sha: Option<String>,
+}
+
+/// A review as REST gives it.
+#[derive(Deserialize)]
+struct RestReview {
+    id: u64,
+    user: Option<User>,
+    state: String,
+    commit_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct User {
+    login: String,
+}
+
 impl App {
+    /// The pull request `number` of `repository`, as the read of ORCH-9
+    /// takes it.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::token`], and [`Error::Status`] for a status that is no
+    /// success, a 404 among them.
+    pub async fn pull_request(
+        &self,
+        repository: &Repository,
+        number: u64,
+    ) -> Result<PullRequestRead, Error> {
+        let path = format!("{}/pulls/{number}", repository.path());
+        let pull: Pull = self.get(repository, path).await?.json()?;
+        Ok(PullRequestRead {
+            number: pull.number,
+            open: pull.state == "open",
+            merged: pull.merged,
+            head: pull.head.sha.map(Sha),
+        })
+    }
+
+    /// Every review of the pull request `number`, the oldest first.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::token`].
+    pub async fn reviews(
+        &self,
+        repository: &Repository,
+        number: u64,
+    ) -> Result<Vec<Review>, Error> {
+        let reviews: Vec<RestReview> = self
+            .list(repository, &format!("pulls/{number}/reviews"))
+            .await?;
+        Ok(reviews
+            .into_iter()
+            .map(|review| Review {
+                id: review.id,
+                login: review.user.map(|user| user.login),
+                state: review.state,
+                commit: review.commit_id.map(Sha),
+            })
+            .collect())
+    }
+
+    /// Closes the pull request `number` under its key of 8.5: it is read
+    /// first, and one that is closed already, merged or not, is not closed
+    /// again.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::pull_request`], and [`Error::Status`] where GitHub refuses
+    /// the close.
+    pub async fn close_pull_request(
+        &self,
+        repository: &Repository,
+        number: u64,
+    ) -> Result<(), Error> {
+        if !self.pull_request(repository, number).await?.open {
+            return Ok(());
+        }
+        let auth = self.token(repository).await?.auth();
+        let path = format!("{}/pulls/{number}", repository.path());
+        let request = Request::patch(path, auth, json!({ "state": "closed" }));
+        self.gateway()
+            .send(&request)
+            .await?
+            .json::<serde_json::Value>()?;
+        Ok(())
+    }
+
     /// The open pull request whose head is the branch `branch` of
     /// `repository`, where there is one: the key of 8.5, read before a
     /// create. GitHub holds at most one open pull request for a head (5.6);

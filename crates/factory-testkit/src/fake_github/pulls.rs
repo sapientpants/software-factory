@@ -1,17 +1,40 @@
 //! The pull requests of `fake-github`, as GitHub documents the calls of
-//! publish (9.4): `GET /repos/{o}/{r}/pulls` with `head` and `state`, `POST
-//! /repos/{o}/{r}/pulls` and `PATCH /repos/{o}/{r}/pulls/{n}`. No probe
-//! wrote a pull request, so none of the answers was observed.
+//! publish (9.4) and of the read and the cancel of ORCH-9: `GET
+//! /repos/{o}/{r}/pulls` with `head` and `state`, `POST
+//! /repos/{o}/{r}/pulls`, `GET` and `PATCH /repos/{o}/{r}/pulls/{n}`, and
+//! `GET /repos/{o}/{r}/pulls/{n}/reviews`. No probe wrote or read a pull
+//! request, so none of the answers was observed.
 //!
 //! A pull request is an issue too, with the number of that issue: its
-//! labels are read and changed with the calls of an issue's labels. No call
-//! of the fake closes one, so every pull request is open.
+//! labels are read and changed with the calls of an issue's labels. A
+//! `PATCH` with a `state` closes it or opens it again; a test merges one,
+//! closes one, or reviews one as a human would.
 
 use serde_json::{Value, json};
 
 use super::repository::{Actor, Issue, Repository};
 use super::{State, error, percent_decoded};
 use hyper::StatusCode;
+
+/// Where a pull request stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullState {
+    Open,
+    /// Closed without a merge.
+    Closed,
+    Merged,
+}
+
+/// A review of a pull request, as a human submits one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Review {
+    pub id: u64,
+    pub user: Actor,
+    /// `APPROVED`, `CHANGES_REQUESTED` or `COMMENTED`, as GitHub spells it.
+    pub state: String,
+    /// The head that it was submitted on.
+    pub commit: String,
+}
 
 /// A pull request that the fake holds.
 pub(super) struct Pull {
@@ -21,6 +44,29 @@ pub(super) struct Pull {
     body: String,
     draft: bool,
     author: Actor,
+    state: PullState,
+    /// The head when it was closed or merged, which GitHub keeps after the
+    /// branch is gone.
+    last_head: Option<String>,
+    reviews: Vec<Review>,
+}
+
+impl Pull {
+    /// The head that GitHub gives: the branch's while it is open.
+    fn head_sha(&self, repository: &Repository) -> Option<String> {
+        match self.state {
+            PullState::Open => repository.git.head(&self.head),
+            PullState::Closed | PullState::Merged => self.last_head.clone(),
+        }
+    }
+
+    /// Closes it, or merges it, at the head of its branch.
+    fn end(&mut self, head: Option<String>, state: PullState) {
+        if self.state == PullState::Open {
+            self.last_head = head;
+            self.state = state;
+        }
+    }
 }
 
 /// A pull request as a test reads it.
@@ -36,6 +82,7 @@ pub struct PullRequest {
     pub draft: bool,
     /// The labels of its issue.
     pub labels: Vec<String>,
+    pub state: PullState,
 }
 
 /// Every pull request of `repository`, by its number.
@@ -55,6 +102,7 @@ pub(super) fn listed(repository: &Repository) -> Vec<PullRequest> {
                 .get(number)
                 .map(|issue| issue.labels().to_vec())
                 .unwrap_or_default(),
+            state: pull.state,
         })
         .collect()
 }
@@ -62,10 +110,16 @@ pub(super) fn listed(repository: &Repository) -> Vec<PullRequest> {
 /// The JSON of the pull request `number` of the repository `name`.
 fn json(name: &str, number: u64, pull: &Pull, head_sha: Option<&str>) -> Value {
     let (owner, _) = name.split_once('/').unwrap_or((name, ""));
+    let state = if pull.state == PullState::Open {
+        "open"
+    } else {
+        "closed"
+    };
     json!({
         "number": number,
         "html_url": format!("https://github.com/{name}/pull/{number}"),
-        "state": "open",
+        "state": state,
+        "merged": pull.state == PullState::Merged,
         "draft": pull.draft,
         "title": pull.title,
         "body": pull.body,
@@ -76,8 +130,8 @@ fn json(name: &str, number: u64, pull: &Pull, head_sha: Option<&str>) -> Value {
 }
 
 /// `GET /repos/{o}/{r}/pulls`: the pull requests of the head
-/// `owner:branch` where the query names one, the newest first, as GitHub
-/// documents it. Every one is open, so a `state` of `closed` lists none.
+/// `owner:branch` where the query names one, in the `state` that it names,
+/// `open` where it names none, the newest first, as GitHub documents it.
 pub(super) fn list(repository: &Repository, name: &str, query: &str) -> Value {
     let parameter = |key: &str| {
         query
@@ -86,26 +140,135 @@ pub(super) fn list(repository: &Repository, name: &str, query: &str) -> Value {
             .find(|(found, _)| *found == key)
             .map(|(_, value)| percent_decoded(value))
     };
-    if parameter("state").as_deref() == Some("closed") {
-        return Value::Array(Vec::new());
-    }
+    let state = parameter("state").unwrap_or_else(|| "open".to_owned());
     let (owner, _) = name.split_once('/').unwrap_or((name, ""));
     let head = parameter("head");
     repository
         .pulls
         .iter()
         .rev()
+        .filter(|(_, pull)| match state.as_str() {
+            "all" => true,
+            "closed" => pull.state != PullState::Open,
+            _ => pull.state == PullState::Open,
+        })
         .filter(|(_, pull)| {
             head.as_ref()
                 .is_none_or(|head| *head == format!("{owner}:{}", pull.head))
         })
-        .map(|(number, pull)| {
-            json(
-                name,
-                *number,
-                pull,
-                repository.git.head(&pull.head).as_deref(),
-            )
+        .map(|(number, pull)| json(name, *number, pull, pull.head_sha(repository).as_deref()))
+        .collect()
+}
+
+/// `GET /repos/{o}/{r}/pulls/{n}`: the pull request, with `merged`, as
+/// GitHub documents it; `404 Not Found` for a number that is none.
+pub(super) fn get(repository: &Repository, name: &str, number: &str) -> (StatusCode, Value) {
+    let found = number
+        .parse::<u64>()
+        .ok()
+        .and_then(|number| Some((number, repository.pulls.get(&number)?)));
+    match found {
+        Some((number, pull)) => (
+            StatusCode::OK,
+            json(name, number, pull, pull.head_sha(repository).as_deref()),
+        ),
+        None => error(StatusCode::NOT_FOUND, "Not Found"),
+    }
+}
+
+/// `GET /repos/{o}/{r}/pulls/{n}/reviews`: its reviews, the oldest first,
+/// as GitHub documents it; `404 Not Found` for a number that is none.
+pub(super) fn reviews(repository: &Repository, number: &str) -> (StatusCode, Value) {
+    let Some(pull) = number
+        .parse::<u64>()
+        .ok()
+        .and_then(|number| repository.pulls.get(&number))
+    else {
+        return error(StatusCode::NOT_FOUND, "Not Found");
+    };
+    let reviews = pull
+        .reviews
+        .iter()
+        .map(|review| {
+            json!({
+                "id": review.id,
+                "user": review.user.rest(),
+                "state": review.state,
+                "commit_id": review.commit,
+                "body": "",
+            })
+        })
+        .collect();
+    (StatusCode::OK, reviews)
+}
+
+/// What a test does to a pull request as a human.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullChange<'a> {
+    /// Merges it at the head of its branch. Where its base is the default
+    /// branch, it closes each issue that its body closes with `Closes #n`,
+    /// as GitHub's closing keywords do.
+    Merge,
+    /// Closes it without a merge.
+    Close,
+    /// Submits a review of this actor, in this state as GitHub spells it,
+    /// on the head of its branch.
+    Review(&'a Actor, &'a str),
+}
+
+/// Makes `change` to the pull request `number` of `repository`; a review
+/// takes the id `id`. The issues that a merge closes are given back.
+pub(super) fn change(
+    repository: &mut Repository,
+    number: u64,
+    change: PullChange<'_>,
+    id: u64,
+) -> Vec<u64> {
+    let default = repository.git.default_branch().to_owned();
+    let Some(head) = repository
+        .pulls
+        .get(&number)
+        .map(|pull| repository.git.head(&pull.head))
+    else {
+        return Vec::new();
+    };
+    let Some(pull) = repository.pulls.get_mut(&number) else {
+        return Vec::new();
+    };
+    match change {
+        PullChange::Merge => {
+            let open = pull.state == PullState::Open;
+            pull.end(head, PullState::Merged);
+            if !open || pull.base != default {
+                return Vec::new();
+            }
+            closed_by(&pull.body)
+        }
+        PullChange::Close => {
+            pull.end(head, PullState::Closed);
+            Vec::new()
+        }
+        PullChange::Review(user, state) => {
+            pull.reviews.push(Review {
+                id,
+                user: user.clone(),
+                state: state.to_owned(),
+                commit: head.unwrap_or_default(),
+            });
+            Vec::new()
+        }
+    }
+}
+
+/// The issues that `body` closes with `Closes #n`.
+fn closed_by(body: &str) -> Vec<u64> {
+    body.match_indices("Closes #")
+        .filter_map(|(at, keyword)| {
+            let digits: String = body[at + keyword.len()..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            digits.parse().ok()
         })
         .collect()
 }
@@ -134,7 +297,11 @@ pub(super) fn create(
     if repository.git.head(head).is_none() || repository.git.head(base).is_none() {
         return error(StatusCode::UNPROCESSABLE_ENTITY, "Validation Failed");
     }
-    if repository.pulls.values().any(|pull| pull.head == head) {
+    if repository
+        .pulls
+        .values()
+        .any(|pull| pull.head == head && pull.state == PullState::Open)
+    {
         let (owner, _) = name.split_once('/').unwrap_or((name, ""));
         return error(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -155,14 +322,18 @@ pub(super) fn create(
         body: text,
         draft,
         author: bot.clone(),
+        state: PullState::Open,
+        last_head: None,
+        reviews: Vec::new(),
     };
     let answer = json(name, number, &pull, repository.git.head(head).as_deref());
     repository.pulls.insert(number, pull);
     (StatusCode::CREATED, answer)
 }
 
-/// `PATCH /repos/{o}/{r}/pulls/{n}`: the title and the body that the
-/// request names.
+/// `PATCH /repos/{o}/{r}/pulls/{n}`: the title, the body and the `state`
+/// that the request names. A `state` of `closed` closes an open pull
+/// request, and `open` opens again one that is closed and not merged.
 pub(super) fn update(
     state: &mut State,
     name: &str,
@@ -173,10 +344,14 @@ pub(super) fn update(
         return error(StatusCode::NOT_FOUND, "Not Found");
     };
     let repository = state.repository(name);
-    let head = {
-        let Some(pull) = repository.pulls.get_mut(&number) else {
-            return error(StatusCode::NOT_FOUND, "Not Found");
-        };
+    let Some(head) = repository
+        .pulls
+        .get(&number)
+        .map(|pull| repository.git.head(&pull.head))
+    else {
+        return error(StatusCode::NOT_FOUND, "Not Found");
+    };
+    if let Some(pull) = repository.pulls.get_mut(&number) {
         let field = |key: &str| body.and_then(|body| body.get(key)).and_then(Value::as_str);
         if let Some(title) = field("title") {
             title.clone_into(&mut pull.title);
@@ -184,12 +359,21 @@ pub(super) fn update(
         if let Some(text) = field("body") {
             text.clone_into(&mut pull.body);
         }
-        pull.head.clone()
-    };
-    let sha = repository.git.head(&head);
+        match field("state") {
+            Some("closed") => pull.end(head, PullState::Closed),
+            Some("open") if pull.state == PullState::Closed => {
+                pull.state = PullState::Open;
+                pull.last_head = None;
+            }
+            _ => {}
+        }
+    }
     let pull = repository.pulls.get(&number);
     pull.map_or_else(
         || error(StatusCode::NOT_FOUND, "Not Found"),
-        |pull| (StatusCode::OK, json(name, number, pull, sha.as_deref())),
+        |pull| {
+            let sha = pull.head_sha(repository);
+            (StatusCode::OK, json(name, number, pull, sha.as_deref()))
+        },
     )
 }

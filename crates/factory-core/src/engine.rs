@@ -486,6 +486,17 @@ pub enum CancelCause {
     TriageApplied,
 }
 
+impl CancelCause {
+    /// The name of the cause, as the journal records it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::IssueClosed => "issue_closed",
+            Self::TriageApplied => "triage_applied",
+        }
+    }
+}
+
 /// A row of 7.7 that a read of GitHub found true, in the order of that
 /// table, which is the order in which they are evaluated (ORCH-9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

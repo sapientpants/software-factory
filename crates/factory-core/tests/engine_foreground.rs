@@ -730,3 +730,9 @@ fn a_flag_is_recorded_until_the_next_candidate() {
     h.reach(Stage::Integrity);
     assert!(!h.run().flagged);
 }
+
+#[test]
+fn each_cause_of_a_cancel_has_its_name_in_the_journal() {
+    assert_eq!(CancelCause::IssueClosed.name(), "issue_closed");
+    assert_eq!(CancelCause::TriageApplied.name(), "triage_applied");
+}

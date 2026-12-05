@@ -484,12 +484,18 @@ const STUB_KEY: &str = "sf-doctor-stub-model-endpoint";
 /// that names it: `error: unknown option '<flag>'` (P-49).
 const UNKNOWN_OPTION: &str = "unknown option";
 
+/// How the agent CLI begins the line that refuses the value of a flag, with
+/// the flag after it: `Error: --json-schema is not a valid JSON Schema: …`,
+/// which a result schema of draft 2020-12 drew (10.5).
+const REFUSED_VALUE: &str = "Error: ";
+
 /// The agent CLI that `config` names knows each flag of the driver's
 /// invocation, [`claude::flags`] (AG-1). The CLI is started once for each
 /// flag, with `-p`, a prompt and that flag with its values, on the host,
 /// with the stub model endpoint of `factory-net` as its model host, a new
 /// home and no credential (CLI-1). A flag is reported where the CLI's
-/// output holds an unknown-option error that names it. No help text is
+/// output holds an unknown-option error that names it, or a line that
+/// begins with `Error: ` and the flag, which refuses its value. No help text is
 /// read, since it leaves out some supported flags (AG-1). A start that has
 /// not ended within [`FLAG_TIMEOUT`] is stopped and reports none. The
 /// host's files of the invocation, the home and the CLI's output are
@@ -601,8 +607,10 @@ async fn try_flag(
     let stderr = std::fs::read(&stderr_file)
         .map_err(|error| format!("cannot read {}: {error}", stderr_file.display()))?;
     output.push_str(&String::from_utf8_lossy(&stderr));
+    let refused_value = format!("{REFUSED_VALUE}{}", flag.name);
     Ok(output.lines().any(|line| {
-        line.to_lowercase().contains(UNKNOWN_OPTION) && line.contains(flag.name.as_str())
+        (line.to_lowercase().contains(UNKNOWN_OPTION) && line.contains(flag.name.as_str()))
+            || line.trim_start().starts_with(&refused_value)
     }))
 }
 

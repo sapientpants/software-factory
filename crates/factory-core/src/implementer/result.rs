@@ -83,10 +83,12 @@ pub struct ImplementerResult {
 }
 
 /// The JSON Schema of the result, as the invocation of AG-1 is given it
-/// (`--json-schema`), with every subschema inline.
+/// (`--json-schema`), with every subschema inline. It is of draft-07, the
+/// draft that the agent CLI reads the flag as: it refuses a schema that
+/// names draft 2020-12 before a session starts (10.5).
 #[must_use]
 pub fn result_schema() -> serde_json::Value {
-    let schema = SchemaSettings::draft2020_12()
+    let schema = SchemaSettings::draft07()
         .with(|settings| settings.inline_subschemas = true)
         .into_generator()
         .into_root_schema_for::<ImplementerResult>();

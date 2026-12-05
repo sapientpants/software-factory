@@ -412,4 +412,12 @@ fn the_flags_of_the_driver_are_those_of_its_invocation_each_with_its_values() {
     assert!(EFFORTS.contains(&values("--effort")[0].to_str().unwrap()));
     assert!(values("--verbose").is_empty());
     assert!(values("--strict-mcp-config").is_empty());
+    // The implementer's own schema, so that `sf doctor` finds a schema that
+    // the CLI refuses before a session does (10.5, CLI-1).
+    assert_eq!(
+        values("--json-schema"),
+        [OsString::from(
+            factory_core::implementer::result_schema().to_string()
+        )]
+    );
 }

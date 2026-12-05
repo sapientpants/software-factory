@@ -5445,3 +5445,60 @@ The proxy's denied-request log was empty for every case, no line of the streams 
 - **One run.** The canary words rest on the model's answer, as in P-21; no control ran here, so a word the model failed to list would pass. P-21's controls listed every planted word.
 - **The rest of P-21's open list:** output styles, workflows, LSP configuration, a status line, hooks in the frontmatter of a skill or a subagent, and auto mode rules were not planted. The read-through from a linked worktree was not repeated, since 9.2 uses none.
 - **`$HOME/.claude.json`,** the CLI's state file, lies outside the configuration directory and stays writable to the worker. Under `--setting-sources user` and `--strict-mcp-config` neither its trust records nor its MCP servers took effect in P-21; no case wrote it during a session.
+
+## P-26 and P-50, in M1a's exit check
+
+Answered 2026-12-05 for #215, by M1a's exit check (22), which the operator ran on the Mac and in the development VM `sf-dev`, from development builds of the branch of #215 (BOOT-2, DEV-4). The third question of P-26 is answered by the sessions of the check, and P-50 by reads of three public repositories. The other parts of the check are recorded here with them, since the exit criterion of M1a is that all of them passed. The session wrote `xtask/dev-vm/run.sh` and a script that times a kill, and ran none of the steps; the operator brought back the logs. Where a value of the run is quoted from the store, the session read a copy of `store.db` that it took from the VM.
+
+**Answer.**
+
+- **P-26, the third question.** The one session that met a `rate_limit_event` (run `01a24723…`, stage execution 1) showed usage credits switched off and not in use. The line's `rate_limit_info` held `"status":"allowed"`, `"rateLimitType":"seven_day"`, `"overageStatus":"rejected"`, `"overageDisabledReason":"org_level_disabled"`, `"isUsingOverage":false` and a `unifiedWindows.seven_day` with `"utilization":0.08`. `overageStatus` says whether credits may be drawn on and `isUsingOverage` whether they are; the driver read them as `credits: rejected` and `credits_in_use: false`. No session met credits switched on or in use, so the values of those two states were not seen.
+- **P-50.** `GET /repos/{o}/{r}/git/trees/{sha}?recursive=1` for the SHA of a commit lists every entry below its root tree in one answer, each by its path from the root with its `mode`, as long as the answer is not `truncated`. A submodule is an entry of mode `160000` and type `commit`. The answer for `torvalds/linux` was truncated at 71,474 of the commit's 103,733 entries, in 17,594,121 bytes of JSON: GitHub cut it short of the documented 100,000 entries, so the bound it met was the one of size, which GitHub documents as 7 MB.
+- **M1a's exit check passed in every part.** One real issue reached a draft pull request with a session of the real agent CLI and exit status 0; a run killed during its implement session was reaped and went on to its draft pull request; `sf contract` passed in the VM inside the sandbox at level `process`; the test of the encoder passed against the scratch repository; and the tests that plant a made-up token passed in the check, on the Mac, in the VM and in CI.
+
+### The parts
+
+| Part | When (UTC) | What it reported |
+|---|---|---|
+| The VM and its build | 2026-12-05 16:47 | `cargo xtask check` passed at `03239de`. `readback.sh`: Claude Code 2.1.326 at `/opt/claude-code/claude`, the key and the token file with mode 0600, no login of the CLI, the toolchain 1.100.0 and `cargo-nextest` 0.9.152 in the directories of 16.4; `sf doctor` passed all 16 checks of M1a, the App and its installation on `sapientpants/sf-scratch` among them |
+| The scratch repository | 16:48 | `scratch.sh push` found the files there already; `labels` created the 25 labels of 5.2 on the operator's instruction; `check` printed `ok` on every line; `verify` ran the four verify commands of the policy in `sf sandbox exec` with exit 0 and no denied request |
+| `sf contract` | 16:51 | 2.1.326 in the tested range; 8 of 8 cases passed; no denied request; no line of the streams held the value of the token |
+| The encoder against GitHub | 16:52 | The test passed: a control comment and the encoder's on `sapientpants/sf-scratch#139`, a throwaway issue without `state:ready`, read back with no live mention or reference |
+| The real issue | 16:55 | `#140`, "Count the words of a text": an Outcome and three criteria of WI-3. The first claim refused it, since the body's headings were of level 2 and WI-1 reads level 3; the operator edited it and applied `state:ready` again |
+| The first run of #140 | 16:57 | Claimed (run `01a24723-4b0a-74d5-a858-62ee52f20833`), the work branch created and the labels set; the implement session ended at once, without a result: the CLI refused the result schema (below). The run returned to `implement` (ORCH-10) |
+| The run of #140, killed | 17:53 | At `cadce48`, with the schema fixed: the session took 13 s and $0.14, capture, integrity and verify passed within a second, and the kill came at 17:53:43, during the push of publish. No activity was live, so none was reaped |
+| The run of #140, resumed | 17:54 | The push was found made and journalled as a replay (8.5); draft pull request `sapientpants/sf-scratch#141` created by the scratch App; exit 0. Its diff adds `word_count` with two tests and a doc test |
+| The run of #142, killed in its session | 18:15 | `#142`, "The longest word of a text", run `01a2476b-6673-7496-be10-799ee5a6a814`. The kill came 2 s after the agent CLI's process appeared, while `sf __supervise`, `bwrap`, `sf __sandbox-init` and the CLI ran. No process of the user but those of its login was left 1 s later |
+| The run of #142, resumed | 18:16 | It reaped stage execution 0 (`implement`): the sandbox instance destroyed, the sweep found no survivor, the activity marked abandoned (ORCH-8). A new session (execution 1, 17 s, $0.09) went on through capture, integrity and verify, which ran its four commands on an export; draft pull request `#143`; exit 0 |
+| The planted-token tests | before 16:47, and in CI | Part of `cargo xtask check` (19.4); passed on the Mac, in the VM and in both jobs of CI on the pull request of #215 |
+
+No log that came back holds the value of the token: each script counted the lines that do and found none.
+
+### Method
+
+The operator ran each script of `xtask/dev-vm/` on the Mac, in the work tree of #215, after `cargo xtask check`. `run.sh <n>` built `factory-cli` from the VM's copy of the work tree and ran `sf run sapientpants/sf-scratch#<n>` with the operator configuration of the VM's user (16.4), with the scratch App and the subscription token of DEV-4. `run.sh kill` found the one `sf run` of that user by its process name and sent it SIGKILL. For #142 a script polled the VM each second for a process named `claude`, waited 2 s more, and then ran `run.sh kill` and `run.sh 142` again. P-50 was read with the operator's `gh` login at the head of each default branch, and the session compared each answer with `git ls-tree -r -t` of the same commit in a blobless clone of depth 1.
+
+| | |
+|---|---|
+| The VM | `sf-dev`, Debian 13, kernel `6.12.118+deb13-cloud-arm64`, aarch64; bubblewrap 0.12.0, git 2.47.3, Claude Code 2.1.326 |
+| The model | `claude-opus-5-5`, effort `medium`, as the scratch policy names it |
+| The trees of P-50 | `sapientpants/sf-scratch` at `0b0a9a0`: 13 entries in 3,101 bytes. `git/git` at `566b699`: 5,100 entries in 1,146,384 bytes, the submodule `sha1collisiondetection` among them. `torvalds/linux` at `8e5ca83`: 71,474 of 103,733 entries, `truncated: true`. For the first two the answer and `git ls-tree` listed the same paths with the same modes; for the third every entry of the answer was in the listing |
+
+### Found on the way
+
+- **The CLI read the result schema as draft-07.** Claude Code 2.1.326 refused `--json-schema` with `no schema with key or ref "https://json-schema.org/draft/2020-12/schema"` before any model call, so the first session of #140 ended without a result. In the VM, with an API key that is no credential and no model host, it refused the implementer's schema as `schemars` generated it for draft 2020-12, took the same schema with `$schema` of draft-07 or with none, and still refused `{"type":5}`. The contract test had passed, since its cases give schemas of their own, and `sf doctor` had passed, since its flag check gave `--json-schema` the value `{"type":"object"}` and reported unknown options alone. The fix is in the pull request of #215.
+- **A host command outlives a killed `sf run`.** The first kill came during the push of publish. The `git push` that `sf run` had started ran on after it and completed; the next start found the branch at the candidate and journalled the push as a replay (8.5). AG-16 ends the workers of a killed run, and the push is no worker: it runs on the host, under the credential helper of 13.5.
+- **The headings of an issue.** A body written by hand with `##` headings has no section that WI-1 reads; the claim reported both sections as missing and wrote nothing.
+- **A bare clone on the Mac.** `safe.bareRepository` is `explicit` on the Mac (WS-15), so `git -C <bare clone> ls-tree` refused the clone, and the first comparison of P-50 listed nothing. With `--git-dir` it listed every entry.
+
+### Still open
+
+- **Credits switched on or in use** (P-26): no session met either state. BUD-8 records them when one does.
+- **The size at which a tree is truncated** (P-50) was bounded from one side only: 1.1 MB of JSON was whole and 17.6 MB was cut short, and no tree between them was read.
+- **The push that outlives its run.** Whether a host command of a run that was killed should end with it is not decided; through M1 the next start replays the write.
+
+### What changed in the spec
+
+1. The rows of P-26 and P-50 in 23.2.
+2. 10.5: the result schema is of draft-07; CLI-1: the flag check gives `--json-schema` that schema, and reports a line that refuses a flag's value.
+3. `AGENTS.md`: M1a is done.

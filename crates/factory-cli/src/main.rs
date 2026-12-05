@@ -42,11 +42,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Runs one issue in the foreground (CLI-3): takes the store lock, names
-    /// every other non-terminal run of the store, and claims the issue where
-    /// the store holds no run of it. This build makes step 1 of the claim
-    /// and inserts the run row (8.2); the writes of the claim are not built,
-    /// so it reports where the run stops and exits with a failure.
+    /// Runs one issue in the foreground (CLI-3): takes the store lock, reaps
+    /// what an `sf run` that was killed left (ORCH-8), names every other
+    /// non-terminal run of the store, claims the issue where the store holds
+    /// no run of it, or reads GitHub for the run that it holds (ORCH-9), and
+    /// goes on from the run's stage. It exits with 0 where the run's draft
+    /// pull request is published (ORCH-12) and where it finishes or cancels
+    /// the run (ORCH-9), and otherwise with a failure and a report of where
+    /// the run stopped.
     Run {
         /// The issue, `owner/repo#n`.
         #[arg(value_name = "owner/repo#n")]

@@ -119,6 +119,15 @@ pub trait Git: Send + Sync {
         blob: &Oid,
     ) -> impl Future<Output = Result<Vec<u8>, Error>> + Send;
 
+    /// The message of the commit `commit` of the bare repository
+    /// `repository`, whole and as bytes: what follows the blank line that
+    /// ends its header (SEC-13).
+    fn commit_message(
+        &self,
+        repository: &Path,
+        commit: &Oid,
+    ) -> impl Future<Output = Result<Vec<u8>, Error>> + Send;
+
     /// Builds a candidate's tree from the workspace by steps 1 to 3 of 9.4,
     /// once `subject` passes the subject rule of 9.4: the scan, the staging
     /// in a `quarantine/` made anew, its commands in `instance`, and the

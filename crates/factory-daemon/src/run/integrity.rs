@@ -1,0 +1,339 @@
+//! The stage `integrity` of `sf run` (11.3): the path rules that M1a builds
+//! and the literal-token scan (SEC-13), run by the host on the candidate of
+//! the `runs` row.
+//!
+//! - The diff of `base_sha..candidate` is made in `host.git` as VAL-5a says,
+//!   and the rules read its entries with the built-in lists, the lists of the
+//!   policy commit and its instruction set (VAL-5b, VAL-5e).
+//! - The scan reads every blob that the candidate's tree holds where it
+//!   differs from the base tree, whole, every path of the diff and the commit
+//!   message (SEC-13). A hit stops the run and is recorded on the row: no
+//!   feedback is written and nothing is pushed (ORCH-11). The report names
+//!   the place, never the value, with `[credential]` in a path that holds it.
+//! - A `fail` returns the run to `implement` with the rules that failed and
+//!   their paths, and the verify counter moves (VAL-4, ORCH-10); a workflow
+//!   change in a `type:ci` issue stops the run instead (11.3, ORCH-11). A
+//!   `flag` goes into the journal with its listing, and the run goes on to
+//!   `verify` (VAL-3).
+//!
+//! The stage runs on the host and starts no process of a worker, so it has
+//! no `activities` row (ORCH-6): nothing of it is live for a reap to find. A
+//! `sf run` that is cut off during it leaves the row at `integrity`, and the
+//! next one makes the check again from the start, which gives the same
+//! answer on the same candidate.
+
+use factory_core::engine::{
+    self, ActivityId, ActivityOutcome, Event, Rest, Return, Sha, Stage, State, Stop,
+};
+use factory_core::implementer::Feedback;
+use factory_core::integrity::{self, Finding, Lists, Matched, Outcome as RuleOutcome};
+use factory_core::literal_scan::Scan;
+use factory_core::path_form::{Note, listing_line};
+use factory_git::{Git as _, Mode, Oid};
+use factory_store::{Candidate, NewEvent, RunRow, RunWrite, Store as _, Transition};
+use serde_json::{Value, json};
+
+use super::implement::{Context, RunDir};
+use super::{Flag, Halt, Outcome, at_commit};
+use crate::failpoint;
+
+/// The name of the files of a stage execution of `integrity`:
+/// `<seq>-integrity<suffix>`.
+fn named(seq: u64, suffix: &str) -> String {
+    format!("{seq}-integrity{suffix}")
+}
+
+/// What the check found.
+struct Checked {
+    report: integrity::Report,
+    /// The places of the hits of the scan, as the report writes them.
+    hits: Vec<String>,
+}
+
+/// Runs the stage execution `id` of `integrity` for the run of `row`, whose
+/// engine is `state`, and says where the run is once it has ended.
+///
+/// # Errors
+///
+/// What failed on the host or the store. The run then keeps the stage
+/// `integrity`, which the next `sf run` starts over.
+pub(super) async fn run(
+    context: &Context<'_>,
+    row: RunRow,
+    state: State,
+    id: ActivityId,
+) -> Result<Outcome, String> {
+    let candidate = row
+        .candidate
+        .clone()
+        .ok_or("the run stands at `integrity` with no candidate on its row (ORCH-6)")?;
+    // SEC-13: the value that this command read when it started. The
+    // candidate is a session's work, and a session was given a value, so
+    // the stage does not run without one to search for.
+    let token = context.token.ok_or(
+        "the operator configuration names no `[credentials] subscription_token_file`, so the \
+         literal-token scan has no value to search for, and the integrity check of the \
+         candidate does not run (SEC-13)",
+    )?;
+    let scan = Scan::new([token.value()]).map_err(|error| error.to_string())?;
+    let dirs = RunDir::new(context.config.data_dir.as_path(), row.id);
+    let checked = tokio::select! {
+        biased;
+        // Nothing of the stage is live, so a shutdown drops it as a kill
+        // would (ORCH-8).
+        () = context.shutdown.cancelled() => {
+            return Ok(Outcome::Interrupted { run: Some(row.id), stage: Some(row.stage), seq: None });
+        }
+        checked = check(context, &row, &candidate, &dirs, &scan) => checked?,
+    };
+    end(context, row, state, id, (&candidate, &dirs), checked)
+}
+
+/// The rules and the scan on `candidate`, the candidate of `row`.
+async fn check(
+    context: &Context<'_>,
+    row: &RunRow,
+    candidate: &Candidate,
+    dirs: &RunDir,
+    scan: &Scan,
+) -> Result<Checked, String> {
+    let git = context.sessions.git;
+    let host_git = dirs.host_git();
+    let oid = |sha: &Sha| Oid::parse(&sha.0).map_err(|error| error.to_string());
+    let base = oid(&row.base_sha)?;
+    let commit = oid(&candidate.sha)?;
+    let governing = at_commit::read(git, &host_git, &oid(&row.policy_sha)?).await?;
+    let issue_type = super::issue_type(&row.snapshot)?;
+    let instruction_set: Vec<Vec<u8>> = governing
+        .instructions
+        .files
+        .iter()
+        .map(|file| file.path.clone())
+        .collect();
+    let failed = |error: factory_git::Error| format!("the candidate cannot be read: {error}");
+    let entries = git
+        .integrity_entries(&host_git, &base, &commit)
+        .await
+        .map_err(failed)?;
+    let mut report = integrity::check(
+        &entries,
+        &Lists {
+            ecosystem: governing.policy.ecosystem.ecosystem(),
+            policy: &governing.policy,
+            instruction_set: &instruction_set,
+            spec_delta: issue_type.spec_delta,
+        },
+    );
+
+    let mut hits = Vec::new();
+    let written = |path: &[u8]| listing_line(&scan.redact(path), None, None);
+    for change in git.diff(&host_git, &base, &commit).await.map_err(failed)? {
+        let path = change.path.as_bytes();
+        if !scan.search(path).is_empty() {
+            hits.push(format!("the path {}", written(path)));
+        }
+        // A blob of the candidate, whole: a file, or the target of a link.
+        if let Some(side) = change.new.filter(|side| side.mode != Mode::Gitlink) {
+            let bytes = git
+                .read_blob(&host_git, &side.object)
+                .await
+                .map_err(failed)?;
+            if !scan.search(&bytes).is_empty() {
+                hits.push(format!("the blob at {}", written(path)));
+            }
+        }
+    }
+    let message = git
+        .commit_message(&host_git, &commit)
+        .await
+        .map_err(failed)?;
+    if !scan.search(&message).is_empty() {
+        hits.push("the commit message".to_owned());
+    }
+    // SEC-13: nothing that the stage writes, the journal and the feedback
+    // among it, holds the value, in a path or in the target of a link.
+    for rule in report.rules_mut() {
+        for finding in &mut rule.findings {
+            finding.path = scan.redact(&finding.path);
+            if let Matched::Link { target } = &mut finding.matched {
+                *target = scan.redact(target);
+            }
+        }
+    }
+    Ok(Checked { report, hits })
+}
+
+/// The line of a finding (GH-5c): the path, a link's target, the pattern.
+fn finding_line(finding: &Finding) -> String {
+    match &finding.matched {
+        Matched::Pattern(pattern) => {
+            listing_line(&finding.path, None, Some(Note::Pattern(pattern.as_bytes())))
+        }
+        Matched::Link { target } => listing_line(&finding.path, Some(target), None),
+    }
+}
+
+/// Steps the engine on the end of the check, writes the feedback of a
+/// return, and commits the row with its event (ORCH-3, ORCH-6, ORCH-10).
+fn end(
+    context: &Context<'_>,
+    mut row: RunRow,
+    state: State,
+    id: ActivityId,
+    (candidate, dirs): (&Candidate, &RunDir),
+    checked: Checked,
+) -> Result<Outcome, String> {
+    let Checked { report, hits } = checked;
+    let issue_type = super::issue_type(&row.snapshot)?;
+    let drew = |outcome| -> Vec<&integrity::RuleReport> {
+        report
+            .rules()
+            .into_iter()
+            .filter(|rule| rule.outcome == outcome)
+            .collect()
+    };
+    let failed = drew(RuleOutcome::Fail);
+    let flagged = drew(RuleOutcome::Flag);
+    let workflow = report.workflow.outcome == RuleOutcome::Fail;
+    let outcome = if !hits.is_empty() {
+        ActivityOutcome::Hit
+    } else if workflow && issue_type.ci {
+        ActivityOutcome::WorkflowChange
+    } else if !failed.is_empty() {
+        ActivityOutcome::GateFailed
+    } else if !flagged.is_empty() {
+        ActivityOutcome::Flagged
+    } else {
+        ActivityOutcome::Succeeded
+    };
+    let (state, _) = engine::step(
+        state,
+        Event::ActivityEnded {
+            activity: id,
+            outcome: outcome.clone(),
+            chain_digest: None,
+        },
+    );
+    let run = state
+        .runs
+        .get(&row.id)
+        .ok_or("the engine lost the run of the integrity check")?;
+
+    let rules: Vec<Value> = report
+        .rules()
+        .into_iter()
+        .map(|rule| {
+            let mut value = json!({
+                "rule": rule.rule.name(),
+                "outcome": rule.outcome.name(),
+                // VAL-3: the journal holds every path.
+                "findings": rule.findings.iter().map(finding_line).collect::<Vec<_>>(),
+            });
+            if rule.outcome == RuleOutcome::Flag {
+                let listing = rule.listing();
+                value["listing"] = json!({
+                    "summary": listing.summary,
+                    "paths": listing.paths,
+                    "left_out": listing.left_out,
+                });
+            }
+            value
+        })
+        .collect();
+    let mut detail = json!({
+        "seq": id.seq,
+        "stage": Stage::Integrity.name(),
+        "candidate": candidate.sha.0,
+        "rules": rules,
+        "outcome": super::implement::outcome_name(&outcome),
+        "next": run.stage.name(),
+    });
+
+    // ORCH-10, step 1: the feedback, before the transaction that names it.
+    let mut feedback_file = None;
+    if run.rest == Some(Rest::Returned) {
+        let feedback = Feedback::IntegrityFailed {
+            rules: failed
+                .iter()
+                .map(|rule| {
+                    (
+                        rule.rule.name().to_owned(),
+                        rule.findings.iter().map(finding_line).collect(),
+                    )
+                })
+                .collect(),
+        };
+        let name = named(id.seq, ".md");
+        let path = dirs.feedback().join(&name);
+        std::fs::write(&path, feedback.render())
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        failpoint::hit("integrity-return-feedback");
+        detail["feedback"] = json!(name);
+        row.feedback = Some(name);
+        row.candidate = None;
+        feedback_file = Some(path);
+    }
+    // SEC-13, ORCH-6: the hit is on the row, by its places alone.
+    if !hits.is_empty() {
+        detail["hits"] = json!(hits);
+        row.hit = Some(hits.join("\n"));
+    }
+    row.stage = run.stage;
+    row.status = run.status;
+    row.attempt = run.attempt;
+    row.rounds = run.rounds;
+    context
+        .store
+        .commit(
+            Transition::event(NewEvent {
+                run: row.id,
+                at: context.clock.now(),
+                kind: "integrity_checked".to_owned(),
+                detail: detail.to_string(),
+            })
+            .with_run(RunWrite::Update(row.clone())),
+        )
+        .map_err(|error| error.to_string())?;
+
+    match run.rest {
+        Some(Rest::Returned) => Ok(Outcome::Returned {
+            run: row.id,
+            cause: Return::IntegrityFailed,
+            feedback: feedback_file.ok_or("a return without its feedback")?,
+            session: None,
+        }),
+        Some(Rest::Stopped(Stop::Hit)) => Ok(Outcome::Halted {
+            run: row.id,
+            stage: run.stage,
+            halt: Halt::Hit { places: hits },
+        }),
+        Some(Rest::Stopped(Stop::WorkflowChange)) => Ok(Outcome::Halted {
+            run: row.id,
+            stage: run.stage,
+            halt: Halt::WorkflowChange {
+                candidate: candidate.sha.clone(),
+                host_git: dirs.host_git(),
+                paths: report.workflow.findings.iter().map(finding_line).collect(),
+            },
+        }),
+        // The engine leaves a run that passed or was flagged at `verify`.
+        None => Ok(Outcome::Checked {
+            run: row.id,
+            stage: run.stage,
+            candidate: candidate.sha.clone(),
+            tree: candidate.tree.clone(),
+            flags: flagged
+                .iter()
+                .map(|rule| Flag {
+                    rule: rule.rule.name(),
+                    listing: rule.listing(),
+                })
+                .collect(),
+            captured: None,
+        }),
+        rest => Err(format!(
+            "the engine left the run at the stage `{}`, at rest as {rest:?}",
+            run.stage.name()
+        )),
+    }
+}

@@ -1,9 +1,10 @@
-//! `sf run` from the claim into `implement` and `capture` (7.3, 9.4,
-//! ORCH-10, ORCH-11), with the fake agent against `fake-github` (19.4): the
-//! run directory, the session's input from the policy commit, the
-//! `activities` row and the `spend` rows, the setup commands, the egress
-//! proxy, each way in which a session ends, and the candidate that capture
-//! builds or the return that it makes.
+//! `sf run` from the claim into `implement`, `capture` and `integrity` (7.3,
+//! 9.4, 11.3, ORCH-10, ORCH-11), with the fake agent against `fake-github`
+//! (19.4): the run directory, the session's input from the policy commit,
+//! the `activities` row and the `spend` rows, the setup commands, the egress
+//! proxy, each way in which a session ends, the candidate that capture
+//! builds or the return that it makes, and what the integrity check makes of
+//! the candidate, with the cases of the literal-token scan (SEC-13).
 //!
 //! The binary has a harness of its own. Run with [`ROLE`] set it is the
 //! fake agent, and run as `<binary> __supervise ...` or `<binary>
@@ -715,8 +716,12 @@ fn implemented(status: &str, questions: &[&str]) -> Value {
 fn session(report: &Report) -> &SessionReport {
     match &report.outcome {
         Outcome::Implemented { session, .. }
-        | Outcome::Captured {
-            session: Some((_, session)),
+        | Outcome::Checked {
+            captured:
+                Some(run::Capture {
+                    session: Some((_, session)),
+                    ..
+                }),
             ..
         }
         | Outcome::Returned {
@@ -732,11 +737,16 @@ fn session(report: &Report) -> &SessionReport {
 }
 
 /// The session of a run whose session ended with `success`, after which
-/// capture built a candidate or found nothing changed (ORCH-10).
+/// capture built a candidate that the integrity check passed, or found
+/// nothing changed (ORCH-10).
 fn succeeded(report: &Report) -> &SessionReport {
     match &report.outcome {
-        Outcome::Captured {
-            session: Some((_, session)),
+        Outcome::Checked {
+            captured:
+                Some(run::Capture {
+                    session: Some((_, session)),
+                    ..
+                }),
             ..
         }
         | Outcome::Returned {
@@ -825,18 +835,24 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
 
         let report = world.run(&config, number).await;
 
-        let Outcome::Captured {
+        let Outcome::Checked {
             stage,
-            seq,
             candidate,
             tree,
-            session: Some((summary, _)),
+            flags,
+            captured:
+                Some(run::Capture {
+                    seq,
+                    session: Some((summary, _)),
+                }),
             ..
         } = &report.outcome
         else {
             panic!("{:?}\n{}", report.outcome, report.text());
         };
-        assert_eq!(*stage, Stage::Integrity);
+        // 11.3: `src/new.rs` draws no rule, and the run stands at `verify`.
+        assert_eq!(*stage, Stage::Verify);
+        assert_eq!(*flags, []);
         assert_eq!(*seq, 1);
         assert_eq!(summary, "Did the thing.");
         let dirs = world.run_dir();
@@ -981,7 +997,8 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
         assert_eq!(spend[0].activity, activity(0));
         assert_eq!(spend[0].usage.input_tokens, 100);
         let run = store.run(RUN).unwrap().unwrap();
-        assert_eq!(run.stage, Stage::Integrity);
+        assert_eq!(run.stage, Stage::Verify);
+        assert_eq!(run.hit, None);
         assert_eq!(run.spend.input_tokens, 100);
         assert_eq!(run.feedback, None);
         // 9.1: the notes of the result, and the result itself.
@@ -1001,7 +1018,9 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
         let session = session(&report);
         for part in [
             format!("built the candidate {}", candidate.0),
-            "`integrity`".to_owned(),
+            "(stage execution 1)".to_owned(),
+            "passed".to_owned(),
+            "`verify`".to_owned(),
             format!("tree: {}", tree.0),
             "summary: Did the thing.".to_owned(),
             format!("session: {} (stage execution 0)", session.uuid),
@@ -1019,9 +1038,10 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
         }
         let json = json(&report);
         assert_eq!(json["ok"], false);
-        assert_eq!(json["outcome"], "captured");
-        assert_eq!(json["stage"], "integrity");
-        assert_eq!(json["seq"], 1);
+        assert_eq!(json["outcome"], "checked");
+        assert_eq!(json["stage"], "verify");
+        assert_eq!(json["capture_seq"], 1);
+        assert_eq!(json["flags"], json!([]));
         assert_eq!(json["candidate"], candidate.0.as_str());
         assert_eq!(json["tree"], tree.0.as_str());
         assert_eq!(json["summary"], "Did the thing.");
@@ -1801,7 +1821,11 @@ fn a_capture_over_its_timeout_stops_the_run_and_the_next_starts_capture_over() {
 
         let report = world.run(&world.config(""), number).await;
 
-        let Outcome::Captured { seq, session, .. } = &report.outcome else {
+        let Outcome::Checked {
+            captured: Some(run::Capture { seq, session }),
+            ..
+        } = &report.outcome
+        else {
             panic!("{:?}\n{}", report.outcome, report.text());
         };
         assert_eq!(*seq, 2);
@@ -1834,7 +1858,12 @@ fn killed_during_capture_the_next_run_reaps_it_and_captures_again() {
 
         assert_eq!(report.reaped.len(), 1, "{}", report.text());
         assert_eq!(report.reaped[0].activity, activity(1));
-        let Outcome::Captured { seq, candidate, .. } = &report.outcome else {
+        let Outcome::Checked {
+            candidate,
+            captured: Some(run::Capture { seq, .. }),
+            ..
+        } = &report.outcome
+        else {
             panic!("{:?}\n{}", report.outcome, report.text());
         };
         assert_eq!(*seq, 2);
@@ -1883,7 +1912,7 @@ fn a_capture_cut_off_after_a_return_is_made_again_from_the_last_tree() {
         let number = world.approved();
         world.script(&[echo(), result(&implemented("success", &[]))]);
         let config = world.config("");
-        let Outcome::Captured {
+        let Outcome::Checked {
             candidate: first,
             tree: first_tree,
             ..
@@ -1924,7 +1953,7 @@ fn a_capture_cut_off_after_a_return_is_made_again_from_the_last_tree() {
 
         let report = world.run(&config, number).await;
 
-        let Outcome::Captured {
+        let Outcome::Checked {
             candidate, tree, ..
         } = &report.outcome
         else {
@@ -1948,6 +1977,421 @@ fn a_capture_cut_off_after_a_return_is_made_again_from_the_last_tree() {
         assert_eq!(row.captured_tree.as_ref(), Some(tree));
         assert_eq!(row.rounds.verify, 1);
     });
+}
+
+// The stage `integrity` (11.3, SEC-13).
+
+/// A setup command that adds a workflow at the root, which the App cannot
+/// push (11.3, VAL-5e).
+const ADD_WORKFLOW: &str =
+    "mkdir -p .github/workflows && printf 'on: push\\n' > .github/workflows/ci.yml";
+
+/// The world of `tag` with `setup`, and an issue of the operator's, approved
+/// with `labels` beside `state:ready`.
+fn approved_with(tag: &str, setup: &[&str], labels: &[&str]) -> (World, u64) {
+    let world = World::new(tag, setup);
+    let number = world
+        .fake
+        .open_issue(SCRATCH, Some(&world.operator), "Do the thing", BODY);
+    for label in labels.iter().chain(&["state:ready"]) {
+        world.fake.advance(Duration::from_secs(1));
+        world.timer.advance(Duration::from_secs(1));
+        world
+            .fake
+            .change_issue(SCRATCH, number, Some(&world.operator), Change::Label(label));
+    }
+    (world, number)
+}
+
+/// No push and no pull request reached `fake-github` (19.4): what was
+/// written is the claim's ref and its labels alone.
+fn nothing_published(world: &World) {
+    let written = writes(world);
+    assert!(
+        written
+            .iter()
+            .all(|write| write.ends_with("/git/refs") || write.contains("/labels")),
+        "{written:?}"
+    );
+}
+
+/// SEC-13, 19.4: the fake agent leaves the made-up value in a text file, in
+/// a binary file, in the target of a symbolic link, in a path and in the
+/// commit subject, each in a run of its own. Each run stops at `integrity`
+/// with the hit on its row, no feedback is written, nothing is published,
+/// and the report names the place and holds the value nowhere.
+fn a_value_in_the_candidate_stops_the_run_at_integrity() {
+    let in_text = format!("printf 'TOKEN={TOKEN}\\n' > leak.txt");
+    let in_binary = format!("printf '\\000\\001{TOKEN}\\377' > leak.bin");
+    let in_link = format!("ln -s '{TOKEN}' link");
+    let in_path = format!("printf 'x\\n' > 'leak-{TOKEN}.txt'");
+    let cases: [(&str, &str, Option<&str>, &str); 5] = [
+        ("tok-text", &in_text, None, "the blob at leak.txt"),
+        ("tok-bin", &in_binary, None, "the blob at leak.bin"),
+        ("tok-link", &in_link, None, "the blob at link"),
+        ("tok-path", &in_path, None, "the path leak-[credential].txt"),
+        ("tok-subj", ADD_FILE, Some(TOKEN), "the commit message"),
+    ];
+    for (tag, setup, subject, place) in cases {
+        within(async {
+            let world = World::new(tag, &[setup]);
+            let number = world.approved();
+            let output = match subject {
+                Some(subject) => implemented_with_subject(subject),
+                None => implemented("success", &[]),
+            };
+            world.script(&[echo(), result(&output)]);
+
+            let report = world.run(&world.config(""), number).await;
+
+            let Outcome::Halted {
+                stage,
+                halt: Halt::Hit { places },
+                ..
+            } = &report.outcome
+            else {
+                panic!("{tag}: {:?}\n{}", report.outcome, report.text());
+            };
+            assert_eq!(*stage, Stage::Integrity, "{tag}");
+            assert_eq!(places, &[place.to_owned()], "{tag}");
+            let text = report.text();
+            let json = json(&report).to_string();
+            assert!(text.contains(place), "{tag}: {text}");
+            assert!(text.contains("keep the token"), "{tag}: {text}");
+            assert!(!text.contains(TOKEN), "{tag}: {text}");
+            assert!(!json.contains(TOKEN), "{tag}: {json}");
+            assert!(json.contains("\"reason\":\"hit\""), "{tag}: {json}");
+            // ORCH-6: the hit is on the row, by its place alone, and the run
+            // keeps its stage and its counters.
+            let row = run_row(&world);
+            assert_eq!(row.stage, Stage::Integrity, "{tag}");
+            assert_eq!(row.hit.as_deref(), Some(place), "{tag}");
+            assert_eq!(row.rounds.verify, 0, "{tag}");
+            assert!(row.candidate.is_some(), "{tag}");
+            assert_eq!(row.feedback, None, "{tag}");
+            // No feedback is written (SEC-13).
+            let dirs = world.run_dir();
+            assert_eq!(
+                std::fs::read_dir(dirs.feedback()).unwrap().count(),
+                0,
+                "{tag}"
+            );
+            let checked = event(&world, "integrity_checked");
+            assert_eq!(checked["outcome"], "hit", "{tag}");
+            assert!(!checked.to_string().contains(TOKEN), "{tag}: {checked}");
+            nothing_published(&world);
+        });
+    }
+}
+
+/// SEC-13: a run that a hit stopped starts no stage when `sf run` is run
+/// again, also after the token file was given another value.
+fn a_run_that_a_hit_stopped_starts_no_stage_again() {
+    within(async {
+        let world = World::new("tok-again", &[&format!("printf '{TOKEN}' > leak.txt")]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let config = world.config("");
+        let report = world.run(&config, number).await;
+        assert!(
+            matches!(
+                report.outcome,
+                Outcome::Halted {
+                    halt: Halt::Hit { .. },
+                    ..
+                }
+            ),
+            "{}",
+            report.text()
+        );
+        let activities = world.store().activities(RUN).unwrap().len();
+        let journalled = events(&world).len();
+
+        for value in [TOKEN, "another-made-up-token-value-of-forty-bytes"] {
+            std::fs::write(world.dir.join("token"), format!("{value}\n")).unwrap();
+            let report = world.run(&config, number).await;
+
+            let Outcome::Halted {
+                stage,
+                halt: Halt::Hit { places },
+                ..
+            } = &report.outcome
+            else {
+                panic!("{:?}\n{}", report.outcome, report.text());
+            };
+            assert_eq!(*stage, Stage::Integrity);
+            assert_eq!(places, &["the blob at leak.txt".to_owned()]);
+            assert!(!report.text().contains(TOKEN));
+            // No stage started: no activity, no event, no session.
+            assert_eq!(world.store().activities(RUN).unwrap().len(), activities);
+            assert_eq!(events(&world).len(), journalled);
+            assert_eq!(prompts(&world.run_dir()).len(), 1);
+            nothing_published(&world);
+        }
+    });
+}
+
+/// VAL-4, ORCH-10: a `fail` returns the run to `implement` with the rules
+/// that failed and their paths, and the verify counter moves once. A
+/// workflow change outside a `type:ci` issue is such a `fail`.
+fn an_integrity_fail_returns_to_implement_with_the_rules_that_failed() {
+    within(async {
+        let world = World::new(
+            "int-fail",
+            &[ADD_WORKFLOW, "printf 'x\\n' > CLAUDE.local.md"],
+        );
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+
+        let report = world.run(&world.config(""), number).await;
+
+        let (cause, feedback) = returned(&report);
+        assert_eq!(cause, Return::IntegrityFailed);
+        let dirs = world.run_dir();
+        assert_eq!(feedback, dirs.feedback().join("2-integrity.md"));
+        let text = std::fs::read_to_string(&feedback).unwrap();
+        for part in [
+            "The integrity check failed",
+            "The rule `workflow`",
+            ".github/workflows/ci.yml (/.github/workflows/**)",
+            "The rule `deny list`",
+            "CLAUDE.local.md (CLAUDE.local.md)",
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::Implement);
+        assert_eq!(row.candidate, None);
+        assert!(row.captured_tree.is_some());
+        assert_eq!(row.rounds.verify, 1);
+        assert_eq!(row.feedback.as_deref(), Some("2-integrity.md"));
+        assert_eq!(row.hit, None);
+        assert!(report.text().contains("The candidate is not published"));
+        assert_eq!(json(&report)["reason"], "integrity_failed");
+        // The journal holds every rule with its paths: the protected path
+        // flags the two files as well.
+        let checked = event(&world, "integrity_checked");
+        assert_eq!(checked["outcome"], "gate_failed");
+        assert_eq!(checked["next"], "implement");
+        let rules = checked["rules"].as_array().unwrap();
+        let rule = |name: &str| {
+            rules
+                .iter()
+                .find(|rule| rule["rule"] == name)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(rule("workflow")["outcome"], "fail");
+        assert_eq!(rule("deny list")["outcome"], "fail");
+        assert_eq!(rule("protected path")["outcome"], "flag");
+        assert_eq!(rule("symbolic link")["outcome"], "pass");
+        // The report gives the session whose candidate failed.
+        assert_eq!(session(&report).seq, 0);
+        assert!(!report.text().contains("and 0 more"));
+        nothing_published(&world);
+    });
+}
+
+/// ORCH-10, 19.4: `sf run` killed between the feedback and the transaction
+/// of an integrity return comes to the return again, and the counter moves
+/// once.
+fn killed_between_the_steps_of_an_integrity_return_moves_the_counter_once() {
+    within(async {
+        let world = World::new("int-kret", &["printf 'x\\n' > CLAUDE.local.md"]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.for_sf_run(number);
+
+        world
+            .sf_run_process(Some("integrity-return-feedback"))
+            .await;
+
+        let dirs = world.run_dir();
+        assert!(dirs.feedback().join("2-integrity.md").exists());
+        {
+            let row = run_row(&world);
+            assert_eq!(row.stage, Stage::Integrity);
+            assert_eq!(row.rounds.verify, 0);
+        }
+
+        let report = world.run(&world.config(""), number).await;
+
+        let (cause, feedback) = returned(&report);
+        assert_eq!(cause, Return::IntegrityFailed);
+        assert_eq!(feedback, dirs.feedback().join("2-integrity.md"));
+        let row = run_row(&world);
+        assert_eq!(row.rounds.verify, 1);
+        assert_eq!(row.stage, Stage::Implement);
+    });
+}
+
+/// VAL-3: a `flag` goes into the journal with its listing, and the run goes
+/// on to `verify`.
+fn a_flag_goes_into_the_journal_with_its_listing_and_the_run_goes_on() {
+    within(async {
+        let world = World::new(
+            "int-flag",
+            &[
+                "printf '[x]\\n' > clippy.toml",
+                "mkdir -p .claude && for i in $(seq 10 60); do printf x > .claude/f$i; done",
+                "ln -s src/lib.rs lib-link",
+            ],
+        );
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+
+        let report = world.run(&world.config(""), number).await;
+
+        let Outcome::Checked { stage, flags, .. } = &report.outcome else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(*stage, Stage::Verify);
+        assert_eq!(flags.len(), 2, "{flags:?}");
+        assert_eq!(flags[0].rule, "protected path");
+        // VAL-5f: the link with its target, and nothing left out.
+        assert_eq!(flags[1].rule, "symbolic link");
+        assert_eq!(flags[1].listing.paths, ["lib-link -> src/lib.rs"]);
+        assert_eq!(flags[1].listing.left_out, 0);
+        // VAL-3b: the patterns by rising count, and at most 50 paths of one.
+        assert_eq!(
+            flags[0].listing.summary,
+            ["clippy.toml (1)", ".claude/** (51)"]
+        );
+        assert_eq!(flags[0].listing.paths[0], "clippy.toml (clippy.toml)");
+        assert_eq!(flags[0].listing.paths[1], ".claude/f10 (.claude/**)");
+        assert_eq!(flags[0].listing.paths.len(), 51);
+        assert_eq!(flags[0].listing.left_out, 1);
+        let text = report.text();
+        assert!(text.contains("flagged it"), "{text}");
+        assert!(text.contains("clippy.toml (clippy.toml)"), "{text}");
+        assert!(
+            text.contains("and 1 more, which the journal holds"),
+            "{text}"
+        );
+        assert_eq!(text.matches("which the journal holds").count(), 1, "{text}");
+        let checked = event(&world, "integrity_checked");
+        assert_eq!(checked["outcome"], "flagged");
+        assert_eq!(checked["next"], "verify");
+        let rule = checked["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["rule"] == "protected path")
+            .unwrap()
+            .clone();
+        assert_eq!(rule["listing"]["summary"][0], "clippy.toml (1)");
+        // VAL-3: the journal holds every path, the one the cap left out too.
+        let findings = rule["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 52);
+        assert_eq!(findings[51], "clippy.toml (clippy.toml)");
+        assert_eq!(rule["listing"]["left_out"], 1);
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::Verify);
+        assert!(row.candidate.is_some());
+        assert_eq!(row.rounds.verify, 0);
+        nothing_published(&world);
+    });
+}
+
+/// ORCH-11, 11.3: a workflow change in a `type:ci` issue stops the run in
+/// its stage, and the report names the candidate, which lies in `host.git`.
+fn a_workflow_change_in_a_type_ci_issue_stops_the_run_and_names_the_candidate() {
+    within(async {
+        let (world, number) = approved_with("int-ci", &[ADD_WORKFLOW], &["type:ci"]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+
+        let report = world.run(&world.config(""), number).await;
+
+        let Outcome::Halted {
+            stage,
+            halt:
+                Halt::WorkflowChange {
+                    candidate,
+                    host_git,
+                    paths,
+                },
+            ..
+        } = &report.outcome
+        else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(*stage, Stage::Integrity);
+        assert_eq!(*host_git, world.run_dir().host_git());
+        assert_eq!(
+            paths,
+            &[".github/workflows/ci.yml (/.github/workflows/**)".to_owned()]
+        );
+        let row = run_row(&world);
+        assert_eq!(row.candidate.as_ref().map(|c| &c.sha), Some(candidate));
+        assert_eq!(row.stage, Stage::Integrity);
+        assert_eq!(row.rounds.verify, 0);
+        assert_eq!(row.feedback, None);
+        let text = report.text();
+        assert!(text.contains(&candidate.0), "{text}");
+        assert!(text.contains("Commit the workflow by hand"), "{text}");
+        nothing_published(&world);
+    });
+}
+
+/// SEC-13: the integrity stage does not run without a value to search for.
+/// A `sf run` whose configuration names no token file leaves a run at
+/// `integrity` in its stage.
+fn without_a_token_file_the_integrity_check_does_not_run() {
+    within(async {
+        let world = World::new("int-notok", &[ADD_FILE]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let report = world.run(&world.config(""), number).await;
+        assert!(
+            matches!(report.outcome, Outcome::Checked { .. }),
+            "{}",
+            report.text()
+        );
+        // The run as a `sf run` cut off during the check would leave it.
+        {
+            use factory_store::{NewEvent, RunWrite, Transition};
+            let store = world.store();
+            let mut row = store.run(RUN).unwrap().unwrap();
+            row.stage = Stage::Integrity;
+            store
+                .commit(
+                    Transition::event(NewEvent {
+                        run: RUN,
+                        at: Timestamp(9),
+                        kind: "cut_off".to_owned(),
+                        detail: "{}".to_owned(),
+                    })
+                    .with_run(RunWrite::Update(row)),
+                )
+                .unwrap();
+        }
+        let text = world.config_text("");
+        let without: String = text
+            .lines()
+            .filter(|line| !line.starts_with("subscription_token_file"))
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let config = OperatorConfig::parse(without.as_bytes()).unwrap();
+
+        let report = world.run(&config, number).await;
+
+        let Outcome::Failed(why) = &report.outcome else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert!(why.contains("SEC-13"), "{why}");
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::Integrity);
+        assert!(row.candidate.is_some());
+        assert_eq!(event_count(&world, "integrity_checked"), 1);
+    });
+}
+
+/// How many events of `kind` the journal holds.
+fn event_count(world: &World, kind: &str) -> usize {
+    events(world)
+        .iter()
+        .filter(|(found, _)| found == kind)
+        .count()
 }
 
 // The start of `sf run` (ORCH-8) and its shutdown (19.3).
@@ -2556,7 +3000,7 @@ fn killed_during_implement_leaves_no_worker_and_the_next_run_reaps_it() {
         assert_eq!(report.reaped[0].activity, activity(0));
         // The file that the first session left is captured.
         assert!(
-            matches!(report.outcome, Outcome::Captured { .. }),
+            matches!(report.outcome, Outcome::Checked { .. }),
             "{}",
             report.text()
         );
@@ -2628,7 +3072,9 @@ fn killed_between_the_steps_of_a_return_comes_to_the_return_again() {
 mod linux {
     use std::time::Duration;
 
-    use super::{Agent, Outcome, Path, RUN, Stage, World, git, implemented, json, result, within};
+    use super::{
+        Agent, Outcome, Path, RUN, Stage, World, git, implemented, json, result, run, within,
+    };
     use factory_sandbox::bubblewrap::Bubblewrap;
     use factory_store::Store as _;
 
@@ -2682,16 +3128,20 @@ mod linux {
                 )
                 .await;
 
-            let Outcome::Captured {
+            let Outcome::Checked {
                 stage,
                 candidate,
-                session: Some((_, session)),
+                captured:
+                    Some(run::Capture {
+                        session: Some((_, session)),
+                        ..
+                    }),
                 ..
             } = &report.outcome
             else {
                 panic!("{:?}\n{}", report.outcome, report.text());
             };
-            assert_eq!(*stage, Stage::Integrity);
+            assert_eq!(*stage, Stage::Verify);
             assert_eq!(session.denied, 0);
             let dirs = world.run_dir();
             assert_eq!(git(&dirs.workspace(), &["rev-parse", "HEAD"]), world.head);
@@ -2722,7 +3172,7 @@ mod linux {
                 ),
                 "pub fn new() {}"
             );
-            assert_eq!(json(&report)["outcome"], "captured");
+            assert_eq!(json(&report)["outcome"], "checked");
             let _ = std::fs::remove_dir_all(&installed);
         });
     }
@@ -2854,6 +3304,34 @@ const TESTS: &[(&str, fn())] = &[
     (
         "sigterm_to_sf_run_stops_the_session_records_it_and_releases_the_lock",
         sigterm_to_sf_run_stops_the_session_records_it_and_releases_the_lock,
+    ),
+    (
+        "a_value_in_the_candidate_stops_the_run_at_integrity",
+        a_value_in_the_candidate_stops_the_run_at_integrity,
+    ),
+    (
+        "a_run_that_a_hit_stopped_starts_no_stage_again",
+        a_run_that_a_hit_stopped_starts_no_stage_again,
+    ),
+    (
+        "an_integrity_fail_returns_to_implement_with_the_rules_that_failed",
+        an_integrity_fail_returns_to_implement_with_the_rules_that_failed,
+    ),
+    (
+        "killed_between_the_steps_of_an_integrity_return_moves_the_counter_once",
+        killed_between_the_steps_of_an_integrity_return_moves_the_counter_once,
+    ),
+    (
+        "a_flag_goes_into_the_journal_with_its_listing_and_the_run_goes_on",
+        a_flag_goes_into_the_journal_with_its_listing_and_the_run_goes_on,
+    ),
+    (
+        "a_workflow_change_in_a_type_ci_issue_stops_the_run_and_names_the_candidate",
+        a_workflow_change_in_a_type_ci_issue_stops_the_run_and_names_the_candidate,
+    ),
+    (
+        "without_a_token_file_the_integrity_check_does_not_run",
+        without_a_token_file_the_integrity_check_does_not_run,
     ),
 ];
 

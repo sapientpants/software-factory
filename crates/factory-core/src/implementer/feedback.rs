@@ -7,8 +7,8 @@
 //! the full log in the read-only handoff view. The failing lines are the
 //! last 100 lines of the output *(tunable)* (10.4). The outcomes of a
 //! session that returned no result say what ended it (BUD-7, ORCH-10), and
-//! those of capture what it rejected or that nothing changed (9.4). The
-//! feedback of the integrity check joins this type with that stage.
+//! those of capture what it rejected or that nothing changed (9.4), and
+//! those of the integrity check the rules that failed (VAL-4).
 
 use crate::outbound::longest_backtick_run;
 
@@ -127,6 +127,9 @@ pub enum Feedback {
     /// Capture made the tree that the workspace was last created or captured
     /// from (ORCH-6), with the feedback that the session had been given.
     Unchanged { given: Option<String> },
+    /// The integrity check failed (11.3, VAL-4): each rule that failed, by
+    /// its name, with the lines of the paths that drew it (GH-5c).
+    IntegrityFailed { rules: Vec<(String, Vec<String>)> },
 }
 
 /// What tells the next session that the work of the last was not captured.
@@ -182,6 +185,20 @@ impl Feedback {
                         text.push_str(&fenced(given));
                     }
                     None => text.push_str("It was given no feedback.\n"),
+                }
+                text
+            }
+            Self::IntegrityFailed { rules } => {
+                let mut text = String::from(
+                    "The integrity check failed on the candidate of the last session, so it is \
+                     not published. The workspace is as it left it. Each rule that failed, with \
+                     the paths that drew it:\n",
+                );
+                for (rule, paths) in rules {
+                    text.push_str("\nThe rule `");
+                    text.push_str(rule);
+                    text.push_str("`:\n\n");
+                    text.push_str(&fenced(&paths.join("\n")));
                 }
                 text
             }

@@ -119,6 +119,18 @@ pub enum Outcome {
     Fail,
 }
 
+impl Outcome {
+    /// The name of the outcome, as the journal records it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Flag => "flag",
+            Self::Fail => "fail",
+        }
+    }
+}
+
 /// A path rule of 11.3 that M1a builds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
@@ -141,6 +153,20 @@ impl Rule {
         match self {
             Self::Workflow | Self::DenyList => Outcome::Fail,
             Self::BuildScript | Self::ProtectedPath | Self::SymbolicLink => Outcome::Flag,
+        }
+    }
+
+    /// The name of the rule, in the host's words, as the journal, the
+    /// feedback of a `fail` and the listing of a flag write it (VAL-3,
+    /// VAL-4).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Workflow => "workflow",
+            Self::BuildScript => "build script",
+            Self::ProtectedPath => "protected path",
+            Self::SymbolicLink => "symbolic link",
+            Self::DenyList => "deny list",
         }
     }
 }
@@ -207,6 +233,19 @@ impl Report {
             &self.build_script,
             &self.symbolic_link,
             &self.deny_list,
+        ]
+    }
+
+    /// [`Report::rules`], each to change: the host writes a value that the
+    /// literal-token scan found as its marker in every path and target
+    /// (SEC-13).
+    pub fn rules_mut(&mut self) -> [&mut RuleReport; 5] {
+        [
+            &mut self.workflow,
+            &mut self.protected_path,
+            &mut self.build_script,
+            &mut self.symbolic_link,
+            &mut self.deny_list,
         ]
     }
 }

@@ -99,7 +99,38 @@ impl Scan {
         hits.sort_unstable_by_key(|hit| (hit.at, hit.value));
         hits
     }
+
+    /// `bytes` with [`MARKER`] in the place of every run of bytes that a
+    /// copy of a value covers, so that a report can name a path that holds
+    /// the value (SEC-13). Copies that overlap or touch are one place.
+    #[must_use]
+    pub fn redact(&self, bytes: &[u8]) -> Vec<u8> {
+        let mut covered: Vec<(usize, usize)> = Vec::new();
+        for hit in self.search(bytes) {
+            let len = self
+                .finders
+                .get(hit.value)
+                .map_or(0, |finder| finder.needle().len());
+            let end = hit.at + len;
+            match covered.last_mut() {
+                Some((_, last)) if hit.at <= *last => *last = (*last).max(end),
+                _ => covered.push((hit.at, end)),
+            }
+        }
+        let mut redacted = Vec::with_capacity(bytes.len());
+        let mut from = 0;
+        for (start, end) in covered {
+            redacted.extend_from_slice(bytes.get(from..start).unwrap_or_default());
+            redacted.extend_from_slice(MARKER.as_bytes());
+            from = end;
+        }
+        redacted.extend_from_slice(bytes.get(from..).unwrap_or_default());
+        redacted
+    }
 }
+
+/// What a report writes in the place of a value (SEC-13).
+pub const MARKER: &str = "[credential]";
 
 impl Default for Scan {
     /// The scan with no value, of a command that reads no token file: where

@@ -384,3 +384,36 @@ fn each_change_to_a_symbolic_link_of_p30_draws_the_link_rule_as_val_5f_says() {
         assert_eq!(rules(&entries).protected_path.outcome, Outcome::Pass);
     });
 }
+
+/// SEC-13: the message that the integrity stage searches is the whole
+/// message of the candidate, byte for byte, and none of its header.
+#[test]
+fn the_message_of_a_candidate_is_read_whole_and_without_its_header() {
+    common::within(async {
+        let host = Host::new("message").await;
+        let tree = host.forge.tree(&[("100644", "a.txt", b"a\n")]).await;
+        let message = "fix: a subject\n\nFactory-Issue: 7\nCo-authored-by: x <1+x@example>\n";
+        let identity = factory_git::Identity {
+            name: "sf-app[bot]".to_owned(),
+            email: "1+sf-app[bot]@users.noreply.github.com".to_owned(),
+        };
+        let commit = cli()
+            .commit_candidate(
+                &host.host,
+                &factory_git::Candidate {
+                    tree: &tree,
+                    parents: &[],
+                    message,
+                    identity: &identity,
+                    seconds: 1_795_000_000,
+                },
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        let read = cli()
+            .commit_message(&host.host, &commit)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(read, message.as_bytes());
+    });
+}

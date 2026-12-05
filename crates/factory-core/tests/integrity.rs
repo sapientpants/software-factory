@@ -611,3 +611,45 @@ fn patterns_of_one_count_stand_in_byte_order_and_paths_in_their_form() {
         [r#""a/new\nline.md" (a/**)"#, r#""b/x y.md" (b/**)"#]
     );
 }
+
+/// Each rule has a name of its own, which the journal, the feedback and the
+/// listing write (VAL-3, VAL-4).
+#[test]
+fn each_rule_has_a_name_of_its_own() {
+    let names = [
+        Rule::Workflow,
+        Rule::ProtectedPath,
+        Rule::BuildScript,
+        Rule::SymbolicLink,
+        Rule::DenyList,
+    ]
+    .map(Rule::name);
+    assert_eq!(
+        names,
+        [
+            "workflow",
+            "protected path",
+            "build script",
+            "symbolic link",
+            "deny list"
+        ]
+    );
+}
+
+/// Each outcome has a name, which the journal records.
+#[test]
+fn each_outcome_has_a_name_of_its_own() {
+    assert_eq!(
+        [Outcome::Pass, Outcome::Flag, Outcome::Fail].map(Outcome::name),
+        ["pass", "flag", "fail"]
+    );
+}
+
+/// The rules to change are those of [`Report::rules`], in its order.
+#[test]
+fn the_rules_to_change_are_the_rules_in_their_order() {
+    let mut report = checked(&[]);
+    let names: Vec<Rule> = report.rules().iter().map(|rule| rule.rule).collect();
+    let changed: Vec<Rule> = report.rules_mut().iter().map(|rule| rule.rule).collect();
+    assert_eq!(names, changed);
+}

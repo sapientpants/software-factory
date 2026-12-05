@@ -1,6 +1,7 @@
 //! Supervisor, scheduler, reconciler, effect executors and control API (SPEC 19.1).
 
 pub mod contract;
+pub mod credential;
 pub mod doctor;
 pub mod failpoint;
 pub mod host;

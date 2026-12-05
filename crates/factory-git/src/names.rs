@@ -92,8 +92,9 @@ fn valid_branch(name: &str) -> bool {
         })
 }
 
-/// Where a mirror is fetched from: an `https://` URL or the absolute path of
-/// a local repository, which stands in for GitHub in a test.
+/// Where a mirror is fetched from and a candidate pushed to: an `https://`
+/// URL, or, standing in for GitHub in a test, the absolute path of a local
+/// repository or an `http://` URL on the loopback address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Remote(OsString);
 
@@ -106,6 +107,29 @@ impl Remote {
     pub fn https(url: &str) -> Result<Self, Error> {
         let rest = url.strip_prefix("https://").unwrap_or_default();
         if rest.is_empty()
+            || url
+                .bytes()
+                .any(|byte| byte.is_ascii_control() || byte == b' ')
+        {
+            Err(Error::Remote(url.to_owned()))
+        } else {
+            Ok(Self(url.into()))
+        }
+    }
+
+    /// An `http://` URL on the loopback address, `127.0.0.1`, with a port:
+    /// the Git transport of `fake-github` in a test (19.4). git sends a
+    /// credential over plain HTTP only to this host.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Remote`] where `url` is not such a URL.
+    pub fn loopback(url: &str) -> Result<Self, Error> {
+        let rest = url.strip_prefix("http://127.0.0.1:").unwrap_or_default();
+        let (port, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if port.is_empty()
+            || !port.bytes().all(|byte| byte.is_ascii_digit())
+            || path.is_empty()
             || url
                 .bytes()
                 .any(|byte| byte.is_ascii_control() || byte == b' ')
@@ -201,6 +225,24 @@ mod tests {
             Branch::new("factory/issue-42").unwrap().full(),
             "refs/heads/factory/issue-42"
         );
+    }
+
+    #[test]
+    fn a_loopback_remote_is_http_on_127_0_0_1_with_a_port_and_a_path() {
+        assert!(Remote::loopback("http://127.0.0.1:8080/owner/repo.git").is_ok());
+        for url in [
+            "http://127.0.0.1/owner/repo.git",
+            "http://127.0.0.1:80",
+            "http://127.0.0.1:80/",
+            "http://127.0.0.1:x/a",
+            "http://localhost:80/a",
+            "http://127.0.0.10:80/a",
+            "https://127.0.0.1:80/a",
+            "http://127.0.0.1:80/a b",
+            "http://github.com/owner/repo.git",
+        ] {
+            assert!(Remote::loopback(url).is_err(), "{url}");
+        }
     }
 
     #[test]

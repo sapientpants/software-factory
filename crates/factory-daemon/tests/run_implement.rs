@@ -240,6 +240,10 @@ struct World {
     upstream: PathBuf,
     /// The head of its default branch, which is the claim's `base_sha`.
     head: String,
+    /// Whether the host's git reaches the bare repository through the Git
+    /// transport of `fake-github`, with `sf`'s credential helper, and not by
+    /// its path ([`World::over_http`]).
+    http: bool,
 }
 
 impl Drop for World {
@@ -301,6 +305,9 @@ impl World {
             .map(|(path, bytes)| (*path, Entry::File(bytes)))
             .collect();
         fake.commit_as(SCRATCH, &head, &entries);
+        // 19.4: the branches live in the repository that the host pushes
+        // to.
+        fake.attach_git(SCRATCH, &upstream);
         let operator = Actor::user("sapientpants", 305_936);
         fake.set_role(SCRATCH, &operator, "admin");
         Self {
@@ -312,7 +319,55 @@ impl World {
             key: file,
             upstream,
             head,
+            http: false,
         }
+    }
+
+    /// The world with the host's git reaching the bare repository through
+    /// the Git transport of `fake-github`, which asks a push for the
+    /// installation token, with this binary as `sf`'s credential helper
+    /// (13.5). Every git command of the host, and the helper, appends its
+    /// arguments and its environment to [`World::dump`].
+    fn over_http(mut self) -> Self {
+        self.http = true;
+        self
+    }
+
+    /// Where the git commands and the credential helper of a world
+    /// [`World::over_http`] dump their arguments and environment.
+    fn dump(&self) -> PathBuf {
+        self.dir.join("dump")
+    }
+
+    /// The git that the host runs, and the remote that it reaches.
+    fn git_and_remote(&self) -> (GitCli, Remote) {
+        if !self.http {
+            return (
+                GitCli::new(git_program()),
+                Remote::path(&self.upstream).unwrap(),
+            );
+        }
+        let dump = self.dump();
+        let wrapper = self.dir.join("git-dumping");
+        executable(
+            &wrapper,
+            &format!(
+                "#!/bin/sh
+                 {{ printf 'argv:'; for arg in \"$@\"; do printf ' %s' \"$arg\"; done; \
+                 printf '\\n'; env; printf '\\n'; }} >> '{}'
+                 SF_TEST_DUMP='{}'
+export SF_TEST_DUMP
+exec '{}' \"$@\"
+",
+                dump.display(),
+                dump.display(),
+                git_program().display(),
+            ),
+        );
+        (
+            GitCli::new(wrapper).with_credential_helper(std::env::current_exe().unwrap()),
+            Remote::loopback(&format!("{}/{SCRATCH}.git", self.fake.url())).unwrap(),
+        )
     }
 
     fn data_dir(&self) -> PathBuf {
@@ -355,9 +410,14 @@ impl World {
 
     /// An issue of the operator's, approved.
     fn approved(&self) -> u64 {
+        self.approved_with("Do the thing", BODY)
+    }
+
+    /// An issue of the operator's with `title` and `body`, approved.
+    fn approved_with(&self, title: &str, body: &str) -> u64 {
         let number = self
             .fake
-            .open_issue(SCRATCH, Some(&self.operator), "Do the thing", BODY);
+            .open_issue(SCRATCH, Some(&self.operator), title, body);
         self.fake.advance(Duration::from_secs(1));
         self.timer.advance(Duration::from_secs(1));
         self.fake.change_issue(
@@ -442,11 +502,8 @@ impl World {
         shutdown: &CancellationToken,
     ) -> Report {
         let target = Target::parse(&format!("{SCRATCH}#{number}")).unwrap();
-        let git = GitCli::new(git_program());
-        let upstream = self.upstream.clone();
-        let remote = move |_: &factory_github::app::Repository| {
-            Remote::path(&upstream).map_err(|error| error.to_string())
-        };
+        let (git, remote) = self.git_and_remote();
+        let remote = move |_: &factory_github::app::Repository| Ok(remote.clone());
         run::run(
             config,
             &target,
@@ -738,14 +795,6 @@ fn implemented(status: &str, questions: &[&str]) -> Value {
 fn session(report: &Report) -> &SessionReport {
     match &report.outcome {
         Outcome::Implemented { session, .. }
-        | Outcome::Verified {
-            captured:
-                Some(run::Capture {
-                    session: Some((_, session)),
-                    ..
-                }),
-            ..
-        }
         | Outcome::Returned {
             session: Some(session),
             ..
@@ -754,6 +803,10 @@ fn session(report: &Report) -> &SessionReport {
             halt: Halt::NeedsHuman { session, .. },
             ..
         } => session,
+        Outcome::Published {
+            verified: Some(verified),
+            ..
+        } => captured_session(verified).unwrap_or_else(|| panic!("{}", report.text())),
         other => panic!("{other:?}\n{}", report.text()),
     }
 }
@@ -763,19 +816,38 @@ fn session(report: &Report) -> &SessionReport {
 /// nothing changed (ORCH-10).
 fn succeeded(report: &Report) -> &SessionReport {
     match &report.outcome {
-        Outcome::Verified {
-            captured:
-                Some(run::Capture {
-                    session: Some((_, session)),
-                    ..
-                }),
-            ..
-        }
-        | Outcome::Returned {
+        Outcome::Returned {
             cause: Return::Unchanged,
             session: Some(session),
             ..
         } => session,
+        Outcome::Published {
+            verified: Some(verified),
+            ..
+        } => captured_session(verified).unwrap_or_else(|| panic!("{}", report.text())),
+        other => panic!("{other:?}\n{}", report.text()),
+    }
+}
+
+/// The session whose work the capture of `verified` took, where this `sf
+/// run` ran it.
+fn captured_session(verified: &run::Verified) -> Option<&SessionReport> {
+    verified
+        .captured
+        .as_ref()
+        .and_then(|captured| captured.session.as_ref())
+        .map(|(_, session)| session)
+}
+
+/// The verify of a run that this `sf run` verified and then published, and
+/// the stage that the run stands at.
+fn verified(report: &Report) -> (&run::Verified, Stage) {
+    match &report.outcome {
+        Outcome::Published {
+            verified: Some(verified),
+            stage,
+            ..
+        } => (&**verified, *stage),
         other => panic!("{other:?}\n{}", report.text()),
     }
 }
@@ -857,24 +929,26 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
 
         let report = world.run(&config, number).await;
 
-        let Outcome::Verified {
+        let (
+            run::Verified {
+                candidate,
+                tree,
+                flags,
+                captured:
+                    Some(run::Capture {
+                        seq,
+                        session: Some((summary, _)),
+                    }),
+                ..
+            },
             stage,
-            candidate,
-            tree,
-            flags,
-            captured:
-                Some(run::Capture {
-                    seq,
-                    session: Some((summary, _)),
-                }),
-            ..
-        } = &report.outcome
+        ) = verified(&report)
         else {
             panic!("{:?}\n{}", report.outcome, report.text());
         };
         // 11.3: `src/new.rs` draws no rule; verify passes, and the run
         // stands at `publish` (11.2).
-        assert_eq!(*stage, Stage::Publish);
+        assert_eq!(stage, Stage::Ci);
         assert_eq!(*flags, Some(Vec::new()));
         assert_eq!(*seq, 1);
         assert_eq!(summary, "Did the thing.");
@@ -945,7 +1019,8 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
             })
         );
         assert_eq!(row.captured_tree.as_ref(), Some(tree));
-        assert_eq!(row.pushed_head, None);
+        // The run goes on to publish, which pushed the candidate (8.5).
+        assert_eq!(row.pushed_head.as_ref(), Some(candidate));
         assert!(
             !writes(&world)
                 .iter()
@@ -1020,7 +1095,7 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
         assert_eq!(spend[0].activity, activity(0));
         assert_eq!(spend[0].usage.input_tokens, 100);
         let run = store.run(RUN).unwrap().unwrap();
-        assert_eq!(run.stage, Stage::Publish);
+        assert_eq!(run.stage, Stage::Ci);
         assert_eq!(run.hit, None);
         assert_eq!(run.spend.input_tokens, 100);
         assert_eq!(run.feedback, None);
@@ -1073,7 +1148,8 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
         )
         .unwrap();
         assert_eq!(stage["status"], "success");
-        assert_eq!(report.exit_code(), ExitCode::FAILURE);
+        // ORCH-12: a build of M1a ends its pipeline at `ci`, with 0.
+        assert_eq!(report.exit_code(), ExitCode::SUCCESS);
         // What the operator is told: the stage, the summary and where the
         // session left its records.
         let text = report.text();
@@ -1082,7 +1158,9 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
             format!("built the candidate {}", candidate.0),
             "(stage execution 1)".to_owned(),
             "passed".to_owned(),
-            "`publish`".to_owned(),
+            "`ci`".to_owned(),
+            "the draft pull request #2 is created".to_owned(),
+            format!("pull request: https://github.com/{SCRATCH}/pull/2"),
             format!("tree: {}", tree.0),
             "summary: Did the thing.".to_owned(),
             format!("session: {} (stage execution 0)", session.uuid),
@@ -1099,21 +1177,25 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
             assert!(text.contains(&part), "{part}\n{text}");
         }
         let json = json(&report);
-        assert_eq!(json["ok"], false);
-        assert_eq!(json["outcome"], "verified");
-        assert_eq!(json["stage"], "publish");
-        assert_eq!(json["capture_seq"], 1);
-        assert_eq!(json["flags"], json!([]));
-        assert_eq!(json["candidate"], candidate.0.as_str());
-        assert_eq!(json["tree"], tree.0.as_str());
-        assert_eq!(json["summary"], "Did the thing.");
-        assert_eq!(json["session"]["seq"], 0);
-        assert_eq!(json["session"]["session_id"], session.uuid.as_str());
-        assert_eq!(json["session"]["denied_requests"], 0);
-        assert_eq!(json["session"]["events"], dirs.events().to_str().unwrap());
-        assert_eq!(json["session"]["stderr"], session.stderr.to_str().unwrap());
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["outcome"], "published");
+        assert_eq!(json["stage"], "ci");
+        assert_eq!(json["pull_request"], 2);
+        assert_eq!(json["head"], candidate.0.as_str());
+        assert_eq!(json["created"], true);
+        let ran = &json["verified"];
+        assert_eq!(ran["capture_seq"], 1);
+        assert_eq!(ran["flags"], json!([]));
+        assert_eq!(ran["candidate"], candidate.0.as_str());
+        assert_eq!(ran["tree"], tree.0.as_str());
+        assert_eq!(ran["summary"], "Did the thing.");
+        assert_eq!(ran["session"]["seq"], 0);
+        assert_eq!(ran["session"]["session_id"], session.uuid.as_str());
+        assert_eq!(ran["session"]["denied_requests"], 0);
+        assert_eq!(ran["session"]["events"], dirs.events().to_str().unwrap());
+        assert_eq!(ran["session"]["stderr"], session.stderr.to_str().unwrap());
         assert_eq!(
-            json["session"]["denied_log"],
+            ran["session"]["denied_log"],
             dirs.root.join("logs/denied.jsonl").to_str().unwrap()
         );
         // 9.3: the implementer's target directory of the run.
@@ -1883,10 +1965,13 @@ fn a_capture_over_its_timeout_stops_the_run_and_the_next_starts_capture_over() {
 
         let report = world.run(&world.config(""), number).await;
 
-        let Outcome::Verified {
-            captured: Some(run::Capture { seq, session }),
-            ..
-        } = &report.outcome
+        let (
+            run::Verified {
+                captured: Some(run::Capture { seq, session }),
+                ..
+            },
+            _,
+        ) = verified(&report)
         else {
             panic!("{:?}\n{}", report.outcome, report.text());
         };
@@ -1920,11 +2005,14 @@ fn killed_during_capture_the_next_run_reaps_it_and_captures_again() {
 
         assert_eq!(report.reaped.len(), 1, "{}", report.text());
         assert_eq!(report.reaped[0].activity, activity(1));
-        let Outcome::Verified {
-            candidate,
-            captured: Some(run::Capture { seq, .. }),
-            ..
-        } = &report.outcome
+        let (
+            run::Verified {
+                candidate,
+                captured: Some(run::Capture { seq, .. }),
+                ..
+            },
+            _,
+        ) = verified(&report)
         else {
             panic!("{:?}\n{}", report.outcome, report.text());
         };
@@ -1934,7 +2022,10 @@ fn killed_during_capture_the_next_run_reaps_it_and_captures_again() {
             world.store().activity(activity(1)).unwrap().unwrap().state,
             ActivityState::Abandoned { .. }
         ));
-        assert_eq!(writes(&world), written);
+        assert_eq!(
+            writes(&world),
+            [written.clone(), published_writes(2)].concat()
+        );
     });
 }
 
@@ -1974,14 +2065,16 @@ fn a_capture_cut_off_after_a_return_is_made_again_from_the_last_tree() {
         let number = world.approved();
         world.script(&[echo(), result(&implemented("success", &[]))]);
         let config = world.config("");
-        let Outcome::Verified {
-            candidate: first,
-            tree: first_tree,
-            ..
-        } = world.run(&config, number).await.outcome
-        else {
-            panic!("no first candidate");
-        };
+        let first_report = world.run(&config, number).await;
+        let (
+            run::Verified {
+                candidate: first,
+                tree: first_tree,
+                ..
+            },
+            _,
+        ) = verified(&first_report);
+        let (first, first_tree) = (first.clone(), first_tree.clone());
         // The return of a failed gate as step 3 of ORCH-10 writes it: at
         // `implement`, with no candidate and with the tree that the
         // workspace was captured from.
@@ -2015,12 +2108,12 @@ fn a_capture_cut_off_after_a_return_is_made_again_from_the_last_tree() {
 
         let report = world.run(&config, number).await;
 
-        let Outcome::Verified {
-            candidate, tree, ..
-        } = &report.outcome
-        else {
-            panic!("{:?}\n{}", report.outcome, report.text());
-        };
+        let (
+            run::Verified {
+                candidate, tree, ..
+            },
+            _,
+        ) = verified(&report);
         assert_ne!(*candidate, first);
         let dirs = world.run_dir();
         assert_eq!(
@@ -2074,6 +2167,21 @@ fn nothing_published(world: &World) {
             .iter()
             .all(|write| write.ends_with("/git/refs") || write.contains("/labels")),
         "{written:?}"
+    );
+    assert_eq!(world.fake.pull_requests(SCRATCH), []);
+    // No push: every work branch is where the claim created it.
+    let heads = git(
+        &world.upstream,
+        &[
+            "for-each-ref",
+            "--format=%(objectname)",
+            "refs/heads/factory/",
+        ],
+    );
+    assert!(
+        heads.lines().all(|head| head == world.head),
+        "{heads} {}",
+        world.head
     );
 }
 
@@ -2306,15 +2414,16 @@ fn a_flag_goes_into_the_journal_with_its_listing_and_the_run_goes_on() {
 
         let report = world.run(&world.config(""), number).await;
 
-        let Outcome::Verified {
+        let (
+            run::Verified {
+                flags: Some(flags), ..
+            },
             stage,
-            flags: Some(flags),
-            ..
-        } = &report.outcome
+        ) = verified(&report)
         else {
             panic!("{:?}\n{}", report.outcome, report.text());
         };
-        assert_eq!(*stage, Stage::Publish);
+        assert_eq!(stage, Stage::Ci);
         assert_eq!(flags.len(), 2, "{flags:?}");
         assert_eq!(flags[0].rule, "protected path");
         // VAL-5f: the link with its target, and nothing left out.
@@ -2355,10 +2464,45 @@ fn a_flag_goes_into_the_journal_with_its_listing_and_the_run_goes_on() {
         assert_eq!(findings[51], "clippy.toml (clippy.toml)");
         assert_eq!(rule["listing"]["left_out"], 1);
         let row = run_row(&world);
-        assert_eq!(row.stage, Stage::Publish);
+        assert_eq!(row.stage, Stage::Ci);
         assert!(row.candidate.is_some());
         assert_eq!(row.rounds.verify, 0);
-        nothing_published(&world);
+        // VAL-3, VAL-14a: the pull request carries the label of a flag and
+        // the listing of each rule, in a fence, with the count of what the
+        // listing left out after it.
+        let pulls = world.fake.pull_requests(SCRATCH);
+        assert_eq!(pulls.len(), 1, "{pulls:?}");
+        let pull = &pulls[0];
+        assert_eq!(
+            pull.labels,
+            ["factory:origin", "factory:protected-change"],
+            "{pull:?}"
+        );
+        let body = &pull.body;
+        assert!(body.contains("## Integrity flags"), "{body}");
+        assert!(body.contains("The rule `protected path`:"), "{body}");
+        assert!(
+            body.contains(
+                "```agent-output\nclippy.toml (1)\n.claude/** (51)\nclippy.toml (clippy.toml)\n"
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains("\nand 1 more, which the journal holds.\n"),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "The rule `symbolic link`:\n\n```agent-output\nlib-link -> src/lib.rs\n```\n"
+            ),
+            "{body}"
+        );
+        assert!(body.starts_with("## Integrity flags\n"), "{body}");
+        assert!(!body.contains("and 0 more"), "{body}");
+        assert!(
+            body.contains("| Integrity | flagged, stage execution 2 |"),
+            "{body}"
+        );
     });
 }
 
@@ -2557,13 +2701,8 @@ fn killed_during_verify_the_next_run_reaps_it_and_verifies_on_a_new_export() {
 
         assert_eq!(report.reaped.len(), 1, "{}", report.text());
         assert_eq!(report.reaped[0].activity, activity(2));
-        let Outcome::Verified {
-            stage, seq, export, ..
-        } = &report.outcome
-        else {
-            panic!("{:?}\n{}", report.outcome, report.text());
-        };
-        assert_eq!(*stage, Stage::Publish);
+        let (run::Verified { seq, export, .. }, stage) = verified(&report);
+        assert_eq!(stage, Stage::Ci);
         assert_eq!(*seq, 3);
         assert_eq!(*export, dirs.exec().join("3/export"));
         assert!(export.join("src/new.rs").exists());
@@ -2572,7 +2711,10 @@ fn killed_during_verify_the_next_run_reaps_it_and_verifies_on_a_new_export() {
             ActivityState::Abandoned { .. }
         ));
         assert_eq!(run_row(&world).rounds.verify, 0);
-        assert_eq!(writes(&world), written);
+        assert_eq!(
+            writes(&world),
+            [written.clone(), published_writes(2)].concat()
+        );
     });
 }
 
@@ -2657,15 +2799,15 @@ fn a_verify_that_starts_again_runs_on_the_candidates_bytes_in_a_new_export() {
 
         let report = world.run(&world.config(""), number).await;
 
-        let Outcome::Verified {
-            seq,
-            export,
-            candidate,
-            ..
-        } = &report.outcome
-        else {
-            panic!("{:?}\n{}", report.outcome, report.text());
-        };
+        let (
+            run::Verified {
+                seq,
+                export,
+                candidate,
+                ..
+            },
+            _,
+        ) = verified(&report);
         assert_eq!(*seq, 3);
         // Every path of the candidate, and nothing else.
         let mut paths = Vec::new();
@@ -2752,7 +2894,7 @@ fn without_a_token_file_the_integrity_check_does_not_run() {
         world.script(&[echo(), result(&implemented("success", &[]))]);
         let report = world.run(&world.config(""), number).await;
         assert!(
-            matches!(report.outcome, Outcome::Verified { .. }),
+            matches!(report.outcome, Outcome::Published { .. }),
             "{}",
             report.text()
         );
@@ -2833,6 +2975,16 @@ fn writes(world: &World) -> Vec<String> {
         .filter(|request| !request.path.ends_with("/access_tokens"))
         .map(|request| format!("{} {}", request.method, request.path))
         .collect()
+}
+
+/// The REST writes of a publish that creates the pull request `pull`, after
+/// the push, which goes to the bare repository (19.4): the create, and the
+/// label of 5.6.
+fn published_writes(pull: u64) -> Vec<String> {
+    vec![
+        format!("POST /repos/{SCRATCH}/pulls"),
+        format!("POST /repos/{SCRATCH}/issues/{pull}/labels"),
+    ]
 }
 
 /// Waits, for at most 10 s, until no process of the fake agent is left.
@@ -3203,6 +3355,456 @@ fn sigint_before_the_claim_claims_nothing() {
     });
 }
 
+// `publish` (9.4, 8.5, ORCH-7, ORCH-12).
+
+/// The branch of the issue `number`.
+fn work_branch(number: u64) -> String {
+    format!("factory/issue-{number}")
+}
+
+/// The requests that `fake-github` received of `method` to a path that ends
+/// with `end`.
+fn requests_to(world: &World, method: &str, end: &str) -> usize {
+    world
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == method)
+        .filter(|request| {
+            request
+                .path
+                .split('?')
+                .next()
+                .unwrap_or_default()
+                .ends_with(end)
+        })
+        .count()
+}
+
+/// 9.4, 8.5, VAL-14a, ORCH-12: a candidate that verify passed is pushed to
+/// the work branch, and one draft pull request is opened for it with the
+/// generated title, the cut of the template as its body and `factory:origin`.
+/// The run stands at `ci` and `sf run` exits with 0; run again, it reports
+/// the pull request and writes nothing.
+fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
+    within(async {
+        let world = World::new("pub", &[ADD_FILE]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let config = world.config("");
+
+        let report = world.run(&config, number).await;
+
+        let Outcome::Published {
+            stage,
+            published,
+            verified: Some(verified),
+            ..
+        } = &report.outcome
+        else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(*stage, Stage::Ci);
+        assert_eq!(report.exit_code(), ExitCode::SUCCESS);
+        let candidate = &verified.candidate;
+        let branch = work_branch(number);
+        assert_eq!(
+            world.fake.branch(SCRATCH, &branch).as_deref(),
+            Some(candidate.0.as_str())
+        );
+        assert_eq!(published.head.as_ref(), Some(candidate));
+        assert!(published.now && published.created, "{published:?}");
+        let pulls = world.fake.pull_requests(SCRATCH);
+        assert_eq!(pulls.len(), 1, "{pulls:?}");
+        let pull = &pulls[0];
+        assert_eq!(pull.number, published.pull_request);
+        assert!(pull.draft, "{pull:?}");
+        assert_eq!(pull.head, branch);
+        assert_eq!(pull.base, "main");
+        assert_eq!(pull.title, "Do the thing");
+        assert_eq!(pull.labels, ["factory:origin"]);
+        let body = &pull.body;
+        assert!(
+            body.starts_with(&format!(
+                "## Outcome\n\n```agent-output\nIt works.\n```\n\nCloses #{number}\n"
+            )),
+            "{body}"
+        );
+        for part in [
+            "| Risk | ".to_owned(),
+            "| Tier | ".to_owned(),
+            "| Integrity | passed, stage execution 2 |".to_owned(),
+            "| Verify | passed, stage execution 2 |".to_owned(),
+            format!("| Run | `{}` |", run::run_id_text(RUN)),
+            format!("| Factory version | {} |", env!("CARGO_PKG_VERSION")),
+        ] {
+            assert!(body.contains(&part), "{part}\n{body}");
+        }
+        assert!(!body.contains("Integrity flags"), "{body}");
+        // ORCH-6: the row holds the head pushed and the pull request.
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::Ci);
+        assert_eq!(row.pull_request, Some(pull.number));
+        assert_eq!(row.pushed_head.as_ref(), Some(candidate));
+        // ORCH-7: each write has its result event, in the order asked.
+        let completed: Vec<Value> = events(&world)
+            .into_iter()
+            .filter(|(kind, detail)| kind == "write_completed" && detail["effect"].is_u64())
+            .map(|(_, detail)| detail)
+            .filter(|detail| detail["write"] == "push" || detail["write"] == "upsert_pull_request")
+            .collect();
+        assert_eq!(completed.len(), 2, "{completed:?}");
+        assert_eq!(completed[0]["write"], "push");
+        assert_eq!(completed[0]["outcome"], "succeeded");
+        assert_eq!(completed[0]["from"], world.head.as_str());
+        assert_eq!(completed[1]["created"], true);
+        assert_eq!(completed[1]["labels"], json!(["factory:origin"]));
+        let text = report.text();
+        assert!(
+            text.contains(&format!(
+                "the candidate is pushed to `{branch}`, and the draft pull request #{} is created",
+                pull.number
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "pull request: https://github.com/{SCRATCH}/pull/{}",
+                pull.number
+            )),
+            "{text}"
+        );
+
+        // ORCH-12: run again, it reports the pull request and writes nothing.
+        let written = writes(&world);
+        let again = world.run(&config, number).await;
+        let Outcome::Published {
+            published,
+            verified: None,
+            ..
+        } = &again.outcome
+        else {
+            panic!("{:?}\n{}", again.outcome, again.text());
+        };
+        assert!(!published.now);
+        assert_eq!(published.pull_request, pull.number);
+        assert_eq!(again.exit_code(), ExitCode::SUCCESS);
+        assert!(
+            again.text().contains("is published already"),
+            "{}",
+            again.text()
+        );
+        assert_eq!(writes(&world), written);
+        assert_eq!(world.fake.pull_requests(SCRATCH).len(), 1);
+    });
+}
+
+/// 19.4, ORCH-7: `sf run` killed with SIGKILL between verify and publish and
+/// after each external write of `publish`, and run again, publishes once:
+/// the push finds the candidate pushed, and the lookup by the head branch
+/// finds the pull request, whose body it writes again. `fake-github` holds
+/// one pull request, with its label added once.
+fn killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request() {
+    for (tag, failpoint) in [
+        ("kp-0", "verify-ended"),
+        ("kp-1", "push"),
+        ("kp-2", "create-pull-request"),
+        ("kp-3", "add-pull-request-labels"),
+    ] {
+        within(async {
+            let world = World::new(tag, &[ADD_FILE]);
+            let number = world.approved();
+            world.script(&[echo(), result(&implemented("success", &[]))]);
+            world.for_sf_run(number);
+
+            let status = world.sf_run_process(Some(failpoint)).await;
+
+            assert_eq!(
+                std::os::unix::process::ExitStatusExt::signal(&status),
+                Some(9),
+                "{failpoint}: {status:?}"
+            );
+            assert_eq!(run_row(&world).stage, Stage::Publish, "{failpoint}");
+
+            let report = world.run(&world.config(""), number).await;
+
+            let Outcome::Published { published, .. } = &report.outcome else {
+                panic!("{failpoint}: {:?}\n{}", report.outcome, report.text());
+            };
+            let made_before =
+                matches!(failpoint, "create-pull-request" | "add-pull-request-labels");
+            assert_eq!(published.created, !made_before, "{failpoint}");
+            let row = run_row(&world);
+            assert_eq!(row.stage, Stage::Ci, "{failpoint}");
+            let candidate = row.candidate.unwrap().sha;
+            assert_eq!(
+                world.fake.branch(SCRATCH, &work_branch(number)),
+                Some(candidate.0),
+                "{failpoint}"
+            );
+            let pulls = world.fake.pull_requests(SCRATCH);
+            assert_eq!(pulls.len(), 1, "{failpoint}: {pulls:?}");
+            assert_eq!(pulls[0].labels, ["factory:origin"], "{failpoint}");
+            assert_eq!(
+                world.fake.label_changes(SCRATCH, pulls[0].number).len(),
+                1,
+                "{failpoint}"
+            );
+            assert_eq!(requests_to(&world, "POST", "/pulls"), 1, "{failpoint}");
+            // 8.5: the labels are read first, and a label is added once.
+            assert_eq!(
+                requests_to(
+                    &world,
+                    "POST",
+                    &format!("/issues/{}/labels", pulls[0].number)
+                ),
+                1,
+                "{failpoint}"
+            );
+            assert_eq!(
+                requests_to(&world, "PATCH", &format!("/pulls/{}", pulls[0].number)),
+                usize::from(made_before),
+                "{failpoint}"
+            );
+        });
+    }
+}
+
+/// 8.5, ORCH-9, ORCH-11: a head of the work branch that the factory did not
+/// push is a foreign commit. Nothing is pushed over it, no pull request is
+/// written, and the run keeps the stage `publish`.
+fn a_foreign_commit_on_the_work_branch_stops_the_push() {
+    within(async {
+        let world = World::new("pub-for", &[ADD_FILE]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.for_sf_run(number);
+        world.sf_run_process(Some("verify-ended")).await;
+        let tree = format!("{}^{{tree}}", world.head);
+        let foreign = git(
+            &world.upstream,
+            &[
+                "commit-tree",
+                "-p",
+                &world.head,
+                "-m",
+                "someone else's",
+                &tree,
+            ],
+        );
+        let branch = work_branch(number);
+        world.fake.set_branch(SCRATCH, &branch, &foreign);
+
+        let report = world.run(&world.config(""), number).await;
+
+        let Outcome::Stopped {
+            stage,
+            stop: run::WriteStop::ForeignCommit { sha, .. },
+            ..
+        } = &report.outcome
+        else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(*stage, Stage::Publish);
+        assert_eq!(
+            sha.as_ref().map(|sha| sha.0.as_str()),
+            Some(foreign.as_str())
+        );
+        assert_eq!(report.exit_code(), ExitCode::FAILURE);
+        assert_eq!(world.fake.branch(SCRATCH, &branch), Some(foreign.clone()));
+        assert_eq!(world.fake.pull_requests(SCRATCH), []);
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::Publish);
+        assert_eq!(row.pushed_head, None);
+        let text = report.text();
+        assert!(
+            text.contains("a commit that the factory did not push"),
+            "{text}"
+        );
+        assert!(text.contains("cancel the run"), "{text}");
+    });
+}
+
+/// GH-22, 8.6, ORCH-11: a push that GitHub refuses stops the run with the
+/// lines that git printed from the remote, which name the rule; nothing is
+/// published, and the run keeps the stage `publish`. Once the cause is gone,
+/// the next `sf run` publishes.
+fn a_push_that_github_refuses_stops_the_run_with_its_lines() {
+    within(async {
+        let world = World::new("pub-ref", &[ADD_FILE]).over_http();
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let rule = format!(
+            "GH013: Repository rule violations found for refs/heads/{}.",
+            work_branch(number)
+        );
+        world
+            .fake
+            .refuse_push(SCRATCH, &[&rule, "- Cannot update this protected ref."])
+            .unwrap();
+        let config = world.config("");
+
+        let report = world.run(&config, number).await;
+
+        let Outcome::Stopped {
+            stage,
+            stop: run::WriteStop::PushRefused { lines, .. },
+            ..
+        } = &report.outcome
+        else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(*stage, Stage::Publish);
+        assert_eq!(lines[0], rule, "{lines:?}");
+        assert_eq!(lines[1], "- Cannot update this protected ref.", "{lines:?}");
+        assert!(
+            lines.last().unwrap().contains("[remote rejected]"),
+            "{lines:?}"
+        );
+        assert_eq!(report.exit_code(), ExitCode::FAILURE);
+        let text = report.text();
+        assert!(text.contains("GitHub refused the push"), "{text}");
+        assert!(text.contains(&rule), "{text}");
+        assert_eq!(
+            world.fake.branch(SCRATCH, &work_branch(number)),
+            Some(world.head.clone())
+        );
+        assert_eq!(world.fake.pull_requests(SCRATCH), []);
+        assert_eq!(run_row(&world).stage, Stage::Publish);
+
+        // ORCH-11: the cause removed, `sf run` starts `publish` over.
+        let again = world.run(&config, number).await;
+        assert!(
+            matches!(again.outcome, Outcome::Published { .. }),
+            "{}",
+            again.text()
+        );
+    });
+}
+
+/// 13.5: the installation token reaches `git push` through the credential
+/// helper of `sf` alone. Every git command of the host and the helper dump
+/// their arguments and environment while they run, and no token is in what
+/// they dumped; the push carried the token to `fake-github`.
+fn the_installation_token_reaches_the_push_through_the_credential_helper_alone() {
+    within(async {
+        let world = World::new("pub-tok", &[ADD_FILE]).over_http();
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+
+        let report = world.run(&world.config(""), number).await;
+
+        assert!(
+            matches!(report.outcome, Outcome::Published { .. }),
+            "{}",
+            report.text()
+        );
+        let dump = std::fs::read_to_string(world.dump()).unwrap();
+        assert!(dump.contains("argv: -c"), "{dump}");
+        assert!(dump.contains(" push --porcelain"), "{dump}");
+        assert!(
+            dump.contains(&format!(" {} ", factory_daemon::credential::SUBCOMMAND)),
+            "{dump}"
+        );
+        let issued = world.fake.issued();
+        assert!(!issued.is_empty());
+        for token in issued {
+            assert!(!dump.contains(&token.token), "the dump holds a token");
+        }
+        let pushes: Vec<_> = world
+            .fake
+            .requests()
+            .into_iter()
+            .filter(|request| request.path.ends_with("/git-receive-pack"))
+            .collect();
+        assert!(!pushes.is_empty());
+        assert!(
+            pushes
+                .iter()
+                .all(|push| push.credential == factory_testkit::fake_github::Credential::Token),
+            "{pushes:?}"
+        );
+    });
+}
+
+/// SEC-13, 19.4: an issue whose title holds the value, and one whose outcome
+/// does, each stop their run at the write of the pull request, which
+/// `fake-github` does not receive. The candidate holds no hit and was pushed
+/// before it. The report names the place and holds the value nowhere, and a
+/// run that the hit stopped starts no stage when `sf run` is run again.
+fn a_value_in_the_title_or_the_outcome_stops_the_write_of_the_pull_request() {
+    let in_outcome = BODY.replace("It works.", &format!("It works with {TOKEN}."));
+    for (tag, title, body, place) in [
+        (
+            "hit-ttl",
+            format!("Do the thing {TOKEN}"),
+            BODY.to_owned(),
+            "the title of the pull request",
+        ),
+        (
+            "hit-out",
+            "Do the thing".to_owned(),
+            in_outcome,
+            "the body of the pull request",
+        ),
+    ] {
+        within(async {
+            let world = World::new(tag, &[ADD_FILE]);
+            let number = world.approved_with(&title, &body);
+            world.script(&[echo(), result(&implemented("success", &[]))]);
+            let config = world.config("");
+
+            let report = world.run(&config, number).await;
+
+            let Outcome::Halted {
+                stage,
+                halt: Halt::Hit { places },
+                ..
+            } = &report.outcome
+            else {
+                panic!("{tag}: {:?}\n{}", report.outcome, report.text());
+            };
+            assert_eq!(*stage, Stage::Publish, "{tag}");
+            assert_eq!(places, &[place], "{tag}");
+            assert_eq!(world.fake.pull_requests(SCRATCH), [], "{tag}");
+            assert_eq!(requests_to(&world, "POST", "/pulls"), 0, "{tag}");
+            let row = run_row(&world);
+            assert_eq!(row.stage, Stage::Publish, "{tag}");
+            assert_eq!(row.hit.as_deref(), Some(place), "{tag}");
+            // The candidate was pushed before the write, and holds no hit.
+            let candidate = row.candidate.unwrap().sha;
+            assert_eq!(
+                world.fake.branch(SCRATCH, &work_branch(number)),
+                Some(candidate.0.clone()),
+                "{tag}"
+            );
+            assert_eq!(row.pushed_head, Some(candidate), "{tag}");
+            for text in [report.text(), report.json()] {
+                assert!(!text.contains(TOKEN), "{tag}: {text}");
+                assert!(text.contains(place), "{tag}: {text}");
+            }
+            assert_eq!(report.exit_code(), ExitCode::FAILURE);
+
+            // SEC-13: run again, it reports the hit and starts nothing.
+            let written = writes(&world);
+            let again = world.run(&config, number).await;
+            assert!(
+                matches!(
+                    &again.outcome,
+                    Outcome::Halted {
+                        halt: Halt::Hit { .. },
+                        ..
+                    }
+                ),
+                "{tag}: {}",
+                again.text()
+            );
+            assert_eq!(writes(&world), written, "{tag}");
+            assert_eq!(world.fake.pull_requests(SCRATCH), [], "{tag}");
+        });
+    }
+}
+
 /// The variable that makes this binary the `sf run` that a test kills. It
 /// holds the directory of the world, which holds `config.toml`, `target`,
 /// `api`, `upstream` and the fake agent's files.
@@ -3409,7 +4011,7 @@ fn killed_during_implement_leaves_no_worker_and_the_next_run_reaps_it() {
         assert_eq!(report.reaped[0].activity, activity(0));
         // The file that the first session left is captured.
         assert!(
-            matches!(report.outcome, Outcome::Verified { .. }),
+            matches!(report.outcome, Outcome::Published { .. }),
             "{}",
             report.text()
         );
@@ -3430,7 +4032,10 @@ fn killed_during_implement_leaves_no_worker_and_the_next_run_reaps_it() {
             ActivityState::Abandoned { .. }
         ));
         // `fake-github` holds nothing new (19.4).
-        assert_eq!(writes(&world), written);
+        assert_eq!(
+            writes(&world),
+            [written.clone(), published_writes(2)].concat()
+        );
     });
 }
 
@@ -3482,7 +4087,7 @@ mod linux {
     use std::time::Duration;
 
     use super::{
-        Agent, Outcome, Path, RUN, Stage, World, git, implemented, json, result, run, within,
+        Agent, Path, RUN, Stage, World, git, implemented, json, result, run, verified, within,
     };
     use factory_sandbox::bubblewrap::Bubblewrap;
     use factory_store::Store as _;
@@ -3549,20 +4154,22 @@ mod linux {
                 )
                 .await;
 
-            let Outcome::Verified {
+            let (
+                run::Verified {
+                    candidate,
+                    captured:
+                        Some(run::Capture {
+                            session: Some((_, session)),
+                            ..
+                        }),
+                    ..
+                },
                 stage,
-                candidate,
-                captured:
-                    Some(run::Capture {
-                        session: Some((_, session)),
-                        ..
-                    }),
-                ..
-            } = &report.outcome
+            ) = verified(&report)
             else {
                 panic!("{:?}\n{}", report.outcome, report.text());
             };
-            assert_eq!(*stage, Stage::Publish);
+            assert_eq!(stage, Stage::Ci);
             assert_eq!(session.denied, 0);
             let dirs = world.run_dir();
             assert_eq!(git(&dirs.workspace(), &["rev-parse", "HEAD"]), world.head);
@@ -3593,7 +4200,7 @@ mod linux {
                 ),
                 "pub fn new() {}"
             );
-            assert_eq!(json(&report)["outcome"], "verified");
+            assert_eq!(json(&report)["outcome"], "published");
             // 11.2: verify ran in an instance of its own, whose commands
             // passed only on the export, in the sandbox, with no credential.
             let verify = store
@@ -3614,6 +4221,30 @@ mod linux {
 
 /// The tests that run on every host.
 const TESTS: &[(&str, fn())] = &[
+    (
+        "a_verified_candidate_is_pushed_and_published_as_one_draft",
+        a_verified_candidate_is_pushed_and_published_as_one_draft,
+    ),
+    (
+        "killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request",
+        killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request,
+    ),
+    (
+        "a_foreign_commit_on_the_work_branch_stops_the_push",
+        a_foreign_commit_on_the_work_branch_stops_the_push,
+    ),
+    (
+        "a_push_that_github_refuses_stops_the_run_with_its_lines",
+        a_push_that_github_refuses_stops_the_run_with_its_lines,
+    ),
+    (
+        "the_installation_token_reaches_the_push_through_the_credential_helper_alone",
+        the_installation_token_reaches_the_push_through_the_credential_helper_alone,
+    ),
+    (
+        "a_value_in_the_title_or_the_outcome_stops_the_write_of_the_pull_request",
+        a_value_in_the_title_or_the_outcome_stops_the_write_of_the_pull_request,
+    ),
     (
         "a_rejected_path_returns_to_implement_and_moves_the_verify_counter",
         a_rejected_path_returns_to_implement_and_moves_the_verify_counter,
@@ -3811,6 +4442,24 @@ fn main() -> ExitCode {
     // which names the fake agent's role.
     if std::env::args().nth(1).as_deref() == Some(factory_daemon::supervise::SUBCOMMAND) {
         return factory_daemon::supervise::run(std::env::args_os().skip(2).collect());
+    }
+    // `sf`'s credential helper (13.5), which a world over HTTP has git
+    // start, and which first dumps its arguments and environment.
+    if std::env::args().nth(1).as_deref() == Some(factory_daemon::credential::SUBCOMMAND) {
+        if let Some(dump) = std::env::var_os("SF_TEST_DUMP") {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dump)
+                .unwrap();
+            let args: Vec<String> = std::env::args().collect();
+            writeln!(file, "argv: {}", args.join(" ")).unwrap();
+            for (key, value) in std::env::vars_os() {
+                writeln!(file, "{}={}", key.display(), value.display()).unwrap();
+            }
+        }
+        return factory_daemon::credential::run(std::env::args_os().skip(2).collect());
     }
     if std::env::var_os(ROLE).is_some() {
         return fake_agent::main(std::env::args_os().skip(1));

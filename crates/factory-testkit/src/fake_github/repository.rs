@@ -372,6 +372,8 @@ pub(super) struct Repository {
     pub issues: BTreeMap<u64, Issue>,
     /// The Git objects and the branches.
     pub git: Git,
+    /// The pull requests, by their numbers, which are those of their issues.
+    pub pulls: BTreeMap<u64, super::pulls::Pull>,
 }
 
 impl Repository {

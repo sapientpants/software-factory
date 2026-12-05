@@ -76,6 +76,14 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<OsString>,
     },
+    /// The credential helper of `git push` (13.5), which git starts with the
+    /// number of the pipe that holds its answer.
+    #[command(name = "__credential", hide = true, disable_help_flag = true)]
+    Credential {
+        /// `<fd> <action>`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<OsString>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -171,6 +179,7 @@ fn main() -> ExitCode {
         }
         Some(Command::Supervise { args }) => factory_daemon::supervise::run(args),
         Some(Command::SandboxInit { args }) => factory_daemon::sandbox_init::run(args),
+        Some(Command::Credential { args }) => factory_daemon::credential::run(args),
     }
 }
 
@@ -297,6 +306,11 @@ mod tests {
         }
         match parsed(&[&["sf", "__supervise"][..], &supervise].concat()) {
             Some(Command::Supervise { args }) => assert_eq!(args, words(&supervise)),
+            other => panic!("{other:?}"),
+        }
+        let credential = ["9", "get"];
+        match parsed(&[&["sf", "__credential"][..], &credential].concat()) {
+            Some(Command::Credential { args }) => assert_eq!(args, words(&credential)),
             other => panic!("{other:?}"),
         }
     }

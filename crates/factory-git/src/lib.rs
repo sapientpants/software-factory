@@ -9,6 +9,7 @@
 
 mod capture;
 mod cli;
+pub mod credential;
 mod diff;
 mod dotgit;
 mod names;
@@ -23,6 +24,7 @@ pub use capture::{
     TreePath, Trees, subject_fault,
 };
 pub use cli::GitCli;
+pub use credential::Credential;
 pub use diff::{Change, Mode, Side};
 pub use factory_core::integrity::Entry;
 pub use factory_sandbox::SandboxInstance;
@@ -199,6 +201,35 @@ pub trait Git: Send + Sync {
         candidate: &Oid,
         export: &Path,
     ) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// The head of `branch` on `remote`, or `None` where it has no such
+    /// branch: the read that comes before a push (8.5). `credential` is
+    /// offered through the credential helper, where the remote asks for one
+    /// (13.5).
+    fn remote_head(
+        &self,
+        remote: &Remote,
+        branch: &Branch,
+        credential: &Credential,
+    ) -> impl Future<Output = Result<Option<Oid>, Error>> + Send;
+
+    /// Pushes `commit` of `host_git` to `branch` of `remote`, as a
+    /// fast-forward and without force (5.6), with `credential` offered
+    /// through the credential helper alone (13.5). No hook of `host_git`
+    /// runs.
+    ///
+    /// A push that the remote refuses is [`Error::PushRefused`], with the
+    /// lines that git printed from the remote (GH-22); one that git did not
+    /// send, because the remote head is no ancestor of `commit`, is
+    /// [`Error::NotFastForward`].
+    fn push(
+        &self,
+        host_git: &Path,
+        remote: &Remote,
+        commit: &Oid,
+        branch: &Branch,
+        credential: &Credential,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 /// What a git operation failed at.
@@ -254,4 +285,20 @@ pub enum Error {
     /// or kill what it started (9.4).
     #[error(transparent)]
     Sandbox(#[from] factory_sandbox::Error),
+    /// A user name or a password that git's credential protocol cannot
+    /// carry.
+    #[error("a credential that is empty or holds a line break or a NUL byte")]
+    Credential,
+    /// The remote refused the push, `[remote rejected]` (GH-22): the lines
+    /// that git printed from the remote, which name a rule, and git's line
+    /// of the ref.
+    #[error("the remote refused the push: {}", lines.join(" / "))]
+    PushRefused {
+        /// The lines, in order.
+        lines: Vec<String>,
+    },
+    /// git did not send the push: the head of the remote branch is no
+    /// ancestor of the commit, `[rejected]`.
+    #[error("the head of the remote branch is no ancestor of the commit")]
+    NotFastForward,
 }

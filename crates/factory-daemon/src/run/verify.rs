@@ -50,9 +50,18 @@ use tokio_util::sync::CancellationToken;
 
 use super::command::{self, Ended as CommandEnded, SetupEnded};
 use super::implement::{self, Context, DeniedLog, LOGS, RunDir, remove};
-use super::{Halt, Outcome, at_commit};
+use super::{Halt, Outcome, Verified, at_commit};
 use crate::failpoint;
 use crate::sandbox_exec::{self, Layout};
+
+/// How the verify ended for `sf run`.
+pub(super) enum Ended {
+    /// Every command passed, and the run stands at `publish`, which `sf
+    /// run` goes on to.
+    Passed(Box<Verified>),
+    /// It returned or stopped the run, and this says where the run is.
+    Stopped(Box<Outcome>),
+}
 
 /// The name of the files of a stage execution of `verify`:
 /// `<seq>-verify<suffix>`.
@@ -89,7 +98,7 @@ pub(super) async fn run(
     row: RunRow,
     state: State,
     id: ActivityId,
-) -> Result<Outcome, String> {
+) -> Result<Ended, String> {
     let candidate = row
         .candidate
         .clone()
@@ -102,7 +111,11 @@ pub(super) async fn run(
     let prepared = tokio::select! {
         biased;
         () = context.shutdown.cancelled() => {
-            return Ok(Outcome::Interrupted { run: Some(row.id), stage: Some(row.stage), seq: None });
+            return Ok(Ended::Stopped(Box::new(Outcome::Interrupted {
+                run: Some(row.id),
+                stage: Some(row.stage),
+                seq: None,
+            })));
         }
         prepared = prepare(context, &row, &dirs, id, candidate) => prepared?,
     };
@@ -424,7 +437,7 @@ fn end(
     dirs: &RunDir,
     prepared: &Prepared,
     ran: Ran,
-) -> Result<Outcome, String> {
+) -> Result<Ended, String> {
     let candidate = &prepared.candidate;
     let outcome = match &ran {
         Ran::Passed(_) => ActivityOutcome::Succeeded,
@@ -518,36 +531,35 @@ fn end(
             .with_run(RunWrite::Update(row.clone())),
         )
         .map_err(|error| error.to_string())?;
+    failpoint::hit("verify-ended");
     match (run.rest, ran) {
-        (Some(Rest::Returned), _) => Ok(Outcome::Returned {
+        (Some(Rest::Returned), _) => Ok(stopped(Outcome::Returned {
             run: row.id,
             cause: Return::VerifyFailed,
             feedback: feedback_file.ok_or("a return without its feedback")?,
             session: None,
-        }),
-        (Some(Rest::Stopped(engine::Stop::Interrupted)), _) => Ok(Outcome::Interrupted {
+        })),
+        (Some(Rest::Stopped(engine::Stop::Interrupted)), _) => Ok(stopped(Outcome::Interrupted {
             run: Some(row.id),
             stage: Some(run.stage),
             seq: Some(id.seq),
-        }),
+        })),
         (Some(Rest::Stopped(engine::Stop::SetupFailed)), Ran::SetupFailed((command, how, log))) => {
-            Ok(Outcome::Halted {
+            Ok(stopped(Outcome::Halted {
                 run: row.id,
                 stage: run.stage,
                 halt: Halt::SetupFailed { command, how, log },
-            })
+            }))
         }
         (Some(Rest::Stopped(engine::Stop::CouldNotRun)), Ran::CouldNotRun(error)) => {
-            Ok(Outcome::Halted {
+            Ok(stopped(Outcome::Halted {
                 run: row.id,
                 stage: run.stage,
                 halt: Halt::CouldNotRun { error },
-            })
+            }))
         }
         // The engine leaves a run that passed at `publish`.
-        (None, Ran::Passed(commands)) => Ok(Outcome::Verified {
-            run: row.id,
-            stage: run.stage,
+        (None, Ran::Passed(commands)) => Ok(Ended::Passed(Box::new(Verified {
             candidate: candidate.sha.clone(),
             tree: candidate.tree.clone(),
             seq: id.seq,
@@ -555,10 +567,15 @@ fn end(
             commands: commands.into_iter().map(|ran| ran.command).collect(),
             flags: None,
             captured: None,
-        }),
+        }))),
         (rest, _) => Err(format!(
             "the engine left the run at the stage `{}`, at rest as {rest:?}",
             run.stage.name()
         )),
     }
+}
+
+/// [`Ended::Stopped`] with `outcome`.
+fn stopped(outcome: Outcome) -> Ended {
+    Ended::Stopped(Box::new(outcome))
 }

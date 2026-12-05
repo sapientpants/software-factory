@@ -29,12 +29,18 @@ pub enum Surface {
         /// The number of the issue.
         number: u64,
     },
+    /// The title of the pull request of the work branch.
+    PullRequestTitle,
+    /// The body of the pull request of the work branch.
+    PullRequestBody,
 }
 
 impl fmt::Display for Surface {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::IssueComment { number } => write!(formatter, "a comment on issue {number}"),
+            Self::PullRequestTitle => formatter.write_str("the title of the pull request"),
+            Self::PullRequestBody => formatter.write_str("the body of the pull request"),
         }
     }
 }

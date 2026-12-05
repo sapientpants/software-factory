@@ -13,6 +13,7 @@ use std::process::ExitStatus;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
 
 use crate::capture::{Candidate, CaptureDirs, Captured, LISTING_CAP, Limits, Rejection, Trees};
+use crate::credential::{Credential, helper};
 use crate::diff::Change;
 use crate::names::{Branch, Oid, Remote, absolute};
 use crate::tree::Tree as Listing;
@@ -66,6 +67,9 @@ const STDERR_CAP: usize = 16 * 1024;
 pub struct GitCli {
     program: PathBuf,
     mirrors: Locks,
+    /// The binary `sf`, whose hidden subcommand is the credential helper of
+    /// a command that is given a credential (13.5).
+    helper: Option<PathBuf>,
 }
 
 impl GitCli {
@@ -74,7 +78,50 @@ impl GitCli {
         Self {
             program: program.into(),
             mirrors: Locks::default(),
+            helper: None,
         }
+    }
+
+    /// The same `git`, with the binary `sf` at `sf` as the credential helper
+    /// of each command that is given a credential ([`crate::credential`]).
+    /// Without one, such a command offers git no credential.
+    #[must_use]
+    pub fn with_credential_helper(mut self, sf: impl Into<PathBuf>) -> Self {
+        self.helper = Some(sf.into());
+        self
+    }
+
+    /// Runs `git` with `args` after the common settings, with `credential`
+    /// offered through the helper (13.5), on the host: its output, which the
+    /// caller reads. The answer of the helper goes into a pipe whose reading
+    /// end the command alone inherits.
+    async fn with_credential(
+        &self,
+        args: &[&OsStr],
+        credential: &Credential,
+    ) -> Result<Output, Error> {
+        let mut command = Command::new(&self.program);
+        for setting in SETTINGS {
+            command.arg("-c").arg(setting);
+        }
+        if let Some(sf) = &self.helper {
+            let (reader, mut writer) = std::io::pipe()?;
+            // A pipe holds far more than an answer before it blocks.
+            std::io::Write::write_all(&mut writer, &credential.answer())?;
+            drop(writer);
+            let fd = command.pass_fd(reader.into());
+            // The empty value clears any helper before it (git-config(1)).
+            command
+                .arg("-c")
+                .arg("credential.helper=")
+                .arg("-c")
+                .arg(option("credential.helper=", helper(sf, fd)));
+        }
+        command.args(args).current_dir("/");
+        for (key, value) in ENVIRONMENT {
+            command.env(key, value);
+        }
+        raw(command, describe(args), None, LISTING_CAP).await
     }
 
     /// Runs `git` with `args` after the common settings, and returns the
@@ -480,6 +527,96 @@ impl Git for GitCli {
     async fn export(&self, host_git: &Path, candidate: &Oid, export: &Path) -> Result<(), Error> {
         GitCli::export(self, host_git, candidate, export).await
     }
+
+    async fn remote_head(
+        &self,
+        remote: &Remote,
+        branch: &Branch,
+        credential: &Credential,
+    ) -> Result<Option<Oid>, Error> {
+        let full = branch.full();
+        let args: [&OsStr; 3] = ["ls-remote".as_ref(), remote.as_os_str(), full.as_ref()];
+        let output = self.with_credential(&args, credential).await?.checked()?;
+        let text = String::from_utf8(output.stdout).map_err(|_| Error::Output {
+            command: "git ls-remote".to_owned(),
+            reason: "a line that is no UTF-8".to_owned(),
+        })?;
+        // A pattern matches the end of a ref's name, so another ref may be
+        // listed: the one of exactly this name is read.
+        let mut head = None;
+        for line in text.lines() {
+            match line.split_once('\t') {
+                Some((oid, name)) if name == full => head = Some(Oid::parse(oid)?),
+                Some(_) => {}
+                None => {
+                    return Err(Error::Output {
+                        command: "git ls-remote".to_owned(),
+                        reason: format!("a line that names no ref: {line:?}"),
+                    });
+                }
+            }
+        }
+        Ok(head)
+    }
+
+    async fn push(
+        &self,
+        host_git: &Path,
+        remote: &Remote,
+        commit: &Oid,
+        branch: &Branch,
+        credential: &Credential,
+    ) -> Result<(), Error> {
+        let dir = option("--git-dir=", absolute(host_git)?);
+        let refspec = format!("{commit}:{}", branch.full());
+        let args: [&OsStr; 6] = [
+            dir.as_os_str(),
+            "push".as_ref(),
+            "--porcelain".as_ref(),
+            "--no-verify".as_ref(),
+            remote.as_os_str(),
+            refspec.as_ref(),
+        ];
+        let output = self.with_credential(&args, credential).await?;
+        if output.status.success() && !output.overflow {
+            return Ok(());
+        }
+        Err(refused(output))
+    }
+}
+
+/// The failure of a push that did not succeed: GitHub's refusal, a remote
+/// head that is no ancestor of the commit, or a push that did not reach the
+/// remote.
+fn refused(output: Output) -> Error {
+    // `--porcelain` gives the ref a line that starts with `!` where it was
+    // not updated, with git's word for why between brackets.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with('!'))
+        .map(str::to_owned);
+    match line {
+        // GH-22: a refusal of the remote, which names its rule in the lines
+        // that git prints from it.
+        Some(line) if line.contains("[remote rejected]") => {
+            let mut lines: Vec<String> = output
+                .stderr
+                .lines()
+                .filter_map(|line| line.strip_prefix("remote:"))
+                .map(|line| line.trim().to_owned())
+                .filter(|line| !line.is_empty())
+                .collect();
+            lines.push(line.replace('\t', " "));
+            Error::PushRefused { lines }
+        }
+        Some(line) if line.contains("[rejected]") => Error::NotFastForward,
+        _ => Error::Failed {
+            command: output.command,
+            status: output.status,
+            stderr: output.stderr,
+        },
+    }
 }
 
 impl GitCli {
@@ -646,7 +783,7 @@ mod tests {
     use std::ffi::OsStr;
     use std::path::PathBuf;
 
-    use super::{GitCli, describe};
+    use super::{GitCli, Output, describe, refused};
     use crate::Error;
 
     fn cli() -> GitCli {
@@ -767,5 +904,57 @@ mod tests {
             "https://x-access-token:secret@github.com/o/r".as_ref(),
         ];
         assert_eq!(describe(&args), "git fetch");
+    }
+
+    fn output(code: i32, stdout: &str, stderr: &str) -> Output {
+        use std::os::unix::process::ExitStatusExt as _;
+        Output {
+            command: "git push".to_owned(),
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: stdout.as_bytes().to_vec(),
+            overflow: false,
+            stderr: stderr.to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_refusal_of_the_remote_carries_its_lines_and_that_of_the_ref() {
+        let error = refused(output(
+            1,
+            "To https://github.com/o/r.git\n!\tabc:refs/heads/f\t[remote rejected] (pre-receive hook declined)\nDone\n",
+            "remote: GH013: Repository rule violations found for refs/heads/f.\nremote:\nremote: - Cannot update this protected ref.\nerror: failed to push some refs",
+        ));
+        let Error::PushRefused { lines } = error else {
+            panic!("{error}");
+        };
+        assert_eq!(
+            lines,
+            [
+                "GH013: Repository rule violations found for refs/heads/f.",
+                "- Cannot update this protected ref.",
+                "! abc:refs/heads/f [remote rejected] (pre-receive hook declined)",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_push_that_git_did_not_send_or_that_failed_is_told_apart() {
+        let behind = refused(output(
+            1,
+            "!\tabc:refs/heads/f\t[rejected] (non-fast-forward)\n",
+            "",
+        ));
+        assert!(matches!(behind, Error::NotFastForward), "{behind}");
+        let other = refused(output(
+            1,
+            "!\tabc:refs/heads/f\t[remote failure] (remote failed to report status)\n",
+            "",
+        ));
+        assert!(matches!(other, Error::Failed { .. }), "{other}");
+        let unreached = refused(output(128, "", "fatal: unable to access"));
+        assert!(
+            matches!(&unreached, Error::Failed { stderr, .. } if stderr == "fatal: unable to access"),
+            "{unreached}"
+        );
     }
 }

@@ -46,13 +46,18 @@
 //! on there in the same invocation, as it does on a run of the store at
 //! `implement` (ORCH-8, step 3): one implementer session, as
 //! [`implement`] says. A session that returns a result with the status
-//! `success` leaves the run at `capture`, which this build does not start;
-//! one that returns no result to capture returns the run to `implement`
-//! (ORCH-10); a failed setup command and a result with the status
-//! `needs_human` stop it (ORCH-11). Each is reported, and `sf run` exits with
-//! a failure. A stage execution that a reap or a shutdown cut off starts
-//! again as a new one, whose handoff says so (ORCH-8). The read of GitHub of
-//! ORCH-9 on a run that exists is not built.
+//! `success` leaves the run at `capture`, and `sf run` goes on there, as it
+//! does on a run of the store at `capture`: one capture, as its module
+//! `capture` says. A capture that builds a candidate leaves the run at `integrity`,
+//! which this build does not start. A session that returns no result to
+//! capture, a capture that rejects, and one that finds nothing changed
+//! return the run to `implement` (ORCH-10); a failed setup command, a result
+//! with the status `needs_human`, a capture that runs into its timeout and
+//! one that cannot run stop it (ORCH-11). Each is reported, and `sf run`
+//! exits with a failure. A stage execution that a reap or a shutdown cut off
+//! starts again as a new one, whose handoff says so where it is a session's
+//! (ORCH-8). The read of GitHub of ORCH-9 on a run that exists is not
+//! built.
 //!
 //! SIGINT and SIGTERM cancel [`Inputs::shutdown`] (19.3). Before an activity
 //! is live, what `sf run` was doing is dropped, as a kill would end it, and
@@ -102,6 +107,7 @@ use crate::host::{self, Directories};
 use crate::sandbox_exec;
 
 mod at_commit;
+mod capture;
 pub mod implement;
 pub mod reap;
 
@@ -198,7 +204,7 @@ pub enum Outcome {
         stop: WriteStop,
     },
     /// The store holds a non-terminal run of the issue at a stage past
-    /// `implement`, so nothing was claimed anew. Going on from that stage is
+    /// `capture`, so nothing was claimed anew. Going on from that stage is
     /// not built.
     Exists { run: RunId, stage: Stage },
     /// The session of `implement` returned a result with the status
@@ -211,14 +217,31 @@ pub enum Outcome {
         summary: String,
         session: SessionReport,
     },
-    /// The session returned no result to capture, and the run returned to
-    /// `implement` with its feedback (ORCH-10).
+    /// A capture built the candidate, journalled on the run row before any
+    /// push, and the run stands at the stage that follows, `integrity`,
+    /// which this build does not start (9.4, ORCH-6).
+    Captured {
+        run: RunId,
+        stage: Stage,
+        /// The stage execution of the capture.
+        seq: u64,
+        candidate: Sha,
+        tree: Sha,
+        /// The session whose work was captured, with the summary of its
+        /// result, where this `sf run` ran it.
+        session: Option<(String, SessionReport)>,
+    },
+    /// The session returned no result to capture, or capture rejected or
+    /// found nothing changed, and the run returned to `implement` with its
+    /// feedback (ORCH-10).
     Returned {
         run: RunId,
         cause: Return,
         /// The feedback file, which the next session's handoff block takes.
         feedback: PathBuf,
-        session: SessionReport,
+        /// The session that returned, or whose work capture returned, where
+        /// this `sf run` ran it.
+        session: Option<SessionReport>,
     },
     /// The stage execution of `implement` stopped the run in its stage
     /// (ORCH-11).
@@ -273,6 +296,12 @@ pub enum Halt {
         questions: Vec<String>,
         session: SessionReport,
     },
+    /// The staging step of a capture ran into its timeout, of this many
+    /// seconds: the activity is abandoned, and the next `sf run` starts
+    /// `capture` over (9.4, ORCH-11).
+    CaptureTimedOut { seconds: u64 },
+    /// A capture could not run (8.6): what failed.
+    CouldNotRun { error: String },
 }
 
 /// Why a write of the claim stopped the run.
@@ -317,7 +346,7 @@ impl Report {
     }
 
     /// The status to exit with. Every outcome of this build is a failure:
-    /// no run goes on past `implement` (CLI-3, ORCH-10, ORCH-11).
+    /// no run goes on past `capture` (CLI-3, ORCH-10, ORCH-11).
     pub fn exit_code(&self) -> ExitCode {
         ExitCode::FAILURE
     }
@@ -402,21 +431,49 @@ impl Report {
                 let _ = writeln!(text, "  summary: {}", summary.escape_debug());
                 session_lines(&mut text, session);
             }
+            Outcome::Captured {
+                run,
+                stage,
+                seq,
+                candidate,
+                tree,
+                session,
+            } => {
+                let _ = writeln!(
+                    text,
+                    "sf run: capture of run {} of {target} built the candidate {} (stage \
+                     execution {seq}), journalled before any push (8.5). The run stands at the \
+                     stage `{}`, which this build does not start, so it stops here.",
+                    run_id_text(*run),
+                    candidate.0,
+                    stage.name(),
+                );
+                let _ = writeln!(text, "  tree: {}", tree.0);
+                if let Some((summary, session)) = session {
+                    let _ = writeln!(text, "  summary: {}", summary.escape_debug());
+                    session_lines(&mut text, session);
+                }
+            }
             Outcome::Returned {
                 run,
                 cause,
                 feedback,
                 session,
             } => {
-                let _ = writeln!(
+                let _ = write!(
                     text,
-                    "sf run: run {} of {target} returned to the stage `implement`: {} (ORCH-10). \
-                     Nothing of the session is captured.",
+                    "sf run: run {} of {target} returned to the stage `implement`: {} (ORCH-10).",
                     run_id_text(*run),
                     return_text(*cause),
                 );
+                if session.is_some() {
+                    let _ = write!(text, " Nothing of the session is captured.");
+                }
+                let _ = writeln!(text);
                 let _ = writeln!(text, "  feedback: {}", feedback.display());
-                session_lines(&mut text, session);
+                if let Some(session) = session {
+                    session_lines(&mut text, session);
+                }
                 let _ = writeln!(
                     text,
                     "Run `sf run` again to start a fresh session with this feedback in its \
@@ -479,6 +536,27 @@ impl Report {
                             "Answer by editing the issue, then cancel the run and approve the \
                              issue again (ORCH-11)."
                         );
+                    }
+                    Halt::CaptureTimedOut { seconds } => {
+                        let _ = writeln!(
+                            text,
+                            "sf run: run {run} of {target} stops at the stage `{}`: the staging \
+                             step of the capture ran into its timeout of {seconds} s, and the \
+                             activity is abandoned (9.4). The run keeps its stage (ORCH-11).",
+                            stage.name(),
+                        );
+                        let _ =
+                            writeln!(text, "Run `sf run` again: `capture` starts over (ORCH-11).");
+                    }
+                    Halt::CouldNotRun { error } => {
+                        let _ = writeln!(
+                            text,
+                            "sf run: run {run} of {target} stops at the stage `{}`: it could not \
+                             run: {error} (8.6). The run keeps its stage (ORCH-11).",
+                            stage.name(),
+                        );
+                        let _ =
+                            writeln!(text, "Remove the cause, and run `sf run` again (ORCH-11).");
                     }
                 }
             }
@@ -582,6 +660,25 @@ impl Report {
                 "text": "the session ended with `success`; the next stage is not built, so the \
                          run stops here",
             }),
+            Outcome::Captured {
+                run,
+                stage,
+                seq,
+                candidate,
+                tree,
+                session,
+            } => json!({
+                "outcome": "captured",
+                "run": run_id_text(*run),
+                "stage": stage.name(),
+                "seq": seq,
+                "candidate": candidate.0,
+                "tree": tree.0,
+                "summary": session.as_ref().map(|(summary, _)| summary),
+                "session": session.as_ref().map(|(_, session)| session_json(session)),
+                "text": "capture built the candidate; the next stage is not built, so the run \
+                         stops here",
+            }),
             Outcome::Returned {
                 run,
                 cause,
@@ -594,7 +691,7 @@ impl Report {
                 "reason": return_name(*cause),
                 "text": return_text(*cause),
                 "feedback": feedback,
-                "session": session_json(session),
+                "session": session.as_ref().map(session_json),
             }),
             Outcome::Interrupted { run, stage, seq } => json!({
                 "outcome": "interrupted",
@@ -621,6 +718,14 @@ impl Report {
                         value["reason"] = json!("needs_human");
                         value["questions"] = json!(questions);
                         value["session"] = session_json(session);
+                    }
+                    Halt::CaptureTimedOut { seconds } => {
+                        value["reason"] = json!("capture_timed_out");
+                        value["timeout_secs"] = json!(seconds);
+                    }
+                    Halt::CouldNotRun { error } => {
+                        value["reason"] = json!("could_not_run");
+                        value["error"] = json!(error);
                     }
                 }
                 value
@@ -1268,15 +1373,15 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
             &mut others,
         ) => outcome,
     };
-    // ORCH-8, step 3: a run at `implement` goes on at the start of its
-    // stage, the one that a complete claim leaves among them.
+    // ORCH-8, step 3: a run at `implement` or at `capture` goes on at the
+    // start of its stage, the one that a complete claim leaves among them.
     let outcome = match (outcome, &sessions) {
         (
             Ok(
                 Outcome::Claimed { run, .. }
                 | Outcome::Exists {
                     run,
-                    stage: Stage::Implement,
+                    stage: Stage::Implement | Stage::Capture,
                 },
             ),
             Some(sessions),
@@ -1461,44 +1566,68 @@ async fn claim(
     claim.complete(row, state, writes).await
 }
 
-/// Goes on with the run `run` at the start of its stage, `implement`
-/// (ORCH-8, step 3): a new stage execution, with a `<seq>` that no activity
-/// of the run has.
+/// Goes on with the run `run` at the start of its stage, `implement` or
+/// `capture` (ORCH-8, step 3): a new stage execution, with a `<seq>` that no
+/// activity of the run has. A session that leaves the run at `capture` is
+/// followed by a capture in the same `sf run`, started from the row as the
+/// next `sf run` would start it.
 async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, String> {
     let stored = |error: factory_store::StoreError| error.to_string();
     let store = context.store;
-    let row = store
-        .run(run)
-        .map_err(stored)?
-        .ok_or_else(|| format!("the store has no run {}", run_id_text(run)))?;
-    let next_seq = store
-        .activities(run)
-        .map_err(stored)?
-        .last()
-        .map_or(0, |activity| activity.id.seq + 1);
-    let mut state = State::new(engine_config());
-    state.runs.insert(row.id, engine_run(&row, next_seq));
-    let (state, effects) = engine::step(
-        state,
-        Event::Resume {
-            run,
-            observed: Vec::new(),
-        },
-    );
-    let Some(id) = effects.iter().find_map(|effect| match effect {
-        Effect::StartActivity {
-            id,
-            stage: Stage::Implement,
-        } => Some(*id),
-        _ => None,
-    }) else {
-        return Err(format!(
-            "the engine started no session of run {} at the stage `{}`",
-            run_id_text(run),
-            row.stage.name()
-        ));
-    };
-    implement::run(context, row, state, id).await
+    let mut implemented = None;
+    loop {
+        let row = store
+            .run(run)
+            .map_err(stored)?
+            .ok_or_else(|| format!("the store has no run {}", run_id_text(run)))?;
+        let next_seq = store
+            .activities(run)
+            .map_err(stored)?
+            .last()
+            .map_or(0, |activity| activity.id.seq + 1);
+        let mut state = State::new(engine_config());
+        state.runs.insert(row.id, engine_run(&row, next_seq));
+        let (state, effects) = engine::step(
+            state,
+            Event::Resume {
+                run,
+                observed: Vec::new(),
+            },
+        );
+        let started = effects.iter().find_map(|effect| match effect {
+            Effect::StartActivity { id, stage } => Some((*id, *stage)),
+            _ => None,
+        });
+        match started {
+            Some((id, Stage::Implement)) => match implement::run(context, row, state, id).await? {
+                Outcome::Implemented {
+                    stage: Stage::Capture,
+                    summary,
+                    session,
+                    ..
+                } => implemented = Some((summary, session)),
+                outcome => return Ok(outcome),
+            },
+            Some((id, Stage::Capture)) => {
+                let mut outcome = capture::run(context, row, state, id).await?;
+                match &mut outcome {
+                    Outcome::Captured { session, .. } => *session = implemented,
+                    Outcome::Returned { session, .. } => {
+                        *session = implemented.map(|(_, session)| session);
+                    }
+                    _ => {}
+                }
+                return Ok(outcome);
+            }
+            _ => {
+                return Err(format!(
+                    "the engine started no stage execution of run {} at the stage `{}`",
+                    run_id_text(run),
+                    row.stage.name()
+                ));
+            }
+        }
+    }
 }
 
 /// The engine of `sf run` (8.8).
@@ -1519,10 +1648,11 @@ fn claiming(row: &RunRow) -> engine::Run {
     engine_run(row, 0)
 }
 
-/// The engine's run of a row at `claim` or at `implement`, whose sequence
-/// numbers start at `next_seq`: what the row holds of those stages, and
-/// nothing of a later one, which such a row has none of. The feedback of a
-/// return is named on the row and read from its file (ORCH-10).
+/// The engine's run of a row at `claim`, `implement` or `capture`, whose
+/// sequence numbers start at `next_seq`: what the row holds of those
+/// stages, and nothing of a later one, which such a row has none of. Such a
+/// row holds no candidate (ORCH-6). The feedback of a return is named on the
+/// row and read from its file (ORCH-10).
 fn engine_run(row: &RunRow, next_seq: u64) -> engine::Run {
     engine::Run {
         id: row.id,
@@ -2059,7 +2189,37 @@ fn encode(claim: &Claim) -> Value {
         "comments": comments,
         "left_out": snapshot.left_out,
         "classes": classes_json(&claim.classes),
+        "approver": {
+            "login": claim.approver.login,
+            "id": claim.approver.id,
+        },
     })
+}
+
+/// The approver of the claim, whom the trailer `Co-authored-by` names (5.6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Approver {
+    pub(crate) login: String,
+    /// Its id, which a User that approved has (SEC-1).
+    pub(crate) id: u64,
+}
+
+/// The approver that [`encode`] wrote into the snapshot of the run row.
+///
+/// # Errors
+///
+/// Where the bytes hold no approver with a login and an id.
+pub(crate) fn approver(stored: &StoredSnapshot) -> Result<Approver, String> {
+    let value: Value = serde_json::from_slice(&stored.bytes)
+        .map_err(|error| format!("the snapshot of the run row cannot be read: {error}"))?;
+    let approver = &value["approver"];
+    match (approver["login"].as_str(), approver["id"].as_u64()) {
+        (Some(login), Some(id)) => Ok(Approver {
+            login: login.to_owned(),
+            id,
+        }),
+        _ => Err("the snapshot of the run row names no approver with a login and an id".to_owned()),
+    }
 }
 
 /// The snapshot of the run row, as [`encode`] wrote it, with its two

@@ -16,7 +16,9 @@ use std::time::Duration;
 use factory_github::gateway::{Auth, Backoff, Gateway, Request, Response};
 use factory_github::key::AppKey;
 use factory_testkit::app_key::MadeUpKey;
-use factory_testkit::fake_github::{Actor, Change, Entry, FakeGitHub, LabelChange, Refusal};
+use factory_testkit::fake_github::{
+    Actor, Change, Entry, FakeGitHub, LabelChange, PullChange, PullState, Refusal,
+};
 use factory_testkit::timer::FakeTimer;
 use http::StatusCode;
 use serde_json::{Value, json};
@@ -574,7 +576,7 @@ async fn a_pull_request_needs_its_permission_and_is_listed_by_its_head() {
     assert_eq!(found[0]["number"], made["number"]);
     let other = listed("sapientpants%3Afactory%2Fissue-8").await;
     assert_eq!(other, json!([]));
-    // The fake closes no pull request.
+    // None is closed yet.
     let closed = format!("{path}?state=closed");
     let closed = body(&world.send(Request::get(closed, writer.clone())).await);
     assert_eq!(closed, json!([]));
@@ -684,4 +686,163 @@ async fn a_push_through_the_git_transport_asks_for_a_token_that_may_write() {
         factory_testkit::fake_github::Credential::None
     );
     let _ = std::fs::remove_dir_all(&bare);
+}
+
+/// The draft of the branch `BRANCH`, opened by the App, and its number.
+async fn draft(world: &World, text: &str) -> u64 {
+    assert_eq!(
+        world.create_at(&world.head).await.status,
+        StatusCode::CREATED
+    );
+    let writer = world.token(&[("pull_requests", "write")]).await;
+    let draft =
+        json!({ "title": "T", "body": text, "head": BRANCH, "base": "main", "draft": true });
+    let made = world
+        .send(Request::post(
+            format!("/repos/{SCRATCH}/pulls"),
+            writer,
+            draft,
+        ))
+        .await;
+    body(&made)["number"].as_u64().unwrap()
+}
+
+#[tokio::test]
+async fn a_pull_request_is_read_with_its_reviews_and_closed_by_a_patch() {
+    let world = world().await;
+    let number = draft(&world, "The body.").await;
+    let reader = world.token(&[("pull_requests", "read")]).await;
+    let path = format!("/repos/{SCRATCH}/pulls/{number}");
+    let read = body(&world.send(Request::get(path.clone(), reader.clone())).await);
+    assert_eq!(
+        (&read["state"], &read["merged"]),
+        (&json!("open"), &json!(false))
+    );
+    assert_eq!(read["head"]["sha"], world.head.as_str());
+    let reviews = format!("{path}/reviews");
+    let none = body(
+        &world
+            .send(Request::get(reviews.clone(), reader.clone()))
+            .await,
+    );
+    assert_eq!(none, json!([]));
+
+    let reviewer = Actor::user("sapientpants", 305_936);
+    world.fake.change_pull_request(
+        SCRATCH,
+        number,
+        PullChange::Review(&reviewer, "CHANGES_REQUESTED"),
+    );
+    let listed = body(&world.send(Request::get(reviews, reader.clone())).await);
+    assert_eq!(listed.as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed[0]["state"], "CHANGES_REQUESTED");
+    assert_eq!(listed[0]["commit_id"], world.head.as_str());
+    assert_eq!(listed[0]["user"]["login"], "sapientpants");
+
+    // A close needs the permission to write.
+    let close = json!({ "state": "closed" });
+    let refused_close = world
+        .send(Request::patch(path.clone(), reader.clone(), close.clone()))
+        .await;
+    assert_eq!(refused_close.status, StatusCode::FORBIDDEN);
+    let writer = world.token(&[("pull_requests", "write")]).await;
+    let closed = world
+        .send(Request::patch(path.clone(), writer, close))
+        .await;
+    assert_eq!(closed.status, StatusCode::OK);
+    let read = body(&world.send(Request::get(path, reader.clone())).await);
+    assert_eq!(
+        (&read["state"], &read["merged"]),
+        (&json!("closed"), &json!(false))
+    );
+    // The head is kept after the branch is gone.
+    world.fake.delete_branch(SCRATCH, BRANCH);
+    assert_eq!(read["head"]["sha"], world.head.as_str());
+    assert_eq!(
+        world.fake.pull_requests(SCRATCH)[0].state,
+        PullState::Closed
+    );
+    let open = format!("/repos/{SCRATCH}/pulls?state=open");
+    assert_eq!(
+        body(&world.send(Request::get(open, reader.clone())).await),
+        json!([])
+    );
+    let closed = format!("/repos/{SCRATCH}/pulls?state=closed");
+    let closed = body(&world.send(Request::get(closed, reader.clone())).await);
+    assert_eq!(closed[0]["number"], number);
+    let gone = format!("/repos/{SCRATCH}/pulls/999");
+    assert_eq!(
+        world.send(Request::get(gone, reader)).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn a_merge_into_the_default_branch_closes_the_issue_that_the_body_closes() {
+    let world = world().await;
+    let operator = Actor::user("sapientpants", 305_936);
+    let other = world
+        .fake
+        .open_issue(SCRATCH, Some(&operator), "Other", "Body.");
+    let number = draft(&world, &format!("Closes #{other}\n")).await;
+    assert_eq!(world.fake.issue_open(SCRATCH, other), Some(true));
+    world
+        .fake
+        .change_pull_request(SCRATCH, number, PullChange::Merge);
+    let reader = world.token(&[("pull_requests", "read")]).await;
+    let path = format!("/repos/{SCRATCH}/pulls/{number}");
+    let read = body(&world.send(Request::get(path.clone(), reader.clone())).await);
+    assert_eq!(
+        (&read["state"], &read["merged"]),
+        (&json!("closed"), &json!(true))
+    );
+    assert_eq!(read["head"]["sha"], world.head.as_str());
+    assert_eq!(world.fake.issue_open(SCRATCH, other), Some(false));
+    assert_eq!(world.fake.issue_open(SCRATCH, world.issue), Some(true));
+    assert_eq!(
+        world.fake.pull_requests(SCRATCH)[0].state,
+        PullState::Merged
+    );
+    // A merged pull request is not opened again.
+    let writer = world.token(&[("pull_requests", "write")]).await;
+    let open = json!({ "state": "open" });
+    world.send(Request::patch(path, writer, open)).await;
+    assert_eq!(
+        world.fake.pull_requests(SCRATCH)[0].state,
+        PullState::Merged
+    );
+}
+
+#[tokio::test]
+async fn a_closed_pull_request_closes_nothing_when_merged_and_opens_again() {
+    let world = world().await;
+    let number = draft(&world, &format!("Closes #{}\n", world.issue)).await;
+    let writer = world.token(&[("pull_requests", "write")]).await;
+    let path = format!("/repos/{SCRATCH}/pulls/{number}");
+    let patch =
+        |state: &str| Request::patch(path.clone(), writer.clone(), json!({ "state": state }));
+    world.send(patch("closed")).await;
+    // A merge of a closed pull request merges nothing and closes nothing.
+    world
+        .fake
+        .change_pull_request(SCRATCH, number, PullChange::Merge);
+    assert_eq!(world.fake.issue_open(SCRATCH, world.issue), Some(true));
+    assert_eq!(
+        world.fake.pull_requests(SCRATCH)[0].state,
+        PullState::Closed
+    );
+    // `state=all` lists it, beside a new one of the same head, which a closed
+    // one does not refuse.
+    let pulls = format!("/repos/{SCRATCH}/pulls");
+    let again = json!({ "title": "T", "head": BRANCH, "base": "main" });
+    let made = world
+        .send(Request::post(pulls.clone(), writer.clone(), again))
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED);
+    let all = format!("{pulls}?state=all");
+    let all = body(&world.send(Request::get(all, writer.clone())).await);
+    assert_eq!(all.as_array().unwrap().len(), 2, "{all}");
+    // A closed pull request opens again.
+    world.send(patch("open")).await;
+    assert_eq!(world.fake.pull_requests(SCRATCH)[0].state, PullState::Open);
 }

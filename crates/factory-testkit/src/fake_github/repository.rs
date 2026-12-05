@@ -251,6 +251,11 @@ impl Issue {
         &self.comments[self.comments.len() - 1]
     }
 
+    /// Whether it is open.
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
     /// The labels that the issue carries, in the order they were added.
     pub(super) fn labels(&self) -> &[String] {
         &self.labels

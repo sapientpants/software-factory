@@ -15,8 +15,14 @@
 //!   its start.
 //! - Where the store holds a non-terminal run of the issue at the stage
 //!   `claim`, the claim is completed (ORCH-8, step 3). Where it holds one at
-//!   another stage, nothing is claimed anew: this build reports the run and
-//!   its stage.
+//!   another stage, nothing is claimed anew.
+//! - On a run that exists, the claim of which is complete, GitHub is read
+//!   before any stage starts, and the rows of 7.7 that the read finds are
+//!   answered as ORCH-9 says, as its module `observe` says: a merged pull
+//!   request finishes the run, a closed issue or `state:triage` cancels it,
+//!   and each of the other rows but `state:ready` stops it (ORCH-11). A run
+//!   that is finished or cancelled is reported, and `sf run` exits with 0
+//!   and claims nothing in the same invocation.
 //! - Otherwise step 1 of 8.2 is made in its order: the rules on the name of
 //!   the work branch (GH-22); the issue as GH-21 reads it, held to rules 1,
 //!   2, 6 and 7 of 5.3 under SEC-1; the snapshot, with the tier, the risk
@@ -72,8 +78,7 @@
 //! records a hit reports it again and starts no stage (SEC-13). Each is
 //! reported, and `sf run` exits with a failure. A stage execution that a
 //! reap or a shutdown cut off starts again as a new one, whose handoff says
-//! so where it is a session's (ORCH-8). The read of GitHub of ORCH-9 on a
-//! run that exists is not built.
+//! so where it is a session's (ORCH-8).
 //!
 //! SIGINT and SIGTERM cancel [`Inputs::shutdown`] (19.3). Before an activity
 //! is live, what `sf run` was doing is dropped, as a kill would end it, and
@@ -95,12 +100,12 @@ use factory_core::base_tree::{self, Fault};
 use factory_core::config::OperatorConfig;
 use factory_core::ecosystem::HostTriple;
 use factory_core::engine::{
-    self, Clock, Effect, EngineConfig, Event, IdGen, IssueKey, Mode, PublicState, Rest, Return,
-    RunId, RunStatus, Sha, Stage, State, Timestamp, Write, WriteOutcome,
+    self, CancelCause, Clock, Effect, EngineConfig, Event, IdGen, IssueKey, Mode, PublicState,
+    Rest, Return, RunId, RunStatus, Sha, Stage, State, Timestamp, Write, WriteOutcome,
 };
 use factory_core::integrity::Listing;
 use factory_core::issue::{ClaimRule, IdFault, Reason, claim_rules};
-use factory_core::labels::{self, Missing as MissingLabel};
+use factory_core::labels::{self, IN_PROGRESS, Missing as MissingLabel};
 use factory_core::literal_scan::Scan;
 use factory_core::policy::SessionStage;
 use factory_core::readiness::{
@@ -128,6 +133,7 @@ mod capture;
 mod command;
 pub mod implement;
 mod integrity;
+mod observe;
 mod publish;
 pub mod reap;
 mod verify;
@@ -268,6 +274,36 @@ pub enum Outcome {
         stage: Stage,
         halt: Halt,
     },
+    /// The run's pull request is merged, and the run entered `done` with the
+    /// writes that M1a has built, which are none (7.7, ORCH-9). `sf run`
+    /// exits with 0.
+    Finished {
+        run: RunId,
+        pull_request: u64,
+        /// The head of the pull request that was merged.
+        head: Option<Sha>,
+        /// Whether that head is not the one that the factory last pushed.
+        foreign_merge: bool,
+    },
+    /// The issue was closed, or carries `state:triage`, and the run is
+    /// cancelled: its pull request is closed and the state label that it
+    /// had set is taken from the issue (7.7, ORCH-9). `sf run` exits with 0.
+    Cancelled {
+        run: RunId,
+        stage: Stage,
+        cause: CancelCause,
+        /// The pull request that the cancel closed, where the run had one.
+        pull_request: Option<u64>,
+        /// The labels that the cancel took from the issue.
+        removed: Vec<String>,
+    },
+    /// The read of GitHub found a row of 7.7 that stops the run in its stage
+    /// (ORCH-9, ORCH-11).
+    Found {
+        run: RunId,
+        stage: Stage,
+        found: Found,
+    },
     /// SIGINT or SIGTERM reached `sf run` (19.3, ORCH-8). The run, where one
     /// was claimed or found, keeps its stage, which the next `sf run` starts
     /// over.
@@ -278,6 +314,32 @@ pub enum Outcome {
         /// recorded as ended, where one was live.
         seq: Option<u64>,
     },
+}
+
+/// A row of 7.7 that the read of ORCH-9 found, and that stops the run in
+/// its stage (ORCH-11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    /// The issue carries `state:needs-human`.
+    NeedsHuman,
+    /// The issue carries `factory:hold`, in the place of the freeze.
+    Hold,
+    /// The issue carries `factory:restart`; the reset is M2's, and the
+    /// label is left as it is.
+    Restart,
+    /// The `tier:*`, `risk:*` and `type:*` labels are not those that the
+    /// claim recorded: both sets, sorted.
+    Classes {
+        claimed: Vec<String>,
+        carried: Vec<String>,
+    },
+    /// The title or the body changed since the claim (SEC-4).
+    TitleOrBody,
+    /// The pull request was closed without a merge.
+    PullRequestClosed { number: u64 },
+    /// The head of the work branch is none that the factory created or
+    /// pushed, or the branch is gone: the head, where there is one.
+    ForeignCommit { branch: String, sha: Option<Sha> },
 }
 
 /// A verify that passed on the export of the candidate (11.2), with what
@@ -438,11 +500,15 @@ impl Report {
     }
 
     /// Whether `sf run` exits with 0: a run that is published, where a
-    /// build of M1a ends its pipeline (ORCH-12). Every other outcome of this
-    /// build is a failure (CLI-3, ORCH-10, ORCH-11).
+    /// build of M1a ends its pipeline (ORCH-12), and one that is finished or
+    /// cancelled (ORCH-9). Every other outcome of this build is a failure
+    /// (CLI-3, ORCH-10, ORCH-11).
     #[must_use]
     pub fn succeeded(&self) -> bool {
-        matches!(self.outcome, Outcome::Published { .. })
+        matches!(
+            self.outcome,
+            Outcome::Published { .. } | Outcome::Finished { .. } | Outcome::Cancelled { .. }
+        )
     }
 
     /// The status to exit with ([`Report::succeeded`]).
@@ -603,6 +669,72 @@ impl Report {
                     "Run `sf run` again to start a fresh session with this feedback in its \
                      handoff (ORCH-10)."
                 );
+            }
+            Outcome::Finished {
+                run,
+                pull_request,
+                head,
+                foreign_merge,
+            } => {
+                let _ = writeln!(
+                    text,
+                    "sf run: the pull request #{pull_request} of run {} of {target} is merged, and \
+                     the run is done (7.7, ORCH-9).",
+                    run_id_text(*run),
+                );
+                if let Some(head) = head {
+                    let _ = writeln!(text, "  merged head: {}", head.0);
+                }
+                if *foreign_merge {
+                    let _ = writeln!(
+                        text,
+                        "  The merged head is not the one that the factory pushed (foreign-merge)."
+                    );
+                }
+            }
+            Outcome::Cancelled {
+                run,
+                stage,
+                cause,
+                pull_request,
+                removed,
+            } => {
+                let why = match cause {
+                    CancelCause::IssueClosed => "the issue is closed",
+                    CancelCause::TriageApplied => "the issue carries `state:triage`",
+                };
+                let _ = writeln!(
+                    text,
+                    "sf run: run {} of {target} is cancelled at the stage `{}`: {why} (7.7, \
+                     ORCH-9).",
+                    run_id_text(*run),
+                    stage.name(),
+                );
+                if let Some(number) = pull_request {
+                    let _ = writeln!(text, "  closed: pull request #{number}");
+                }
+                for label in removed {
+                    let _ = writeln!(text, "  removed: `{label}`");
+                }
+                let _ = writeln!(
+                    text,
+                    "To have the issue worked on again, apply `state:ready` and run `sf run` once \
+                     more: the claim takes the branch that this run left (ORCH-9, 8.2)."
+                );
+            }
+            Outcome::Found { run, stage, found } => {
+                let _ = writeln!(
+                    text,
+                    "sf run: run {} of {target} stops at the stage `{}`: {} The run keeps its \
+                     stage (ORCH-9, ORCH-11).",
+                    run_id_text(*run),
+                    stage.name(),
+                    found.headline(),
+                );
+                for item in found.items() {
+                    let _ = writeln!(text, "  - {}", item.text);
+                }
+                let _ = writeln!(text, "{}", found.way_on());
             }
             Outcome::Interrupted { run, stage, seq } => {
                 let _ = write!(text, "sf run: interrupted by SIGINT or SIGTERM (19.3)");
@@ -875,6 +1007,59 @@ impl Report {
                 "feedback": feedback,
                 "session": session.as_ref().map(session_json),
             }),
+            Outcome::Finished {
+                run,
+                pull_request,
+                head,
+                foreign_merge,
+            } => json!({
+                "outcome": "done",
+                "run": run_id_text(*run),
+                "stage": Stage::Done.name(),
+                "pull_request": pull_request,
+                "head": head.as_ref().map(|head| &head.0),
+                "foreign_merge": foreign_merge,
+                "text": "the pull request is merged, and the run is done (7.7, ORCH-9)",
+            }),
+            Outcome::Cancelled {
+                run,
+                stage,
+                cause,
+                pull_request,
+                removed,
+            } => json!({
+                "outcome": "cancelled",
+                "run": run_id_text(*run),
+                "stage": stage.name(),
+                "reason": cause.name(),
+                "pull_request": pull_request,
+                "removed": removed,
+                "text": "the run is cancelled (7.7, ORCH-9)",
+            }),
+            Outcome::Found { run, stage, found } => {
+                let mut value = json!({
+                    "outcome": "stopped",
+                    "run": run_id_text(*run),
+                    "stage": stage.name(),
+                    "reason": found.kind(),
+                    "text": found.headline(),
+                    "way_on": found.way_on(),
+                    "items": found.items().into_iter().map(Item::json).collect::<Vec<_>>(),
+                });
+                match found {
+                    Found::Classes { claimed, carried } => {
+                        value["claimed"] = json!(claimed);
+                        value["carried"] = json!(carried);
+                    }
+                    Found::PullRequestClosed { number } => value["pull_request"] = json!(number),
+                    Found::ForeignCommit { branch, sha } => {
+                        value["branch"] = json!(branch);
+                        value["sha"] = json!(sha.as_ref().map(|sha| &sha.0));
+                    }
+                    Found::NeedsHuman | Found::Hold | Found::Restart | Found::TitleOrBody => {}
+                }
+                value
+            }
             Outcome::Interrupted { run, stage, seq } => json!({
                 "outcome": "interrupted",
                 "run": run.map(run_id_text),
@@ -1290,6 +1475,92 @@ impl WriteStop {
     }
 }
 
+impl Found {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::NeedsHuman => "needs_human_applied",
+            Self::Hold => "hold",
+            Self::Restart => "restart",
+            Self::Classes { .. } => "classes_changed",
+            Self::TitleOrBody => "title_or_body_changed",
+            Self::PullRequestClosed { .. } => "pull_request_closed",
+            Self::ForeignCommit { .. } => "foreign_commit",
+        }
+    }
+
+    fn headline(&self) -> String {
+        match self {
+            Self::NeedsHuman => "the issue carries `state:needs-human`.".to_owned(),
+            Self::Hold => "the issue carries `factory:hold`.".to_owned(),
+            Self::Restart => "the issue carries `factory:restart`, and the reset of 7.6 is not \
+                              built; the label is left as it is."
+                .to_owned(),
+            Self::Classes { .. } => "the `tier:*`, `risk:*` or `type:*` labels of the issue \
+                                     changed since the claim."
+                .to_owned(),
+            Self::TitleOrBody => {
+                "the title or the body of the issue changed since the claim (SEC-4).".to_owned()
+            }
+            Self::PullRequestClosed { number } => {
+                format!("the pull request #{number} was closed without a merge.")
+            }
+            Self::ForeignCommit {
+                branch,
+                sha: Some(sha),
+            } => format!(
+                "the head of `{branch}` is {}, a commit that the factory did not push, and \
+                 nothing is pushed over it (8.5).",
+                sha.0
+            ),
+            Self::ForeignCommit { branch, sha: None } => {
+                format!("the branch `{branch}` is not on GitHub, and nothing is pushed (8.5).")
+            }
+        }
+    }
+
+    fn way_on(&self) -> &'static str {
+        match self {
+            Self::NeedsHuman | Self::Hold | Self::Restart => {
+                "Remove the label and run `sf run` again, or cancel the run (ORCH-9, ORCH-11)."
+            }
+            Self::Classes { .. } | Self::TitleOrBody => {
+                "Cancel the run and approve the issue again, which takes a new snapshot \
+                 (ORCH-11)."
+            }
+            Self::PullRequestClosed { .. } => {
+                "Open the pull request again and run `sf run` again, or cancel the run (ORCH-11)."
+            }
+            Self::ForeignCommit { .. } => {
+                "Take from the branch what is to be kept, then cancel the run and approve the \
+                 issue again. The next claim force-updates the ref (8.2, ORCH-11)."
+            }
+        }
+    }
+
+    fn items(&self) -> Vec<Item> {
+        match self {
+            Self::Classes { claimed, carried } => {
+                let list = |labels: &[String]| {
+                    if labels.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        labels
+                            .iter()
+                            .map(|label| format!("`{label}`"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                };
+                vec![
+                    Item::new("claimed", format!("at the claim: {}", list(claimed))),
+                    Item::new("carried", format!("now: {}", list(carried))),
+                ]
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
 fn label_item(missing: &MissingLabel) -> Item {
     let text = match &missing.spelled {
         Some(spelled) => format!(
@@ -1676,19 +1947,42 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
         Err(text) => return report(Vec::new(), Outcome::Refused(text)),
     };
     let mut others = Vec::new();
-    // No activity is live during the claim, so a shutdown drops it as a
-    // kill would: the next `sf run` completes it (ORCH-7, ORCH-8).
+    let mut existed = false;
+    // No activity is live during the claim or the read of ORCH-9, so a
+    // shutdown drops either as a kill would: the next `sf run` completes the
+    // claim, or reads again (ORCH-7, ORCH-8).
     let outcome = tokio::select! {
         biased;
-        () = shutdown.cancelled() => Ok(interrupted),
-        outcome = claim(
-            &app,
-            &store,
-            config,
-            target,
-            (triple, clock, ids),
-            &mut others,
-        ) => outcome,
+        () = shutdown.cancelled() => Ok(interrupted.clone()),
+        outcome = async {
+            let outcome = claim(
+                &app,
+                &store,
+                config,
+                target,
+                (triple, clock, ids),
+                (&mut others, &mut existed),
+            )
+            .await;
+            // ORCH-8, step 3: a run that exists, whose claim is complete, is
+            // read before any stage starts (ORCH-9).
+            match outcome {
+                Ok(Outcome::Claimed { run, .. } | Outcome::Exists { run, .. }) if existed => {
+                    let settling = observe::Settling {
+                        app: &app,
+                        store: &store,
+                        repository: &target.repository,
+                        clock,
+                    };
+                    match settling.settle(run).await {
+                        Ok(Some(ended)) => Ok(ended),
+                        Ok(None) => outcome,
+                        Err(error) => Err(error),
+                    }
+                }
+                outcome => outcome,
+            }
+        } => outcome,
     };
     // ORCH-8, step 3: a run at `implement`, `capture`, `integrity`,
     // `verify` or `publish` goes on at the start of its stage, the one that
@@ -1743,14 +2037,15 @@ fn app(id: u64, key: &Path, api: &str, timer: Arc<dyn Timer>, scan: Scan) -> Res
 
 /// The run of the issue as the store holds it, or the claim. The other
 /// non-terminal runs go into `others` as soon as they are known, so that a
-/// later failure is reported with them.
+/// later failure is reported with them, and `existed` says whether the
+/// store held a run of the issue.
 async fn claim(
     app: &App,
     store: &SqliteStore,
     config: &OperatorConfig,
     target: &Target,
     (triple, clock, ids): (Option<HostTriple>, &dyn Clock, &mut dyn IdGen),
-    others: &mut Vec<OtherRun>,
+    (others, existed): (&mut Vec<OtherRun>, &mut bool),
 ) -> Result<Outcome, String> {
     // ORCH-12: from the store alone, so that they are named whatever GitHub
     // answers. The run of the issue is taken out once its key is known.
@@ -1786,6 +2081,7 @@ async fn claim(
         return Ok(Outcome::Ended(Ended::Labels(missing)));
     }
     if let Some(row) = store.active_run(issue).map_err(stored)? {
+        *existed = true;
         if row.stage != Stage::Claim {
             return Ok(Outcome::Exists {
                 run: row.id,
@@ -2096,9 +2392,6 @@ fn removed_at_claim(labels: &[String]) -> Vec<&str> {
         })
         .collect()
 }
-
-/// The label of [`PublicState::InProgress`].
-const IN_PROGRESS: &str = "state:in-progress";
 
 /// What a write came to: its outcome for the engine, the detail of its
 /// result event, and what stopped the run, where it did.
@@ -2660,6 +2953,27 @@ pub(crate) fn issue_type(stored: &StoredSnapshot) -> Result<IssueType, String> {
         (Some(ci), Some(spec_delta)) => Ok(IssueType { ci, spec_delta }),
         _ => Err("the snapshot of the run row records no type of the issue".to_owned()),
     }
+}
+
+/// The tier, risk and type labels that the claim recorded in the snapshot
+/// of the run row (8.2), which ORCH-9 compares with those that the issue
+/// carries.
+///
+/// # Errors
+///
+/// Where the bytes hold no such list.
+pub(crate) fn claimed_classes(stored: &StoredSnapshot) -> Result<Vec<String>, String> {
+    let value: Value = serde_json::from_slice(&stored.bytes)
+        .map_err(|error| format!("the snapshot of the run row cannot be read: {error}"))?;
+    value["classes"]["labels"]
+        .as_array()
+        .and_then(|labels| {
+            labels
+                .iter()
+                .map(|label| label.as_str().map(str::to_owned))
+                .collect()
+        })
+        .ok_or_else(|| "the snapshot of the run row records no class labels".to_owned())
 }
 
 /// The snapshot of the run row, as [`encode`] wrote it, with its two

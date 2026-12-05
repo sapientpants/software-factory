@@ -28,11 +28,13 @@
 //! | `GET /repos/{o}/{r}/issues/{n}/labels` | | the labels that the issue carries, as GitHub documents it, which was not observed |
 //! | `POST /repos/{o}/{r}/issues/{n}/labels` | `issues: write` | adds each label that the issue lacks, as the App's bot, and creates a label that the repository lacks, as in P-25; `200` with the issue's labels |
 //! | `DELETE /repos/{o}/{r}/issues/{n}/labels/{name}` | `issues: write` | removes the label as the App's bot, `200` with the labels left; `404 Label does not exist` for a label that the issue does not carry, as GitHub documents it, which was not observed |
-//! | `GET /repos/{o}/{r}/pulls` | | the pull requests of the head `owner:branch` that `head` names, the newest first, as GitHub documents it, which was not observed. The fake closes none, so `state=closed` lists none |
+//! | `GET /repos/{o}/{r}/pulls` | | the pull requests of the head `owner:branch` that `head` names, in the `state` that `state` names (`open` where it names none), the newest first, as GitHub documents it, which was not observed |
+//! | `GET /repos/{o}/{r}/pulls/{n}` | | the pull request with its `state` and `merged`, and the head that it had when it was closed or merged, as GitHub documents it, which was not observed; `404 Not Found` for a number that is none |
+//! | `GET /repos/{o}/{r}/pulls/{n}/reviews` | | the reviews that a test submitted, the oldest first, each with its `state` and `commit_id`, as GitHub documents it, which was not observed |
 //! | `POST /repos/{o}/{r}/pulls` | `pull_requests: write` | `201` with the pull request, a draft where `draft` says so, opened by the App's bot under the next number of the repository's issues, whose labels are its own; a `422 Validation Failed` where the head or the base is no branch, or an open pull request has the head already, as GitHub documents it, which was not observed |
-//! | `PATCH /repos/{o}/{r}/pulls/{n}` | `pull_requests: write` | the pull request with the `title` and the `body` that the request names, as GitHub documents it, which was not observed |
+//! | `PATCH /repos/{o}/{r}/pulls/{n}` | `pull_requests: write` | the pull request with the `title`, the `body` and the `state` that the request names: `closed` closes it, as GitHub documents it, which was not observed |
 //! | `GET`, `POST /{o}/{r}.git/{info/refs, git-upload-pack, git-receive-pack}` | none for a fetch; for a push an installation token of the repository that holds `contents: write`, as the password of HTTP Basic | git's smart HTTP protocol, served by `git http-backend` over the bare repository of [`FakeGitHub::attach_git`]. A push without a credential gets `401` with `WWW-Authenticate: Basic`, which makes git ask its credential helper. A push that [`FakeGitHub::refuse_push`] refuses meets a `pre-receive` hook that prints the lines of the test, as a rule's refusal names its rule (P-45) |
-//! | `POST /graphql` | | a query of one issue, with its labels, its edit history, its events and its comments, each list in pages as in P-8. An issue that is not there is null, with an error of type `NOT_FOUND`, as GitHub answered the adapter's query on 2026-12-01, sent with the operator's token. And a query of the `node` of a comment, with its `bodyHTML` rendered after what P-15 saw (`render.rs`); a node that is not there is null, with an error of type `NOT_FOUND` |
+//! | `POST /graphql` | | a query of one issue, with the fields that it selects of its state, title, body, labels, edit history, events and comments, each list in pages as in P-8: the claim's, and the read of ORCH-9, which selects no list but the labels. An issue that is not there is null, with an error of type `NOT_FOUND`, as GitHub answered the adapter's query on 2026-12-01, sent with the operator's token. And a query of the `node` of a comment, with its `bodyHTML` rendered after what P-15 saw (`render.rs`); a node that is not there is null, with an error of type `NOT_FOUND` |
 //!
 //! A list of the REST API comes in pages of 30, or of `per_page` up to 100,
 //! with a `Link` header that names the next page and the last one, as P-8 saw
@@ -78,7 +80,7 @@ use crate::app_key::MadeUpKey;
 
 pub use self::git::{DEFAULT_BRANCH, Entry};
 use self::graphql::{Failed, Node, Query};
-pub use self::pulls::PullRequest;
+pub use self::pulls::{PullChange, PullRequest, PullState};
 pub use self::repository::{Actor, Change, LabelChange};
 use self::repository::{Issue, Repository};
 
@@ -450,6 +452,21 @@ impl FakeGitHub {
             .unwrap_or_default()
     }
 
+    /// Makes `change` to the pull request `number` of `repository` as a
+    /// human would. A merge closes each issue that the body closes (see
+    /// [`PullChange::Merge`]).
+    pub fn change_pull_request(&self, repository: &str, number: u64, change: PullChange<'_>) {
+        let mut state = lock(&self.state);
+        if let PullChange::Review(actor, _) = change {
+            state.know(actor);
+        }
+        let id = state.id();
+        let closed = pulls::change(state.repository(repository), number, change, id);
+        for issue in closed {
+            change_issue(&mut state, repository, issue, None, Change::Close);
+        }
+    }
+
     /// The head of `branch` of `repository`, where it is there.
     #[must_use]
     pub fn branch(&self, repository: &str, branch: &str) -> Option<String> {
@@ -480,6 +497,14 @@ impl FakeGitHub {
             .and_then(|repository| repository.issues.get(&number))
             .map(|issue| issue.labels().to_vec())
             .unwrap_or_default()
+    }
+
+    /// Whether the issue `number` is open, where it is there.
+    #[must_use]
+    pub fn issue_open(&self, repository: &str, number: u64) -> Option<bool> {
+        let state = lock(&self.state);
+        let repository = state.repositories.get(repository)?;
+        Some(repository.issues.get(&number)?.is_open())
     }
 
     /// Each change of a label of the issue `number`, the oldest first.
@@ -1019,6 +1044,8 @@ fn read(
             )
         }
         ["pulls"] => (StatusCode::OK, pulls::list(repository, name, query)),
+        ["pulls", number] => pulls::get(repository, name, number),
+        ["pulls", number, "reviews"] => pulls::reviews(repository, number),
         ["rules", "branches", branch @ ..] => {
             let rules = repository.rules.get(&branch.join("/"));
             (StatusCode::OK, rules.cloned().unwrap_or_default().into())

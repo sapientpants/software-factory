@@ -1,7 +1,10 @@
 //! `sf run` against `fake-github` (CLI-3, 8.8): the start of ORCH-8, step 1
 //! of the claim in its order and the run row of step 2 (8.2), and the cases
 //! of the row "Issue" of 19.4 that end a claim. In each case that ends the
-//! claim the store holds no run row and `fake-github` no write.
+//! claim the store holds no run row and `fake-github` no write. And the read
+//! of ORCH-9 on a run that exists and has no pull request: each row that
+//! stops it, `state:ready` on it, the two cancels and the claim after a
+//! cancel (19.4, "One foreground run (M1)").
 
 #![expect(
     clippy::unwrap_used,
@@ -19,6 +22,7 @@ use factory_core::engine::{
     Clock, IdGen, IssueKey, RepoId, Rounds, RunId, RunStatus, Sha, Stage, Timestamp,
 };
 use factory_core::labels::LABELS;
+use factory_core::snapshot::title_body_sha256;
 use factory_daemon::run::{
     self, Ended, Inputs, OtherRun, Outcome, Report, Target, Uuid7, run_id_text,
 };
@@ -613,8 +617,9 @@ async fn a_second_run_finds_the_row_past_its_claim_and_claims_nothing_anew() {
         }
     );
     assert_eq!(report.others, []);
-    // It read the repository's id and its labels (GH-3a), and nothing of
-    // the claim.
+    // It read the repository's id and its labels (GH-3a), then the issue in
+    // one query and the head of the work branch (ORCH-9), and nothing of the
+    // claim. The run has no pull request to read.
     let after: Vec<String> = world.fake.requests()[requests..]
         .iter()
         .map(|request| request.path.clone())
@@ -625,8 +630,14 @@ async fn a_second_run_finds_the_row_past_its_claim_and_claims_nothing_anew() {
         [
             format!("/repos/{SCRATCH}"),
             format!("/repos/{SCRATCH}/labels?per_page=100&page=1"),
+            format!("/repos/{SCRATCH}/git/ref/heads/factory/issue-{number}"),
         ]
     );
+    let queries = world.fake.requests()[requests..]
+        .iter()
+        .filter(|request| request.path == "/graphql")
+        .count();
+    assert_eq!(queries, 1);
     assert_eq!(json(&report)["outcome"], "exists");
 }
 
@@ -1067,10 +1078,19 @@ impl World {
 
     /// A row of the issue `number` at `stage`, at the head of the default
     /// branch, as a `sf run` that was cut off left it.
+    /// The row that a claim of the issue `number`, approved as `Title`
+    /// with [`BODY`] and no class label, left at `stage`.
     fn left_at(&self, number: u64, stage: Stage, ref_attempted: bool) -> RunRow {
         std::fs::create_dir_all(self.data_dir()).unwrap();
         let repo = RepoId(self.fake.repository_id(SCRATCH));
         let row = RunRow {
+            snapshot: StoredSnapshot {
+                bytes: json!({ "classes": { "labels": [] } })
+                    .to_string()
+                    .into_bytes(),
+                snapshot_sha256: "a".repeat(64),
+                title_body_sha256: title_body_sha256("Title", BODY),
+            },
             base_sha: Sha(self.head.clone()),
             policy_sha: Sha(self.head.clone()),
             ref_attempted,
@@ -1385,4 +1405,355 @@ async fn a_transient_failure_that_outlasts_the_retries_ends_the_command_with_the
 
 fn branch_of(number: u64) -> String {
     format!("factory/issue-{number}")
+}
+
+// ORCH-9 on a run that exists, at `implement`, with no pull request.
+
+impl World {
+    /// The issue `number` claimed by a first `sf run`, with ids from `ids`.
+    async fn claimed(&self, number: u64, ids: &mut dyn IdGen) -> RunRow {
+        let report = self.run_ids(number, ids).await;
+        assert!(
+            matches!(report.outcome, Outcome::Claimed { .. }),
+            "{}",
+            report.text()
+        );
+        self.store()
+            .active_run(self.issue(number))
+            .unwrap()
+            .unwrap()
+    }
+}
+
+fn found(report: &Report) -> &run::Found {
+    match &report.outcome {
+        Outcome::Found { found, .. } => found,
+        other => panic!("{other:?}\n{}", report.text()),
+    }
+}
+
+/// ORCH-9, ORCH-11: each row of 7.7 that stops a run stops it at its stage,
+/// whoever made the change, and writes nothing; once the cause is gone, the
+/// next `sf run` goes on.
+#[tokio::test]
+async fn each_row_that_stops_the_run_leaves_its_stage_and_writes_nothing() {
+    /// A change of the issue or of its branch, or the undoing of one.
+    type Make = fn(&World, u64);
+    let cases: [(&str, Make, Make, &str); 7] = [
+        (
+            "needs-human",
+            |w, n| w.change(n, Change::Label("state:needs-human")),
+            |w, n| w.change(n, Change::Unlabel("state:needs-human")),
+            "needs_human_applied",
+        ),
+        (
+            "hold",
+            |w, n| w.change(n, Change::Label("factory:hold")),
+            |w, n| w.change(n, Change::Unlabel("factory:hold")),
+            "hold",
+        ),
+        (
+            "restart",
+            |w, n| w.change(n, Change::Label("factory:restart")),
+            |w, n| w.change(n, Change::Unlabel("factory:restart")),
+            "restart",
+        ),
+        (
+            "tier",
+            |w, n| w.change(n, Change::Label("tier:2")),
+            |w, n| w.change(n, Change::Unlabel("tier:2")),
+            "classes_changed",
+        ),
+        (
+            "title",
+            |w, n| w.change(n, Change::Title("Another title")),
+            |w, n| w.change(n, Change::Title("Title")),
+            "title_or_body_changed",
+        ),
+        (
+            "body",
+            |w, n| w.change(n, Change::Body("Another body.")),
+            |w, n| w.change(n, Change::Body(BODY)),
+            "title_or_body_changed",
+        ),
+        (
+            "foreign",
+            |w, n| {
+                let foreign = w.fake.commit(SCRATCH, &committed());
+                w.fake
+                    .set_branch(SCRATCH, &format!("factory/issue-{n}"), &foreign);
+            },
+            |w, n| {
+                w.fake
+                    .set_branch(SCRATCH, &format!("factory/issue-{n}"), &w.head);
+            },
+            "foreign_commit",
+        ),
+    ];
+    for (tag, make, undo, kind) in cases {
+        let world = World::new(&format!("row-{tag}"));
+        let number = world.approved("Title", BODY);
+        let claimed = world.claimed(number, &mut Rising(0)).await;
+        assert_eq!(claimed.stage, Stage::Implement, "{tag}");
+        make(&world, number);
+        let written = world.writes();
+
+        let report = world.run_ids(number, &mut Rising(10)).await;
+
+        assert_eq!(json(&report)["reason"], kind, "{tag}: {}", report.text());
+        assert_eq!(json(&report)["outcome"], "stopped", "{tag}");
+        assert_eq!(report.exit_code(), std::process::ExitCode::FAILURE, "{tag}");
+        assert!(report.text().contains("keeps its stage"), "{tag}");
+        assert_eq!(world.writes(), written, "{tag}");
+        let row = world.row(claimed.id);
+        assert_eq!(
+            (row.stage, row.status),
+            (Stage::Implement, RunStatus::Active),
+            "{tag}"
+        );
+
+        undo(&world, number);
+        let report = world.run_ids(number, &mut Rising(20)).await;
+        assert_eq!(
+            report.outcome,
+            Outcome::Exists {
+                run: claimed.id,
+                stage: Stage::Implement
+            },
+            "{tag}: {}",
+            report.text()
+        );
+    }
+}
+
+/// ORCH-9: a changed class names the labels of the claim and those carried.
+#[tokio::test]
+async fn a_changed_class_is_reported_with_both_sets_of_labels() {
+    let world = World::new("row-classes");
+    let number = world.approved("Title", BODY);
+    world.change(number, Change::Label("risk:high"));
+    world.claimed(number, &mut Rising(0)).await;
+    world.change(number, Change::Unlabel("risk:high"));
+    world.change(number, Change::Label("risk:low"));
+
+    let report = world.run_ids(number, &mut Rising(10)).await;
+
+    assert_eq!(
+        found(&report),
+        &run::Found::Classes {
+            claimed: vec!["risk:high".to_owned()],
+            carried: vec!["risk:low".to_owned()],
+        }
+    );
+    let text = report.text();
+    assert!(text.contains("at the claim: `risk:high`"), "{text}");
+    assert!(text.contains("now: `risk:low`"), "{text}");
+}
+
+/// ORCH-9: a branch that is gone is no head of the factory's.
+#[tokio::test]
+async fn a_work_branch_that_is_gone_stops_the_run() {
+    let world = World::new("row-gone");
+    let number = world.approved("Title", BODY);
+    world.claimed(number, &mut Rising(0)).await;
+    world
+        .fake
+        .delete_branch(SCRATCH, &format!("factory/issue-{number}"));
+
+    let report = world.run_ids(number, &mut Rising(10)).await;
+
+    assert_eq!(
+        found(&report),
+        &run::Found::ForeignCommit {
+            branch: format!("factory/issue-{number}"),
+            sha: None,
+        }
+    );
+}
+
+/// 7.7, ORCH-9: `state:ready` on a run is removed, and the run goes on.
+#[tokio::test]
+async fn state_ready_on_a_run_is_removed_and_the_run_goes_on() {
+    let world = World::new("row-ready");
+    let number = world.approved("Title", BODY);
+    let claimed = world.claimed(number, &mut Rising(0)).await;
+    world.change(number, Change::Label("state:ready"));
+    let written = world.writes().len();
+
+    let report = world.run_ids(number, &mut Rising(10)).await;
+
+    assert_eq!(
+        report.outcome,
+        Outcome::Exists {
+            run: claimed.id,
+            stage: Stage::Implement
+        },
+        "{}",
+        report.text()
+    );
+    assert_eq!(
+        world.writes()[written..],
+        [format!(
+            "DELETE /repos/{SCRATCH}/issues/{number}/labels/state%3Aready"
+        )]
+    );
+    assert_eq!(
+        world.fake.issue_labels(SCRATCH, number),
+        ["state:in-progress"]
+    );
+}
+
+/// 7.7, ORCH-9: a closed issue cancels the run. The cancel takes the state
+/// label that the run set and leaves every other label, the issue stays
+/// closed, and `sf run` exits with 0 and claims nothing.
+#[tokio::test]
+async fn a_closed_issue_cancels_the_run_and_takes_its_state_label_alone() {
+    let world = World::new("cancel-closed");
+    let number = world.approved("Title", BODY);
+    world.change(number, Change::Label("priority:p1"));
+    let claimed = world.claimed(number, &mut Rising(0)).await;
+    world.change(number, Change::Close);
+    let written = world.writes().len();
+
+    let report = world.run_ids(number, &mut Rising(10)).await;
+
+    let Outcome::Cancelled {
+        run,
+        cause,
+        pull_request,
+        removed,
+        ..
+    } = &report.outcome
+    else {
+        panic!("{:?}\n{}", report.outcome, report.text());
+    };
+    assert_eq!(*run, claimed.id);
+    assert_eq!(*cause, factory_core::engine::CancelCause::IssueClosed);
+    assert_eq!(*pull_request, None);
+    assert_eq!(removed, &["state:in-progress".to_owned()]);
+    assert_eq!(report.exit_code(), std::process::ExitCode::SUCCESS);
+    assert_eq!(json(&report)["outcome"], "cancelled");
+    assert_eq!(json(&report)["reason"], "issue_closed");
+    assert_eq!(
+        world.writes()[written..],
+        [format!(
+            "DELETE /repos/{SCRATCH}/issues/{number}/labels/state%3Ain-progress"
+        )]
+    );
+    assert_eq!(world.fake.issue_labels(SCRATCH, number), ["priority:p1"]);
+    let row = world.row(claimed.id);
+    assert_eq!(
+        (row.stage, row.status),
+        (Stage::Implement, RunStatus::Cancelled)
+    );
+    assert_eq!(world.store().active_run(world.issue(number)).unwrap(), None);
+}
+
+/// 7.7, ORCH-9, 8.2, 19.4: `state:triage` cancels the run and leaves the
+/// issue open; `sf run` claims nothing in the same invocation. The operator
+/// approves the issue again, with `state:ready` beside `state:triage` at the
+/// cancel or applied after it, and the next `sf run` claims it with a new
+/// run whose claim force-updates the ref that the cancelled run left.
+#[tokio::test]
+async fn a_triage_label_cancels_the_run_and_the_next_claim_takes_its_ref() {
+    for beside in [false, true] {
+        let world = World::new(&format!("cancel-triage-{beside}"));
+        let number = world.approved("Title", BODY);
+        let mut ids = Rising(0);
+        let claimed = world.claimed(number, &mut ids).await;
+        let branch = format!("factory/issue-{number}");
+        world.change(number, Change::Label("state:triage"));
+        if beside {
+            world.change(number, Change::Label("state:ready"));
+        }
+        let written = world.writes().len();
+
+        let report = world.run_ids(number, &mut ids).await;
+
+        let Outcome::Cancelled { cause, removed, .. } = &report.outcome else {
+            panic!("{beside}: {:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(*cause, factory_core::engine::CancelCause::TriageApplied);
+        assert_eq!(removed, &["state:in-progress".to_owned()]);
+        assert_eq!(report.exit_code(), std::process::ExitCode::SUCCESS);
+        // The cancel's one write, and no claim in the same invocation.
+        assert_eq!(
+            world.writes()[written..],
+            [format!(
+                "DELETE /repos/{SCRATCH}/issues/{number}/labels/state%3Ain-progress"
+            )],
+            "{beside}"
+        );
+        let mut left = vec!["state:triage"];
+        if beside {
+            left.push("state:ready");
+        }
+        assert_eq!(world.fake.issue_labels(SCRATCH, number), left, "{beside}");
+        assert_eq!(world.row(claimed.id).status, RunStatus::Cancelled);
+        assert_eq!(
+            world.fake.branch(SCRATCH, &branch),
+            Some(world.head.clone())
+        );
+
+        // The default branch moved on, and the operator approves again.
+        let head = world.fake.commit(SCRATCH, &committed());
+        if !beside {
+            world.change(number, Change::Label("state:ready"));
+        }
+        let report = world.run_ids(number, &mut ids).await;
+
+        let Outcome::Claimed { run, .. } = &report.outcome else {
+            panic!("{beside}: {:?}\n{}", report.outcome, report.text());
+        };
+        assert_ne!(*run, claimed.id);
+        assert_eq!(world.fake.branch(SCRATCH, &branch), Some(head), "{beside}");
+        assert_eq!(
+            world.fake.issue_labels(SCRATCH, number),
+            ["state:in-progress"],
+            "{beside}"
+        );
+        let runs = world.store().issue_runs(world.issue(number)).unwrap();
+        assert_eq!(runs.len(), 2, "{beside}");
+    }
+}
+
+/// ORCH-9, 8.6, ORCH-11: a write of the cancel that GitHub refuses stops the
+/// run in its stage, which is not cancelled; the next `sf run` cancels it.
+/// Each write of the read is an effect after the last stage execution.
+#[tokio::test]
+async fn a_refused_write_of_the_cancel_stops_the_run_and_the_next_cancels_it() {
+    let world = World::new("cancel-refused");
+    let number = world.approved("Title", BODY);
+    let claimed = world.claimed(number, &mut Rising(0)).await;
+    world.change(number, Change::Label("state:triage"));
+    world.fake.refuse_once(
+        "DELETE",
+        &format!("/repos/{SCRATCH}/issues/{number}/labels/state%3Ain-progress"),
+        &factory_testkit::fake_github::Refusal::new(403, &[], "Forbidden"),
+    );
+
+    let report = world.run_ids(number, &mut Rising(10)).await;
+
+    assert!(
+        matches!(
+            stop(&report),
+            run::WriteStop::Failed { error } if error.contains("403")
+        ),
+        "{}",
+        report.text()
+    );
+    assert_eq!(report.exit_code(), std::process::ExitCode::FAILURE);
+    let row = world.row(claimed.id);
+    assert_eq!(
+        (row.stage, row.status),
+        (Stage::Implement, RunStatus::Active)
+    );
+
+    let report = world.run_ids(number, &mut Rising(20)).await;
+    assert!(
+        matches!(report.outcome, Outcome::Cancelled { .. }),
+        "{}",
+        report.text()
+    );
+    assert_eq!(world.row(claimed.id).status, RunStatus::Cancelled);
 }

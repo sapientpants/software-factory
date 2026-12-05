@@ -14,7 +14,10 @@
 //!   their paths, and the verify counter moves (VAL-4, ORCH-10); a workflow
 //!   change in a `type:ci` issue stops the run instead (11.3, ORCH-11). A
 //!   `flag` goes into the journal with its listing, and the run goes on to
-//!   `verify` (VAL-3).
+//!   `verify` (VAL-3), which `sf run` goes on to.
+//! - The result, with every rule and its findings, is written to
+//!   `stages/<seq>-integrity.json` before the transaction that moves the
+//!   row, where the body of the pull request reads it (VAL-14a).
 //!
 //! The stage runs on the host and starts no process of a worker, so it has
 //! no `activities` row (ORCH-6): nothing of it is live for a reap to find. A
@@ -43,6 +46,20 @@ fn named(seq: u64, suffix: &str) -> String {
     format!("{seq}-integrity{suffix}")
 }
 
+/// How the check ended for `sf run`.
+pub(super) enum Ended {
+    /// It passed or flagged the candidate, and the run stands at `verify`,
+    /// which `sf run` goes on to: each rule that flagged it (VAL-3).
+    ToVerify(Vec<Flag>),
+    /// It returned or stopped the run, and this says where the run is.
+    Stopped(Box<Outcome>),
+}
+
+/// [`Ended::Stopped`] with `outcome`.
+fn stopped(outcome: Outcome) -> Ended {
+    Ended::Stopped(Box::new(outcome))
+}
+
 /// What the check found.
 struct Checked {
     report: integrity::Report,
@@ -51,7 +68,7 @@ struct Checked {
 }
 
 /// Runs the stage execution `id` of `integrity` for the run of `row`, whose
-/// engine is `state`, and says where the run is once it has ended.
+/// engine is `state`, and says how it ended.
 ///
 /// # Errors
 ///
@@ -62,7 +79,7 @@ pub(super) async fn run(
     row: RunRow,
     state: State,
     id: ActivityId,
-) -> Result<Outcome, String> {
+) -> Result<Ended, String> {
     let candidate = row
         .candidate
         .clone()
@@ -82,7 +99,7 @@ pub(super) async fn run(
         // Nothing of the stage is live, so a shutdown drops it as a kill
         // would (ORCH-8).
         () = context.shutdown.cancelled() => {
-            return Ok(Outcome::Interrupted { run: Some(row.id), stage: Some(row.stage), seq: None });
+            return Ok(stopped(Outcome::Interrupted { run: Some(row.id), stage: Some(row.stage), seq: None }));
         }
         checked = check(context, &row, &candidate, &dirs, &scan) => checked?,
     };
@@ -173,8 +190,9 @@ fn finding_line(finding: &Finding) -> String {
     }
 }
 
-/// Steps the engine on the end of the check, writes the feedback of a
-/// return, and commits the row with its event (ORCH-3, ORCH-6, ORCH-10).
+/// Steps the engine on the end of the check, writes its result and the
+/// feedback of a return, and commits the row with its event (ORCH-3,
+/// ORCH-6, ORCH-10, VAL-14a).
 fn end(
     context: &Context<'_>,
     mut row: RunRow,
@@ -182,7 +200,7 @@ fn end(
     id: ActivityId,
     (candidate, dirs): (&Candidate, &RunDir),
     checked: Checked,
-) -> Result<Outcome, String> {
+) -> Result<Ended, String> {
     let Checked { report, hits } = checked;
     let issue_type = super::issue_type(&row.snapshot)?;
     let drew = |outcome| -> Vec<&integrity::RuleReport> {
@@ -244,6 +262,7 @@ fn end(
         "seq": id.seq,
         "stage": Stage::Integrity.name(),
         "candidate": candidate.sha.0,
+        "tree": candidate.tree.0,
         "rules": rules,
         "outcome": super::implement::outcome_name(&outcome),
         "next": run.stage.name(),
@@ -278,6 +297,11 @@ fn end(
         detail["hits"] = json!(hits);
         row.hit = Some(hits.join("\n"));
     }
+    // VAL-14a: the result, before the row leaves the stage. A check that
+    // is made again on the same candidate writes the same file.
+    let result = dirs.stages().join(named(id.seq, ".json"));
+    std::fs::write(&result, format!("{detail:#}\n"))
+        .map_err(|error| format!("cannot write {}: {error}", result.display()))?;
     row.stage = run.stage;
     row.status = run.status;
     row.attempt = run.attempt;
@@ -296,18 +320,18 @@ fn end(
         .map_err(|error| error.to_string())?;
 
     match run.rest {
-        Some(Rest::Returned) => Ok(Outcome::Returned {
+        Some(Rest::Returned) => Ok(stopped(Outcome::Returned {
             run: row.id,
             cause: Return::IntegrityFailed,
             feedback: feedback_file.ok_or("a return without its feedback")?,
             session: None,
-        }),
-        Some(Rest::Stopped(Stop::Hit)) => Ok(Outcome::Halted {
+        })),
+        Some(Rest::Stopped(Stop::Hit)) => Ok(stopped(Outcome::Halted {
             run: row.id,
             stage: run.stage,
             halt: Halt::Hit { places: hits },
-        }),
-        Some(Rest::Stopped(Stop::WorkflowChange)) => Ok(Outcome::Halted {
+        })),
+        Some(Rest::Stopped(Stop::WorkflowChange)) => Ok(stopped(Outcome::Halted {
             run: row.id,
             stage: run.stage,
             halt: Halt::WorkflowChange {
@@ -315,22 +339,17 @@ fn end(
                 host_git: dirs.host_git(),
                 paths: report.workflow.findings.iter().map(finding_line).collect(),
             },
-        }),
+        })),
         // The engine leaves a run that passed or was flagged at `verify`.
-        None => Ok(Outcome::Checked {
-            run: row.id,
-            stage: run.stage,
-            candidate: candidate.sha.clone(),
-            tree: candidate.tree.clone(),
-            flags: flagged
+        None => Ok(Ended::ToVerify(
+            flagged
                 .iter()
                 .map(|rule| Flag {
                     rule: rule.rule.name(),
                     listing: rule.listing(),
                 })
                 .collect(),
-            captured: None,
-        }),
+        )),
         rest => Err(format!(
             "the engine left the run at the stage `{}`, at rest as {rest:?}",
             run.stage.name()

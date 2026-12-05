@@ -260,6 +260,31 @@ pub fn allowlist(
     let model = match config.credentials.mode {
         CredentialMode::Subscription => MODEL_HOSTS,
     };
+    hosts(model, ecosystem, config)
+}
+
+/// The allowlist of SEC-11 for an activity that runs no agent, a verify:
+/// the registry of `ecosystem` and the names of `[egress] extra_hosts`. It
+/// holds no model endpoint, since such an activity holds no model
+/// credential (VAL-1).
+///
+/// # Errors
+///
+/// Where an entry of `extra_hosts` cannot be on the list (SEC-10b).
+pub fn verify_allowlist(
+    ecosystem: &dyn Ecosystem,
+    config: &OperatorConfig,
+) -> Result<Allowlist, ListError> {
+    hosts(&[], ecosystem, config)
+}
+
+/// The list of `model`, the registry of `ecosystem` and the names of
+/// `[egress] extra_hosts`.
+fn hosts(
+    model: &[&str],
+    ecosystem: &dyn Ecosystem,
+    config: &OperatorConfig,
+) -> Result<Allowlist, ListError> {
     Allowlist::new(
         model
             .iter()

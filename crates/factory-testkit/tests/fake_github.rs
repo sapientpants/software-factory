@@ -428,7 +428,7 @@ async fn a_call_the_fake_does_not_know_is_not_found() {
     let world = world();
     for request in [
         Request::get(
-            "/repos/sapientpants/sf-scratch/pulls",
+            "/repos/sapientpants/sf-scratch/hooks",
             world.jwt(A, &world.a),
         ),
         Request::post("/app", world.jwt(A, &world.a), json!({})),

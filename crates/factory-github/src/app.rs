@@ -131,6 +131,13 @@ impl InstallationToken {
     pub fn auth(&self) -> Auth {
         Auth::Bearer(self.value.clone())
     }
+
+    /// The token itself, for the credential helper of `git push` alone,
+    /// which takes it over an inherited pipe (13.5).
+    #[must_use]
+    pub fn secret(&self) -> &str {
+        &self.value
+    }
 }
 
 /// The body of `POST /app/installations/{id}/access_tokens`.

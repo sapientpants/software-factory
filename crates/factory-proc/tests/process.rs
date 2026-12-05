@@ -313,3 +313,47 @@ fn a_process_that_writes_without_pause_after_the_leader_exits_is_drained_for_2_s
         assert!(elapsed < DRAIN + Duration::from_secs(1), "{elapsed:?}");
     });
 }
+
+#[test]
+fn a_passed_descriptor_reaches_the_program_at_its_number() {
+    within(async {
+        let (reader, mut writer) = std::io::pipe().unwrap_or_else(|error| panic!("{error}"));
+        std::io::Write::write_all(&mut writer, b"the answer\n")
+            .unwrap_or_else(|error| panic!("{error}"));
+        drop(writer);
+        let mut command = Command::new("/bin/sh");
+        let fd = command.pass_fd(reader.into());
+        command
+            .arg("-c")
+            .arg(format!("cat /dev/fd/{fd}"))
+            .env("PATH", "/usr/bin:/bin");
+        assert_eq!(lines(command).await, vec![text("the answer")]);
+    });
+}
+
+#[test]
+fn a_descriptor_is_not_passed_to_a_second_start_of_the_command() {
+    within(async {
+        let (reader, writer) = std::io::pipe().unwrap_or_else(|error| panic!("{error}"));
+        drop(writer);
+        let mut command = Command::new("/bin/sh");
+        let fd = command.pass_fd(reader.into());
+        command
+            .arg("-c")
+            .arg(format!("test -e /dev/fd/{fd} && echo open || echo closed"))
+            .env("PATH", "/usr/bin:/bin");
+        let mut first = command
+            .spawn(tokio::io::sink())
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(first.next_line().await.unwrap_or(None), Some(text("open")));
+        let mut second = command
+            .spawn(tokio::io::sink())
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(
+            second.next_line().await.unwrap_or(None),
+            Some(text("closed"))
+        );
+    });
+}

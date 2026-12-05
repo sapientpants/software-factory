@@ -20,7 +20,7 @@
 //! | `GET /users/{login}` | any installation token | the account, a bot under its login with `[bot]`, as in P-8 |
 //! | `POST /repos/{o}/{r}/issues/{n}/comments` | an installation token that holds `issues: write` | `201` with the comment, written by the App's bot account, as GitHub documents it; `403 Resource not accessible by integration` for a token without that permission, and `404 Not Found` for an issue that is not there. None of it was observed |
 //! | `GET /repos/{o}/{r}` | | the repository, with its `id`, the one that its installation lists, and its `default_branch`, `main` unless a test named another, as in P-47 |
-//! | `GET /repos/{o}/{r}/git/ref/heads/{branch}` | | the ref, with the SHA of the commit at its head, as in P-47; `404 Not Found` for a branch that is not there, which was not observed |
+//! | `GET /repos/{o}/{r}/git/ref/heads/{branch}` | | the ref, with the SHA of the commit at its head, as in P-47; `404 Not Found` for a branch that is not there, which was not observed. Of a repository that a test gave a bare repository ([`FakeGitHub::attach_git`]), the head is that repository's, where a push moves it |
 //! | `GET /repos/{o}/{r}/git/trees/{sha}` | | the tree, or that of a commit with the commit's SHA, each entry with its `mode` and `type`, as in P-47; `404 Not Found` for any other SHA, as in P-47. With `recursive`, every entry below it too, each by its path from the tree, as GitHub documents the parameter, which was not observed |
 //! | `GET /repos/{o}/{r}/git/blobs/{sha}` | | the blob in base64, with a line break after every 60 characters, as in P-47; `404 Not Found` for any other SHA, which was not observed |
 //! | `POST /repos/{o}/{r}/git/refs` | an installation token that holds `contents: write`, as for each write below | `201` with the ref; a `422` with the message that P-1 saw for each fault: `Object does not exist` before anything else, `Reference already exists`, and `Reference update failed` for a tree or a blob and for a name that collides with another branch's. Under a rule of type `creation`, or `required_status_checks` without `do_not_enforce_on_create`, `422 Reference update failed` whether the ref exists or not, as in P-45. A token without the permission gets `403 Resource not accessible by integration`, and a request without a credential `401 Requires authentication` (P-1) |
@@ -28,6 +28,10 @@
 //! | `GET /repos/{o}/{r}/issues/{n}/labels` | | the labels that the issue carries, as GitHub documents it, which was not observed |
 //! | `POST /repos/{o}/{r}/issues/{n}/labels` | `issues: write` | adds each label that the issue lacks, as the App's bot, and creates a label that the repository lacks, as in P-25; `200` with the issue's labels |
 //! | `DELETE /repos/{o}/{r}/issues/{n}/labels/{name}` | `issues: write` | removes the label as the App's bot, `200` with the labels left; `404 Label does not exist` for a label that the issue does not carry, as GitHub documents it, which was not observed |
+//! | `GET /repos/{o}/{r}/pulls` | | the pull requests of the head `owner:branch` that `head` names, the newest first, as GitHub documents it, which was not observed. The fake closes none, so `state=closed` lists none |
+//! | `POST /repos/{o}/{r}/pulls` | `pull_requests: write` | `201` with the pull request, a draft where `draft` says so, opened by the App's bot under the next number of the repository's issues, whose labels are its own; a `422 Validation Failed` where the head or the base is no branch, or an open pull request has the head already, as GitHub documents it, which was not observed |
+//! | `PATCH /repos/{o}/{r}/pulls/{n}` | `pull_requests: write` | the pull request with the `title` and the `body` that the request names, as GitHub documents it, which was not observed |
+//! | `GET`, `POST /{o}/{r}.git/{info/refs, git-upload-pack, git-receive-pack}` | none for a fetch; for a push an installation token of the repository that holds `contents: write`, as the password of HTTP Basic | git's smart HTTP protocol, served by `git http-backend` over the bare repository of [`FakeGitHub::attach_git`]. A push without a credential gets `401` with `WWW-Authenticate: Basic`, which makes git ask its credential helper. A push that [`FakeGitHub::refuse_push`] refuses meets a `pre-receive` hook that prints the lines of the test, as a rule's refusal names its rule (P-45) |
 //! | `POST /graphql` | | a query of one issue, with its labels, its edit history, its events and its comments, each list in pages as in P-8. An issue that is not there is null, with an error of type `NOT_FOUND`, as GitHub answered the adapter's query on 2026-12-01, sent with the operator's token. And a query of the `node` of a comment, with its `bodyHTML` rendered after what P-15 saw (`render.rs`); a node that is not there is null, with an error of type `NOT_FOUND` |
 //!
 //! A list of the REST API comes in pages of 30, or of `per_page` up to 100,
@@ -45,8 +49,10 @@
 
 mod git;
 mod graphql;
+mod pulls;
 mod render;
 mod repository;
+mod transport;
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -72,6 +78,7 @@ use crate::app_key::MadeUpKey;
 
 pub use self::git::{DEFAULT_BRANCH, Entry};
 use self::graphql::{Failed, Node, Query};
+pub use self::pulls::PullRequest;
 pub use self::repository::{Actor, Change, LabelChange};
 use self::repository::{Issue, Repository};
 
@@ -164,6 +171,9 @@ struct State {
     /// The accounts, by their login in REST: the last that a test named by
     /// a login has it.
     accounts: BTreeMap<String, Actor>,
+    /// The `git` that serves the Git transport, once a test attached a bare
+    /// repository.
+    git: Option<std::path::PathBuf>,
 }
 
 /// An answer that a request gets in place of its own: a status, its
@@ -203,6 +213,7 @@ impl Default for State {
             next_id: 0,
             now: UNIX_EPOCH,
             refusals: std::collections::VecDeque::new(),
+            git: None,
             targeted: Vec::new(),
             repositories: BTreeMap::new(),
             accounts: BTreeMap::new(),
@@ -383,18 +394,67 @@ impl FakeGitHub {
     /// Commits a tree of `files` as [`FakeGitHub::commit`] does, under the
     /// SHA `sha` in the place of a made-up one: that of a commit of a real
     /// repository with the same files, which a test serves the host's fetch
-    /// from, since `fake-github` speaks no Git transport.
+    /// from, by its path or through the Git transport of the fake.
     pub fn commit_as(&self, repository: &str, sha: &str, files: &[(&str, Entry<'_>)]) {
         let mut state = lock(&self.state);
         state.repository(repository).git.commit_as(sha, files);
+    }
+
+    /// Has the branches of `repository` live in the bare repository `bare`,
+    /// which the host pushes to (19.4): the REST API reads and writes their
+    /// heads there from now on, and the Git transport of the fake serves it
+    /// at `<url>/<owner>/<repo>.git`, with the `git` of the test process's
+    /// `PATH`.
+    ///
+    /// # Panics
+    ///
+    /// Where no `git` is on the `PATH`.
+    pub fn attach_git(&self, repository: &str, bare: &std::path::Path) {
+        #[expect(clippy::expect_used, reason = "a fault of the test's host")]
+        let git = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|dir| dir.join("git"))
+            .find(|git| git.is_file())
+            .expect("no git on PATH");
+        let mut state = lock(&self.state);
+        state.git = Some(git);
+        state.repository(repository).git.attach(bare);
+    }
+
+    /// Has the next push to the bare repository of `repository` refused,
+    /// with `lines` printed from the remote, as a rule of GitHub's refuses
+    /// one (GH-22). Only a push through the Git transport of the fake meets
+    /// it: git runs no hook of a repository that it pushes to by its path
+    /// with the configuration of the host's commands.
+    ///
+    /// # Errors
+    ///
+    /// Where no bare repository is attached, or the hook cannot be written.
+    pub fn refuse_push(&self, repository: &str, lines: &[&str]) -> std::io::Result<()> {
+        let state = lock(&self.state);
+        let bare = state
+            .repositories
+            .get(repository)
+            .and_then(|repository| repository.git.bare())
+            .ok_or_else(|| std::io::Error::other("no bare repository is attached"))?;
+        transport::refuse_next_push(bare, lines)
+    }
+
+    /// Every pull request of `repository`, by its number.
+    #[must_use]
+    pub fn pull_requests(&self, repository: &str) -> Vec<PullRequest> {
+        let state = lock(&self.state);
+        state
+            .repositories
+            .get(repository)
+            .map(pulls::listed)
+            .unwrap_or_default()
     }
 
     /// The head of `branch` of `repository`, where it is there.
     #[must_use]
     pub fn branch(&self, repository: &str, branch: &str) -> Option<String> {
         let state = lock(&self.state);
-        let head = state.repositories.get(repository)?.git.head(branch)?;
-        Some(head.to_owned())
+        state.repositories.get(repository)?.git.head(branch)
     }
 
     /// Makes `branch` of `repository` a branch at `sha`, as a push by
@@ -589,11 +649,14 @@ async fn answer(request: Request<Incoming>, state: &Mutex<State>) -> Answer {
         .await
         .map(|body| body.to_bytes())
         .unwrap_or_default();
-    let body: Option<Value> = serde_json::from_slice(&body).ok();
     let path = parts
         .uri
         .path_and_query()
         .map_or_else(|| parts.uri.path().to_owned(), ToString::to_string);
+    if let Some(route) = transport::Route::of(&path) {
+        return git_transport(state, &parts, &path, &route, body).await;
+    }
+    let body: Option<Value> = serde_json::from_slice(&body).ok();
     let version = parts
         .headers
         .get("x-github-api-version")
@@ -668,6 +731,83 @@ async fn answer(request: Request<Incoming>, state: &Mutex<State>) -> Answer {
     {
         headers.insert("x-github-api-version-selected", selected);
     }
+    response
+}
+
+/// A request of the Git transport ([`transport`]): recorded as any other,
+/// with the kind of its credential, and served where the repository has a
+/// bare repository and, for a push, the credential may write to it.
+async fn git_transport(
+    state: &Mutex<State>,
+    parts: &hyper::http::request::Parts,
+    path: &str,
+    route: &transport::Route,
+    body: Bytes,
+) -> Answer {
+    let query = path.split_once('?').map_or("", |(_, query)| query);
+    let password = transport::password(&parts.headers);
+    let (git, bare, user) = {
+        let mut state = lock(state);
+        let credential = match &password {
+            None => Credential::None,
+            Some(password) => credential(&state, Some(password)),
+        };
+        state.requests.push(Recorded {
+            method: parts.method.clone(),
+            path: path.to_owned(),
+            api_version: None,
+            credential,
+            body: None,
+        });
+        let bare = state
+            .repositories
+            .get(&route.repository)
+            .and_then(|repository| repository.git.bare())
+            .map(std::path::Path::to_owned);
+        let (Some(git), Some(bare)) = (state.git.clone(), bare) else {
+            return json_answer(not_found());
+        };
+        let mut user = None;
+        if route.pushes(query) {
+            let token = password
+                .as_deref()
+                .and_then(|password| state.issued.iter().find(|issued| issued.token == password))
+                .cloned();
+            match writer(
+                &state,
+                token.as_ref(),
+                password.as_deref(),
+                &route.repository,
+                "contents",
+            ) {
+                Ok(bot) => user = Some(bot.rest_login()),
+                Err(_) if token.is_none() => return transport::challenge(),
+                Err(refused) => return json_answer(refused),
+            }
+        }
+        (git, bare, user)
+    };
+    transport::serve(transport::Served {
+        git: &git,
+        bare: &bare,
+        method: &parts.method,
+        rest: &route.rest,
+        query,
+        headers: &parts.headers,
+        user: user.as_deref(),
+        body,
+    })
+    .await
+}
+
+/// The answer of `status` with the JSON `value`.
+fn json_answer((status, value): (StatusCode, Value)) -> Answer {
+    let mut response = Response::new(Full::new(Bytes::from(value.to_string())));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("application/json; charset=utf-8"),
+    );
     response
 }
 
@@ -785,6 +925,20 @@ fn route(
                 Err(refused) => refused,
             }
         }
+        (&Method::POST, ["repos", owner, repo, "pulls"]) => {
+            let name = format!("{owner}/{repo}");
+            match writer(state, token.as_ref(), bearer, &name, "pull_requests") {
+                Ok(bot) => pulls::create(state, &name, &bot, body),
+                Err(refused) => refused,
+            }
+        }
+        (&Method::PATCH, ["repos", owner, repo, "pulls", number]) => {
+            let name = format!("{owner}/{repo}");
+            match writer(state, token.as_ref(), bearer, &name, "pull_requests") {
+                Ok(_) => pulls::update(state, &name, number, body),
+                Err(refused) => refused,
+            }
+        }
         (&Method::GET, ["repos", owner, repo, "issues", number, "labels"]) => {
             let name = format!("{owner}/{repo}");
             match issue_labels(state, &name, number) {
@@ -864,6 +1018,7 @@ fn read(
                 repository.labels.iter().map(label).collect(),
             )
         }
+        ["pulls"] => (StatusCode::OK, pulls::list(repository, name, query)),
         ["rules", "branches", branch @ ..] => {
             let rules = repository.rules.get(&branch.join("/"));
             (StatusCode::OK, rules.cloned().unwrap_or_default().into())
@@ -1039,7 +1194,7 @@ fn update_ref(
             "Repository rule violations found\n\nCannot force-push to this branch\n\n",
         );
     }
-    if !force && repository.git.head(branch) != Some(sha) {
+    if !force && repository.git.head(branch).as_deref() != Some(sha) {
         return unprocessable("Update is not a fast forward");
     }
     repository.git.set_branch(branch, sha);

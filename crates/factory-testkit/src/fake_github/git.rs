@@ -1,8 +1,17 @@
 //! What `fake-github` holds of a repository's Git objects: its branches,
 //! with a commit at the head of each, the commit's tree and the blobs of its
 //! files, as the Git data API gives them (P-47).
+//!
+//! A test may give a repository a local bare repository that its branches
+//! live in ([`Git::attach`]): the one that a push of the host reaches, by
+//! its path or through the Git transport of the fake (19.4). The REST API
+//! then reads and writes the heads of that repository's branches, so that a
+//! push and a write of the API see each other. The refs are read and
+//! written as git keeps them, as files below `refs/heads/` and the lines of
+//! `packed-refs`, so the fake starts no process under its lock.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -60,6 +69,9 @@ pub(super) struct Git {
     /// The default branch, where a test named one.
     default_branch: Option<String>,
     next: u64,
+    /// The bare repository that the branches live in, where a test gave
+    /// one.
+    bare: Option<PathBuf>,
 }
 
 impl Git {
@@ -104,7 +116,7 @@ impl Git {
         let tree = self.tree(&root);
         let commit = self.store(Object::Commit { tree });
         let branch = self.default_branch().to_owned();
-        self.branches.insert(branch, commit.clone());
+        self.set_branch(&branch, &commit);
         commit
     }
 
@@ -116,7 +128,17 @@ impl Git {
             self.objects.insert(sha.to_owned(), commit);
         }
         let branch = self.default_branch().to_owned();
-        self.branches.insert(branch, sha.to_owned());
+        self.set_branch(&branch, sha);
+    }
+
+    /// Has the branches live in the bare repository `bare` from now on.
+    pub(super) fn attach(&mut self, bare: &Path) {
+        self.bare = Some(bare.to_owned());
+    }
+
+    /// The bare repository that the branches live in, where there is one.
+    pub(super) fn bare(&self) -> Option<&Path> {
+        self.bare.as_deref()
     }
 
     fn tree(&mut self, directory: &BTreeMap<&str, Draft<'_>>) -> String {
@@ -149,18 +171,31 @@ impl Git {
     }
 
     /// The head of `branch`, where it is there.
-    pub(super) fn head(&self, branch: &str) -> Option<&str> {
-        self.branches.get(branch).map(String::as_str)
+    pub(super) fn head(&self, branch: &str) -> Option<String> {
+        match &self.bare {
+            None => self.branches.get(branch).cloned(),
+            Some(bare) => bare_head(bare, branch),
+        }
     }
 
     /// Makes `branch` a branch at `sha`, whatever was there.
     pub(super) fn set_branch(&mut self, branch: &str, sha: &str) {
         self.branches.insert(branch.to_owned(), sha.to_owned());
+        if let Some(bare) = &self.bare {
+            let file = bare.join("refs/heads").join(branch);
+            if let Some(parent) = file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(file, format!("{sha}\n"));
+        }
     }
 
     /// Removes `branch`.
     pub(super) fn delete_branch(&mut self, branch: &str) {
         self.branches.remove(branch);
+        if let Some(bare) = &self.bare {
+            let _ = std::fs::remove_file(bare.join("refs/heads").join(branch));
+        }
     }
 
     /// What `POST /repos/{o}/{r}/git/refs` makes of a new branch `branch`
@@ -174,12 +209,24 @@ impl Git {
             Some(Object::Tree(_) | Object::Blob(_)) => return Err("Reference update failed"),
             Some(Object::Commit { .. }) => {}
         }
-        if self.branches.contains_key(branch) {
+        if self.head(branch).is_some() {
             return Err("Reference already exists");
         }
-        let collides = self.branches.keys().any(|known| {
-            known.starts_with(&format!("{branch}/")) || branch.starts_with(&format!("{known}/"))
-        });
+        let collides = match &self.bare {
+            None => self.branches.keys().any(|known| {
+                known.starts_with(&format!("{branch}/")) || branch.starts_with(&format!("{known}/"))
+            }),
+            Some(bare) => {
+                let heads = bare.join("refs/heads");
+                let below = heads.join(branch).is_dir();
+                let above = Path::new(branch)
+                    .ancestors()
+                    .skip(1)
+                    .filter(|ancestor| !ancestor.as_os_str().is_empty())
+                    .any(|ancestor| heads.join(ancestor).is_file());
+                below || above
+            }
+        };
         if collides {
             return Err("Reference update failed");
         }
@@ -195,7 +242,7 @@ impl Git {
     /// `GET /repos/{o}/{r}/git/ref/heads/{branch}`: the ref, or `None` for
     /// a branch that is not there.
     pub(super) fn reference(&self, base: &str, branch: &str) -> Option<Value> {
-        let sha = self.branches.get(branch)?;
+        let sha = self.head(branch)?;
         Some(json!({
             "ref": format!("refs/heads/{branch}"),
             "url": format!("{base}/git/refs/heads/{branch}"),
@@ -284,4 +331,19 @@ impl Git {
             "encoding": "base64",
         }))
     }
+}
+
+/// The head of `branch` in the bare repository `bare`: its file below
+/// `refs/heads/`, or else its line in `packed-refs`.
+fn bare_head(bare: &Path, branch: &str) -> Option<String> {
+    let loose = bare.join("refs/heads").join(branch);
+    if let Ok(text) = std::fs::read_to_string(&loose) {
+        return Some(text.trim().to_owned());
+    }
+    let packed = std::fs::read_to_string(bare.join("packed-refs")).ok()?;
+    let full = format!("refs/heads/{branch}");
+    packed.lines().find_map(|line| {
+        let (sha, name) = line.split_once(' ')?;
+        (name == full).then(|| sha.to_owned())
+    })
 }

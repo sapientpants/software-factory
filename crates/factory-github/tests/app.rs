@@ -110,6 +110,8 @@ async fn an_installation_token_is_restricted_to_the_one_repository() {
     let issued = world.fake.issued();
     assert_eq!(issued.len(), 1);
     assert_eq!(issued[0].repositories, [SCRATCH]);
+    // 13.5: the token itself, for the credential helper of `git push`.
+    assert_eq!(token.secret(), issued[0].token);
 
     let post = world
         .fake

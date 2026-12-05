@@ -1,6 +1,6 @@
 //! `sf run <owner/repo#n>` (CLI-3, 8.8), as far as this build has made it:
-//! the start of ORCH-8 and the claim (8.2) without its status comment, which
-//! is M1b's (ORCH-7). It is the first join of the engine, the store and the
+//! the start of ORCH-8, the claim (8.2) without its status comment, which
+//! is M1b's (ORCH-7), and the stages of M1a's pipeline to `publish`. It is the first join of the engine, the store and the
 //! GitHub adapter.
 //!
 //! - Before anything else the value of the subscription token is read, and
@@ -55,13 +55,20 @@
 //! `verify`, and `sf run` goes on there, as it does on a run of the store at
 //! `verify`: the setup and the verify commands on an export of the
 //! candidate, as its module `verify` says. A verify that passes leaves the
-//! run at `publish`, which this build does not start. A session that
+//! run at `publish`, and `sf run` goes on there, as it does on a run of the
+//! store at `publish`: the push of the candidate and the draft pull
+//! request, as its module `publish` says. A publish leaves the run at `ci`,
+//! where a build of M1a ends its pipeline: `sf run` reports the pull request
+//! and exits with 0, and so it does on a run of the store at `ci`
+//! (ORCH-12). A session that
 //! returns no result to capture, a capture that rejects, one that finds
 //! nothing changed, an integrity `fail` and a failed verify return the run
 //! to `implement` (ORCH-10); a failed setup command, a result with the
 //! status `needs_human`, a capture that runs into its timeout, a capture or
 //! a verify that cannot run, a hit of the scan and a workflow change in a
-//! `type:ci` issue stop it (ORCH-11). A run whose row
+//! `type:ci` issue stop it (ORCH-11), as do a foreign commit on the work
+//! branch, a push that GitHub refuses and a hit in the title or the body of
+//! the pull request. A run whose row
 //! records a hit reports it again and starts no stage (SEC-13). Each is
 //! reported, and `sf run` exits with a failure. A stage execution that a
 //! reap or a shutdown cut off starts again as a new one, whose handoff says
@@ -121,6 +128,7 @@ mod capture;
 mod command;
 pub mod implement;
 mod integrity;
+mod publish;
 pub mod reap;
 mod verify;
 
@@ -217,8 +225,8 @@ pub enum Outcome {
         stop: WriteStop,
     },
     /// The store holds a non-terminal run of the issue at a stage past
-    /// `verify`, so nothing was claimed anew. Going on from that stage is
-    /// not built.
+    /// `ci`, so nothing was claimed anew. Going on from that stage is not
+    /// built.
     Exists { run: RunId, stage: Stage },
     /// The session of `implement` returned a result with the status
     /// `success`, and the run stands at the stage that follows, `capture`,
@@ -230,25 +238,16 @@ pub enum Outcome {
         summary: String,
         session: SessionReport,
     },
-    /// Every verify command passed on the export of the candidate, and the
-    /// run stands at the stage that follows, `publish`, which this build
-    /// does not start (11.2).
-    Verified {
+    /// The candidate is pushed and the draft pull request written, and the
+    /// run stands at `ci`, where a build of M1a ends its pipeline (ORCH-12).
+    /// `sf run` exits with 0.
+    Published {
         run: RunId,
         stage: Stage,
-        candidate: Sha,
-        tree: Sha,
-        /// The stage execution of the verify.
-        seq: u64,
-        /// The export that it ran on (WS-14).
-        export: PathBuf,
-        /// The verify commands, in the order run.
-        commands: Vec<String>,
-        /// Each rule that flagged the candidate, with its listing (VAL-3),
-        /// where this `sf run` made the integrity check.
-        flags: Option<Vec<Flag>>,
-        /// The capture that built the candidate, where this `sf run` made it.
-        captured: Option<Capture>,
+        published: Published,
+        /// The verify that this `sf run` made before it published, where it
+        /// made one.
+        verified: Option<Box<Verified>>,
     },
     /// The session returned no result to capture, or capture rejected or
     /// found nothing changed, and the run returned to `implement` with its
@@ -281,8 +280,43 @@ pub enum Outcome {
     },
 }
 
+/// A verify that passed on the export of the candidate (11.2), with what
+/// this `sf run` made before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verified {
+    pub candidate: Sha,
+    pub tree: Sha,
+    /// The stage execution of the verify.
+    pub seq: u64,
+    /// The export that it ran on (WS-14).
+    pub export: PathBuf,
+    /// The verify commands, in the order run.
+    pub commands: Vec<String>,
+    /// Each rule that flagged the candidate, with its listing (VAL-3), where
+    /// this `sf run` made the integrity check.
+    pub flags: Option<Vec<Flag>>,
+    /// The capture that built the candidate, where this `sf run` made it.
+    pub captured: Option<Capture>,
+}
+
+/// The draft pull request of a published run (9.4, ORCH-12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Published {
+    /// The work branch.
+    pub branch: String,
+    pub pull_request: u64,
+    /// Its page.
+    pub url: String,
+    /// The head that the factory last pushed.
+    pub head: Option<Sha>,
+    /// Whether this `sf run` published it, and not an earlier one.
+    pub now: bool,
+    /// Whether this `sf run` created the pull request, and found none open.
+    pub created: bool,
+}
+
 /// A rule of 11.3 that flagged the candidate, with the listing that the
-/// pull request will name (VAL-3, VAL-3b).
+/// pull request names (VAL-3, VAL-3b).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Flag {
     /// The rule, by its name.
@@ -355,7 +389,7 @@ pub enum Halt {
     },
 }
 
-/// Why a write of the claim stopped the run.
+/// Why a write of the claim or of `publish` stopped the run.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WriteStop {
     /// A Deterministic failure (8.6): a 401, a 403, a 422 or another
@@ -372,6 +406,13 @@ pub enum WriteStop {
     /// The ref exists and this run did not make it (8.2): the run is closed
     /// as `cancelled` and the issue keeps `state:ready` (ORCH-11).
     ForeignRef { branch: String, sha: Sha },
+    /// GitHub refused the push (GH-22, 8.6): the lines that git printed
+    /// from it, which name the rule, and git's line of the ref.
+    PushRefused { branch: String, lines: Vec<String> },
+    /// The head of the work branch is none that the factory pushed or
+    /// created, or the branch is gone, so nothing is pushed over it (8.5,
+    /// ORCH-9): the head, where there is one.
+    ForeignCommit { branch: String, sha: Option<Sha> },
 }
 
 /// What `sf run` reports (CLI-3).
@@ -396,10 +437,21 @@ impl Report {
         }
     }
 
-    /// The status to exit with. Every outcome of this build is a failure:
-    /// no run goes on past `verify` (CLI-3, ORCH-10, ORCH-11).
+    /// Whether `sf run` exits with 0: a run that is published, where a
+    /// build of M1a ends its pipeline (ORCH-12). Every other outcome of this
+    /// build is a failure (CLI-3, ORCH-10, ORCH-11).
+    #[must_use]
+    pub fn succeeded(&self) -> bool {
+        matches!(self.outcome, Outcome::Published { .. })
+    }
+
+    /// The status to exit with ([`Report::succeeded`]).
     pub fn exit_code(&self) -> ExitCode {
-        ExitCode::FAILURE
+        if self.succeeded() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        }
     }
 
     /// The report for the terminal.
@@ -482,60 +534,47 @@ impl Report {
                 let _ = writeln!(text, "  summary: {}", summary.escape_debug());
                 session_lines(&mut text, session);
             }
-            Outcome::Verified {
+            Outcome::Published {
                 run,
                 stage,
-                candidate,
-                tree,
-                seq,
-                export,
-                commands,
-                flags,
-                captured,
+                published,
+                verified,
             } => {
                 let run = run_id_text(*run);
-                if let Some(captured) = captured {
-                    let _ = writeln!(
-                        text,
-                        "sf run: capture of run {run} of {target} built the candidate {} (stage \
-                         execution {}), journalled before any push (8.5).",
-                        candidate.0, captured.seq,
-                    );
+                if let Some(verified) = verified {
+                    verified_lines(&mut text, target, &run, verified);
                 }
-                if let Some(flags) = flags {
-                    let verdict = if flags.is_empty() {
-                        "passed"
+                let number = published.pull_request;
+                if published.now {
+                    let made = if published.created {
+                        "created"
                     } else {
-                        "flagged it, which the pull request will show (VAL-3)"
+                        "found open, and wrote its body again"
                     };
                     let _ = writeln!(
                         text,
-                        "sf run: the integrity check of the candidate {} of run {run} {verdict}.",
-                        candidate.0,
+                        "sf run: run {run} of {target} is published: the candidate is pushed to \
+                         `{}`, and the draft pull request #{number} is {made} (9.4).",
+                        published.branch,
                     );
-                    for flag in flags {
-                        flag_lines(&mut text, flag);
-                    }
+                } else {
+                    let _ = writeln!(
+                        text,
+                        "sf run: run {run} of {target} is published already: the draft pull \
+                         request #{number} of `{}`.",
+                        published.branch,
+                    );
+                }
+                let _ = writeln!(text, "  pull request: {}", published.url);
+                if let Some(head) = &published.head {
+                    let _ = writeln!(text, "  head: {}", head.0);
                 }
                 let _ = writeln!(
                     text,
-                    "sf run: verify of the candidate {} of run {run} passed: {} commands on its \
-                     export (stage execution {seq}). The run stands at the stage `{}`, which \
-                     this build does not start, so it stops here.",
-                    candidate.0,
-                    commands.len(),
+                    "The run stands at the stage `{}`, where this build ends its pipeline \
+                     (ORCH-12).",
                     stage.name(),
                 );
-                let _ = writeln!(text, "  tree: {}", tree.0);
-                let _ = writeln!(text, "  export: {}", export.display());
-                for command in commands {
-                    let _ = writeln!(text, "  passed: {}", command.escape_debug());
-                }
-                if let Some((summary, session)) = captured.as_ref().and_then(|c| c.session.as_ref())
-                {
-                    let _ = writeln!(text, "  summary: {}", summary.escape_debug());
-                    session_lines(&mut text, session);
-                }
             }
             Outcome::Returned {
                 run,
@@ -647,10 +686,15 @@ impl Report {
                         let _ = writeln!(
                             text,
                             "sf run: run {run} of {target} stops at the stage `{}`: the \
-                             literal-token scan found the value of the subscription token in the \
-                             candidate (SEC-13). Nothing is pushed, and no stage of this run \
-                             starts again. Where it was found:",
+                             literal-token scan found the value of the subscription token (SEC-13). \
+                             {} No stage of this run starts again. Where it was found:",
                             stage.name(),
+                            if *stage == Stage::Publish {
+                                "The candidate is pushed and holds no hit; the write that holds \
+                                 the value is not made."
+                            } else {
+                                "Nothing is pushed."
+                            },
                         );
                         for place in places {
                             let _ = writeln!(text, "  - {place}");
@@ -766,6 +810,14 @@ impl Report {
                         value["branch"] = json!(branch);
                         value["sha"] = json!(sha.0);
                     }
+                    WriteStop::PushRefused { branch, lines } => {
+                        value["branch"] = json!(branch);
+                        value["lines"] = json!(lines);
+                    }
+                    WriteStop::ForeignCommit { branch, sha } => {
+                        value["branch"] = json!(branch);
+                        value["sha"] = json!(sha.as_ref().map(|sha| &sha.0));
+                    }
                 }
                 value
             }
@@ -790,40 +842,25 @@ impl Report {
                 "text": "the session ended with `success`; the next stage is not built, so the \
                          run stops here",
             }),
-            Outcome::Verified {
+            Outcome::Published {
                 run,
                 stage,
-                candidate,
-                tree,
-                seq,
-                export,
-                commands,
-                flags,
-                captured,
-            } => {
-                let session = captured.as_ref().and_then(|c| c.session.as_ref());
-                json!({
-                    "outcome": "verified",
-                    "run": run_id_text(*run),
-                    "stage": stage.name(),
-                    "candidate": candidate.0,
-                    "tree": tree.0,
-                    "capture_seq": captured.as_ref().map(|c| c.seq),
-                    "flags": flags.as_ref().map(|flags| flags.iter().map(|flag| json!({
-                        "rule": flag.rule,
-                        "summary": flag.listing.summary,
-                        "paths": flag.listing.paths,
-                        "left_out": flag.listing.left_out,
-                    })).collect::<Vec<_>>()),
-                    "verify_seq": seq,
-                    "export": export,
-                    "commands": commands,
-                    "summary": session.map(|(summary, _)| summary),
-                    "session": session.map(|(_, session)| session_json(session)),
-                    "text": "verify passed on the export of the candidate; the next stage is not \
-                             built, so the run stops here",
-                })
-            }
+                published,
+                verified,
+            } => json!({
+                "outcome": "published",
+                "run": run_id_text(*run),
+                "stage": stage.name(),
+                "branch": published.branch,
+                "pull_request": published.pull_request,
+                "url": published.url,
+                "head": published.head.as_ref().map(|head| &head.0),
+                "now": published.now,
+                "created": published.created,
+                "verified": verified.as_deref().map(verified_json),
+                "text": "the draft pull request is published, and a build of M1a ends its \
+                         pipeline at `ci` (ORCH-12)",
+            }),
             Outcome::Returned {
                 run,
                 cause,
@@ -891,13 +928,84 @@ impl Report {
             }
         };
         let reaped: Vec<Value> = self.reaped.iter().map(Reaped::json).collect();
-        let mut report = json!({ "ok": false, "reaped": reaped, "others": others });
+        let mut report = json!({ "ok": self.succeeded(), "reaped": reaped, "others": others });
         report["target"] = json!(self.target);
         if let (Value::Object(report), Value::Object(outcome)) = (&mut report, outcome) {
             report.extend(outcome);
         }
         report.to_string()
     }
+}
+
+/// The lines of what this `sf run` made before it published: the capture,
+/// the integrity check and the verify.
+fn verified_lines(text: &mut String, target: &str, run: &str, verified: &Verified) {
+    let candidate = &verified.candidate.0;
+    if let Some(captured) = &verified.captured {
+        let _ = writeln!(
+            text,
+            "sf run: capture of run {run} of {target} built the candidate {candidate} (stage \
+             execution {}), journalled before any push (8.5).",
+            captured.seq,
+        );
+    }
+    if let Some(flags) = &verified.flags {
+        let verdict = if flags.is_empty() {
+            "passed"
+        } else {
+            "flagged it, which the pull request shows (VAL-3)"
+        };
+        let _ = writeln!(
+            text,
+            "sf run: the integrity check of the candidate {candidate} of run {run} {verdict}."
+        );
+        for flag in flags {
+            flag_lines(text, flag);
+        }
+    }
+    let _ = writeln!(
+        text,
+        "sf run: verify of the candidate {candidate} of run {run} passed: {} commands on its \
+         export (stage execution {}).",
+        verified.commands.len(),
+        verified.seq,
+    );
+    let _ = writeln!(text, "  tree: {}", verified.tree.0);
+    let _ = writeln!(text, "  export: {}", verified.export.display());
+    for command in &verified.commands {
+        let _ = writeln!(text, "  passed: {}", command.escape_debug());
+    }
+    if let Some((summary, session)) = verified
+        .captured
+        .as_ref()
+        .and_then(|captured| captured.session.as_ref())
+    {
+        let _ = writeln!(text, "  summary: {}", summary.escape_debug());
+        session_lines(text, session);
+    }
+}
+
+fn verified_json(verified: &Verified) -> Value {
+    let session = verified
+        .captured
+        .as_ref()
+        .and_then(|captured| captured.session.as_ref());
+    json!({
+        "candidate": verified.candidate.0,
+        "tree": verified.tree.0,
+        "capture_seq": verified.captured.as_ref().map(|captured| captured.seq),
+        "flags": verified.flags.as_ref().map(|flags| flags.iter().map(|flag| json!({
+            "rule": flag.rule,
+            "summary": flag.listing.summary,
+            "paths": flag.listing.paths,
+            "left_out": flag.listing.left_out,
+        })).collect::<Vec<_>>()),
+        "verify_seq": verified.seq,
+        "export": verified.export,
+        "commands": verified.commands,
+        "summary": session.map(|(summary, _)| summary),
+        "session": session.map(|(_, session)| session_json(session)),
+    })
 }
 
 /// The lines of a flagged rule: its name, and its listing in the order of
@@ -1078,29 +1186,49 @@ impl WriteStop {
             Self::Failed { .. } => "write_failed",
             Self::CreateRefused { .. } => "create_refused",
             Self::ForeignRef { .. } => "foreign_ref",
+            Self::PushRefused { .. } => "push_refused",
+            Self::ForeignCommit { .. } => "foreign_commit",
         }
     }
 
     fn headline(&self, target: &str, run: RunId, stage: Stage) -> String {
         let run = run_id_text(run);
+        let stage = stage.name();
         match self {
             Self::Failed { error } => format!(
-                "the claim of {target}, run {run}, stops at the stage `{}`: {error}. It is a \
-                 Deterministic failure (8.6), and the run keeps its stage (ORCH-11)",
-                stage.name()
+                "run {run} of {target} stops at the stage `{stage}`: {error}. It is a \
+                 Deterministic failure (8.6), and the run keeps its stage (ORCH-11)"
             ),
             Self::CreateRefused {
                 branch, message, ..
             } => format!(
-                "the claim of {target}, run {run}, stops at the stage `{}`: GitHub refused to \
-                 create the ref `{branch}`, which does not exist, with `{message}` (8.2). It is a \
-                 Deterministic failure (8.6), and the run keeps its stage (ORCH-11)",
-                stage.name()
+                "the claim of {target}, run {run}, stops at the stage `{stage}`: GitHub refused \
+                 to create the ref `{branch}`, which does not exist, with `{message}` (8.2). It is \
+                 a Deterministic failure (8.6), and the run keeps its stage (ORCH-11)"
             ),
             Self::ForeignRef { branch, sha } => format!(
                 "run {run} of {target} is cancelled: the ref `{branch}` exists, at {}, and this \
                  run did not make it (8.2). The issue keeps `state:ready` (ORCH-11)",
                 sha.0
+            ),
+            Self::PushRefused { branch, .. } => format!(
+                "run {run} of {target} stops at the stage `{stage}`: GitHub refused the push of \
+                 the candidate to `{branch}` (GH-22). It is a Deterministic failure (8.6), and \
+                 the run keeps its stage (ORCH-11). What GitHub said"
+            ),
+            Self::ForeignCommit {
+                branch,
+                sha: Some(sha),
+            } => format!(
+                "run {run} of {target} stops at the stage `{stage}`: the head of `{branch}` is \
+                 {}, a commit that the factory did not push, and nothing is pushed over it \
+                 (8.5, ORCH-9). The run keeps its stage (ORCH-11)",
+                sha.0
+            ),
+            Self::ForeignCommit { branch, sha: None } => format!(
+                "run {run} of {target} stops at the stage `{stage}`: the branch `{branch}` is not \
+                 on GitHub, or its head moved during the push, and nothing is pushed (8.5, \
+                 ORCH-9). The run keeps its stage (ORCH-11)"
             ),
         }
     }
@@ -1119,6 +1247,14 @@ impl WriteStop {
             Self::ForeignRef { branch, .. } => format!(
                 "Take from the branch `{branch}` what is to be kept, delete it, and run `sf run` \
                  again: until then every claim of the issue meets it (ORCH-11)."
+            ),
+            Self::PushRefused { .. } => "Remove what refused the push, such as a rule on the \
+                 name of the work branch, and run `sf run` again (GH-22, ORCH-11)."
+                .to_owned(),
+            Self::ForeignCommit { branch, .. } => format!(
+                "Take from the branch `{branch}` what is to be kept, then cancel the run and \
+                 approve the issue again. The next claim force-updates the ref (8.2), and the \
+                 commit is on no branch after it (ORCH-11)."
             ),
         }
     }
@@ -1143,7 +1279,13 @@ impl WriteStop {
                     "a second read of the rules on the name of the work branch failed: {error}"
                 ),
             )],
-            Self::Failed { .. } | Self::ForeignRef { .. } => Vec::new(),
+            Self::PushRefused { lines, .. } => lines
+                .iter()
+                .map(|line| Item::new("remote", line.clone()))
+                .collect(),
+            Self::Failed { .. } | Self::ForeignRef { .. } | Self::ForeignCommit { .. } => {
+                Vec::new()
+            }
         }
     }
 }
@@ -1548,9 +1690,10 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
             &mut others,
         ) => outcome,
     };
-    // ORCH-8, step 3: a run at `implement`, `capture`, `integrity` or
-    // `verify` goes on at the start of its stage, the one that a complete
-    // claim leaves among them; one whose row records a hit reports it and
+    // ORCH-8, step 3: a run at `implement`, `capture`, `integrity`,
+    // `verify` or `publish` goes on at the start of its stage, the one that
+    // a complete claim leaves among them; one at `ci` is reported as
+    // published (ORCH-12); one whose row records a hit reports it and
     // starts nothing.
     let outcome = match (outcome, &sessions) {
         (
@@ -1558,7 +1701,13 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
                 Outcome::Claimed { run, .. }
                 | Outcome::Exists {
                     run,
-                    stage: Stage::Implement | Stage::Capture | Stage::Integrity | Stage::Verify,
+                    stage:
+                        Stage::Implement
+                        | Stage::Capture
+                        | Stage::Integrity
+                        | Stage::Verify
+                        | Stage::Publish
+                        | Stage::Ci,
                 },
             ),
             Some(sessions),
@@ -1744,16 +1893,19 @@ async fn claim(
 }
 
 /// Goes on with the run `run` at the start of its stage, `implement`,
-/// `capture`, `integrity` or `verify` (ORCH-8, step 3): a new stage
-/// execution, with a `<seq>` that no activity of the run has. A stage that
-/// leaves the run at the next of them is followed by it in the same
-/// `sf run`, started from the row as the next `sf run` would start it.
+/// `capture`, `integrity`, `verify` or `publish` (ORCH-8, step 3): a new
+/// stage execution, with a `<seq>` that no activity of the run has, or the
+/// writes of `publish`. A stage that leaves the run at the next of them is
+/// followed by it in the same `sf run`, started from the row as the next
+/// `sf run` would start it. A run at `ci` is published, which is where a
+/// build of M1a ends (ORCH-12).
 async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, String> {
     let stored = |error: factory_store::StoreError| error.to_string();
     let store = context.store;
     let mut implemented = None;
     let mut captured: Option<Capture> = None;
     let mut checked: Option<Vec<Flag>> = None;
+    let mut verified: Option<Box<Verified>> = None;
     loop {
         let row = store
             .run(run)
@@ -1794,7 +1946,22 @@ async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, 
                 },
             });
         }
+        if rest == Some(Rest::Published) {
+            return publish::published(context, &row, false, false);
+        }
         match started {
+            // `publish` starts no activity: its writes are the effects.
+            None => {
+                let mut outcome = publish::run(context, row, state, effects).await?;
+                match &mut outcome {
+                    Outcome::Published { verified: slot, .. } => *slot = verified,
+                    _ => {
+                        let captured = verified.and_then(|verified| verified.captured);
+                        with_session(&mut outcome, captured);
+                    }
+                }
+                return Ok(outcome);
+            }
             Some((id, Stage::Implement)) => match implement::run(context, row, state, id).await? {
                 Outcome::Implemented {
                     stage: Stage::Capture,
@@ -1825,21 +1992,17 @@ async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, 
                     return Ok(*outcome);
                 }
             },
-            Some((id, Stage::Verify)) => {
-                let mut outcome = verify::run(context, row, state, id).await?;
-                match &mut outcome {
-                    Outcome::Verified {
-                        flags,
-                        captured: slot,
-                        ..
-                    } => {
-                        *flags = checked;
-                        *slot = captured;
-                    }
-                    _ => with_session(&mut outcome, captured),
+            Some((id, Stage::Verify)) => match verify::run(context, row, state, id).await? {
+                verify::Ended::Passed(mut passed) => {
+                    passed.flags = checked.take();
+                    passed.captured = captured.take();
+                    verified = Some(passed);
                 }
-                return Ok(outcome);
-            }
+                verify::Ended::Stopped(mut outcome) => {
+                    with_session(&mut outcome, captured);
+                    return Ok(*outcome);
+                }
+            },
             _ => {
                 return Err(format!(
                     "the engine started no stage execution of run {} at the stage `{}`",
@@ -1878,12 +2041,13 @@ fn claiming(row: &RunRow) -> engine::Run {
 }
 
 /// The engine's run of a row at `claim`, `implement`, `capture`,
-/// `integrity` or `verify`, whose sequence numbers start at `next_seq`: what
-/// the row holds of those stages, and nothing of a later one, which such a
-/// row has none of. A row at `integrity` or `verify` holds its candidate
-/// (ORCH-6), and one that
-/// a hit stopped records it (SEC-13). The feedback of a return is named on
-/// the row and read from its file (ORCH-10).
+/// `integrity`, `verify`, `publish` or `ci`, whose sequence numbers start
+/// at `next_seq`: what the row holds of those stages. A row at
+/// `integrity`, `verify` or `publish` holds its candidate (ORCH-6), one that
+/// pushed holds the head that the factory last pushed, one that wrote its
+/// pull request holds its number, and one that a hit stopped records it
+/// (SEC-13). The feedback of a return is named on the row and read from its
+/// file (ORCH-10).
 fn engine_run(row: &RunRow, next_seq: u64) -> engine::Run {
     engine::Run {
         id: row.id,
@@ -1910,9 +2074,9 @@ fn engine_run(row: &RunRow, next_seq: u64) -> engine::Run {
         feedback: None,
         hit: row.hit.is_some(),
         flagged: false,
-        head: None,
-        pushed: std::collections::BTreeSet::new(),
-        pull_request: false,
+        head: row.pushed_head.clone(),
+        pushed: row.pushed_head.iter().cloned().collect(),
+        pull_request: row.pull_request.is_some(),
         approval: None,
         reviews: std::collections::BTreeSet::new(),
         next_seq,
@@ -1963,16 +2127,35 @@ impl Written {
     }
 }
 
-/// A failure of a call to GitHub: a Transient one, which reaches no engine
-/// and ends the command (8.6), or the result of the write.
-fn deterministic(what: &str, error: &factory_github::gateway::Error) -> Result<Written, String> {
+/// A failure of a call to GitHub during a write of `stage`: a Transient
+/// one, which reaches no engine and ends the command (8.6), or the result
+/// of the write.
+fn deterministic(
+    what: &str,
+    stage: Stage,
+    error: &factory_github::gateway::Error,
+) -> Result<Written, String> {
     match error.failure() {
         Failure::Permanent => Ok(Written::failed(error)),
         Failure::Transient | Failure::RateLimited { .. } => Err(format!(
             "{what} met a failure that the retries of GH-14 did not end: {error}. The run keeps \
-             the stage `claim`, and the next `sf run` completes the claim (ORCH-7)"
+             the stage `{}`, and the next `sf run` {} (ORCH-7)",
+            stage.name(),
+            if stage == Stage::Claim {
+                "completes the claim"
+            } else {
+                "starts it over"
+            },
         )),
     }
+}
+
+/// [`deterministic`] during the claim.
+fn deterministic_claim(
+    what: &str,
+    error: &factory_github::gateway::Error,
+) -> Result<Written, String> {
+    deterministic(what, Stage::Claim, error)
 }
 
 /// The claim's writes of one run, as `sf run` makes them (ORCH-7).
@@ -2110,7 +2293,7 @@ impl Claiming<'_> {
         failpoint::hit("create-ref");
         let created = match created {
             Ok(created) => created,
-            Err(error) => return deterministic("the create of the ref", &error),
+            Err(error) => return deterministic_claim("the create of the ref", &error),
         };
         let Some(message) = created.refused else {
             return Ok(Written::succeeded(json!({ "branch": branch })));
@@ -2119,7 +2302,7 @@ impl Claiming<'_> {
         let replay = self.replay || created.after_transient;
         let head = match self.app.branch_head(self.repository, &branch).await {
             Ok(head) => head,
-            Err(error) => return deterministic("the read of the ref", &error),
+            Err(error) => return deterministic_claim("the read of the ref", &error),
         };
         let Some(sha) = head else {
             // GH-22: a second read of the rules, whatever it lists.
@@ -2149,7 +2332,7 @@ impl Claiming<'_> {
         }
         if self.left_by_a_cancelled_run()? {
             if let Err(error) = self.app.force_ref(self.repository, &branch, base_sha).await {
-                return deterministic("the force-update of the ref", &error);
+                return deterministic_claim("the force-update of the ref", &error);
             }
             failpoint::hit("force-ref");
             return Ok(Written::succeeded(
@@ -2185,7 +2368,7 @@ impl Claiming<'_> {
         let number = self.issue.number;
         let labels = match self.app.issue_labels(self.repository, number).await {
             Ok(labels) => labels,
-            Err(error) => return deterministic("the read of the issue's labels", &error),
+            Err(error) => return deterministic_claim("the read of the issue's labels", &error),
         };
         let mut added = Vec::new();
         if !labels.iter().any(|label| label == IN_PROGRESS) {
@@ -2194,7 +2377,7 @@ impl Claiming<'_> {
                 .add_labels(self.repository, number, &[IN_PROGRESS])
                 .await
             {
-                return deterministic("the add of `state:in-progress`", &error);
+                return deterministic_claim("the add of `state:in-progress`", &error);
             }
             failpoint::hit("add-label");
             added.push(IN_PROGRESS);
@@ -2202,7 +2385,7 @@ impl Claiming<'_> {
         let removed = removed_at_claim(&labels);
         for label in &removed {
             if let Err(error) = self.app.remove_label(self.repository, number, label).await {
-                return deterministic(&format!("the removal of `{label}`"), &error);
+                return deterministic_claim(&format!("the removal of `{label}`"), &error);
             }
             failpoint::hit("remove-label");
         }
@@ -2603,9 +2786,16 @@ pub fn main(target: &str, json: bool) -> ExitCode {
     // before it, so that the token is still read first (SEC-7, SEC-13).
     let backend =
         sandbox_exec::backend(sandbox_exec::level(&config)).map_err(|error| error.to_string());
+    let sf = match std::env::current_exe() {
+        Ok(sf) => sf,
+        Err(error) => return fail(format!("cannot find the sf binary: {error}")),
+    };
+    // 13.5: the installation token reaches `git push` through the
+    // credential helper of this binary alone.
     let git = factory_git::GitCli::new(
         sandbox_exec::on_the_path("git").unwrap_or_else(|| PathBuf::from("/usr/bin/git")),
-    );
+    )
+    .with_credential_helper(sf);
     let shutdown = CancellationToken::new();
     let inputs = Inputs {
         api: factory_github::gateway::API,

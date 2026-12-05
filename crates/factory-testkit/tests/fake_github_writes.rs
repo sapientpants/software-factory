@@ -520,3 +520,168 @@ async fn a_refusal_for_one_call_answers_that_call_once_and_no_other() {
     );
     assert_eq!(world.send(add()).await.status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn a_pull_request_needs_its_permission_and_is_listed_by_its_head() {
+    let world = world().await;
+    let created = world.create_at(&world.head).await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let path = format!("/repos/{SCRATCH}/pulls");
+    let draft = json!({
+        "title": "Do the thing",
+        "body": "The body.",
+        "head": BRANCH,
+        "base": "main",
+        "draft": true,
+    });
+
+    let reader = world.token(&[("pull_requests", "read")]).await;
+    let refused_create = world
+        .send(Request::post(path.clone(), reader, draft.clone()))
+        .await;
+    assert_eq!(
+        refused(&refused_create),
+        (
+            StatusCode::FORBIDDEN,
+            "Resource not accessible by integration".to_owned()
+        )
+    );
+
+    let writer = world.token(&[("pull_requests", "write")]).await;
+    let made = world
+        .send(Request::post(path.clone(), writer.clone(), draft.clone()))
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED);
+    let made = body(&made);
+    // A pull request takes the next number of the repository's issues.
+    assert_eq!(made["number"], world.issue + 1);
+    assert_eq!(made["draft"], true);
+    assert_eq!(made["head"]["ref"], BRANCH);
+    assert_eq!(made["head"]["sha"], world.head.as_str());
+    let again = world
+        .send(Request::post(path.clone(), writer.clone(), draft))
+        .await;
+    assert_eq!(again.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let listed = |head: &str| {
+        let path = format!("{path}?state=open&head={head}");
+        let writer = writer.clone();
+        let world = &world;
+        async move { body(&world.send(Request::get(path, writer)).await) }
+    };
+    let found = listed("sapientpants%3Afactory%2Fissue-7").await;
+    assert_eq!(found.as_array().unwrap().len(), 1, "{found}");
+    assert_eq!(found[0]["number"], made["number"]);
+    let other = listed("sapientpants%3Afactory%2Fissue-8").await;
+    assert_eq!(other, json!([]));
+    // The fake closes no pull request.
+    let closed = format!("{path}?state=closed");
+    let closed = body(&world.send(Request::get(closed, writer.clone())).await);
+    assert_eq!(closed, json!([]));
+    // A head or a base that is no branch is refused, and nothing is made.
+    for (head, base) in [("gone", "main"), (BRANCH, "gone")] {
+        let draft = json!({ "title": "T", "head": head, "base": base });
+        let refused_draft = world
+            .send(Request::post(path.clone(), writer.clone(), draft))
+            .await;
+        assert_eq!(
+            refused_draft.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{head} {base}"
+        );
+    }
+    assert_eq!(world.fake.pull_requests(SCRATCH).len(), 1);
+
+    let number = made["number"].as_u64().unwrap();
+    let patched = world
+        .send(Request::patch(
+            format!("{path}/{number}"),
+            writer,
+            json!({ "body": "Another body." }),
+        ))
+        .await;
+    assert_eq!(patched.status, StatusCode::OK);
+    let pulls = world.fake.pull_requests(SCRATCH);
+    assert_eq!(pulls.len(), 1);
+    assert_eq!(pulls[0].body, "Another body.");
+    assert_eq!(pulls[0].title, "Do the thing");
+}
+
+#[tokio::test]
+async fn the_branches_of_an_attached_bare_repository_are_its_refs() {
+    let world = world().await;
+    let bare = std::env::temp_dir().join(format!("fake-bare-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&bare);
+    std::fs::create_dir_all(bare.join("refs/heads")).unwrap();
+    std::fs::write(
+        bare.join("packed-refs"),
+        format!("# pack-refs with: peeled\n{} refs/heads/main\n", world.head),
+    )
+    .unwrap();
+    world.fake.attach_git(SCRATCH, &bare);
+
+    // The default branch is read from `packed-refs`, and a create writes
+    // the file of the ref.
+    assert_eq!(world.fake.branch(SCRATCH, "main"), Some(world.head.clone()));
+    assert_eq!(
+        world.create_at(&world.head).await.status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        std::fs::read_to_string(bare.join("refs/heads").join(BRANCH)).unwrap(),
+        format!("{}\n", world.head)
+    );
+    // A push moves the file, and the API reads it.
+    let pushed = "0123456789abcdef0123456789abcdef0123abcd";
+    std::fs::write(bare.join("refs/heads").join(BRANCH), format!("{pushed}\n")).unwrap();
+    let token = world.token(&[("contents", "read")]).await;
+    let path = format!("/repos/{SCRATCH}/git/ref/heads/{BRANCH}");
+    let read = body(&world.send(Request::get(path, token)).await);
+    assert_eq!(read["object"]["sha"], pushed);
+    // A name that collides with a ref of the bare repository, either way,
+    // gets the message of P-1.
+    for (existing, created) in [
+        ("factory/issue-9", "factory/issue-9/x"),
+        ("other/x/y", "other/x"),
+    ] {
+        let file = bare.join("refs/heads").join(existing);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, format!("{}\n", world.head)).unwrap();
+        let body = json!({ "ref": format!("refs/heads/{created}"), "sha": world.head });
+        let response = world.create(world.writer().await, body).await;
+        assert_eq!(
+            refused(&response),
+            unprocessable("Reference update failed"),
+            "{created}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&bare);
+}
+
+#[tokio::test]
+async fn a_push_through_the_git_transport_asks_for_a_token_that_may_write() {
+    let world = world().await;
+    let bare = std::env::temp_dir().join(format!("fake-push-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&bare);
+    std::fs::create_dir_all(&bare).unwrap();
+    world.fake.attach_git(SCRATCH, &bare);
+    let path = format!("/{SCRATCH}.git/info/refs?service=git-receive-pack");
+
+    // Without a credential, git is asked for one.
+    let asked = world.send(Request::get(path.clone(), Auth::None)).await;
+    assert_eq!(asked.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        asked.headers.get(http::header::WWW_AUTHENTICATE).unwrap(),
+        "Basic realm=\"GitHub\""
+    );
+    // A request of the transport is recorded with the kind of its
+    // credential.
+    let recorded = world.fake.requests();
+    let last = recorded.last().unwrap();
+    assert_eq!(last.path, path);
+    assert_eq!(
+        last.credential,
+        factory_testkit::fake_github::Credential::None
+    );
+    let _ = std::fs::remove_dir_all(&bare);
+}

@@ -45,6 +45,9 @@ pub struct Command {
     supervisor: Option<Supervisor>,
     #[cfg(target_os = "linux")]
     files: Vec<std::sync::Arc<std::os::fd::OwnedFd>>,
+    /// Descriptors that the next start hands to the program at their
+    /// numbers, and that this process then closes.
+    passed: Vec<OwnedFd>,
     report: Report,
 }
 
@@ -101,6 +104,7 @@ impl Command {
             supervisor: None,
             #[cfg(target_os = "linux")]
             files: Vec::new(),
+            passed: Vec::new(),
             report: Report::None,
         }
     }
@@ -181,6 +185,19 @@ impl Command {
         let fd = file.as_raw_fd();
         self.files.push(file);
         fd
+    }
+
+    /// Gives the program the descriptor `fd`, such as the reading end of a
+    /// pipe, at its number, which this returns: the caller puts the number
+    /// in the program's arguments. The descriptor stays closed on exec in
+    /// this process, so no other program started meanwhile inherits it; the
+    /// program inherits it alone, and once it has started this process
+    /// holds no copy. A secret written into a pipe so reaches the program
+    /// through no argument, variable or file (SPEC INV-1, 13.5).
+    pub fn pass_fd(&mut self, fd: OwnedFd) -> RawFd {
+        let number = fd.as_raw_fd();
+        self.passed.push(fd);
+        number
     }
 
     /// Has the stop sequence signal one process in place of the command's
@@ -294,10 +311,16 @@ impl Command {
         if let Some((_, writer, _)) = &report {
             inherit(&mut command, writer.as_raw_fd());
         }
+        for fd in &self.passed {
+            inherit(&mut command, fd.as_raw_fd());
+        }
         let mut wrap = CommandWrap::from(command);
         wrap.wrap(ProcessGroup::leader()).wrap(KillOnDrop);
         let spawn_error = |source| spawn_error(&program, source);
-        let mut child = wrap.spawn().map_err(spawn_error)?;
+        let spawned = wrap.spawn();
+        // The program holds its copies now, or never will.
+        self.passed.clear();
+        let mut child = spawned.map_err(spawn_error)?;
         let leader = child
             .id()
             .and_then(|id| i32::try_from(id).ok())
@@ -348,8 +371,9 @@ impl Command {
 /// fork and its exec.
 fn inherit(command: &mut tokio::process::Command, fd: RawFd) {
     let inherit = move || {
-        // SAFETY: the descriptor is the writing end of a pipe that the
-        // command holds open until the child has started.
+        // SAFETY: the descriptor is one that the command holds open until
+        // the child has started: the writing end of a report's pipe, or a
+        // descriptor passed with `Command::pass_fd`.
         let end = unsafe { BorrowedFd::borrow_raw(fd) };
         fcntl(end, FcntlArg::F_SETFD(FdFlag::empty()))?;
         Ok(())

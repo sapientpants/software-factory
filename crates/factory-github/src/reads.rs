@@ -203,15 +203,16 @@ impl App {
 
     /// The list at `path` of `repository`, read to its last page: the one
     /// whose `Link` header names no next page.
-    async fn list<T: DeserializeOwned>(
+    pub(crate) async fn list<T: DeserializeOwned>(
         &self,
         repository: &Repository,
         path: &str,
     ) -> Result<Vec<T>, Error> {
         let mut list = Vec::new();
         for page in 1_u32.. {
+            let joint = if path.contains('?') { '&' } else { '?' };
             let path = format!(
-                "{}/{path}?per_page={PER_PAGE}&page={page}",
+                "{}/{path}{joint}per_page={PER_PAGE}&page={page}",
                 repository.path()
             );
             let response = self.get(repository, path).await?;

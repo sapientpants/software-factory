@@ -47,19 +47,19 @@ use factory_core::usage::{SpendKind, UsageBatch};
 use factory_git::{Branch, Git as _, GitCli, Oid, Remote};
 use factory_github::app::{App, Repository};
 use factory_net::proxy::{self, Allowlist, Denial, Failure, Proxy};
-use factory_proc::{Line, Process, Signalled, StopTimes};
-use factory_sandbox::{Access, BoxFuture, ExecSpec, Mount, Sandbox, SandboxInstance};
+use factory_proc::{Process, Signalled};
+use factory_sandbox::{Access, BoxFuture, Mount, Sandbox, SandboxInstance};
 use factory_store::{
     ActivityEnd, ActivityState, ActivityWrite, NewActivity, NewEvent, ProcessRecord, RunRow,
     RunWrite, SpendRecord, SqliteStore, Store as _, Transition,
 };
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt as _;
 use tokio::sync::mpsc::unbounded_channel;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::at_commit::{self, Governing};
+use super::command::{self, SetupEnded};
 use super::{Halt, Outcome, SessionReport, run_id_text};
 use crate::failpoint;
 use crate::host::{self, Directories};
@@ -125,6 +125,11 @@ pub fn github_remote(repository: &Repository) -> Result<Remote, String> {
 
 /// Where the sandbox shows the run's handoff view, read-only (9.1).
 pub const HANDOFF: &str = "/handoff";
+
+/// Where the sandbox shows the run's logs to an implementer, read-only, as a
+/// part of its handoff view: gate feedback names a full log by its path
+/// there (9.1, 10.4).
+pub const LOGS: &str = "/logs";
 
 /// The files of a run directory (9.1).
 #[derive(Debug, Clone)]
@@ -361,29 +366,7 @@ async fn prepare(
         )
     })?;
     let ecosystem = policy.ecosystem.ecosystem();
-    let triple = context
-        .triple
-        .ok_or("this build has no host triple of 4.4, so no toolchain is found")?;
-    let paths = host::resolve(
-        ecosystem,
-        triple,
-        Directories::of(context.config, policy.ecosystem),
-        toolchain_file.as_deref(),
-        &policy.tools,
-    )
-    .map_err(|missing| {
-        let missing: Vec<String> = missing.iter().map(ToString::to_string).collect();
-        format!(
-            "this host lacks what the policy at {} names, which went missing after the claim \
-             (WS-7a): {}",
-            row.policy_sha.0,
-            missing.join("; ")
-        )
-    })?;
-    let given = Given {
-        toolchain: Some(paths.toolchain),
-        tools: paths.tools,
-    };
+    let given = given(context, row, &policy, toolchain_file.as_deref())?;
     let token = context.token.ok_or(
         "the operator configuration names no `[credentials] subscription_token_file`, so no \
          agent session starts (16.4)",
@@ -506,10 +489,16 @@ async fn prepare(
         sandbox: AGENT.into(),
         access: Access::ReadOnly,
     });
-    // The implementer's handoff view (9.1).
+    // The implementer's handoff view (9.1): the handoff, and the logs that
+    // gate feedback names (10.4, AG-10).
     policy_mounts.mounts.push(Mount {
         host: dirs.handoff(),
         sandbox: HANDOFF.into(),
+        access: Access::ReadOnly,
+    });
+    policy_mounts.mounts.push(Mount {
+        host: dirs.logs(),
+        sandbox: LOGS.into(),
         access: Access::ReadOnly,
     });
     policy_mounts.mounts.extend(cli_mounts);
@@ -528,6 +517,44 @@ async fn prepare(
         list,
         limits,
         instructions: instructions_json(&instructions),
+    })
+}
+
+/// The toolchain that the toolchain file of the policy commit names and the
+/// check tools of `policy`, as this host holds them (WS-7, WS-7a).
+///
+/// # Errors
+///
+/// Where this build has no host triple, or the host lacks one of them,
+/// which went missing after the claim: a Deterministic failure (ORCH-11).
+pub(super) fn given(
+    context: &Context<'_>,
+    row: &RunRow,
+    policy: &factory_core::policy::Policy,
+    toolchain_file: Option<&[u8]>,
+) -> Result<Given, String> {
+    let triple = context
+        .triple
+        .ok_or("this build has no host triple of 4.4, so no toolchain is found")?;
+    let paths = host::resolve(
+        policy.ecosystem.ecosystem(),
+        triple,
+        Directories::of(context.config, policy.ecosystem),
+        toolchain_file,
+        &policy.tools,
+    )
+    .map_err(|missing| {
+        let missing: Vec<String> = missing.iter().map(ToString::to_string).collect();
+        format!(
+            "this host lacks what the policy at {} names, which went missing after the claim \
+             (WS-7a): {}",
+            row.policy_sha.0,
+            missing.join("; ")
+        )
+    })?;
+    Ok(Given {
+        toolchain: Some(paths.toolchain),
+        tools: paths.tools,
     })
 }
 
@@ -887,10 +914,18 @@ async fn steps(
         denied: 0,
     };
     // WS-4: the setup commands are the first step of the activity.
-    match setup(context, dirs, id, prepared, instance, &mut first).await? {
-        Setup::Done => {}
-        Setup::Failed(failed) => return Ok(ended(ActivityOutcome::SetupFailed, Some(failed))),
-        Setup::Interrupted => return Ok(ended(ActivityOutcome::Interrupted, None)),
+    let setup = command::Setup {
+        commands: &prepared.setup,
+        timeout: prepared.setup_timeout,
+        env: &prepared.setup_env,
+        log: dirs.logs().join(named(id.seq, ".setup.log")),
+    };
+    match command::setup(&setup, instance, context.shutdown, &mut first).await? {
+        SetupEnded::Done => {}
+        SetupEnded::Failed(failed) => {
+            return Ok(ended(ActivityOutcome::SetupFailed, Some(failed)));
+        }
+        SetupEnded::Interrupted => return Ok(ended(ActivityOutcome::Interrupted, None)),
     }
     if context.shutdown.is_cancelled() {
         return Ok(ended(ActivityOutcome::Interrupted, None));
@@ -900,7 +935,7 @@ async fn steps(
 
 /// The pid that the stop sequence signals, the group and the start time of
 /// a process (AG-15).
-fn process_record(process: &Process) -> ProcessRecord {
+pub(super) fn process_record(process: &Process) -> ProcessRecord {
     let pid = match process.signalled() {
         Signalled::Process(pid) => pid,
         Signalled::Group(_) => process.id(),
@@ -910,108 +945,6 @@ fn process_record(process: &Process) -> ProcessRecord {
         pgid: process.group(),
         start_time: factory_proc::sweep::start_time(pid),
     }
-}
-
-/// How the setup commands ended.
-enum Setup {
-    Done,
-    /// The first that failed, with how it failed and the log (WS-4).
-    Failed((String, String, PathBuf)),
-    /// SIGINT or SIGTERM stopped one by the stop sequence, or came before
-    /// one started (19.3).
-    Interrupted,
-}
-
-/// Runs the setup commands one after another under the setup timeout, each
-/// with its output in the log of the setup, until one fails or a shutdown
-/// comes.
-async fn setup(
-    context: &Context<'_>,
-    dirs: &RunDir,
-    id: ActivityId,
-    prepared: &Prepared,
-    instance: &dyn SandboxInstance,
-    first: &mut impl FnMut(&Process) -> Result<(), String>,
-) -> Result<Setup, String> {
-    if prepared.setup.is_empty() {
-        return Ok(Setup::Done);
-    }
-    let log = dirs.logs().join(named(id.seq, ".setup.log"));
-    let ends = Instant::now() + prepared.setup_timeout;
-    let mut file = tokio::fs::File::create(&log)
-        .await
-        .map_err(|error| format!("cannot create {}: {error}", log.display()))?;
-    for command in &prepared.setup {
-        if context.shutdown.is_cancelled() {
-            file.flush().await.map_err(|error| error.to_string())?;
-            return Ok(Setup::Interrupted);
-        }
-        let mut exec = ExecSpec::new("/bin/sh", ["-c", command.as_str()], WORK);
-        exec.env.clone_from(&prepared.setup_env);
-        let mut spawn = instance.command(&exec).map_err(|error| error.to_string())?;
-        spawn.raw_stdout();
-        let stderr = file
-            .try_clone()
-            .await
-            .map_err(|error| format!("cannot write {}: {error}", log.display()))?;
-        let mut process = spawn
-            .spawn(stderr)
-            .await
-            .map_err(|error| format!("the setup command `{command}` cannot start: {error}"))?;
-        first(&process)?;
-        let status = loop {
-            tokio::select! {
-                biased;
-                () = context.shutdown.cancelled() => {
-                    process.stop(StopTimes::AG_12, |_| false).await.map_err(|error| error.to_string())?;
-                    break SetupEnd::Interrupted;
-                }
-                line = process.next_line() => match line.map_err(|error| error.to_string())? {
-                    Some(Line::Bytes(bytes)) => {
-                        file.write_all(&bytes).await.map_err(|error| error.to_string())?;
-                    }
-                    Some(_) => {}
-                    None => break SetupEnd::Exited(process.wait().await.map_err(|error| error.to_string())?),
-                },
-                () = tokio::time::sleep_until(ends) => {
-                    process.stop(StopTimes::AG_12, |_| false).await.map_err(|error| error.to_string())?;
-                    break SetupEnd::TimedOut;
-                }
-            }
-        };
-        let failed = match status {
-            SetupEnd::Interrupted => None,
-            SetupEnd::TimedOut => Some(format!(
-                "it ran into the setup timeout of {} s",
-                prepared.setup_timeout.as_secs()
-            )),
-            SetupEnd::Exited(status) if status.success() => None,
-            SetupEnd::Exited(status) => Some(format!("it exited with {status}")),
-        };
-        // AG-18: a process that the command left is killed before the next
-        // command, or the session, starts.
-        instance
-            .kill_all()
-            .await
-            .map_err(|error| format!("the sweep after `{command}` failed: {error}"))?;
-        if let Some(how) = failed {
-            file.flush().await.map_err(|error| error.to_string())?;
-            return Ok(Setup::Failed((command.clone(), how, log)));
-        }
-        if matches!(status, SetupEnd::Interrupted) {
-            file.flush().await.map_err(|error| error.to_string())?;
-            return Ok(Setup::Interrupted);
-        }
-    }
-    file.flush().await.map_err(|error| error.to_string())?;
-    Ok(Setup::Done)
-}
-
-/// How one setup command ended.
-enum SetupEnd {
-    Exited(std::process::ExitStatus),
-    TimedOut,
-    Interrupted,
 }
 
 /// The session, supervised as ORCH-4 says, with its events journalled as

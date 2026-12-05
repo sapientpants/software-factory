@@ -1,10 +1,11 @@
-//! `sf run` from the claim into `implement`, `capture` and `integrity` (7.3,
-//! 9.4, 11.3, ORCH-10, ORCH-11), with the fake agent against `fake-github`
-//! (19.4): the run directory, the session's input from the policy commit,
-//! the `activities` row and the `spend` rows, the setup commands, the egress
-//! proxy, each way in which a session ends, the candidate that capture
-//! builds or the return that it makes, and what the integrity check makes of
-//! the candidate, with the cases of the literal-token scan (SEC-13).
+//! `sf run` from the claim into `implement`, `capture`, `integrity` and
+//! `verify` (7.3, 9.4, 11.2, 11.3, ORCH-10, ORCH-11), with the fake agent
+//! against `fake-github` (19.4): the run directory, the session's input from
+//! the policy commit, the `activities` row and the `spend` rows, the setup
+//! commands, the egress proxy, each way in which a session ends, the
+//! candidate that capture builds or the return that it makes, what the
+//! integrity check makes of the candidate, with the cases of the
+//! literal-token scan (SEC-13), and the verify on an export of it (WS-14).
 //!
 //! The binary has a harness of its own. Run with [`ROLE`] set it is the
 //! fake agent, and run as `<binary> __supervise ...` or `<binary>
@@ -65,6 +66,14 @@ const SCRATCH: &str = "sapientpants/sf-scratch";
 const HOST: HostTriple = HostTriple::X86_64UnknownLinuxGnu;
 const RUN: RunId = RunId(0x0190_0000_0000_7000_8000_0000_0000_0001);
 const MODEL: &str = "claude-opus-5-5";
+
+/// The verify commands of the policy, unless a test names others: one that
+/// passes on an export of the candidate, and on nothing else, without the
+/// `SF_BASE_SHA` of a workspace (AG-11).
+const VERIFY: &[&str] = &["test -f src/lib.rs && test ! -e .git && test -z \"${SF_BASE_SHA+x}\""];
+
+/// The command timeout of verify in the policy, in seconds.
+const VERIFY_TIMEOUT: u64 = 20;
 
 /// A setup command that adds a file to the workspace, which capture then
 /// takes into a candidate.
@@ -196,15 +205,22 @@ fn writable(dir: &Path) {
 
 /// The policy of the scratch repository, with `setup` as its setup
 /// commands.
-fn policy(setup: &[&str]) -> String {
-    let commands: Vec<String> = setup.iter().map(|command| format!("{command:?}")).collect();
+fn policy(setup: &[&str], (verify, timeout): (&[&str], u64)) -> String {
+    let list = |commands: &[&str]| {
+        commands
+            .iter()
+            .map(|command| format!("{command:?}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     format!(
         "schema_version = 1\necosystem = \"rust\"\n\
          [models]\nimplement = {{ id = \"{MODEL}\", effort = \"medium\" }}\n\
          [setup]\ncommands = [{}]\ntimeout_secs = 20\n\
-         [verify]\ncommands = [\"make test\"]\n\
+         [verify]\ncommands = [{}]\ntimeout_secs = {timeout}\n\
          [instructions]\ndirectories = [\"/docs/**\"]\n",
-        commands.join(", ")
+        list(setup),
+        list(verify),
     )
 }
 
@@ -242,11 +258,17 @@ impl World {
     /// commands of the policy. Its directory lies below `/tmp`, so that the
     /// path of the proxy's socket fits (SEC-10b).
     fn new(tag: &str, setup: &[&str]) -> Self {
-        let dir = Path::new("/tmp").join(format!("sfi-{}-{tag}", std::process::id()));
-        Self::in_dirs(dir.clone(), dir, setup)
+        Self::verifying(tag, setup, VERIFY, VERIFY_TIMEOUT)
     }
 
-    fn in_dirs(dir: PathBuf, installed: PathBuf, setup: &[&str]) -> Self {
+    /// [`World::new`] with `verify` as the verify commands of the policy,
+    /// and `timeout` as their command timeout in seconds.
+    fn verifying(tag: &str, setup: &[&str], verify: &[&str], timeout: u64) -> Self {
+        let dir = Path::new("/tmp").join(format!("sfi-{}-{tag}", std::process::id()));
+        Self::in_dirs(dir.clone(), dir, setup, (verify, timeout))
+    }
+
+    fn in_dirs(dir: PathBuf, installed: PathBuf, setup: &[&str], verify: (&[&str], u64)) -> Self {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(&installed).unwrap();
@@ -264,7 +286,7 @@ impl World {
         for label in LABELS {
             fake.add_label(SCRATCH, label);
         }
-        let policy = policy(setup);
+        let policy = policy(setup, verify);
         let files: Vec<(&str, &[u8])> = vec![
             ("AGENTS.md", AGENTS_MD.as_bytes()),
             ("docs/guide.md", GUIDE.as_bytes()),
@@ -716,7 +738,7 @@ fn implemented(status: &str, questions: &[&str]) -> Value {
 fn session(report: &Report) -> &SessionReport {
     match &report.outcome {
         Outcome::Implemented { session, .. }
-        | Outcome::Checked {
+        | Outcome::Verified {
             captured:
                 Some(run::Capture {
                     session: Some((_, session)),
@@ -741,7 +763,7 @@ fn session(report: &Report) -> &SessionReport {
 /// nothing changed (ORCH-10).
 fn succeeded(report: &Report) -> &SessionReport {
     match &report.outcome {
-        Outcome::Checked {
+        Outcome::Verified {
             captured:
                 Some(run::Capture {
                     session: Some((_, session)),
@@ -835,7 +857,7 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
 
         let report = world.run(&config, number).await;
 
-        let Outcome::Checked {
+        let Outcome::Verified {
             stage,
             candidate,
             tree,
@@ -850,9 +872,10 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
         else {
             panic!("{:?}\n{}", report.outcome, report.text());
         };
-        // 11.3: `src/new.rs` draws no rule, and the run stands at `verify`.
-        assert_eq!(*stage, Stage::Verify);
-        assert_eq!(*flags, []);
+        // 11.3: `src/new.rs` draws no rule; verify passes, and the run
+        // stands at `publish` (11.2).
+        assert_eq!(*stage, Stage::Publish);
+        assert_eq!(*flags, Some(Vec::new()));
         assert_eq!(*seq, 1);
         assert_eq!(summary, "Did the thing.");
         let dirs = world.run_dir();
@@ -943,7 +966,7 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
         let captured = events(&world)
             .into_iter()
             .rev()
-            .find(|(kind, _)| kind == "activity_ended")
+            .find(|(kind, detail)| kind == "activity_ended" && detail["stage"] == "capture")
             .unwrap()
             .1;
         assert_eq!(captured["stage"], "capture");
@@ -997,10 +1020,49 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
         assert_eq!(spend[0].activity, activity(0));
         assert_eq!(spend[0].usage.input_tokens, 100);
         let run = store.run(RUN).unwrap().unwrap();
-        assert_eq!(run.stage, Stage::Verify);
+        assert_eq!(run.stage, Stage::Publish);
         assert_eq!(run.hit, None);
         assert_eq!(run.spend.input_tokens, 100);
         assert_eq!(run.feedback, None);
+        assert_eq!(run.rounds.verify, 0);
+        // 11.2, WS-14: verify is a stage execution of its own, on an export
+        // of the candidate in `exec/<seq>/export/`, which holds the
+        // candidate's paths and no repository. The integrity check had no
+        // row, so verify has the `<seq>` after the capture's.
+        let verify = store.activity(activity(2)).unwrap().unwrap();
+        assert_eq!(verify.kind, Stage::Verify);
+        assert_eq!(verify.model, None);
+        assert!(verify.process.is_some(), "{verify:?}");
+        assert!(
+            matches!(&verify.state, ActivityState::Ended(end)
+                if end.outcome == ActivityOutcome::Succeeded),
+            "{verify:?}"
+        );
+        let export = dirs.exec().join("2/export");
+        assert_eq!(
+            std::fs::read_to_string(export.join("src/new.rs")).unwrap(),
+            "pub fn new() {}\n"
+        );
+        assert!(!export.join(".git").exists());
+        assert!(dirs.exec().join("2/target").is_dir());
+        // VAL-14a: the results of integrity and of verify, where the body
+        // of the pull request reads them.
+        let result = |name: &str| -> Value {
+            serde_json::from_str(&std::fs::read_to_string(dirs.stages().join(name)).unwrap())
+                .unwrap()
+        };
+        let integrity = result("2-integrity.json");
+        assert_eq!(integrity["outcome"], "succeeded");
+        assert_eq!(integrity["candidate"], candidate.0.as_str());
+        let verified = result("2-verify.json");
+        assert_eq!(verified["outcome"], "succeeded");
+        assert_eq!(verified["candidate"], candidate.0.as_str());
+        assert_eq!(verified["tree"], tree.0.as_str());
+        assert_eq!(verified["next"], "publish");
+        assert_eq!(verified["commands"][0]["command"], VERIFY[0]);
+        assert_eq!(verified["commands"][0]["exit"]["code"], 0);
+        assert!(dirs.logs().join("2-verify.setup.log").exists());
+        assert!(dirs.logs().join("2-verify.1.log").exists());
         // 9.1: the notes of the result, and the result itself.
         assert_eq!(
             std::fs::read_to_string(dirs.progress()).unwrap(),
@@ -1020,7 +1082,7 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
             format!("built the candidate {}", candidate.0),
             "(stage execution 1)".to_owned(),
             "passed".to_owned(),
-            "`verify`".to_owned(),
+            "`publish`".to_owned(),
             format!("tree: {}", tree.0),
             "summary: Did the thing.".to_owned(),
             format!("session: {} (stage execution 0)", session.uuid),
@@ -1038,8 +1100,8 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
         }
         let json = json(&report);
         assert_eq!(json["ok"], false);
-        assert_eq!(json["outcome"], "checked");
-        assert_eq!(json["stage"], "verify");
+        assert_eq!(json["outcome"], "verified");
+        assert_eq!(json["stage"], "publish");
         assert_eq!(json["capture_seq"], 1);
         assert_eq!(json["flags"], json!([]));
         assert_eq!(json["candidate"], candidate.0.as_str());
@@ -1821,7 +1883,7 @@ fn a_capture_over_its_timeout_stops_the_run_and_the_next_starts_capture_over() {
 
         let report = world.run(&world.config(""), number).await;
 
-        let Outcome::Checked {
+        let Outcome::Verified {
             captured: Some(run::Capture { seq, session }),
             ..
         } = &report.outcome
@@ -1858,7 +1920,7 @@ fn killed_during_capture_the_next_run_reaps_it_and_captures_again() {
 
         assert_eq!(report.reaped.len(), 1, "{}", report.text());
         assert_eq!(report.reaped[0].activity, activity(1));
-        let Outcome::Checked {
+        let Outcome::Verified {
             candidate,
             captured: Some(run::Capture { seq, .. }),
             ..
@@ -1912,7 +1974,7 @@ fn a_capture_cut_off_after_a_return_is_made_again_from_the_last_tree() {
         let number = world.approved();
         world.script(&[echo(), result(&implemented("success", &[]))]);
         let config = world.config("");
-        let Outcome::Checked {
+        let Outcome::Verified {
             candidate: first,
             tree: first_tree,
             ..
@@ -1953,7 +2015,7 @@ fn a_capture_cut_off_after_a_return_is_made_again_from_the_last_tree() {
 
         let report = world.run(&config, number).await;
 
-        let Outcome::Checked {
+        let Outcome::Verified {
             candidate, tree, ..
         } = &report.outcome
         else {
@@ -2234,7 +2296,9 @@ fn a_flag_goes_into_the_journal_with_its_listing_and_the_run_goes_on() {
             &[
                 "printf '[x]\\n' > clippy.toml",
                 "mkdir -p .claude && for i in $(seq 10 60); do printf x > .claude/f$i; done",
-                "ln -s src/lib.rs lib-link",
+                // The setup commands run again at the start of verify
+                // (WS-4), on an export that holds the link.
+                "ln -sfn src/lib.rs lib-link",
             ],
         );
         let number = world.approved();
@@ -2242,10 +2306,15 @@ fn a_flag_goes_into_the_journal_with_its_listing_and_the_run_goes_on() {
 
         let report = world.run(&world.config(""), number).await;
 
-        let Outcome::Checked { stage, flags, .. } = &report.outcome else {
+        let Outcome::Verified {
+            stage,
+            flags: Some(flags),
+            ..
+        } = &report.outcome
+        else {
             panic!("{:?}\n{}", report.outcome, report.text());
         };
-        assert_eq!(*stage, Stage::Verify);
+        assert_eq!(*stage, Stage::Publish);
         assert_eq!(flags.len(), 2, "{flags:?}");
         assert_eq!(flags[0].rule, "protected path");
         // VAL-5f: the link with its target, and nothing left out.
@@ -2286,10 +2355,350 @@ fn a_flag_goes_into_the_journal_with_its_listing_and_the_run_goes_on() {
         assert_eq!(findings[51], "clippy.toml (clippy.toml)");
         assert_eq!(rule["listing"]["left_out"], 1);
         let row = run_row(&world);
-        assert_eq!(row.stage, Stage::Verify);
+        assert_eq!(row.stage, Stage::Publish);
         assert!(row.candidate.is_some());
         assert_eq!(row.rounds.verify, 0);
         nothing_published(&world);
+    });
+}
+
+/// The verify of a world whose session succeeded, run with `shutdown` as
+/// the token that SIGINT or SIGTERM cancels (19.3).
+async fn run_until_cancelled(world: &World, number: u64, shutdown: &CancellationToken) -> Report {
+    let fake = FakeAgent {
+        program: std::env::current_exe().unwrap(),
+        script: world.fake_dir().join("script"),
+        pids: world.fake_dir().join("pids"),
+    };
+    let backend = OnTheHost::new(&world.fake_dir());
+    world
+        .run_until(
+            &world.config(""),
+            number,
+            Ok(&backend),
+            Agent::Driver {
+                driver: &fake,
+                mounts: Vec::new(),
+                cli: FAKE_CLI,
+            },
+            Duration::from_secs(3_600),
+            shutdown,
+        )
+        .await
+}
+
+/// 11.2, ORCH-10, AG-10: the first verify command that fails returns the
+/// run to `implement` with the gate feedback of 10.4, and the verify counter
+/// moves once. The commands after it do not run, and the next session's
+/// handoff block takes the feedback.
+fn a_failed_verify_command_returns_to_implement_with_the_gate_feedback() {
+    within(async {
+        const FAILING: &str = "printf 'compiling\\nerror: it broke\\n' >&2; exit 3";
+        let world = World::verifying(
+            "ver-fail",
+            &[ADD_FILE],
+            &["printf 'first passed\\n'", FAILING, "touch third-ran"],
+            VERIFY_TIMEOUT,
+        );
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+
+        let report = world.run(&world.config(""), number).await;
+
+        let (cause, feedback) = returned(&report);
+        assert_eq!(cause, Return::VerifyFailed);
+        let dirs = world.run_dir();
+        assert_eq!(feedback, dirs.feedback().join("2-verify.md"));
+        // 10.4, AG-10: the command, its exit code, its output and the path
+        // of its full log in the implementer's handoff view.
+        let text = std::fs::read_to_string(&feedback).unwrap();
+        for part in [
+            format!("`{FAILING}` exited with code 3"),
+            "Its output has 2 lines, and all are below.".to_owned(),
+            "compiling\nerror: it broke\n".to_owned(),
+            "The full log is `/logs/2-verify.2.log`.".to_owned(),
+        ] {
+            assert!(text.contains(&part), "{part}\n{text}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(dirs.logs().join("2-verify.1.log")).unwrap(),
+            "first passed\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dirs.logs().join("2-verify.2.log")).unwrap(),
+            "compiling\nerror: it broke\n"
+        );
+        assert!(!dirs.logs().join("2-verify.3.log").exists());
+        assert!(!dirs.exec().join("2/export/third-ran").exists());
+        // ORCH-10, step 3: at `implement`, with no candidate, the feedback
+        // named and the counter one higher.
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::Implement);
+        assert_eq!(row.candidate, None);
+        assert_eq!(row.feedback.as_deref(), Some("2-verify.md"));
+        assert_eq!(row.rounds.verify, 1);
+        let verify = world.store().activity(activity(2)).unwrap().unwrap();
+        assert_eq!(verify.kind, Stage::Verify);
+        assert!(
+            matches!(&verify.state, ActivityState::Ended(end)
+                if end.outcome == ActivityOutcome::GateFailed),
+            "{verify:?}"
+        );
+        let stage_result: Value = serde_json::from_str(
+            &std::fs::read_to_string(dirs.stages().join("2-verify.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stage_result["outcome"], "gate_failed");
+        assert_eq!(stage_result["commands"][1]["exit"]["code"], 3);
+        assert_eq!(stage_result["feedback"], "2-verify.md");
+        let text = report.text();
+        assert!(text.contains("verify failed (11.2)"), "{text}");
+        assert!(text.contains("The candidate is not published."), "{text}");
+        nothing_published(&world);
+
+        // Run again: a fresh session, with the feedback in its handoff.
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.run(&world.config(""), number).await;
+        let prompts: Vec<String> = recorded(&dirs)
+            .into_iter()
+            .filter(|line| line.contains("error: it broke"))
+            .collect();
+        assert_eq!(prompts.len(), 1, "{:?}", recorded(&dirs));
+        assert!(prompts[0].contains("2-verify.md"), "{}", prompts[0]);
+    });
+}
+
+/// 8.2, 11.2: a verify command that runs into the command timeout is
+/// stopped, and the run returns with feedback that says so.
+fn a_verify_command_over_its_timeout_returns_to_implement() {
+    within(async {
+        let world = World::verifying("ver-time", &[ADD_FILE], &["sleep 30"], 1);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let started = std::time::Instant::now();
+
+        let report = world.run(&world.config(""), number).await;
+
+        let (cause, feedback) = returned(&report);
+        assert_eq!(cause, Return::VerifyFailed);
+        assert!(started.elapsed() < Duration::from_secs(25));
+        let text = std::fs::read_to_string(&feedback).unwrap();
+        assert!(
+            text.contains("It ran into the command timeout of verify, 1 s"),
+            "{text}"
+        );
+        // AG-12: the stop sequence ended it, and the feedback says how.
+        assert!(text.contains("`sleep 30` was ended by signal "), "{text}");
+        assert_eq!(run_row(&world).rounds.verify, 1);
+    });
+}
+
+/// WS-4, ORCH-11: the setup commands run first in verify too, in its
+/// instance, and one that fails there stops the run at `verify`. This one
+/// passes in the workspace and fails on the export, which holds no
+/// repository.
+fn a_setup_command_that_fails_in_verify_stops_the_run() {
+    within(async {
+        let world = World::new("ver-setup", &[ADD_FILE, "test -e .git"]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+
+        let report = world.run(&world.config(""), number).await;
+
+        let Outcome::Halted {
+            stage: Stage::Verify,
+            halt: Halt::SetupFailed { command, log, .. },
+            ..
+        } = &report.outcome
+        else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(command, "test -e .git");
+        assert_eq!(*log, world.run_dir().logs().join("2-verify.setup.log"));
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::Verify);
+        assert!(row.candidate.is_some());
+        assert_eq!(row.rounds.verify, 0);
+        assert!(!world.run_dir().logs().join("2-verify.1.log").exists());
+        let verify = world.store().activity(activity(2)).unwrap().unwrap();
+        assert!(
+            matches!(&verify.state, ActivityState::Ended(end)
+                if end.outcome == ActivityOutcome::SetupFailed),
+            "{verify:?}"
+        );
+    });
+}
+
+/// ORCH-8, WS-14: killed with SIGKILL during `verify`, `sf run` is run
+/// again: it reaps the activity, and verifies as a new stage execution on a
+/// new export.
+fn killed_during_verify_the_next_run_reaps_it_and_verifies_on_a_new_export() {
+    within(async {
+        let world = World::new("ver-kill", &[ADD_FILE]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.for_sf_run(number);
+
+        world.sf_run_process(Some("verify-live")).await;
+
+        let dirs = world.run_dir();
+        {
+            let store = world.store();
+            let live = store.live_activities().unwrap();
+            assert_eq!(live.len(), 1, "{live:?}");
+            assert_eq!(live[0].id, activity(2));
+            assert_eq!(live[0].kind, Stage::Verify);
+        }
+        assert_eq!(run_row(&world).stage, Stage::Verify);
+        assert!(dirs.exec().join("2/export/src/new.rs").exists());
+        let written = writes(&world);
+
+        let report = world.run(&world.config(""), number).await;
+
+        assert_eq!(report.reaped.len(), 1, "{}", report.text());
+        assert_eq!(report.reaped[0].activity, activity(2));
+        let Outcome::Verified {
+            stage, seq, export, ..
+        } = &report.outcome
+        else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(*stage, Stage::Publish);
+        assert_eq!(*seq, 3);
+        assert_eq!(*export, dirs.exec().join("3/export"));
+        assert!(export.join("src/new.rs").exists());
+        assert!(matches!(
+            world.store().activity(activity(2)).unwrap().unwrap().state,
+            ActivityState::Abandoned { .. }
+        ));
+        assert_eq!(run_row(&world).rounds.verify, 0);
+        assert_eq!(writes(&world), written);
+    });
+}
+
+/// 19.4: killed between step 1 and step 3 of a return after a failed
+/// verify, `sf run` verifies again and comes to the return again, and the
+/// counter moves once.
+fn killed_between_the_steps_of_a_verify_return_moves_the_counter_once() {
+    within(async {
+        let world = World::verifying("ver-kret", &[ADD_FILE], &["exit 1"], VERIFY_TIMEOUT);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.for_sf_run(number);
+
+        world.sf_run_process(Some("verify-return-feedback")).await;
+
+        let dirs = world.run_dir();
+        assert!(dirs.feedback().join("2-verify.md").exists());
+        {
+            let row = run_row(&world);
+            assert_eq!(row.stage, Stage::Verify);
+            assert_eq!(row.rounds.verify, 0);
+            assert!(row.candidate.is_some());
+        }
+
+        let report = world.run(&world.config(""), number).await;
+
+        assert_eq!(report.reaped.len(), 1, "{}", report.text());
+        let (cause, feedback) = returned(&report);
+        assert_eq!(cause, Return::VerifyFailed);
+        assert_eq!(feedback, dirs.feedback().join("3-verify.md"));
+        let row = run_row(&world);
+        assert_eq!(row.rounds.verify, 1);
+        assert_eq!(row.stage, Stage::Implement);
+        assert_eq!(row.feedback.as_deref(), Some("3-verify.md"));
+    });
+}
+
+/// 19.4, WS-14: a verify that starts again after its commands changed the
+/// export runs on the candidate's bytes, in a directory that holds nothing
+/// else.
+fn a_verify_that_starts_again_runs_on_the_candidates_bytes_in_a_new_export() {
+    within(async {
+        let tag = "ver-again";
+        let fake = Path::new("/tmp")
+            .join(format!("sfi-{}-{tag}", std::process::id()))
+            .join("fake");
+        let (hold, started) = (fake.join("hold"), fake.join("started"));
+        // It asserts the candidate's bytes; while `hold` exists it then
+        // changes the export, adds to it, and waits to be stopped.
+        let command = format!(
+            "grep -qx 'pub fn it() {{}}' src/lib.rs && test ! -e junk && if test -e {hold:?}; \
+             then printf changed > src/lib.rs; touch junk; touch {started:?}; sleep 30; fi"
+        );
+        let world = World::verifying(tag, &[ADD_FILE], &[command.as_str()], VERIFY_TIMEOUT);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        std::fs::create_dir_all(&fake).unwrap();
+        std::fs::write(&hold, "").unwrap();
+        let shutdown = CancellationToken::new();
+        let signal = async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            shutdown.cancel();
+        };
+
+        let (report, ()) = tokio::join!(run_until_cancelled(&world, number, &shutdown), signal);
+
+        assert_eq!(
+            report.outcome,
+            Outcome::Interrupted {
+                run: Some(RUN),
+                stage: Some(Stage::Verify),
+                seq: Some(2),
+            },
+            "{}",
+            report.text()
+        );
+        let dirs = world.run_dir();
+        assert!(dirs.exec().join("2/export/junk").exists());
+        std::fs::remove_file(&hold).unwrap();
+
+        let report = world.run(&world.config(""), number).await;
+
+        let Outcome::Verified {
+            seq,
+            export,
+            candidate,
+            ..
+        } = &report.outcome
+        else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(*seq, 3);
+        // Every path of the candidate, and nothing else.
+        let mut paths = Vec::new();
+        let mut dirs_left = vec![export.clone()];
+        while let Some(dir) = dirs_left.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs_left.push(path);
+                } else {
+                    let relative = path.strip_prefix(export).unwrap();
+                    paths.push(relative.to_string_lossy().into_owned());
+                }
+            }
+        }
+        paths.sort();
+        let tree = git(
+            &dirs.root,
+            &[
+                "--git-dir=host.git",
+                "ls-tree",
+                "-r",
+                "--name-only",
+                &candidate.0,
+            ],
+        );
+        let mut expected: Vec<String> = tree.lines().map(str::to_owned).collect();
+        expected.sort();
+        assert_eq!(paths, expected);
+        assert_eq!(
+            std::fs::read_to_string(export.join("src/lib.rs")).unwrap(),
+            "pub fn it() {}\n"
+        );
     });
 }
 
@@ -2343,7 +2752,7 @@ fn without_a_token_file_the_integrity_check_does_not_run() {
         world.script(&[echo(), result(&implemented("success", &[]))]);
         let report = world.run(&world.config(""), number).await;
         assert!(
-            matches!(report.outcome, Outcome::Checked { .. }),
+            matches!(report.outcome, Outcome::Verified { .. }),
             "{}",
             report.text()
         );
@@ -3000,7 +3409,7 @@ fn killed_during_implement_leaves_no_worker_and_the_next_run_reaps_it() {
         assert_eq!(report.reaped[0].activity, activity(0));
         // The file that the first session left is captured.
         assert!(
-            matches!(report.outcome, Outcome::Checked { .. }),
+            matches!(report.outcome, Outcome::Verified { .. }),
             "{}",
             report.text()
         );
@@ -3096,9 +3505,21 @@ mod linux {
                 dir,
                 installed.clone(),
                 &[
-                    "test \"$SF_SANDBOX\" = process && test -n \"$SF_BASE_SHA\" && test \"$PWD\" = /work",
+                    // AG-11: `SF_BASE_SHA` in the workspace, and none on the
+                    // export, where setup runs again (WS-4).
+                    "test \"$SF_SANDBOX\" = process && test \"$PWD\" = /work \
+                     && if test -e .git; then test -n \"$SF_BASE_SHA\"; else test -z \"${SF_BASE_SHA+x}\"; fi",
                     super::ADD_FILE,
                 ],
+                // 11.2, VAL-1: verify runs in the sandbox, on the export at
+                // the working directory, with no model credential.
+                (
+                    &[
+                        "test \"$SF_SANDBOX\" = process && test \"$PWD\" = /work && test -f src/new.rs \
+                         && test -z \"$CLAUDE_CODE_OAUTH_TOKEN\" && test ! -e .git",
+                    ],
+                    super::VERIFY_TIMEOUT,
+                ),
             );
             let number = world.approved();
             // A stub of the agent CLI: it answers `--version`, echoes the one
@@ -3128,7 +3549,7 @@ mod linux {
                 )
                 .await;
 
-            let Outcome::Checked {
+            let Outcome::Verified {
                 stage,
                 candidate,
                 captured:
@@ -3141,7 +3562,7 @@ mod linux {
             else {
                 panic!("{:?}\n{}", report.outcome, report.text());
             };
-            assert_eq!(*stage, Stage::Verify);
+            assert_eq!(*stage, Stage::Publish);
             assert_eq!(session.denied, 0);
             let dirs = world.run_dir();
             assert_eq!(git(&dirs.workspace(), &["rev-parse", "HEAD"]), world.head);
@@ -3172,7 +3593,15 @@ mod linux {
                 ),
                 "pub fn new() {}"
             );
-            assert_eq!(json(&report)["outcome"], "checked");
+            assert_eq!(json(&report)["outcome"], "verified");
+            // 11.2: verify ran in an instance of its own, whose commands
+            // passed only on the export, in the sandbox, with no credential.
+            let verify = store
+                .activity(factory_core::engine::ActivityId { run: RUN, seq: 2 })
+                .unwrap()
+                .unwrap();
+            assert_eq!(verify.kind, Stage::Verify);
+            assert!(verify.process.is_some(), "{verify:?}");
             let _ = std::fs::remove_dir_all(&installed);
         });
     }
@@ -3332,6 +3761,30 @@ const TESTS: &[(&str, fn())] = &[
     (
         "without_a_token_file_the_integrity_check_does_not_run",
         without_a_token_file_the_integrity_check_does_not_run,
+    ),
+    (
+        "a_failed_verify_command_returns_to_implement_with_the_gate_feedback",
+        a_failed_verify_command_returns_to_implement_with_the_gate_feedback,
+    ),
+    (
+        "a_verify_command_over_its_timeout_returns_to_implement",
+        a_verify_command_over_its_timeout_returns_to_implement,
+    ),
+    (
+        "a_setup_command_that_fails_in_verify_stops_the_run",
+        a_setup_command_that_fails_in_verify_stops_the_run,
+    ),
+    (
+        "killed_during_verify_the_next_run_reaps_it_and_verifies_on_a_new_export",
+        killed_during_verify_the_next_run_reaps_it_and_verifies_on_a_new_export,
+    ),
+    (
+        "killed_between_the_steps_of_a_verify_return_moves_the_counter_once",
+        killed_between_the_steps_of_a_verify_return_moves_the_counter_once,
+    ),
+    (
+        "a_verify_that_starts_again_runs_on_the_candidates_bytes_in_a_new_export",
+        a_verify_that_starts_again_runs_on_the_candidates_bytes_in_a_new_export,
     ),
 ];
 

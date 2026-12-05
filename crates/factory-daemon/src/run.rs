@@ -52,12 +52,16 @@
 //! `integrity`, and `sf run` goes on there, as it does on a run of the store
 //! at `integrity`: the path rules and the literal-token scan, as its module
 //! `integrity` says. A check that passes or flags leaves the run at
-//! `verify`, which this build does not start. A session that returns no
-//! result to capture, a capture that rejects, one that finds nothing changed
-//! and an integrity `fail` return the run to `implement` (ORCH-10); a failed
-//! setup command, a result with the status `needs_human`, a capture that
-//! runs into its timeout, one that cannot run, a hit of the scan and a
-//! workflow change in a `type:ci` issue stop it (ORCH-11). A run whose row
+//! `verify`, and `sf run` goes on there, as it does on a run of the store at
+//! `verify`: the setup and the verify commands on an export of the
+//! candidate, as its module `verify` says. A verify that passes leaves the
+//! run at `publish`, which this build does not start. A session that
+//! returns no result to capture, a capture that rejects, one that finds
+//! nothing changed, an integrity `fail` and a failed verify return the run
+//! to `implement` (ORCH-10); a failed setup command, a result with the
+//! status `needs_human`, a capture that runs into its timeout, a capture or
+//! a verify that cannot run, a hit of the scan and a workflow change in a
+//! `type:ci` issue stop it (ORCH-11). A run whose row
 //! records a hit reports it again and starts no stage (SEC-13). Each is
 //! reported, and `sf run` exits with a failure. A stage execution that a
 //! reap or a shutdown cut off starts again as a new one, whose handoff says
@@ -114,9 +118,11 @@ use crate::sandbox_exec;
 
 mod at_commit;
 mod capture;
+mod command;
 pub mod implement;
 mod integrity;
 pub mod reap;
+mod verify;
 
 use implement::Sessions;
 use reap::Reaped;
@@ -211,7 +217,7 @@ pub enum Outcome {
         stop: WriteStop,
     },
     /// The store holds a non-terminal run of the issue at a stage past
-    /// `integrity`, so nothing was claimed anew. Going on from that stage is
+    /// `verify`, so nothing was claimed anew. Going on from that stage is
     /// not built.
     Exists { run: RunId, stage: Stage },
     /// The session of `implement` returned a result with the status
@@ -224,16 +230,23 @@ pub enum Outcome {
         summary: String,
         session: SessionReport,
     },
-    /// The integrity check passed or flagged the candidate, and the run
-    /// stands at the stage that follows, `verify`, which this build does not
-    /// start (11.3, VAL-3).
-    Checked {
+    /// Every verify command passed on the export of the candidate, and the
+    /// run stands at the stage that follows, `publish`, which this build
+    /// does not start (11.2).
+    Verified {
         run: RunId,
         stage: Stage,
         candidate: Sha,
         tree: Sha,
-        /// Each rule that flagged the candidate, with its listing (VAL-3).
-        flags: Vec<Flag>,
+        /// The stage execution of the verify.
+        seq: u64,
+        /// The export that it ran on (WS-14).
+        export: PathBuf,
+        /// The verify commands, in the order run.
+        commands: Vec<String>,
+        /// Each rule that flagged the candidate, with its listing (VAL-3),
+        /// where this `sf run` made the integrity check.
+        flags: Option<Vec<Flag>>,
         /// The capture that built the candidate, where this `sf run` made it.
         captured: Option<Capture>,
     },
@@ -384,7 +397,7 @@ impl Report {
     }
 
     /// The status to exit with. Every outcome of this build is a failure:
-    /// no run goes on past `integrity` (CLI-3, ORCH-10, ORCH-11).
+    /// no run goes on past `verify` (CLI-3, ORCH-10, ORCH-11).
     pub fn exit_code(&self) -> ExitCode {
         ExitCode::FAILURE
     }
@@ -469,41 +482,54 @@ impl Report {
                 let _ = writeln!(text, "  summary: {}", summary.escape_debug());
                 session_lines(&mut text, session);
             }
-            Outcome::Checked {
+            Outcome::Verified {
                 run,
                 stage,
                 candidate,
                 tree,
+                seq,
+                export,
+                commands,
                 flags,
                 captured,
             } => {
+                let run = run_id_text(*run);
                 if let Some(captured) = captured {
                     let _ = writeln!(
                         text,
-                        "sf run: capture of run {} of {target} built the candidate {} (stage \
+                        "sf run: capture of run {run} of {target} built the candidate {} (stage \
                          execution {}), journalled before any push (8.5).",
-                        run_id_text(*run),
-                        candidate.0,
-                        captured.seq,
+                        candidate.0, captured.seq,
                     );
                 }
-                let verdict = if flags.is_empty() {
-                    "passed"
-                } else {
-                    "flagged it, which the pull request will show (VAL-3)"
-                };
+                if let Some(flags) = flags {
+                    let verdict = if flags.is_empty() {
+                        "passed"
+                    } else {
+                        "flagged it, which the pull request will show (VAL-3)"
+                    };
+                    let _ = writeln!(
+                        text,
+                        "sf run: the integrity check of the candidate {} of run {run} {verdict}.",
+                        candidate.0,
+                    );
+                    for flag in flags {
+                        flag_lines(&mut text, flag);
+                    }
+                }
                 let _ = writeln!(
                     text,
-                    "sf run: the integrity check of the candidate {} of run {} {verdict}. The \
-                     run stands at the stage `{}`, which this build does not start, so it stops \
-                     here.",
+                    "sf run: verify of the candidate {} of run {run} passed: {} commands on its \
+                     export (stage execution {seq}). The run stands at the stage `{}`, which \
+                     this build does not start, so it stops here.",
                     candidate.0,
-                    run_id_text(*run),
+                    commands.len(),
                     stage.name(),
                 );
                 let _ = writeln!(text, "  tree: {}", tree.0);
-                for flag in flags {
-                    flag_lines(&mut text, flag);
+                let _ = writeln!(text, "  export: {}", export.display());
+                for command in commands {
+                    let _ = writeln!(text, "  passed: {}", command.escape_debug());
                 }
                 if let Some((summary, session)) = captured.as_ref().and_then(|c| c.session.as_ref())
                 {
@@ -523,7 +549,7 @@ impl Report {
                     run_id_text(*run),
                     return_text(*cause),
                 );
-                if *cause == Return::IntegrityFailed {
+                if matches!(cause, Return::IntegrityFailed | Return::VerifyFailed) {
                     let _ = write!(text, " The candidate is not published.");
                 } else if session.is_some() {
                     let _ = write!(text, " Nothing of the session is captured.");
@@ -764,32 +790,38 @@ impl Report {
                 "text": "the session ended with `success`; the next stage is not built, so the \
                          run stops here",
             }),
-            Outcome::Checked {
+            Outcome::Verified {
                 run,
                 stage,
                 candidate,
                 tree,
+                seq,
+                export,
+                commands,
                 flags,
                 captured,
             } => {
                 let session = captured.as_ref().and_then(|c| c.session.as_ref());
                 json!({
-                    "outcome": "checked",
+                    "outcome": "verified",
                     "run": run_id_text(*run),
                     "stage": stage.name(),
                     "candidate": candidate.0,
                     "tree": tree.0,
                     "capture_seq": captured.as_ref().map(|c| c.seq),
-                    "flags": flags.iter().map(|flag| json!({
+                    "flags": flags.as_ref().map(|flags| flags.iter().map(|flag| json!({
                         "rule": flag.rule,
                         "summary": flag.listing.summary,
                         "paths": flag.listing.paths,
                         "left_out": flag.listing.left_out,
-                    })).collect::<Vec<_>>(),
+                    })).collect::<Vec<_>>()),
+                    "verify_seq": seq,
+                    "export": export,
+                    "commands": commands,
                     "summary": session.map(|(summary, _)| summary),
                     "session": session.map(|(_, session)| session_json(session)),
-                    "text": "the integrity check passed or flagged the candidate; the next stage \
-                             is not built, so the run stops here",
+                    "text": "verify passed on the export of the candidate; the next stage is not \
+                             built, so the run stops here",
                 })
             }
             Outcome::Returned {
@@ -1516,16 +1548,17 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
             &mut others,
         ) => outcome,
     };
-    // ORCH-8, step 3: a run at `implement`, `capture` or `integrity` goes on
-    // at the start of its stage, the one that a complete claim leaves among
-    // them; one whose row records a hit reports it and starts nothing.
+    // ORCH-8, step 3: a run at `implement`, `capture`, `integrity` or
+    // `verify` goes on at the start of its stage, the one that a complete
+    // claim leaves among them; one whose row records a hit reports it and
+    // starts nothing.
     let outcome = match (outcome, &sessions) {
         (
             Ok(
                 Outcome::Claimed { run, .. }
                 | Outcome::Exists {
                     run,
-                    stage: Stage::Implement | Stage::Capture | Stage::Integrity,
+                    stage: Stage::Implement | Stage::Capture | Stage::Integrity | Stage::Verify,
                 },
             ),
             Some(sessions),
@@ -1710,16 +1743,17 @@ async fn claim(
     claim.complete(row, state, writes).await
 }
 
-/// Goes on with the run `run` at the start of its stage, `implement` or
-/// `capture` (ORCH-8, step 3): a new stage execution, with a `<seq>` that no
-/// activity of the run has. A session that leaves the run at `capture` is
-/// followed by a capture in the same `sf run`, started from the row as the
-/// next `sf run` would start it.
+/// Goes on with the run `run` at the start of its stage, `implement`,
+/// `capture`, `integrity` or `verify` (ORCH-8, step 3): a new stage
+/// execution, with a `<seq>` that no activity of the run has. A stage that
+/// leaves the run at the next of them is followed by it in the same
+/// `sf run`, started from the row as the next `sf run` would start it.
 async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, String> {
     let stored = |error: factory_store::StoreError| error.to_string();
     let store = context.store;
     let mut implemented = None;
     let mut captured: Option<Capture> = None;
+    let mut checked: Option<Vec<Flag>> = None;
     loop {
         let row = store
             .run(run)
@@ -1784,14 +1818,25 @@ async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, 
                     return Ok(*outcome);
                 }
             },
-            Some((id, Stage::Integrity)) => {
-                let mut outcome = integrity::run(context, row, state, id).await?;
+            Some((id, Stage::Integrity)) => match integrity::run(context, row, state, id).await? {
+                integrity::Ended::ToVerify(flags) => checked = Some(flags),
+                integrity::Ended::Stopped(mut outcome) => {
+                    with_session(&mut outcome, captured);
+                    return Ok(*outcome);
+                }
+            },
+            Some((id, Stage::Verify)) => {
+                let mut outcome = verify::run(context, row, state, id).await?;
                 match &mut outcome {
-                    Outcome::Checked { captured: slot, .. } => *slot = captured,
-                    Outcome::Returned { session, .. } => {
-                        *session = captured.and_then(|c| c.session).map(|(_, session)| session);
+                    Outcome::Verified {
+                        flags,
+                        captured: slot,
+                        ..
+                    } => {
+                        *flags = checked;
+                        *slot = captured;
                     }
-                    _ => {}
+                    _ => with_session(&mut outcome, captured),
                 }
                 return Ok(outcome);
             }
@@ -1803,6 +1848,14 @@ async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, 
                 ));
             }
         }
+    }
+}
+
+/// A return of a gate after capture names the session whose work it
+/// returned, where this `sf run` ran it.
+fn with_session(outcome: &mut Outcome, captured: Option<Capture>) {
+    if let Outcome::Returned { session, .. } = outcome {
+        *session = captured.and_then(|c| c.session).map(|(_, session)| session);
     }
 }
 
@@ -1824,10 +1877,11 @@ fn claiming(row: &RunRow) -> engine::Run {
     engine_run(row, 0)
 }
 
-/// The engine's run of a row at `claim`, `implement`, `capture` or
-/// `integrity`, whose sequence numbers start at `next_seq`: what the row
-/// holds of those stages, and nothing of a later one, which such a row has
-/// none of. A row at `integrity` holds its candidate (ORCH-6), and one that
+/// The engine's run of a row at `claim`, `implement`, `capture`,
+/// `integrity` or `verify`, whose sequence numbers start at `next_seq`: what
+/// the row holds of those stages, and nothing of a later one, which such a
+/// row has none of. A row at `integrity` or `verify` holds its candidate
+/// (ORCH-6), and one that
 /// a hit stopped records it (SEC-13). The feedback of a return is named on
 /// the row and read from its file (ORCH-10).
 fn engine_run(row: &RunRow, next_seq: u64) -> engine::Run {

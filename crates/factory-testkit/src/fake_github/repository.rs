@@ -128,6 +128,8 @@ struct Event {
 pub(super) struct Comment {
     pub id: u64,
     pub at: SystemTime,
+    /// When it was last edited, where it was.
+    pub edited: Option<SystemTime>,
     pub author: Option<Actor>,
     pub body: String,
     minimised: bool,
@@ -205,6 +207,7 @@ impl Issue {
                 self.comments.push(Comment {
                     id: id(),
                     at,
+                    edited: None,
                     author: actor.cloned(),
                     body: body.to_owned(),
                     minimised: matches!(change, Change::MinimisedComment(_)),
@@ -244,6 +247,7 @@ impl Issue {
         self.comments.push(Comment {
             id,
             at,
+            edited: None,
             author: Some(author),
             body: body.to_owned(),
             minimised: false,
@@ -284,6 +288,16 @@ impl Issue {
     /// The comment whose id is `id`.
     pub(super) fn comment(&self, id: u64) -> Option<&Comment> {
         self.comments.iter().find(|comment| comment.id == id)
+    }
+
+    /// The comment whose id is `id`, to change.
+    pub(super) fn comment_mut(&mut self, id: u64) -> Option<&mut Comment> {
+        self.comments.iter_mut().find(|comment| comment.id == id)
+    }
+
+    /// The comments, the oldest first.
+    pub(super) fn comments(&self) -> &[Comment] {
+        &self.comments
     }
 
     /// The issue as a query reads it, with the events of the types

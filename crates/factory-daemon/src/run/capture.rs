@@ -42,7 +42,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::implement::{Agent, Context, DeniedLog, RunDir, remove};
-use super::{Halt, Outcome, run_id_text};
+use super::{Halt, Outcome, run_id_text, status};
 use crate::failpoint;
 use crate::sandbox_exec;
 
@@ -432,7 +432,11 @@ async fn end(
     let mut detail = json!({ "seq": id.seq, "stage": Stage::Capture.name() });
     let mut candidate = None;
     let ending = match ran {
-        Ran::TimedOut => return abandon(context, row, state, id, prepared).map(stopped),
+        Ran::TimedOut => {
+            return abandon(context, row, state, id, prepared)
+                .await
+                .map(stopped);
+        }
         Ran::Interrupted => Ending {
             error: None,
             outcome: ActivityOutcome::Interrupted,
@@ -516,7 +520,7 @@ async fn end(
             }
         }
     };
-    let (state, _) = engine::step(
+    let (state, effects) = engine::step(
         state,
         Event::ActivityEnded {
             activity: id,
@@ -527,7 +531,9 @@ async fn end(
     let run = state
         .runs
         .get(&row.id)
+        .cloned()
         .ok_or("the engine lost the run of the capture")?;
+    let kept = status::Kept::of(&row);
     // ORCH-10, step 1: the feedback, before the transaction that names it.
     let mut feedback_file = None;
     if run.rest == Some(Rest::Returned)
@@ -557,6 +563,50 @@ async fn end(
     if feedback_file.is_some() {
         detail["feedback"] = json!(row.feedback);
     }
+    let ended = match (run.rest, candidate) {
+        (Some(Rest::Returned), _) => {
+            let cause = match ending.outcome {
+                ActivityOutcome::Unchanged => engine::Return::Unchanged,
+                _ => engine::Return::CaptureRejected,
+            };
+            Ok(stopped(Outcome::Returned {
+                run: row.id,
+                cause,
+                feedback: feedback_file.ok_or("a return without its feedback")?,
+                session: None,
+            }))
+        }
+        (Some(Rest::Stopped(Stop::Interrupted)), _) => Ok(stopped(Outcome::Interrupted {
+            run: Some(row.id),
+            stage: Some(run.stage),
+            seq: Some(id.seq),
+        })),
+        (Some(Rest::Stopped(Stop::CouldNotRun)), _) => Ok(stopped(Outcome::Halted {
+            run: row.id,
+            stage: run.stage,
+            halt: Halt::CouldNotRun {
+                error: ending.error.clone().unwrap_or_default(),
+            },
+        })),
+        // The run stands at `integrity`, which `sf run` goes on to.
+        (None, Some(_)) => Ok(Ended::Candidate { seq: id.seq }),
+        (rest, _) => Err(format!(
+            "the engine left the run at the stage `{}`, at rest as {rest:?}",
+            run.stage.name()
+        )),
+    }?;
+    // ORCH-10, step 2, and ORCH-11: the report, before the transaction.
+    let ended = match ended {
+        Ended::Stopped(outcome) => {
+            let (outcome, written) =
+                status::reported(context, &mut row, kept, state, effects, *outcome).await?;
+            if let Some(written) = written {
+                detail["status_comment"] = written;
+            }
+            stopped(outcome)
+        }
+        ended => ended,
+    };
     let at = context.clock.now();
     context
         .store
@@ -579,58 +629,42 @@ async fn end(
             .with_run(RunWrite::Update(row.clone())),
         )
         .map_err(|error| error.to_string())?;
-    match (run.rest, candidate) {
-        (Some(Rest::Returned), _) => {
-            let cause = match ending.outcome {
-                ActivityOutcome::Unchanged => engine::Return::Unchanged,
-                _ => engine::Return::CaptureRejected,
-            };
-            Ok(stopped(Outcome::Returned {
-                run: row.id,
-                cause,
-                feedback: feedback_file.ok_or("a return without its feedback")?,
-                session: None,
-            }))
-        }
-        (Some(Rest::Stopped(Stop::Interrupted)), _) => Ok(stopped(Outcome::Interrupted {
-            run: Some(row.id),
-            stage: Some(run.stage),
-            seq: Some(id.seq),
-        })),
-        (Some(Rest::Stopped(Stop::CouldNotRun)), _) => Ok(stopped(Outcome::Halted {
-            run: row.id,
-            stage: run.stage,
-            halt: Halt::CouldNotRun {
-                error: ending.error.unwrap_or_default(),
-            },
-        })),
-        // The run stands at `integrity`, which `sf run` goes on to.
-        (None, Some(_)) => Ok(Ended::Candidate { seq: id.seq }),
-        (rest, _) => Err(format!(
-            "the engine left the run at the stage `{}`, at rest as {rest:?}",
-            run.stage.name()
-        )),
-    }
+    Ok(ended)
 }
 
 /// A staging step over its timeout: the activity is abandoned, and the run
 /// stops in `capture`, which the next `sf run` starts over (9.4, ORCH-11).
-fn abandon(
+async fn abandon(
     context: &Context<'_>,
     mut row: RunRow,
     state: State,
     id: ActivityId,
     prepared: &Prepared,
 ) -> Result<Outcome, String> {
-    let (state, _) = engine::step(state, Event::ActivityAbandoned { activity: id });
+    let (state, effects) = engine::step(state, Event::ActivityAbandoned { activity: id });
     let run = state
         .runs
         .get(&row.id)
+        .cloned()
         .ok_or("the engine lost the run of the capture")?;
     row.stage = run.stage;
     row.status = run.status;
-    let at = context.clock.now();
     let seconds = prepared.limits.staging.as_secs();
+    let halted = Outcome::Halted {
+        run: row.id,
+        stage: run.stage,
+        halt: Halt::CaptureTimedOut { seconds },
+    };
+    // ORCH-11: the report, before the transaction.
+    let kept = status::Kept::of(&row);
+    let (outcome, written) =
+        status::reported(context, &mut row, kept, state, effects, halted).await?;
+    let mut detail =
+        json!({ "seq": id.seq, "stage": Stage::Capture.name(), "timeout_secs": seconds });
+    if let Some(written) = written {
+        detail["status_comment"] = written;
+    }
+    let at = context.clock.now();
     context
         .store
         .commit(
@@ -638,16 +672,11 @@ fn abandon(
                 run: id.run,
                 at,
                 kind: "activity_abandoned".to_owned(),
-                detail: json!({ "seq": id.seq, "stage": Stage::Capture.name(), "timeout_secs": seconds })
-                    .to_string(),
+                detail: detail.to_string(),
             })
             .with_activity(ActivityWrite::Abandon { id, at })
             .with_run(RunWrite::Update(row.clone())),
         )
         .map_err(|error| error.to_string())?;
-    Ok(Outcome::Halted {
-        run: row.id,
-        stage: run.stage,
-        halt: Halt::CaptureTimedOut { seconds },
-    })
+    Ok(outcome)
 }

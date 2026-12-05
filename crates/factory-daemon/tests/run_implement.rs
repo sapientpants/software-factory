@@ -40,6 +40,7 @@ use factory_core::engine::{
     ActivityId, ActivityOutcome, Clock, IdGen, IssueKey, Return, RunId, Stage, Timestamp,
 };
 use factory_core::labels::LABELS;
+use factory_core::status::Marker;
 use factory_daemon::run::implement::{Agent, RunDir, Sessions};
 use factory_daemon::run::{self, Halt, Inputs, Outcome, Report, SessionReport, Target};
 use factory_git::{GitCli, Remote};
@@ -51,7 +52,9 @@ use factory_sandbox::{
 use factory_store::{ActivityState, SpendKind, SqliteStore, Store as _};
 use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_agent;
-use factory_testkit::fake_github::{Actor, Change, Entry, FakeGitHub, PullChange, PullState};
+use factory_testkit::fake_github::{
+    Actor, Change, Entry, FakeGitHub, PullChange, PullState, Refusal,
+};
 use factory_testkit::passthrough::Passthrough;
 use factory_testkit::timer::FakeTimer;
 use serde_json::{Value, json};
@@ -1226,6 +1229,25 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
         let ended = event(&world, "activity_ended");
         assert_eq!(ended["outcome"], "succeeded");
         assert_eq!(ended["stage"], "capture");
+        // 5.4, GH-4: one status comment, edited in place at the start of
+        // each stage and at `ci`, whose marker holds the pull request and the
+        // head from the transition to `ci` on.
+        let (body, marker) = status_comment(&world, number);
+        assert_eq!(marker.stage, "ci");
+        assert_eq!(marker.pr, Some(2));
+        assert_eq!(marker.head_sha.as_deref(), Some(candidate.0.as_str()));
+        assert_eq!(marker.run_id, run::run_id_text(RUN));
+        assert_eq!(marker.rounds.verify, 0);
+        assert!(body.contains("| Stage | `ci` |"), "{body}");
+        assert!(body.contains("pull/2/checks"), "{body}");
+        assert!(body.contains("| Enforcement mode |"), "{body}");
+        assert!(!body.contains("Last error"), "{body}");
+        // implement, capture, integrity, verify, publish and ci.
+        assert_eq!(status_edits(&world), 6);
+        assert_eq!(
+            store.run(RUN).unwrap().unwrap().status_comment,
+            Some(world.fake.comments(SCRATCH, number)[0].id)
+        );
     });
 }
 
@@ -1479,6 +1501,176 @@ fn a_result_that_needs_a_human_stops_the_run_with_its_questions() {
             std::fs::read_to_string(world.run_dir().progress()).unwrap(),
             "Next: polish the thing."
         );
+        // ORCH-11: the report is the status comment's last error, the
+        // questions in the fence of agent output (GH-5a).
+        let (body, marker) = status_comment(&world, number);
+        assert_eq!(marker.stage, "implement");
+        let (_, error) = body.split_once("**Last error**").unwrap();
+        assert!(error.contains("```agent-output"), "{body}");
+        assert!(error.contains("Which colour?"), "{body}");
+        assert!(error.contains("needs_human"), "{body}");
+    });
+}
+
+/// The path of the edit of the status comment of the issue `number`.
+fn status_path(world: &World, number: u64) -> String {
+    let id = world.fake.comments(SCRATCH, number)[0].id;
+    format!("/repos/{SCRATCH}/issues/comments/{id}")
+}
+
+/// GH-4, ORCH-11: an edit of the status comment that GitHub refuses at the
+/// start of a stage stops the run before its stage execution starts, with
+/// its result in the journal; the next `sf run` starts the stage over. A
+/// last error longer than a kilobyte is written whole (5.4).
+fn a_refused_edit_at_the_start_of_a_stage_starts_no_stage_execution() {
+    within(async {
+        let world = World::new("status-start", &[]);
+        let number = world.approved();
+        let long = "Which colour? ".repeat(150);
+        world.script(&[
+            echo(),
+            result(&implemented("needs_human", &[long.trim_end()])),
+        ]);
+        world.run(&world.config(""), number).await;
+        let (body, _) = status_comment(&world, number);
+        assert!(body.contains(long.trim_end()), "{body}");
+        let activities = world.store().activities(RUN).unwrap().len();
+        world.fake.refuse_once(
+            "PATCH",
+            &status_path(&world, number),
+            &Refusal::new(403, &[], "Forbidden"),
+        );
+
+        let report = world.run(&world.config(""), number).await;
+
+        let Outcome::Stopped {
+            stage,
+            stop: run::WriteStop::Failed { error },
+            ..
+        } = &report.outcome
+        else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(*stage, Stage::Implement);
+        assert!(error.contains("403"), "{error}");
+        assert_eq!(world.store().activities(RUN).unwrap().len(), activities);
+        let written = events(&world)
+            .into_iter()
+            .rev()
+            .find(|(kind, _)| kind == "write_completed")
+            .unwrap()
+            .1;
+        assert_eq!(written["writes"][0]["write"], "update_status_comment");
+        assert_eq!(written["writes"][0]["outcome"], "failed");
+
+        // The next `sf run` starts the stage over, with its session.
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.run(&world.config(""), number).await;
+        assert!(world.store().activities(RUN).unwrap().len() > activities);
+    });
+}
+
+/// ORCH-10: the stage of the failed gate is left only once the edit of the
+/// status comment has its result. An edit that GitHub refuses at a return
+/// leaves the run at `verify`, with its candidate and its counter, and the
+/// next `sf run` verifies again and returns, the counter then moved once.
+fn a_refused_edit_at_a_return_leaves_the_stage_of_the_failed_gate() {
+    within(async {
+        const FAILING: &str = "exit 3";
+        let world = World::verifying("status-ret", &[ADD_FILE], &[FAILING], VERIFY_TIMEOUT);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("needs_human", &["Sure?"]))]);
+        world.run(&world.config(""), number).await;
+        // The starts of implement, capture, integrity and verify pass; the
+        // edit of the return is refused.
+        world.fake.refuse_after(
+            "PATCH",
+            &status_path(&world, number),
+            4,
+            &Refusal::new(403, &[], "Forbidden"),
+        );
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+
+        let report = world.run(&world.config(""), number).await;
+
+        assert!(
+            matches!(
+                &report.outcome,
+                Outcome::Stopped {
+                    stage: Stage::Verify,
+                    stop: run::WriteStop::Failed { .. },
+                    ..
+                }
+            ),
+            "{:?}\n{}",
+            report.outcome,
+            report.text()
+        );
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::Verify);
+        assert_eq!(row.rounds.verify, 0);
+        assert!(row.candidate.is_some());
+        assert_eq!(row.feedback, None);
+        assert_eq!(status_comment(&world, number).1.stage, "verify");
+
+        let report = world.run(&world.config(""), number).await;
+        let (cause, _) = returned(&report);
+        assert_eq!(cause, Return::VerifyFailed);
+        let row = run_row(&world);
+        assert_eq!((row.stage, row.rounds.verify), (Stage::Implement, 1));
+        assert_eq!(status_comment(&world, number).1.rounds.verify, 1);
+    });
+}
+
+/// SEC-13, 19.4: a value of the scan in a text for the status comment. The
+/// session asks a question that holds the token, which the report of the
+/// stop takes: the write of the comment is not made, and the run stops for
+/// the hit, which names the comment and not the value.
+fn a_value_in_the_report_stops_the_write_of_the_status_comment() {
+    within(async {
+        let world = World::new("hit-status", &[]);
+        let number = world.approved();
+        let question = format!("Is {TOKEN} the right value?");
+        world.script(&[
+            echo(),
+            result(&implemented("needs_human", &[question.as_str()])),
+        ]);
+
+        let report = world.run(&world.config(""), number).await;
+
+        let Outcome::Halted {
+            stage,
+            halt: Halt::Hit { places },
+            ..
+        } = &report.outcome
+        else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(*stage, Stage::Implement);
+        let place = format!("the status comment on issue {number}");
+        assert_eq!(places, std::slice::from_ref(&place));
+        assert!(!report.text().contains(TOKEN));
+        assert_eq!(status_edits(&world), 1, "the start of `implement` alone");
+        let (body, _) = status_comment(&world, number);
+        assert!(!body.contains(TOKEN));
+        assert!(!body.contains("Last error"), "{body}");
+        let row = run_row(&world);
+        assert_eq!(row.hit.as_deref(), Some(place.as_str()));
+        assert_eq!(row.stage, Stage::Implement);
+        // A run that a hit stopped starts no stage again (SEC-13).
+        let again = world.run(&world.config(""), number).await;
+        assert!(
+            matches!(
+                again.outcome,
+                Outcome::Halted {
+                    halt: Halt::Hit { .. },
+                    ..
+                }
+            ),
+            "{}",
+            again.text()
+        );
+        assert_eq!(status_edits(&world), 1);
     });
 }
 
@@ -2162,13 +2354,13 @@ fn approved_with(tag: &str, setup: &[&str], labels: &[&str]) -> (World, u64) {
 }
 
 /// No push and no pull request reached `fake-github` (19.4): what was
-/// written is the claim's ref and its labels alone.
+/// written is the claim's ref, its labels and its status comment.
 fn nothing_published(world: &World) {
     let written = writes(world);
     assert!(
-        written
-            .iter()
-            .all(|write| write.ends_with("/git/refs") || write.contains("/labels")),
+        written.iter().all(|write| write.ends_with("/git/refs")
+            || write.contains("/labels")
+            || write.ends_with("/comments")),
         "{written:?}"
     );
     assert_eq!(world.fake.pull_requests(SCRATCH), []);
@@ -2625,6 +2817,26 @@ fn a_failed_verify_command_returns_to_implement_with_the_gate_feedback() {
         assert!(text.contains("verify failed (11.2)"), "{text}");
         assert!(text.contains("The candidate is not published."), "{text}");
         nothing_published(&world);
+        // ORCH-10, step 2: the report is the status comment's last error,
+        // and the marker shows the return with its counter.
+        let (body, marker) = status_comment(&world, number);
+        assert_eq!(marker.stage, "implement");
+        assert_eq!(marker.rounds.verify, 1);
+        let (_, error) = body.split_once("**Last error**").unwrap();
+        assert!(error.contains("verify failed (11.2)"), "{body}");
+        assert!(
+            error.contains("returned to the stage `implement`"),
+            "{body}"
+        );
+        // Its result is in the event of the return's transaction.
+        let ended = events(&world)
+            .into_iter()
+            .rev()
+            .find(|(kind, _)| kind == "activity_ended")
+            .unwrap()
+            .1;
+        assert_eq!(ended["stage"], "verify");
+        assert_eq!(ended["status_comment"][0]["outcome"], "succeeded");
 
         // Run again: a fresh session, with the feedback in its handoff.
         world.script(&[echo(), result(&implemented("success", &[]))]);
@@ -2990,8 +3202,9 @@ fn prompts(dirs: &RunDir) -> Vec<String> {
         .collect()
 }
 
-/// The requests that wrote to `fake-github`: none of its reads, and no token
-/// of an installation.
+/// The requests that wrote to `fake-github`: none of its reads, no token of
+/// an installation, and no edit of the status comment, which
+/// [`status_edits`] counts.
 fn writes(world: &World) -> Vec<String> {
     world
         .fake
@@ -2999,8 +3212,40 @@ fn writes(world: &World) -> Vec<String> {
         .into_iter()
         .filter(|request| request.method != "GET" && request.path != "/graphql")
         .filter(|request| !request.path.ends_with("/access_tokens"))
+        .filter(|request| !is_status_edit(request))
         .map(|request| format!("{} {}", request.method, request.path))
         .collect()
+}
+
+/// Whether `request` edits a comment in place: through M1b only the status
+/// comment is (5.4).
+fn is_status_edit(request: &factory_testkit::fake_github::Recorded) -> bool {
+    request.method == "PATCH" && request.path.contains("/issues/comments/")
+}
+
+/// How many edits of the status comment reached `fake-github`.
+fn status_edits(world: &World) -> usize {
+    world
+        .fake
+        .requests()
+        .iter()
+        .filter(|request| is_status_edit(request))
+        .count()
+}
+
+/// The one status comment of the issue `number`, with its marker (5.4,
+/// GH-5).
+fn status_comment(world: &World, number: u64) -> (String, Marker) {
+    let comments: Vec<_> = world
+        .fake
+        .comments(SCRATCH, number)
+        .into_iter()
+        .filter(|comment| Marker::read(&comment.body).is_some())
+        .collect();
+    assert_eq!(comments.len(), 1, "{comments:?}");
+    let body = comments[0].body.clone();
+    let marker = Marker::read(&body).unwrap();
+    (body, marker)
 }
 
 /// The REST writes of a publish that creates the pull request `pull`, after
@@ -3680,10 +3925,11 @@ async fn published(tag: &str) -> (World, u64, u64) {
 }
 
 /// 7.7, ORCH-9: a merged pull request finishes the run, whoever merged it
-/// and whether or not the issue is closed, with no write of GitHub; `sf
-/// run` exits with 0. A head that the factory did not push is reported as a
-/// foreign merge. The issue that the merge closed is not claimed again.
-fn a_merged_pull_request_finishes_the_run_with_no_write() {
+/// and whether or not the issue is closed, with the final status comment as
+/// its one write (GH-4); `sf run` exits with 0. A head that the factory did
+/// not push is reported as a foreign merge. The issue that the merge closed
+/// is not claimed again.
+fn a_merged_pull_request_finishes_the_run_with_its_final_status_comment() {
     for foreign in [false, true] {
         within(async {
             let (world, number, pull) = published(&format!("done-{foreign}")).await;
@@ -3710,6 +3956,7 @@ fn a_merged_pull_request_finishes_the_run_with_no_write() {
                 .fake
                 .change_pull_request(SCRATCH, pull, PullChange::Merge);
             let written = writes(&world);
+            let edits = status_edits(&world);
 
             let report = world.run(&world.config(""), number).await;
 
@@ -3734,6 +3981,8 @@ fn a_merged_pull_request_finishes_the_run_with_no_write() {
                 report.text()
             );
             assert_eq!(writes(&world), written, "{foreign}");
+            assert_eq!(status_edits(&world), edits + 1, "{foreign}");
+            assert_eq!(status_comment(&world, number).1.stage, "done");
             let row = run_row(&world);
             assert_eq!(
                 (row.stage, row.status),
@@ -4461,6 +4710,18 @@ mod linux {
 /// The tests that run on every host.
 const TESTS: &[(&str, fn())] = &[
     (
+        "a_refused_edit_at_the_start_of_a_stage_starts_no_stage_execution",
+        a_refused_edit_at_the_start_of_a_stage_starts_no_stage_execution,
+    ),
+    (
+        "a_refused_edit_at_a_return_leaves_the_stage_of_the_failed_gate",
+        a_refused_edit_at_a_return_leaves_the_stage_of_the_failed_gate,
+    ),
+    (
+        "a_value_in_the_report_stops_the_write_of_the_status_comment",
+        a_value_in_the_report_stops_the_write_of_the_status_comment,
+    ),
+    (
         "a_verified_candidate_is_pushed_and_published_as_one_draft",
         a_verified_candidate_is_pushed_and_published_as_one_draft,
     ),
@@ -4473,8 +4734,8 @@ const TESTS: &[(&str, fn())] = &[
         a_foreign_commit_on_the_work_branch_stops_the_push,
     ),
     (
-        "a_merged_pull_request_finishes_the_run_with_no_write",
-        a_merged_pull_request_finishes_the_run_with_no_write,
+        "a_merged_pull_request_finishes_the_run_with_its_final_status_comment",
+        a_merged_pull_request_finishes_the_run_with_its_final_status_comment,
     ),
     (
         "a_cancel_closes_the_pull_request_and_takes_the_state_label",

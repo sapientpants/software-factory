@@ -1,7 +1,8 @@
 //! The engine of SPEC 8.1 in `Mode::Foreground`, the one that `sf run`
 //! drives through M1 (8.8), by example: the pipeline from the claim to `ci`
 //! (ORCH-12), each return to `implement` of ORCH-10, each stop of ORCH-11,
-//! the rows of 7.7 as ORCH-9 answers them, and a hit of SEC-13.
+//! the rows of 7.7 as ORCH-9 answers them, a hit of SEC-13, and the writes
+//! of the status comment (5.4, GH-4).
 
 use factory_core::engine::{
     ActivityId, ActivityOutcome, CancelCause, CiConclusion, Effect, EffectId, EngineConfig, Event,
@@ -42,6 +43,25 @@ impl Harness {
         self.state = state;
         self.last = effects;
         &self.last
+    }
+
+    /// Sends `event`, then completes with success each awaited write of the
+    /// status comment that follows, and gives every effect on the way.
+    fn settle(&mut self, event: Event) -> Vec<Effect> {
+        let mut effects = self.send(event).to_vec();
+        while self.run().awaited == Some(Write::UpdateStatusComment) {
+            effects.extend(self.complete(WriteOutcome::Succeeded).to_vec());
+        }
+        self.last.clone_from(&effects);
+        effects
+    }
+
+    /// Completes the awaited write with `outcome`, and then as [`Self::settle`].
+    fn complete_settled(&mut self, outcome: WriteOutcome) -> Vec<Effect> {
+        let Some(effect) = self.run().awaiting else {
+            panic!("no awaited write");
+        };
+        self.settle(Event::WriteCompleted { effect, outcome })
     }
 
     fn ignored(&mut self, event: Event) {
@@ -86,8 +106,8 @@ impl Harness {
         panic!("the writes of the stage do not end");
     }
 
-    fn resume(&mut self, observed: &[Observation]) -> &[Effect] {
-        self.send(Event::Resume {
+    fn resume(&mut self, observed: &[Observation]) -> Vec<Effect> {
+        self.settle(Event::Resume {
             run: RUN,
             observed: observed.to_vec(),
         })
@@ -100,9 +120,9 @@ impl Harness {
         activity
     }
 
-    fn end(&mut self, outcome: ActivityOutcome) -> &[Effect] {
+    fn end(&mut self, outcome: ActivityOutcome) -> Vec<Effect> {
         let activity = self.activity();
-        self.send(Event::ActivityEnded {
+        self.settle(Event::ActivityEnded {
             activity,
             outcome,
             chain_digest: None,
@@ -178,7 +198,7 @@ fn started(effects: &[Effect]) -> Vec<Stage> {
 }
 
 #[test]
-fn the_claim_asks_for_the_ref_and_then_the_label_and_no_status_comment() {
+fn the_claim_asks_for_the_ref_then_the_label_then_the_status_comment() {
     let mut h = Harness::new();
     assert_eq!(
         h.claim(),
@@ -196,14 +216,44 @@ fn the_claim_asks_for_the_ref_and_then_the_label_and_no_status_comment() {
             write: Write::SetState(PublicState::InProgress)
         }]
     );
+    assert_eq!(
+        h.complete(WriteOutcome::Succeeded),
+        [Effect::Write {
+            id: EffectId { run: RUN, seq: 2 },
+            write: Write::CreateStatusComment
+        }]
+    );
+    // The run leaves `claim` only once the comment has its result (ORCH-7).
+    assert_eq!(h.run().stage, Stage::Claim);
+    assert!(!h.run().status_comment);
     // The claim is complete: the run rests at `implement`, with no session.
     assert!(h.complete(WriteOutcome::Succeeded).is_empty());
+    assert!(h.run().status_comment);
     assert_eq!(h.run().stage, Stage::Implement);
     assert_eq!(h.run().rest, Some(Rest::Claimed));
     assert_eq!(h.run().activity, None);
-    // The next step of `sf run` starts the session.
-    assert_eq!(started(h.resume(&[])), [Stage::Implement]);
+    // The next step of `sf run` shows the stage in the comment, and then
+    // starts the session.
+    let effects = h.resume(&[]);
+    assert_eq!(writes(&effects), [Write::UpdateStatusComment]);
+    assert_eq!(started(&effects), [Stage::Implement]);
     assert_eq!(h.run().rest, None);
+}
+
+#[test]
+fn a_failed_create_of_the_status_comment_stops_the_claim() {
+    for (outcome, stop) in [
+        (WriteOutcome::Failed, Stop::WriteFailed),
+        (WriteOutcome::Hit, Stop::Hit),
+    ] {
+        let mut h = Harness::new();
+        h.claim();
+        h.complete(WriteOutcome::Succeeded);
+        h.complete(WriteOutcome::Succeeded);
+        assert!(h.complete(outcome).is_empty(), "no second write of it");
+        h.assert_stopped(stop, Stage::Claim);
+        assert!(!h.run().status_comment);
+    }
 }
 
 #[test]
@@ -234,7 +284,7 @@ fn a_claim_cut_off_in_its_writes_is_completed_at_the_next_start() {
         last: Vec::new(),
     };
     assert_eq!(
-        writes(restarted.resume(&[Observation::TriageApplied, Observation::ReadyApplied])),
+        writes(&restarted.resume(&[Observation::TriageApplied, Observation::ReadyApplied])),
         [Write::CreateBranch {
             base_sha: sha("base")
         }]
@@ -245,7 +295,8 @@ fn a_claim_cut_off_in_its_writes_is_completed_at_the_next_start() {
             Write::CreateBranch {
                 base_sha: sha("base")
             },
-            Write::SetState(PublicState::InProgress)
+            Write::SetState(PublicState::InProgress),
+            Write::CreateStatusComment
         ]
     );
     assert_eq!(restarted.run().rest, Some(Rest::Claimed));
@@ -258,22 +309,28 @@ fn a_claim_cut_off_in_its_writes_is_completed_at_the_next_start() {
 #[test]
 fn the_pipeline_runs_through_integrity_to_publish_and_rests_at_ci() {
     let mut h = Harness::implementing();
-    assert_eq!(started(h.end(ActivityOutcome::Succeeded)), [Stage::Capture]);
     assert_eq!(
-        started(h.end(ActivityOutcome::Captured(sha("c1")))),
+        started(&h.end(ActivityOutcome::Succeeded)),
+        [Stage::Capture]
+    );
+    assert_eq!(
+        started(&h.end(ActivityOutcome::Captured(sha("c1")))),
         [Stage::Integrity]
     );
     assert_eq!(h.run().candidate, Some(sha("c1")));
-    assert_eq!(started(h.end(ActivityOutcome::Succeeded)), [Stage::Verify]);
+    assert_eq!(started(&h.end(ActivityOutcome::Succeeded)), [Stage::Verify]);
     h.end(ActivityOutcome::Succeeded);
     assert_eq!(h.run().stage, Stage::Publish);
     assert_eq!(
         h.complete_writes(),
         [
+            Write::UpdateStatusComment,
             Write::Push {
                 candidate: sha("c1")
             },
-            Write::UpsertPullRequest
+            Write::UpsertPullRequest,
+            // The marker of `ci`, with the head and the pull request (5.4).
+            Write::UpdateStatusComment
         ]
     );
     assert_eq!(h.run().stage, Stage::Ci);
@@ -290,14 +347,96 @@ fn the_pipeline_runs_through_integrity_to_publish_and_rests_at_ci() {
 fn a_flag_of_integrity_goes_on_to_verify() {
     let mut h = Harness::implementing();
     h.reach(Stage::Integrity);
-    assert_eq!(started(h.end(ActivityOutcome::Flagged)), [Stage::Verify]);
+    assert_eq!(started(&h.end(ActivityOutcome::Flagged)), [Stage::Verify]);
 }
 
 #[test]
-fn a_run_at_ci_asks_for_nothing_more() {
+fn each_stage_execution_starts_once_the_status_comment_shows_its_stage() {
+    let mut h = Harness::implementing();
+    for (outcome, next) in [
+        (ActivityOutcome::Succeeded, Stage::Capture),
+        (ActivityOutcome::Captured(sha("c1")), Stage::Integrity),
+        (ActivityOutcome::Succeeded, Stage::Verify),
+    ] {
+        let activity = h.activity();
+        let effects = h
+            .send(Event::ActivityEnded {
+                activity,
+                outcome,
+                chain_digest: None,
+            })
+            .to_vec();
+        assert_eq!(writes(&effects), [Write::UpdateStatusComment], "{next:?}");
+        assert!(started(&effects).is_empty(), "{next:?}");
+        assert_eq!(h.run().stage, next);
+        assert_eq!(h.run().activity, None);
+        assert_eq!(
+            started(&h.complete_settled(WriteOutcome::Succeeded)),
+            [next]
+        );
+    }
+}
+
+#[test]
+fn a_failed_write_of_the_status_comment_stops_the_stage_before_it_starts() {
+    let mut h = Harness::implementing();
+    let activity = h.activity();
+    h.send(Event::ActivityEnded {
+        activity,
+        outcome: ActivityOutcome::Succeeded,
+        chain_digest: None,
+    });
+    assert!(h.complete(WriteOutcome::Failed).is_empty());
+    h.assert_stopped(Stop::WriteFailed, Stage::Capture);
+    // Run again, the stage starts over with the write.
+    let effects = h.resume(&[]);
+    assert_eq!(writes(&effects), [Write::UpdateStatusComment]);
+    assert_eq!(started(&effects), [Stage::Capture]);
+}
+
+#[test]
+fn a_run_with_no_status_comment_asks_for_none() {
+    // A run that a build of M1a claimed holds no comment (ORCH-7).
+    let mut h = Harness::implementing();
+    let mut run = h.run().clone();
+    run.status_comment = false;
+    h.state.runs.insert(RUN, run);
+    let effects = h.end(ActivityOutcome::Succeeded);
+    assert_eq!(writes(&effects), [] as [Write; 0]);
+    assert_eq!(started(&effects), [Stage::Capture]);
+    h.end(ActivityOutcome::Failed);
+    assert_eq!(writes(&h.last), [] as [Write; 0]);
+    assert_eq!(h.run().rest, Some(Rest::Stopped(Stop::CouldNotRun)));
+    // Such a run that is merged is done at once, with no write.
+    let mut h = Harness::published();
+    let mut run = h.run().clone();
+    run.status_comment = false;
+    h.state.runs.insert(RUN, run);
+    assert!(h.resume(&[Observation::Merged]).is_empty());
+    assert_eq!(h.run().status, RunStatus::Done);
+    assert_eq!(h.run().awaiting, None);
+}
+
+#[test]
+fn a_merged_run_is_done_once_its_final_status_comment_has_its_result() {
+    let mut h = Harness::published();
+    let effects = h.send(Event::Resume {
+        run: RUN,
+        observed: vec![Observation::Merged],
+    });
+    assert_eq!(writes(effects), [Write::UpdateStatusComment]);
+    assert_eq!(h.run().stage, Stage::Done);
+    assert_eq!(h.run().status, RunStatus::Active);
+    h.complete(WriteOutcome::Succeeded);
+    assert_eq!(h.run().status, RunStatus::Done);
+}
+
+#[test]
+fn a_run_at_ci_asks_for_nothing_but_its_status_comment() {
     let mut h = Harness::published();
     // Run again on the issue, `sf run` reads GitHub and reports (ORCH-12).
-    assert!(h.resume(&[]).is_empty());
+    assert_eq!(writes(&h.resume(&[])), [Write::UpdateStatusComment]);
+    assert!(started(&h.last).is_empty());
     assert_eq!(h.run().rest, Some(Rest::Published));
     assert_eq!(h.run().stage, Stage::Ci);
     // The waits of M1b are not built.
@@ -361,8 +500,13 @@ fn each_return_of_orch_10_rests_at_implement_with_its_feedback_and_counter() {
         let mut h = Harness::implementing();
         h.reach(stage);
         let activity = h.activity();
-        let effects = h.end(outcome).to_vec();
-        assert!(effects.is_empty(), "{cause:?}: no round is started");
+        let effects = h.end(outcome);
+        assert!(
+            started(&effects).is_empty(),
+            "{cause:?}: no round is started"
+        );
+        // ORCH-10, step 2: the report goes into the status comment.
+        assert_eq!(writes(&effects), [Write::UpdateStatusComment], "{cause:?}");
         let run = h.run();
         assert_eq!(run.stage, Stage::Implement, "{cause:?}");
         assert_eq!(run.rest, Some(Rest::Returned), "{cause:?}");
@@ -371,12 +515,88 @@ fn each_return_of_orch_10_rests_at_implement_with_its_feedback_and_counter() {
         assert_eq!(run.rounds.verify, verify, "{cause:?}");
         assert_eq!(run.activity, None);
         assert_eq!(run.escalation, None);
+        assert_eq!(run.returned_from, None);
         // The next `sf run` starts a fresh session, and the feedback stays
         // named for its handoff block.
-        assert_eq!(started(h.resume(&[])), [Stage::Implement], "{cause:?}");
+        assert_eq!(started(&h.resume(&[])), [Stage::Implement], "{cause:?}");
         assert_eq!(h.run().feedback, Some(Feedback { activity, cause }));
         assert_eq!(h.run().rest, None);
     }
+}
+
+#[test]
+fn a_return_whose_status_comment_fails_keeps_the_stage_of_the_failed_gate() {
+    for (outcome, stop) in [
+        (WriteOutcome::Failed, Stop::WriteFailed),
+        (WriteOutcome::Hit, Stop::Hit),
+    ] {
+        let mut h = Harness::implementing();
+        h.reach(Stage::Verify);
+        let before = h.run().clone();
+        let activity = h.activity();
+        h.send(Event::ActivityEnded {
+            activity,
+            outcome: ActivityOutcome::GateFailed,
+            chain_digest: None,
+        });
+        // The return waits for the result of the comment.
+        assert_eq!(h.run().stage, Stage::Implement);
+        assert_eq!(h.run().rounds.verify, 1);
+        assert!(h.run().returned_from.is_some());
+        assert!(h.complete(outcome).is_empty(), "no second write of it");
+        // The stage of the failed gate is left only once the comment has its
+        // result (ORCH-10): it stands, with its counter and its candidate.
+        h.assert_stopped(stop, Stage::Verify);
+        assert_eq!(h.run().rounds, before.rounds);
+        assert_eq!(h.run().candidate, before.candidate);
+        assert_eq!(h.run().feedback, before.feedback);
+        assert_eq!(h.run().hit, outcome == WriteOutcome::Hit);
+    }
+    // Run again, verify starts over, and the return comes again: its
+    // counter then moved once.
+    let mut h = Harness::implementing();
+    h.reach(Stage::Verify);
+    let activity = h.activity();
+    h.send(Event::ActivityEnded {
+        activity,
+        outcome: ActivityOutcome::GateFailed,
+        chain_digest: None,
+    });
+    h.complete(WriteOutcome::Failed);
+    assert_eq!(started(&h.resume(&[])), [Stage::Verify]);
+    h.end(ActivityOutcome::GateFailed);
+    assert_eq!(h.run().rest, Some(Rest::Returned));
+    assert_eq!(h.run().rounds.verify, 1);
+}
+
+#[test]
+fn a_stop_whose_status_comment_fails_keeps_its_stop_but_for_a_hit() {
+    let mut h = Harness::implementing();
+    h.reach(Stage::Verify);
+    let activity = h.activity();
+    h.send(Event::ActivityEnded {
+        activity,
+        outcome: ActivityOutcome::SetupFailed,
+        chain_digest: None,
+    });
+    assert_eq!(h.run().awaited, Some(Write::UpdateStatusComment));
+    assert!(h.complete(WriteOutcome::Failed).is_empty());
+    h.assert_stopped(Stop::SetupFailed, Stage::Verify);
+    // A hit in the text of the comment is a hit (SEC-13).
+    let mut h = Harness::implementing();
+    h.end(ActivityOutcome::NeedsHuman);
+    let mut run = h.run().clone();
+    // The report of the stop asks for a write again at the next start.
+    h.resume(&[Observation::HoldApplied]);
+    run.rest = h.run().rest;
+    h.assert_stopped(Stop::Hold, Stage::Implement);
+    h.send(Event::Resume {
+        run: RUN,
+        observed: vec![Observation::HoldApplied],
+    });
+    assert!(h.complete(WriteOutcome::Hit).is_empty());
+    h.assert_stopped(Stop::Hit, Stage::Implement);
+    assert!(h.run().hit);
 }
 
 #[test]
@@ -426,7 +646,7 @@ fn each_stop_of_orch_11_leaves_the_stage_and_starts_none() {
         h.end(outcome);
         h.assert_stopped(stop, stage);
         // Run again, the stage starts over (ORCH-8).
-        assert_eq!(started(h.resume(&[])), [stage], "{stop:?}");
+        assert_eq!(started(&h.resume(&[])), [stage], "{stop:?}");
     }
 }
 
@@ -441,9 +661,10 @@ fn an_abandoned_stage_execution_stops_and_starts_over_at_the_next_start() {
         let mut h = Harness::implementing();
         h.reach(stage);
         let activity = h.activity();
-        h.send(Event::ActivityAbandoned { activity });
+        let effects = h.settle(Event::ActivityAbandoned { activity });
+        assert_eq!(writes(&effects), [Write::UpdateStatusComment]);
         h.assert_stopped(Stop::Abandoned, stage);
-        let effects = h.resume(&[]).to_vec();
+        let effects = h.resume(&[]);
         assert_eq!(started(&effects), [stage]);
         assert_ne!(h.activity(), activity, "a new stage execution");
         assert_eq!(h.run().abandoned, 0, "no Poison through M1");
@@ -462,7 +683,11 @@ fn an_interrupted_stage_execution_stops_and_starts_over_with_nothing_counted() {
         h.reach(stage);
         let before = h.run().clone();
         let activity = h.activity();
-        h.end(ActivityOutcome::Interrupted);
+        // A shutdown writes no status comment: it is no failure (ORCH-8).
+        assert_eq!(
+            writes(&h.end(ActivityOutcome::Interrupted)),
+            [] as [Write; 0]
+        );
         h.assert_stopped(Stop::Interrupted, stage);
         // No round, no restart and no feedback: the shutdown is no failure
         // (19.3, ORCH-8).
@@ -470,7 +695,7 @@ fn an_interrupted_stage_execution_stops_and_starts_over_with_nothing_counted() {
         assert_eq!(h.run().restarts, before.restarts, "{stage:?}");
         assert_eq!(h.run().feedback, before.feedback, "{stage:?}");
         assert_eq!(h.run().candidate, before.candidate, "{stage:?}");
-        let effects = h.resume(&[]).to_vec();
+        let effects = h.resume(&[]);
         assert_eq!(started(&effects), [stage]);
         assert_ne!(h.activity(), activity, "a new stage execution");
     }
@@ -480,14 +705,19 @@ fn an_interrupted_stage_execution_stops_and_starts_over_with_nothing_counted() {
 fn a_failed_write_stops_the_stage_and_the_next_start_asks_again() {
     let mut h = Harness::implementing();
     h.reach(Stage::Publish);
-    assert!(h.complete(WriteOutcome::Failed).is_empty());
+    let effects = h.complete_settled(WriteOutcome::Failed);
+    // ORCH-11: the report goes into the status comment.
+    assert_eq!(writes(&effects), [Write::UpdateStatusComment]);
     h.assert_stopped(Stop::WriteFailed, Stage::Publish);
     assert!(h.run().queued.is_empty());
     assert_eq!(
-        writes(h.resume(&[])),
-        [Write::Push {
-            candidate: sha("c1")
-        }]
+        writes(&h.resume(&[])),
+        [
+            Write::UpdateStatusComment,
+            Write::Push {
+                candidate: sha("c1")
+            }
+        ]
     );
 }
 
@@ -495,8 +725,13 @@ fn a_failed_write_stops_the_stage_and_the_next_start_asks_again() {
 fn a_hit_stops_the_run_and_no_later_start_starts_a_stage() {
     let mut h = Harness::implementing();
     h.reach(Stage::Integrity);
-    let effects = h.end(ActivityOutcome::Hit).to_vec();
-    assert!(effects.is_empty(), "no feedback, no session, no push");
+    let effects = h.end(ActivityOutcome::Hit);
+    assert_eq!(
+        writes(&effects),
+        [Write::UpdateStatusComment],
+        "no feedback, no session, no push: the report alone"
+    );
+    assert!(started(&effects).is_empty());
     h.assert_stopped(Stop::Hit, Stage::Integrity);
     assert!(h.run().hit);
     assert_eq!(h.run().feedback, None);
@@ -505,15 +740,19 @@ fn a_hit_stops_the_run_and_no_later_start_starts_a_stage() {
         vec![Observation::HoldApplied],
         vec![Observation::ForeignCommit],
     ] {
+        // The comment holds the report since the stop: no write again.
         assert!(h.resume(&observed).is_empty());
         h.assert_stopped(Stop::Hit, Stage::Integrity);
     }
     // A cancel still ends it.
     assert_eq!(
-        writes(h.resume(&[Observation::IssueClosed])),
+        writes(&h.resume(&[Observation::IssueClosed])),
         [Write::RemoveState]
     );
-    h.complete_writes();
+    assert_eq!(
+        h.complete_writes(),
+        [Write::RemoveState, Write::UpdateStatusComment]
+    );
     assert_eq!(h.run().status, RunStatus::Cancelled);
 }
 
@@ -531,10 +770,15 @@ fn each_row_that_stops_leaves_the_stage_and_starts_none() {
     for (observation, stop) in cases {
         let mut h = Harness::implementing();
         h.end(ActivityOutcome::Failed);
-        assert!(h.resume(&[observation]).is_empty(), "{observation:?}");
+        let effects = h.resume(&[observation]);
+        assert_eq!(
+            writes(&effects),
+            [Write::UpdateStatusComment],
+            "{observation:?}"
+        );
         h.assert_stopped(stop, Stage::Implement);
         // The cause removed, the next start goes on.
-        assert_eq!(started(h.resume(&[])), [Stage::Implement]);
+        assert_eq!(started(&h.resume(&[])), [Stage::Implement]);
     }
     let mut h = Harness::published();
     h.resume(&[Observation::PullRequestClosed]);
@@ -552,7 +796,11 @@ fn the_rows_are_read_in_the_order_of_7_7_and_end_at_the_first_that_stops() {
     ]);
     assert_eq!(h.run().status, RunStatus::Done);
     assert_eq!(h.run().stage, Stage::Done);
-    assert!(h.last.is_empty(), "the final status comment is M1b's");
+    assert_eq!(
+        writes(&h.last),
+        [Write::UpdateStatusComment],
+        "the final one"
+    );
 
     // `state:ready` before a stop is removed; nothing after the stop is read.
     let mut h = Harness::implementing();
@@ -562,10 +810,13 @@ fn the_rows_are_read_in_the_order_of_7_7_and_end_at_the_first_that_stops() {
         Observation::ReadyApplied,
         Observation::NeedsHumanApplied,
     ]);
-    assert_eq!(writes(&h.last), [] as [Write; 0]);
+    assert_eq!(writes(&h.last), [Write::UpdateStatusComment]);
     h.assert_stopped(Stop::NeedsHumanApplied, Stage::Implement);
     h.resume(&[Observation::ReadyApplied, Observation::HoldApplied]);
-    assert_eq!(writes(&h.last), [Write::RemoveReady]);
+    assert_eq!(
+        writes(&h.last),
+        [Write::RemoveReady, Write::UpdateStatusComment]
+    );
     h.assert_stopped(Stop::Hold, Stage::Implement);
 }
 
@@ -573,8 +824,11 @@ fn the_rows_are_read_in_the_order_of_7_7_and_end_at_the_first_that_stops() {
 fn state_ready_on_an_active_run_is_removed_and_ignored() {
     let mut h = Harness::implementing();
     h.end(ActivityOutcome::Failed);
-    let effects = h.resume(&[Observation::ReadyApplied]).to_vec();
-    assert_eq!(writes(&effects), [Write::RemoveReady]);
+    let effects = h.resume(&[Observation::ReadyApplied]);
+    assert_eq!(
+        writes(&effects),
+        [Write::RemoveReady, Write::UpdateStatusComment]
+    );
     assert_eq!(started(&effects), [Stage::Implement]);
 }
 
@@ -582,9 +836,7 @@ fn state_ready_on_an_active_run_is_removed_and_ignored() {
 fn rows_that_need_a_pull_request_are_passed_over_without_one() {
     let mut h = Harness::implementing();
     h.end(ActivityOutcome::Failed);
-    let effects = h
-        .resume(&[Observation::Merged, Observation::PullRequestClosed])
-        .to_vec();
+    let effects = h.resume(&[Observation::Merged, Observation::PullRequestClosed]);
     assert_eq!(started(&effects), [Stage::Implement]);
     assert_eq!(h.run().status, RunStatus::Active);
 }
@@ -593,12 +845,17 @@ fn rows_that_need_a_pull_request_are_passed_over_without_one() {
 fn a_cancel_closes_the_pull_request_and_takes_the_label_before_it_ends() {
     for observation in [Observation::IssueClosed, Observation::TriageApplied] {
         let mut h = Harness::published();
-        assert_eq!(writes(h.resume(&[observation])), [Write::ClosePullRequest]);
+        assert_eq!(writes(&h.resume(&[observation])), [Write::ClosePullRequest]);
         assert_eq!(h.run().status, RunStatus::Active, "awaiting its writes");
         assert!(h.run().cancelling);
+        // The last is the final status comment, whose marker is `cancelled`.
         assert_eq!(
             h.complete_writes(),
-            [Write::ClosePullRequest, Write::RemoveState]
+            [
+                Write::ClosePullRequest,
+                Write::RemoveState,
+                Write::UpdateStatusComment
+            ]
         );
         assert_eq!(h.run().status, RunStatus::Cancelled);
         assert!(!h.run().cancelling);
@@ -612,7 +869,23 @@ fn a_cancel_cut_off_in_its_writes_is_made_again_at_the_next_start() {
     assert!(h.run().awaiting.is_some());
     // `sf run` was killed before the result came, and the issue was reopened
     // in the meantime: the cancel still goes on.
-    assert_eq!(writes(h.resume(&[])), [Write::ClosePullRequest]);
+    assert_eq!(writes(&h.resume(&[])), [Write::ClosePullRequest]);
+    h.complete_writes();
+    assert_eq!(h.run().status, RunStatus::Cancelled);
+}
+
+#[test]
+fn a_cancel_whose_write_fails_stops_and_goes_on_at_the_next_start() {
+    let mut h = Harness::published();
+    h.resume(&[Observation::TriageApplied]);
+    h.complete(WriteOutcome::Succeeded);
+    // The label is refused: the report goes into the status comment, and
+    // the cancel stays under way.
+    let effects = h.complete_settled(WriteOutcome::Failed);
+    assert_eq!(writes(&effects), [Write::UpdateStatusComment]);
+    h.assert_stopped(Stop::WriteFailed, Stage::Ci);
+    assert!(h.run().cancelling);
+    assert_eq!(writes(&h.resume(&[])), [Write::ClosePullRequest]);
     h.complete_writes();
     assert_eq!(h.run().status, RunStatus::Cancelled);
 }
@@ -631,10 +904,12 @@ fn a_cancel_before_a_pull_request_takes_the_label_alone() {
         effects,
         [
             Effect::InterruptActivity { id: activity },
+            // The write of the status comment that showed the stage took
+            // the number after the session's.
             Effect::Write {
                 id: EffectId {
                     run: RUN,
-                    seq: activity.seq + 1
+                    seq: activity.seq + 2
                 },
                 write: Write::RemoveState
             }
@@ -680,7 +955,10 @@ fn a_hit_in_a_text_for_github_stops_the_run_as_a_hit_in_a_candidate() {
     let mut h = Harness::implementing();
     h.reach(Stage::Publish);
     h.complete(WriteOutcome::Succeeded);
-    assert!(h.complete(WriteOutcome::Hit).is_empty());
+    assert_eq!(
+        writes(&h.complete_settled(WriteOutcome::Hit)),
+        [Write::UpdateStatusComment]
+    );
     h.assert_stopped(Stop::Hit, Stage::Publish);
     assert!(h.run().hit);
     assert!(h.resume(&[]).is_empty());
@@ -691,13 +969,13 @@ fn a_hit_in_a_text_for_github_stops_the_run_as_a_hit_in_a_candidate() {
 fn a_foreign_commit_at_the_push_stops_the_run_for_it() {
     let mut h = Harness::implementing();
     h.reach(Stage::Publish);
-    h.complete(WriteOutcome::ForeignCommit);
+    h.complete_settled(WriteOutcome::ForeignCommit);
     h.assert_stopped(Stop::ForeignCommit, Stage::Publish);
     // Of another write it is a failed write: of the pull request,
     let mut h = Harness::implementing();
     h.reach(Stage::Publish);
     h.complete(WriteOutcome::Succeeded);
-    h.complete(WriteOutcome::ForeignCommit);
+    h.complete_settled(WriteOutcome::ForeignCommit);
     h.assert_stopped(Stop::WriteFailed, Stage::Publish);
     // and of the claim's.
     let mut h = Harness::new();
@@ -710,7 +988,7 @@ fn a_foreign_commit_at_the_push_stops_the_run_for_it() {
 fn a_foreign_ref_of_a_write_other_than_the_claims_is_a_failed_write() {
     let mut h = Harness::implementing();
     h.reach(Stage::Publish);
-    h.complete(WriteOutcome::ForeignRef);
+    h.complete_settled(WriteOutcome::ForeignRef);
     h.assert_stopped(Stop::WriteFailed, Stage::Publish);
     let mut h = Harness::new();
     h.claim();

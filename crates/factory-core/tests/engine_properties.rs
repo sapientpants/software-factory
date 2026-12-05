@@ -451,26 +451,32 @@ impl Driver {
                     );
                     // The engine starts no round and restarts no stage: a
                     // stage starts at the operator's command, or as the next
-                    // of the stage that passed (ORCH-10).
-                    if !matches!(event, Event::Resume { .. }) {
-                        prop_assert!(
+                    // of the stage that passed (ORCH-10), once the status
+                    // comment shows the stage that was entered (GH-4).
+                    match event {
+                        Event::Resume { .. } => {}
+                        Event::WriteCompleted { .. } => {
+                            prop_assert_eq!(
+                                run.awaited.as_ref(),
+                                Some(&Write::UpdateStatusComment)
+                            );
+                            prop_assert_eq!(run.rest, None);
+                            prop_assert_eq!(*stage, run.stage);
+                        }
+                        _ => prop_assert!(
                             *stage != Stage::Implement && *stage != run.stage,
                             "{:?} started by itself on {:?}",
                             stage,
                             event
-                        );
+                        ),
                     }
                 }
                 Effect::Write { write, .. } => prop_assert!(
                     !matches!(
                         write,
-                        Write::CreateStatusComment
-                            | Write::UpdateStatusComment
-                            | Write::PostEscalation(_)
-                            | Write::MarkReady
-                            | Write::Merge { .. }
+                        Write::PostEscalation(_) | Write::MarkReady | Write::Merge { .. }
                     ),
-                    "{:?} is no write of M1a",
+                    "{:?} is no write of M1",
                     write
                 ),
                 Effect::InterruptActivity { .. } => {}
@@ -480,18 +486,23 @@ impl Driver {
             prop_assert_eq!(run.escalation, None, "an escalation through M1");
             prop_assert_eq!(run.restarts, 0);
             prop_assert_eq!(run.abandoned, 0, "Poison through M1");
-            // A run at rest has nothing live, and a run that returned is at
+            // A run at rest has nothing live but the write of the status
+            // comment that shows its rest, and a run that returned is at
             // `implement` without a candidate, with its feedback named.
             if run.rest.is_some() {
                 prop_assert_eq!(run.activity, None);
-                prop_assert_eq!(run.awaiting, None);
+                if run.awaiting.is_some() {
+                    prop_assert_eq!(run.awaited.as_ref(), Some(&Write::UpdateStatusComment));
+                }
             }
             if run.rest == Some(Rest::Returned) {
                 prop_assert_eq!(run.stage, Stage::Implement);
                 prop_assert_eq!(run.candidate.as_ref(), None);
                 prop_assert!(run.feedback.is_some());
             }
-            if run.hit && !run.is_terminal() && !run.cancelling {
+            // A run that finishes, whose final status comment awaits its
+            // result, is as good as done (ORCH-7).
+            if run.hit && !run.is_terminal() && !run.cancelling && run.stage != Stage::Done {
                 prop_assert_eq!(run.rest, Some(Rest::Stopped(Stop::Hit)));
             }
             // A return moves the counter of its gate once.

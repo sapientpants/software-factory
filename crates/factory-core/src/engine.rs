@@ -26,6 +26,15 @@
 //! what that `sf run` read of GitHub (ORCH-8, ORCH-9). [`Run::rest`] says why
 //! a run is at rest, which `sf run` reports.
 //!
+//! The status comment (5.4) is the claim's last write. From then on the
+//! foreground engine asks for an edit of it, awaited as every write of a
+//! stage is, at the start of each stage, before the stage execution starts,
+//! at `ci`, at each return and stop, and as the last write of `done` and of
+//! a cancel (GH-4). A return waits for its edit before the stage of the
+//! failed gate is left, and an edit that fails undoes the return (ORCH-10).
+//! A run whose comment does not exist, one that a build of M1a claimed, asks
+//! for none.
+//!
 //! **[`Mode::Daemon`]** is the skeleton of M0, which M2 builds on: the stages
 //! of 7.3 through `merge` and `done`, with the round caps of 7.3, the restart
 //! of a stage and Poison of 8.6, the escalations of 7.5, the approval of PR-2
@@ -839,6 +848,21 @@ pub enum Rest {
     Published,
 }
 
+/// What a return to `implement` left, in [`Mode::Foreground`], until its
+/// write of the status comment has its result: the stage of the failed gate
+/// is left only then (ORCH-10, step 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Returned {
+    /// The stage that the run returned from.
+    pub stage: Stage,
+    /// The round counters before the return.
+    pub rounds: Rounds,
+    /// The candidate before the return.
+    pub candidate: Option<Sha>,
+    /// The feedback before the return.
+    pub feedback: Option<Feedback>,
+}
+
 /// The state of one run: what its `runs` row holds (ORCH-2, ORCH-6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
@@ -868,6 +892,11 @@ pub struct Run {
     pub abandoned: u32,
     /// The live stage execution (INV-6).
     pub activity: Option<ActivityId>,
+    /// The stage execution that starts once the write of the status comment
+    /// that shows its stage has its result (GH-4). Its id is taken before
+    /// the write's, so that the stage executions of a run are numbered one
+    /// after another.
+    pub starting: Option<ActivityId>,
     /// The write of the current stage that has been asked for and has no
     /// result yet.
     pub awaiting: Option<EffectId>,
@@ -895,6 +924,13 @@ pub struct Run {
     pub pushed: BTreeSet<Sha>,
     /// Whether the pull request exists.
     pub pull_request: bool,
+    /// Whether the status comment exists (5.4): its create has its result,
+    /// or the run's row holds its id.
+    pub status_comment: bool,
+    /// What a return to `implement` that waits for the result of its write
+    /// of the status comment changed, which a failure of that write undoes
+    /// (ORCH-10).
+    pub returned_from: Option<Box<Returned>>,
     /// The approval that counts under PR-2, on `head`.
     pub approval: Option<Approval>,
     /// The reviews that were applied; one starts at most one round.
@@ -1011,8 +1047,7 @@ pub fn step(mut state: State, event: Event) -> (State, Vec<Effect>) {
 }
 
 /// The run of a claim, with the writes of `claim` (8.2) queued: the ref, the
-/// label and, in [`Mode::Daemon`], the status comment, which through M1 is
-/// M1b's (ORCH-7).
+/// label and the status comment (ORCH-7).
 fn claim(
     id: RunId,
     issue: IssueKey,
@@ -1035,6 +1070,7 @@ fn claim(
         restarts: 0,
         abandoned: 0,
         activity: None,
+        starting: None,
         awaiting: None,
         awaited: None,
         queued: VecDeque::new(),
@@ -1046,6 +1082,8 @@ fn claim(
         head: None,
         pushed: BTreeSet::new(),
         pull_request: false,
+        status_comment: false,
+        returned_from: None,
         approval: None,
         reviews: BTreeSet::new(),
         next_seq: 0,
@@ -1116,12 +1154,17 @@ impl Step<'_> {
         self.run.awaiting = None;
         self.run.awaited = None;
         self.run.queued.clear();
+        self.run.returned_from = None;
+        self.run.starting = None;
     }
 
     fn start_activity(&mut self) {
-        let id = ActivityId {
-            run: self.run.id,
-            seq: self.next_seq(),
+        let id = match self.run.starting.take() {
+            Some(id) => id,
+            None => ActivityId {
+                run: self.run.id,
+                seq: self.next_seq(),
+            },
         };
         self.run.activity = Some(id);
         self.effects.push(Effect::StartActivity {
@@ -1146,23 +1189,38 @@ impl Step<'_> {
                 let base_sha = self.run.base_sha.clone();
                 self.await_write(Write::CreateBranch { base_sha });
                 self.await_write(Write::SetState(PublicState::InProgress));
-                if !self.foreground() {
-                    self.await_write(Write::CreateStatusComment);
-                }
+                self.await_write(Write::CreateStatusComment);
             }
+            // In the foreground the stage execution starts once the status
+            // comment shows the stage (GH-4).
             Stage::Plan
             | Stage::Implement
             | Stage::Capture
             | Stage::Integrity
             | Stage::Verify
-            | Stage::Review => self.start_activity(),
+            | Stage::Review => {
+                if self.foreground() && self.run.status_comment {
+                    let id = ActivityId {
+                        run: self.run.id,
+                        seq: self.next_seq(),
+                    };
+                    self.run.starting = Some(id);
+                    self.status_update();
+                } else {
+                    self.start_activity();
+                }
+            }
             Stage::Publish => {
+                self.status_update();
                 if let Some(candidate) = self.run.candidate.clone() {
                     self.await_write(Write::Push { candidate });
                 }
                 self.await_write(Write::UpsertPullRequest);
             }
-            Stage::Ci if self.foreground() => self.run.rest = Some(Rest::Published),
+            Stage::Ci if self.foreground() => {
+                self.run.rest = Some(Rest::Published);
+                self.status_update();
+            }
             Stage::Ready => {
                 self.await_write(Write::MarkReady);
                 self.await_write(Write::SetState(PublicState::InReview));
@@ -1171,6 +1229,11 @@ impl Step<'_> {
                 if let Some(head) = self.run.head.clone() {
                     self.await_write(Write::Merge { head });
                 }
+            }
+            // In the foreground `done` is a writing stage from M1b, whose
+            // write is the final status comment (ORCH-7).
+            Stage::Done if self.foreground() && self.run.status_comment => {
+                self.status_update();
             }
             Stage::Done => {
                 self.run.status = RunStatus::Done;
@@ -1182,8 +1245,27 @@ impl Step<'_> {
         }
     }
 
+    /// Asks in [`Mode::Foreground`] for the write of the status comment
+    /// that shows where the run now is (GH-4), where the comment exists, and
+    /// says whether it did. The write is awaited, and a stage execution
+    /// starts only once it has its result.
+    fn status_update(&mut self) -> bool {
+        if !self.foreground() || !self.run.status_comment {
+            return false;
+        }
+        self.await_write(Write::UpdateStatusComment);
+        true
+    }
+
     /// Leaves a stage whose writes all have their results.
     fn stage_written(&mut self) {
+        // A run at rest wrote what its rest shows: a return, a stop, or the
+        // published run at `ci`. A cancel that a failed write stopped stays
+        // under way, for the next start.
+        if self.run.rest.is_some() {
+            self.run.returned_from = None;
+            return;
+        }
         if self.run.cancelling {
             self.run.cancelling = false;
             self.run.status = RunStatus::Cancelled;
@@ -1209,6 +1291,13 @@ impl Step<'_> {
             }
             Stage::Ready => self.enter(Stage::HumanReview),
             Stage::Merge => self.enter(Stage::Done),
+            Stage::Done => self.run.status = RunStatus::Done,
+            Stage::Plan
+            | Stage::Implement
+            | Stage::Capture
+            | Stage::Integrity
+            | Stage::Verify
+            | Stage::Review => self.start_activity(),
             _ => {}
         }
     }
@@ -1225,9 +1314,19 @@ impl Step<'_> {
         self.write(Write::PostEscalation(category));
     }
 
-    /// Stops the run in its stage (ORCH-11). Only [`Mode::Foreground`]
-    /// stops.
+    /// Stops the run in its stage (ORCH-11), with the report in the status
+    /// comment as its last error, but for a shutdown, which is no failure
+    /// (ORCH-8). Only [`Mode::Foreground`] stops.
     fn stop(&mut self, stop: Stop) {
+        self.stop_quietly(stop);
+        if stop != Stop::Interrupted {
+            self.status_update();
+        }
+    }
+
+    /// Stops the run in its stage with no write of the status comment: the
+    /// stop of a write of the comment itself.
+    fn stop_quietly(&mut self, stop: Stop) {
         self.clear_writes();
         self.run.rest = Some(Rest::Stopped(stop));
     }
@@ -1245,18 +1344,28 @@ impl Step<'_> {
     /// A return to `implement` of the table of ORCH-10, from the stage
     /// execution `activity`.
     fn return_to_implement(&mut self, activity: ActivityId, cause: Return) {
-        self.run.feedback = Some(Feedback { activity, cause });
         if self.foreground() {
+            let returned = Returned {
+                stage: self.run.stage,
+                rounds: self.run.rounds,
+                candidate: self.run.candidate.take(),
+                feedback: self.run.feedback.replace(Feedback { activity, cause }),
+            };
             if let Some(gate) = cause.gate() {
                 *gate.counter(&mut self.run.rounds) += 1;
             }
-            self.run.candidate = None;
             self.run.stage = Stage::Implement;
             self.run.restarts = 0;
             self.run.abandoned = 0;
             self.run.rest = Some(Rest::Returned);
+            // ORCH-10, step 2: the report goes into the status comment, and
+            // the stage of the failed gate is left once it has its result.
+            if self.status_update() {
+                self.run.returned_from = Some(Box::new(returned));
+            }
             return;
         }
+        self.run.feedback = Some(Feedback { activity, cause });
         match cause.gate() {
             Some(gate) => self.fail_gate(gate),
             // A round that ends with the tree of the round before (8.7).
@@ -1298,6 +1407,17 @@ impl Step<'_> {
         }
         self.run.awaiting = None;
         let write = self.run.awaited.take();
+        if matches!(
+            write,
+            Some(Write::CreateStatusComment | Write::UpdateStatusComment)
+        ) && outcome != WriteOutcome::Succeeded
+        {
+            self.status_failed(outcome);
+            return;
+        }
+        if write == Some(Write::CreateStatusComment) {
+            self.run.status_comment = true;
+        }
         match outcome {
             WriteOutcome::ForeignRef if matches!(write, Some(Write::CreateBranch { .. })) => {
                 // The run is closed as `cancelled` (8.2, step 3).
@@ -1321,6 +1441,33 @@ impl Step<'_> {
                 }
             }
         }
+    }
+
+    /// A write of the status comment that failed, or whose text held a value
+    /// of the literal-token scan (SEC-13). In [`Mode::Foreground`] a return
+    /// that waited for it is undone, so that the run keeps the stage of the
+    /// failed gate (ORCH-10), and a run that a stop had already stopped keeps
+    /// that stop, but for a hit; otherwise the run stops. No second write of
+    /// the comment follows.
+    fn status_failed(&mut self, outcome: WriteOutcome) {
+        if !self.foreground() {
+            self.escalate(EscalationCategory::Infrastructure);
+            return;
+        }
+        let hit = outcome == WriteOutcome::Hit;
+        self.run.hit |= hit;
+        if let Some(returned) = self.run.returned_from.take() {
+            self.run.stage = returned.stage;
+            self.run.rounds = returned.rounds;
+            self.run.candidate = returned.candidate;
+            self.run.feedback = returned.feedback;
+        } else if let Some(Rest::Stopped(stop)) = self.run.rest
+            && !hit
+        {
+            self.stop_quietly(stop);
+            return;
+        }
+        self.stop_quietly(if hit { Stop::Hit } else { Stop::WriteFailed });
     }
 
     fn activity_ended(&mut self, activity: ActivityId, outcome: ActivityOutcome) {
@@ -1501,7 +1648,9 @@ impl Step<'_> {
         if self.run.cancelling {
             self.cancel();
         } else if self.run.hit {
-            self.stop(Stop::Hit);
+            // The status comment holds the report of the hit since the stop
+            // that recorded it (SEC-13).
+            self.stop_quietly(Stop::Hit);
         } else if let Some(stop) = stopped {
             self.stop(stop);
         } else {
@@ -1591,6 +1740,8 @@ impl Step<'_> {
             self.await_write(Write::ClosePullRequest);
         }
         self.await_write(Write::RemoveState);
+        // The final status comment, whose marker is `cancelled` (GH-4).
+        self.status_update();
     }
 }
 

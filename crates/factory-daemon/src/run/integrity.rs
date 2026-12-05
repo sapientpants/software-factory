@@ -37,7 +37,7 @@ use factory_store::{Candidate, NewEvent, RunRow, RunWrite, Store as _, Transitio
 use serde_json::{Value, json};
 
 use super::implement::{Context, RunDir};
-use super::{Flag, Halt, Outcome, at_commit};
+use super::{Flag, Halt, Outcome, at_commit, status};
 use crate::failpoint;
 
 /// The name of the files of a stage execution of `integrity`:
@@ -103,7 +103,7 @@ pub(super) async fn run(
         }
         checked = check(context, &row, &candidate, &dirs, &scan) => checked?,
     };
-    end(context, row, state, id, (&candidate, &dirs), checked)
+    end(context, row, state, id, (&candidate, &dirs), checked).await
 }
 
 /// The rules and the scan on `candidate`, the candidate of `row`.
@@ -191,9 +191,10 @@ fn finding_line(finding: &Finding) -> String {
 }
 
 /// Steps the engine on the end of the check, writes its result and the
-/// feedback of a return, and commits the row with its event (ORCH-3,
-/// ORCH-6, ORCH-10, VAL-14a).
-fn end(
+/// feedback of a return, writes the report of a return or a stop into the
+/// status comment, and commits the row with its event (ORCH-3, ORCH-6,
+/// ORCH-10, ORCH-11, VAL-14a).
+async fn end(
     context: &Context<'_>,
     mut row: RunRow,
     state: State,
@@ -224,7 +225,7 @@ fn end(
     } else {
         ActivityOutcome::Succeeded
     };
-    let (state, _) = engine::step(
+    let (state, effects) = engine::step(
         state,
         Event::ActivityEnded {
             activity: id,
@@ -235,7 +236,9 @@ fn end(
     let run = state
         .runs
         .get(&row.id)
+        .cloned()
         .ok_or("the engine lost the run of the integrity check")?;
+    let kept = status::Kept::of(&row);
 
     let rules: Vec<Value> = report
         .rules()
@@ -306,20 +309,7 @@ fn end(
     row.status = run.status;
     row.attempt = run.attempt;
     row.rounds = run.rounds;
-    context
-        .store
-        .commit(
-            Transition::event(NewEvent {
-                run: row.id,
-                at: context.clock.now(),
-                kind: "integrity_checked".to_owned(),
-                detail: detail.to_string(),
-            })
-            .with_run(RunWrite::Update(row.clone())),
-        )
-        .map_err(|error| error.to_string())?;
-
-    match run.rest {
+    let ended = match run.rest {
         Some(Rest::Returned) => Ok(stopped(Outcome::Returned {
             run: row.id,
             cause: Return::IntegrityFailed,
@@ -354,5 +344,30 @@ fn end(
             "the engine left the run at the stage `{}`, at rest as {rest:?}",
             run.stage.name()
         )),
-    }
+    }?;
+    // ORCH-10, step 2, and ORCH-11: the report, before the transaction.
+    let ended = match ended {
+        Ended::Stopped(outcome) => {
+            let (outcome, written) =
+                status::reported(context, &mut row, kept, state, effects, *outcome).await?;
+            if let Some(written) = written {
+                detail["status_comment"] = written;
+            }
+            stopped(outcome)
+        }
+        ended => ended,
+    };
+    context
+        .store
+        .commit(
+            Transition::event(NewEvent {
+                run: row.id,
+                at: context.clock.now(),
+                kind: "integrity_checked".to_owned(),
+                detail: detail.to_string(),
+            })
+            .with_run(RunWrite::Update(row.clone())),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(ended)
 }

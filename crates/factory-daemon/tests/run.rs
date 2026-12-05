@@ -23,6 +23,7 @@ use factory_core::engine::{
 };
 use factory_core::labels::LABELS;
 use factory_core::snapshot::title_body_sha256;
+use factory_core::status::Marker;
 use factory_daemon::run::{
     self, Ended, Inputs, OtherRun, Outcome, Report, Target, Uuid7, run_id_text,
 };
@@ -31,7 +32,7 @@ use factory_store::{
     NewEvent, RunRow, RunWrite, SqliteStore, Store, StoreError, StoredSnapshot, Transition, Usage,
 };
 use factory_testkit::app_key::MadeUpKey;
-use factory_testkit::fake_github::{Actor, Change, Entry, FakeGitHub};
+use factory_testkit::fake_github::{Actor, Change, Entry, FakeGitHub, IssueComment};
 use factory_testkit::timer::FakeTimer;
 use serde_json::{Value, json};
 
@@ -251,6 +252,30 @@ impl World {
             })
             .map(|request| format!("{} {}", request.method, request.path))
             .collect()
+    }
+
+    /// The status comments of the issue `number`: the App's comments whose
+    /// body starts with the marker block (GH-5).
+    fn status_comments(&self, number: u64) -> Vec<IssueComment> {
+        self.fake
+            .comments(SCRATCH, number)
+            .into_iter()
+            .filter(|comment| comment.author.as_deref() == Some("sf-scratch-app[bot]"))
+            .filter(|comment| Marker::read(&comment.body).is_some())
+            .collect()
+    }
+
+    /// The marker of the one status comment of the issue `number`.
+    fn marker(&self, number: u64) -> Marker {
+        let comments = self.status_comments(number);
+        assert_eq!(comments.len(), 1, "{comments:?}");
+        Marker::read(&comments[0].body).unwrap()
+    }
+
+    /// The edit of the status comment of the issue `number` (5.4).
+    fn status_edit(&self, number: u64) -> String {
+        let id = self.status_comments(number)[0].id;
+        format!("PATCH /repos/{SCRATCH}/issues/comments/{id}")
     }
 
     fn store(&self) -> SqliteStore {
@@ -556,15 +581,28 @@ async fn a_claim_inserts_the_row_creates_the_ref_and_changes_the_labels() {
         report.text()
     );
     assert_eq!(report.exit_code(), std::process::ExitCode::FAILURE);
-    // Steps 3 and 4, in their order, and no status comment (ORCH-7).
+    // Steps 3 to 5, in their order (ORCH-7).
     assert_eq!(
         world.writes(),
         [
             format!("POST /repos/{SCRATCH}/git/refs"),
             format!("POST /repos/{SCRATCH}/issues/{number}/labels"),
             format!("DELETE /repos/{SCRATCH}/issues/{number}/labels/state%3Aready"),
+            format!("POST /repos/{SCRATCH}/issues/{number}/comments"),
         ]
     );
+    // 5.4: the marker holds the fields of `v1` that the run has.
+    let marker = world.marker(number);
+    assert_eq!(marker.run_id, run::run_id_text(RUN));
+    assert_eq!(marker.stage, "claim");
+    assert_eq!(marker.attempt, 1);
+    assert_eq!(marker.branch.as_deref(), Some(branch.as_str()));
+    assert_eq!(marker.base_sha.as_deref(), Some(world.head.as_str()));
+    assert_eq!(marker.policy_sha.as_deref(), Some(world.head.as_str()));
+    assert_eq!(marker.risk.as_deref(), Some("high"));
+    assert_eq!(marker.pr, None);
+    assert_eq!(marker.head_sha, None);
+    assert_eq!(marker.factory_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(
         world.fake.branch(SCRATCH, &branch),
         Some(world.head.clone())
@@ -585,6 +623,18 @@ async fn a_claim_inserts_the_row_creates_the_ref_and_changes_the_labels() {
     assert_eq!(row.policy_sha, Sha(head));
     assert!(row.ref_attempted);
     assert_eq!(row.branch, Some(branch.clone()));
+    assert_eq!(
+        row.status_comment,
+        Some(world.status_comments(number)[0].id)
+    );
+    assert_eq!(
+        row.snapshot.snapshot_sha256,
+        marker.snapshot_sha256.unwrap()
+    );
+    assert_eq!(
+        row.snapshot.title_body_sha256,
+        marker.title_body_sha256.unwrap()
+    );
     assert_eq!(row.snapshot.snapshot_sha256.len(), 64);
     assert_eq!(row.snapshot.title_body_sha256.len(), 64);
     let snapshot: Value = serde_json::from_slice(&row.snapshot.bytes).unwrap();
@@ -1142,6 +1192,7 @@ async fn a_replayed_create_takes_the_ref_at_base_sha_and_changes_no_label_twice(
         [
             format!("POST /repos/{SCRATCH}/git/refs"),
             format!("DELETE /repos/{SCRATCH}/issues/{number}/labels/state%3Aready"),
+            format!("POST /repos/{SCRATCH}/issues/{number}/comments"),
         ]
     );
     let added: Vec<_> = world
@@ -1504,7 +1555,15 @@ async fn each_row_that_stops_the_run_leaves_its_stage_and_writes_nothing() {
         assert_eq!(json(&report)["outcome"], "stopped", "{tag}");
         assert_eq!(report.exit_code(), std::process::ExitCode::FAILURE, "{tag}");
         assert!(report.text().contains("keeps its stage"), "{tag}");
-        assert_eq!(world.writes(), written, "{tag}");
+        // ORCH-11: the report goes into the status comment, as its last
+        // error, and nothing else is written.
+        let mut expected = written.clone();
+        expected.push(world.status_edit(number));
+        assert_eq!(world.writes(), expected, "{tag}");
+        let body = &world.status_comments(number)[0].body;
+        assert!(body.contains("**Last error**"), "{tag}: {body}");
+        assert!(body.contains("keeps its stage"), "{tag}: {body}");
+        assert_eq!(world.marker(number).stage, "implement", "{tag}");
         let row = world.row(claimed.id);
         assert_eq!(
             (row.stage, row.status),
@@ -1634,12 +1693,15 @@ async fn a_closed_issue_cancels_the_run_and_takes_its_state_label_alone() {
     assert_eq!(report.exit_code(), std::process::ExitCode::SUCCESS);
     assert_eq!(json(&report)["outcome"], "cancelled");
     assert_eq!(json(&report)["reason"], "issue_closed");
+    // The final status comment is the cancel's last write (GH-4).
     assert_eq!(
         world.writes()[written..],
-        [format!(
-            "DELETE /repos/{SCRATCH}/issues/{number}/labels/state%3Ain-progress"
-        )]
+        [
+            format!("DELETE /repos/{SCRATCH}/issues/{number}/labels/state%3Ain-progress"),
+            world.status_edit(number),
+        ]
     );
+    assert_eq!(world.marker(number).stage, "cancelled");
     assert_eq!(world.fake.issue_labels(SCRATCH, number), ["priority:p1"]);
     let row = world.row(claimed.id);
     assert_eq!(
@@ -1676,14 +1738,17 @@ async fn a_triage_label_cancels_the_run_and_the_next_claim_takes_its_ref() {
         assert_eq!(*cause, factory_core::engine::CancelCause::TriageApplied);
         assert_eq!(removed, &["state:in-progress".to_owned()]);
         assert_eq!(report.exit_code(), std::process::ExitCode::SUCCESS);
-        // The cancel's one write, and no claim in the same invocation.
+        // The cancel's writes, the last the final status comment, and no
+        // claim in the same invocation.
         assert_eq!(
             world.writes()[written..],
-            [format!(
-                "DELETE /repos/{SCRATCH}/issues/{number}/labels/state%3Ain-progress"
-            )],
+            [
+                format!("DELETE /repos/{SCRATCH}/issues/{number}/labels/state%3Ain-progress"),
+                world.status_edit(number),
+            ],
             "{beside}"
         );
+        assert_eq!(world.marker(number).stage, "cancelled", "{beside}");
         let mut left = vec!["state:triage"];
         if beside {
             left.push("state:ready");

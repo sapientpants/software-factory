@@ -1,9 +1,10 @@
 //! The writes of the claim in `fake-github` against what it says it answers
 //! (19.4): the create of a ref and its 422s as probes P-1 and P-45 saw
 //! GitHub answer them, the force-update of a ref, and the labels of an
-//! issue, each with each credential; and the refusal that a test gives one
-//! call. The adapter's own tests use the fake; these hold the fake to its
-//! table, so that a wrong fake fails here first.
+//! issue, each with each credential; the list and the edit of a comment;
+//! and the refusal that a test gives one call. The adapter's own tests use
+//! the fake; these hold the fake to its table, so that a wrong fake fails
+//! here first.
 
 #![expect(
     clippy::unwrap_used,
@@ -845,4 +846,93 @@ async fn a_closed_pull_request_closes_nothing_when_merged_and_opens_again() {
     // A closed pull request opens again.
     world.send(patch("open")).await;
     assert_eq!(world.fake.pull_requests(SCRATCH)[0].state, PullState::Open);
+}
+
+#[tokio::test]
+async fn a_comment_is_listed_and_edited_in_place_as_its_table_says() {
+    let world = world().await;
+    let writer = world.writer().await;
+    let comments = format!("/repos/{SCRATCH}/issues/{}/comments", world.issue);
+    let written = world
+        .send(Request::post(
+            comments.clone(),
+            writer.clone(),
+            json!({ "body": "first" }),
+        ))
+        .await;
+    assert_eq!(written.status, StatusCode::CREATED);
+    let id = body(&written)["id"].as_u64().unwrap();
+    let edit = format!("/repos/{SCRATCH}/issues/comments/{id}");
+    let edited = world
+        .send(Request::patch(
+            edit.clone(),
+            writer.clone(),
+            json!({ "body": "second" }),
+        ))
+        .await;
+    assert_eq!(edited.status, StatusCode::OK);
+    assert_eq!(body(&edited)["body"], "second");
+    assert_eq!(body(&edited)["user"]["login"], "app-a[bot]");
+    let listed = body(&world.send(Request::get(comments, writer.clone())).await);
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["id"], id);
+    assert_eq!(listed[0]["body"], "second");
+    assert_eq!(listed[0]["user"]["type"], "Bot");
+    // A comment that is not there, a body that is not given, and a token
+    // without the permission.
+    let missing = format!("/repos/{SCRATCH}/issues/comments/{}", id + 1000);
+    let response = world
+        .send(Request::patch(
+            missing,
+            writer.clone(),
+            json!({ "body": "x" }),
+        ))
+        .await;
+    assert_eq!(response.status, StatusCode::NOT_FOUND);
+    let response = world
+        .send(Request::patch(edit.clone(), writer, json!({})))
+        .await;
+    assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let reader = world.token(&[("issues", "read")]).await;
+    let response = world
+        .send(Request::patch(edit, reader, json!({ "body": "x" })))
+        .await;
+    assert_eq!(
+        refused(&response),
+        (
+            StatusCode::FORBIDDEN,
+            "Resource not accessible by integration".to_owned()
+        )
+    );
+    assert_eq!(world.fake.comments(SCRATCH, world.issue)[0].body, "second");
+}
+
+#[tokio::test]
+async fn a_refusal_after_a_count_lets_that_many_requests_pass_first() {
+    let world = world().await;
+    let writer = world.writer().await;
+    let comments = format!("/repos/{SCRATCH}/issues/{}/comments", world.issue);
+    world
+        .fake
+        .refuse_after("POST", &comments, 2, &Refusal::new(403, &[], "Forbidden"));
+    let mut statuses = Vec::new();
+    for _ in 0..4 {
+        let response = world
+            .send(Request::post(
+                comments.clone(),
+                writer.clone(),
+                json!({ "body": "x" }),
+            ))
+            .await;
+        statuses.push(response.status);
+    }
+    assert_eq!(
+        statuses,
+        [
+            StatusCode::CREATED,
+            StatusCode::CREATED,
+            StatusCode::FORBIDDEN,
+            StatusCode::CREATED
+        ]
+    );
 }

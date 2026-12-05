@@ -19,6 +19,8 @@
 //! | `GET /repos/{o}/{r}/collaborators/{username}/permission` | | the permission and the role, as in P-8: `read` for a User without a role, `none` and an empty role for a bot. An account that the fake does not know gets a 404, which was not observed |
 //! | `GET /users/{login}` | any installation token | the account, a bot under its login with `[bot]`, as in P-8 |
 //! | `POST /repos/{o}/{r}/issues/{n}/comments` | an installation token that holds `issues: write` | `201` with the comment, written by the App's bot account, as GitHub documents it; `403 Resource not accessible by integration` for a token without that permission, and `404 Not Found` for an issue that is not there. None of it was observed |
+//! | `GET /repos/{o}/{r}/issues/{n}/comments` | an installation token of the repository | the comments of the issue, the oldest first, each with its `id`, `body`, `user`, `created_at` and `updated_at`, in pages, as GitHub documents it, which was not observed |
+//! | `PATCH /repos/{o}/{r}/issues/comments/{id}` | `issues: write` | `200` with the comment, its `body` the one that the request names, as GitHub documents it, which was not observed; `404 Not Found` for a comment that the repository's issues do not hold, and `422` for a request without a `body` |
 //! | `GET /repos/{o}/{r}` | | the repository, with its `id`, the one that its installation lists, and its `default_branch`, `main` unless a test named another, as in P-47 |
 //! | `GET /repos/{o}/{r}/git/ref/heads/{branch}` | | the ref, with the SHA of the commit at its head, as in P-47; `404 Not Found` for a branch that is not there, which was not observed. Of a repository that a test gave a bare repository ([`FakeGitHub::attach_git`]), the head is that repository's, where a push moves it |
 //! | `GET /repos/{o}/{r}/git/trees/{sha}` | | the tree, or that of a commit with the commit's SHA, each entry with its `mode` and `type`, as in P-47; `404 Not Found` for any other SHA, as in P-47. With `recursive`, every entry below it too, each by its path from the tree, as GitHub documents the parameter, which was not observed |
@@ -46,8 +48,9 @@
 //! request named, in `X-GitHub-Api-Version-Selected`, as GitHub did in P-5.
 //! Every request is recorded, credentials as their kind alone. A test may
 //! give one request of a method and a path an answer in place of its own
-//! ([`FakeGitHub::refuse_once`]), or the next requests whatever they are
-//! ([`FakeGitHub::refuse_next`]).
+//! ([`FakeGitHub::refuse_once`]), also one that follows a number of such
+//! requests ([`FakeGitHub::refuse_after`]), or the next requests whatever
+//! they are ([`FakeGitHub::refuse_next`]).
 
 mod git;
 mod graphql;
@@ -109,6 +112,18 @@ pub enum Credential {
     Invalid,
 }
 
+/// A comment on an issue, as a test reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueComment {
+    /// Its id in REST.
+    pub id: u64,
+    /// Its author's login as REST gives it, where GitHub names one.
+    pub author: Option<String>,
+    pub body: String,
+    /// Whether it was edited since it was written.
+    pub edited: bool,
+}
+
 /// One request that the fake received.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recorded {
@@ -165,9 +180,10 @@ struct State {
     now: SystemTime,
     /// Answers that the next requests get in place of their own, in order.
     refusals: std::collections::VecDeque<Refusal>,
-    /// Answers that the next request of a method and a path gets in place
-    /// of its own, each once, in order.
-    targeted: Vec<(Method, String, Refusal)>,
+    /// Answers that a later request of a method and a path gets in place
+    /// of its own, each once, in order: after as many such requests as the
+    /// count says have passed.
+    targeted: Vec<(Method, String, usize, Refusal)>,
     /// The repositories, as `owner/repo`.
     repositories: BTreeMap<String, Repository>,
     /// The accounts, by their login in REST: the last that a test named by
@@ -507,6 +523,30 @@ impl FakeGitHub {
         Some(repository.issues.get(&number)?.is_open())
     }
 
+    /// The comments of the issue `number`, the oldest first, each with its
+    /// id, its author's login as REST gives it, and its body.
+    #[must_use]
+    pub fn comments(&self, repository: &str, number: u64) -> Vec<IssueComment> {
+        let state = lock(&self.state);
+        state
+            .repositories
+            .get(repository)
+            .and_then(|repository| repository.issues.get(&number))
+            .map(|issue| {
+                issue
+                    .comments()
+                    .iter()
+                    .map(|comment| IssueComment {
+                        id: comment.id,
+                        author: comment.author.as_ref().map(Actor::rest_login),
+                        body: comment.body.clone(),
+                        edited: comment.edited.is_some(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Each change of a label of the issue `number`, the oldest first.
     #[must_use]
     pub fn label_changes(&self, repository: &str, number: u64) -> Vec<LabelChange> {
@@ -584,11 +624,17 @@ impl FakeGitHub {
     /// query, `refusal` in place of its own answer, after it was recorded:
     /// once for each call, in the order of the calls.
     pub fn refuse_once(&self, method: &str, path: &str, refusal: &Refusal) {
+        self.refuse_after(method, path, 0, refusal);
+    }
+
+    /// As [`FakeGitHub::refuse_once`], for the request of `method` to `path`
+    /// that follows `passed` such requests, which get their own answers.
+    pub fn refuse_after(&self, method: &str, path: &str, passed: usize, refusal: &Refusal) {
         let mut state = lock(&self.state);
         let method = Method::from_bytes(method.as_bytes()).unwrap_or(Method::GET);
         state
             .targeted
-            .push((method, path.to_owned(), refusal.clone()));
+            .push((method, path.to_owned(), passed, refusal.clone()));
     }
 
     /// The fake's clock: the whole second at which it started, moved on
@@ -710,9 +756,13 @@ async fn answer(request: Request<Incoming>, state: &Mutex<State>) -> Answer {
     let targeted = state
         .targeted
         .iter()
-        .position(|(method, target, _)| *method == parts.method && target == bare);
+        .position(|(method, target, _, _)| *method == parts.method && target == bare);
     let refusal = match targeted {
-        Some(at) => Some(state.targeted.remove(at).2),
+        Some(at) if state.targeted[at].2 > 0 => {
+            state.targeted[at].2 -= 1;
+            state.refusals.pop_front()
+        }
+        Some(at) => Some(state.targeted.remove(at).3),
         None => state.refusals.pop_front(),
     };
     let (status, value) = match &refusal {
@@ -936,6 +986,13 @@ fn route(
             number,
             body,
         ),
+        (&Method::PATCH, ["repos", owner, repo, "issues", "comments", id]) => {
+            let name = format!("{owner}/{repo}");
+            match writer(state, token.as_ref(), bearer, &name, "issues") {
+                Ok(_) => edit_comment(state, &name, id, body),
+                Err(refused) => refused,
+            }
+        }
         (&Method::POST, ["repos", owner, repo, "git", "refs"]) => {
             let name = format!("{owner}/{repo}");
             match writer(state, token.as_ref(), bearer, &name, "contents") {
@@ -1042,6 +1099,19 @@ fn read(
                 StatusCode::OK,
                 repository.labels.iter().map(label).collect(),
             )
+        }
+        ["issues", number, "comments"] => {
+            let issue = number
+                .parse::<u64>()
+                .ok()
+                .and_then(|number| Some((number, repository.issues.get(&number)?)));
+            found(issue.map(|(number, issue)| {
+                issue
+                    .comments()
+                    .iter()
+                    .map(|comment| comment_json(name, number, comment))
+                    .collect()
+            }))
         }
         ["pulls"] => (StatusCode::OK, pulls::list(repository, name, query)),
         ["pulls", number] => pulls::get(repository, name, number),
@@ -1419,18 +1489,58 @@ fn write_comment(
         return not_found();
     };
     let comment = issue.add_comment(id, now, bot, text);
-    (
-        StatusCode::CREATED,
-        json!({
-            "id": comment.id,
-            "node_id": format!("{COMMENT_NODE}{}", comment.id),
-            "html_url": format!("https://github.com/{name}/issues/{number}#issuecomment-{}", comment.id),
-            "body": comment.body,
-            "user": comment.author.as_ref().map(Actor::rest),
-            "created_at": iso(comment.at),
-            "updated_at": iso(comment.at),
-        }),
-    )
+    (StatusCode::CREATED, comment_json(name, number, comment))
+}
+
+/// A comment of the issue `number` of the repository `name`, as REST gives
+/// it.
+fn comment_json(name: &str, number: u64, comment: &repository::Comment) -> Value {
+    json!({
+        "id": comment.id,
+        "node_id": format!("{COMMENT_NODE}{}", comment.id),
+        "html_url": format!("https://github.com/{name}/issues/{number}#issuecomment-{}", comment.id),
+        "body": comment.body,
+        "user": comment.author.as_ref().map(Actor::rest),
+        "created_at": iso(comment.at),
+        "updated_at": iso(comment.edited.unwrap_or(comment.at)),
+    })
+}
+
+/// The edit of the comment `id` of the repository `name` to the `body` of
+/// the request.
+fn edit_comment(
+    state: &mut State,
+    name: &str,
+    id: &str,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let Some(text) = body
+        .and_then(|body| body.get("body"))
+        .and_then(Value::as_str)
+    else {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid request.\n\n\"body\" wasn't supplied.",
+        );
+    };
+    let (Ok(id), now) = (id.parse::<u64>(), state.now) else {
+        return not_found();
+    };
+    let Some((number, issue)) = state.repositories.get_mut(name).and_then(|repository| {
+        repository
+            .issues
+            .iter_mut()
+            .find(|(_, issue)| issue.comment(id).is_some())
+    }) else {
+        return not_found();
+    };
+    let number = *number;
+    let Some(comment) = issue.comment_mut(id) else {
+        return not_found();
+    };
+    text.clone_into(&mut comment.body);
+    comment.edited = Some(now);
+    (StatusCode::OK, comment_json(name, number, comment))
 }
 
 /// The answer to the GraphQL query of `body`: its data, or its error.

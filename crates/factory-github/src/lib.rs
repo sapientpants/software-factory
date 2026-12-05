@@ -7,7 +7,8 @@
 //! at a default-branch commit (INV-10), and the one way that every written
 //! text takes, with the search of the literal-token scan
 //! and the encoder (SEC-13, GH-5a). The writes of the claim follow (8.2,
-//! steps 3 and 4), and those of the pull request at publish (8.5, 9.4).
+//! steps 3 to 5), and those of the pull request at publish (8.5, 9.4), with
+//! the status comment that the claim creates and later writes edit (5.4).
 
 pub mod app;
 pub mod comment;
@@ -18,6 +19,7 @@ pub mod key;
 pub mod permissions;
 pub mod pulls;
 pub mod reads;
+pub mod status;
 pub mod text;
 pub mod timer;
 pub mod writes;

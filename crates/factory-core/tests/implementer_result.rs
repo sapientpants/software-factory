@@ -187,3 +187,15 @@ fn the_schema_is_that_of_10_5() {
         "the schema is given inline: {schema}"
     );
 }
+
+/// The agent CLI reads `--json-schema` as JSON Schema draft-07 and refuses
+/// a schema that names draft 2020-12, before a session starts (10.5).
+#[test]
+fn the_schema_is_of_the_draft_that_the_cli_reads() {
+    let schema = result_schema();
+    assert_eq!(schema["$schema"], "http://json-schema.org/draft-07/schema#");
+    assert!(
+        !schema.to_string().contains("2020-12"),
+        "no keyword of a later draft: {schema}"
+    );
+}

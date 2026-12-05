@@ -282,14 +282,15 @@ fn the_agent_cli_is_present_and_its_version_is_in_the_tested_range() {
 
 /// A stand-in for the agent CLI in `scratch` that prints the version of the
 /// range, logs each other start to `log` with its arguments, the model host
-/// and the home it was given, and refuses `refused` as Claude Code refuses
-/// an option that it does not know. Otherwise it prints its arguments, which
-/// name the flag, and a line that holds `unknown option` and names none, so
-/// that neither alone reports a flag.
-fn stand_in(scratch: &Scratch, name: &str, log: &Path, refused: Option<&str>) -> PathBuf {
-    let refuse = refused.map_or_else(String::new, |flag| {
+/// and the home it was given. Where `refused` names a flag and a line, a
+/// start with that flag prints the line and fails, as Claude Code refuses an
+/// option that it does not know or a value that it does not take. Otherwise
+/// it prints its arguments, which name the flag, and a line that holds
+/// `unknown option` and names none, so that neither alone reports a flag.
+fn stand_in(scratch: &Scratch, name: &str, log: &Path, refused: Option<(&str, &str)>) -> PathBuf {
+    let refuse = refused.map_or_else(String::new, |(flag, line)| {
         format!(
-            "for arg in \"$@\"; do\n  if [ \"$arg\" = {flag} ]; then\n    echo \"error: unknown option '{flag}'\" >&2\n    exit 1\n  fi\ndone\n"
+            "for arg in \"$@\"; do\n  if [ \"$arg\" = {flag} ]; then\n    echo \"{line}\" >&2\n    exit 1\n  fi\ndone\n"
         )
     });
     scratch.write(
@@ -345,7 +346,15 @@ fn each_flag_of_the_driver_is_tried_alone_against_the_stub_model_endpoint() {
 fn a_flag_that_the_cli_does_not_know_is_reported_by_its_name() {
     let scratch = Scratch::new("refused");
     let log = scratch.0.join("starts.log");
-    let cli = stand_in(&scratch, "claude", &log, Some("--forward-subagent-text"));
+    let cli = stand_in(
+        &scratch,
+        "claude",
+        &log,
+        Some((
+            "--forward-subagent-text",
+            "error: unknown option '--forward-subagent-text'",
+        )),
+    );
 
     let check = block_on(doctor::agent_flags(
         &with_cli(&scratch, &cli),
@@ -365,6 +374,32 @@ fn a_flag_that_the_cli_does_not_know_is_reported_by_its_name() {
     ));
     assert!(!passed(&missing), "{missing:?}");
     assert!(missing.text.contains("not made"), "{}", missing.text);
+}
+
+/// The CLI refused the implementer's result schema of draft 2020-12 with
+/// this line, before a session started (10.5): a value of a flag that the
+/// CLI refuses is reported as an unknown flag is.
+#[test]
+fn a_value_that_the_cli_refuses_is_reported_by_its_flag() {
+    let scratch = Scratch::new("value");
+    let log = scratch.0.join("starts.log");
+    let cli = stand_in(
+        &scratch,
+        "claude",
+        &log,
+        Some((
+            "--json-schema",
+            "Error: --json-schema is not a valid JSON Schema: no schema with key or ref",
+        )),
+    );
+
+    let check = block_on(doctor::agent_flags(
+        &with_cli(&scratch, &cli),
+        &scratch.0.join("work"),
+    ));
+    assert!(!passed(&check), "{check:?}");
+    assert!(check.text.contains("`--json-schema`"), "{}", check.text);
+    assert!(!check.text.contains("`--model`"), "{}", check.text);
 }
 
 #[test]

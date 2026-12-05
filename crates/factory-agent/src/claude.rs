@@ -213,6 +213,9 @@ const SAMPLE_MODEL: &str = "claude-opus-5-5";
 /// starts with, is not one of them.
 #[must_use]
 pub fn flags(files: &HostFiles) -> Vec<Flag> {
+    // The implementer's own schema, so that a schema that the CLI refuses
+    // is found here and not by a session (10.5).
+    let schema = factory_core::implementer::result_schema().to_string();
     let args = Invocation {
         mode: CredentialMode::Subscription,
         session_id: SessionId::from_bytes([0; 16]),
@@ -222,7 +225,7 @@ pub fn flags(files: &HostFiles) -> Vec<Flag> {
         tools: IMPLEMENTER_TOOLS,
         settings: &files.settings,
         mcp_config: &files.mcp_config,
-        json_schema: Some(r#"{"type":"object"}"#),
+        json_schema: Some(&schema),
         caps: Caps {
             turns: 1,
             usd: 0.01,

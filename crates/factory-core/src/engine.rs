@@ -17,7 +17,11 @@
 //!
 //! **[`Mode::Foreground`]** is the engine that `sf run` drives through M1
 //! (8.8). The pipeline is `claim → implement → capture → integrity → verify →
-//! publish → ci`, and it ends at `ci` (ORCH-12). The engine starts no round,
+//! publish → ci → ready`. The run waits at `ci` for [`Event::ChecksConcluded`],
+//! which `sf run` sends from its polls (ORCH-12): every required check
+//! satisfied moves it to `ready`, where it rests, since the writes of `ready`
+//! are not built yet; a check still missing at the end of the wait stops it
+//! (ORCH-11); a red check is not answered yet. The engine starts no round,
 //! restarts no stage and escalates nothing. A failure that the full pipeline
 //! answers with a round or a restart of `implement` returns the run to
 //! `implement` and leaves it at rest (ORCH-10). One that the full pipeline
@@ -131,11 +135,13 @@ pub enum Stage {
     Verify,
     /// `publish`.
     Publish,
-    /// `ci` (11.4). In [`Mode::Foreground`] the run rests here (ORCH-12).
+    /// `ci` (11.4). In [`Mode::Foreground`] the run waits here for the
+    /// conclusion of its checks (ORCH-12).
     Ci,
     /// `review` (11.5). Not entered in [`Mode::Foreground`].
     Review,
-    /// `ready`. Not entered in [`Mode::Foreground`].
+    /// `ready`. In [`Mode::Foreground`] the run rests here, since its
+    /// writes are not built yet.
     Ready,
     /// `human_review` (12.2). Not entered in [`Mode::Foreground`].
     HumanReview,
@@ -408,6 +414,9 @@ pub enum CiConclusion {
     Green,
     /// A required check is red.
     Red,
+    /// A required check is still missing at the end of the wait, which is
+    /// no CI round (VAL-8).
+    Missing,
 }
 
 /// How an external write ended. A transient failure never reaches the
@@ -828,6 +837,9 @@ pub enum Stop {
     WorkflowChange,
     /// A hit of the literal-token scan (SEC-13).
     Hit,
+    /// A required check is still missing at the end of the `ci` wait
+    /// (VAL-8, ORCH-12).
+    ChecksMissing,
     /// The create of the ref met a ref that this run did not make. The run
     /// is closed as `cancelled` (ORCH-11).
     ForeignRef,
@@ -844,8 +856,9 @@ pub enum Rest {
     Returned,
     /// The run stopped in its stage (ORCH-11).
     Stopped(Stop),
-    /// The run published and rests at `ci` (ORCH-12).
-    Published,
+    /// Every required check is satisfied, and the run rests at `ready`,
+    /// whose writes are not built yet (ORCH-12).
+    Ready,
 }
 
 /// What a return to `implement` left, in [`Mode::Foreground`], until its
@@ -1217,8 +1230,12 @@ impl Step<'_> {
                 }
                 self.await_write(Write::UpsertPullRequest);
             }
-            Stage::Ci if self.foreground() => {
-                self.run.rest = Some(Rest::Published);
+            // In the foreground the run waits for its checks (ORCH-12).
+            Stage::Ci => {
+                self.status_update();
+            }
+            Stage::Ready if self.foreground() => {
+                self.run.rest = Some(Rest::Ready);
                 self.status_update();
             }
             Stage::Ready => {
@@ -1260,7 +1277,7 @@ impl Step<'_> {
     /// Leaves a stage whose writes all have their results.
     fn stage_written(&mut self) {
         // A run at rest wrote what its rest shows: a return, a stop, or the
-        // published run at `ci`. A cancel that a failed write stopped stays
+        // run at `ready`. A cancel that a failed write stopped stays
         // under way, for the next start.
         if self.run.rest.is_some() {
             self.run.returned_from = None;
@@ -1659,17 +1676,34 @@ impl Step<'_> {
         }
     }
 
+    /// The conclusion of the required checks on the head (VAL-8). In
+    /// [`Mode::Foreground`] it is taken while the run waits at `ci`: once the
+    /// status comment of the stage has its result, and with no rest. M1 has
+    /// no `review` stage (22), so satisfied checks lead to `ready`; the
+    /// return of ORCH-10 on a red check is not built yet.
     fn checks_concluded(&mut self, head: &Sha, conclusion: CiConclusion) {
-        if self.foreground()
-            || !self.in_pipeline()
+        if !self.in_pipeline()
             || self.run.stage != Stage::Ci
             || self.run.head.as_ref() != Some(head)
         {
             return;
         }
+        if self.foreground() {
+            if self.run.rest.is_some() || self.run.awaiting.is_some() {
+                return;
+            }
+            match conclusion {
+                CiConclusion::Green => self.enter(Stage::Ready),
+                CiConclusion::Missing => self.stop(Stop::ChecksMissing),
+                CiConclusion::Red => {}
+            }
+            return;
+        }
         match conclusion {
             CiConclusion::Green => self.enter(Stage::Review),
             CiConclusion::Red => self.fail_gate(Gate::Ci),
+            // VAL-8: no CI round.
+            CiConclusion::Missing => self.escalate(EscalationCategory::Infrastructure),
         }
     }
 

@@ -1,7 +1,7 @@
 //! `sf run <owner/repo#n>` (CLI-3, 8.8), as far as this build has made it:
-//! the start of ORCH-8, the claim (8.2) with its status comment (5.4), and
-//! the stages of M1a's pipeline to `publish`. It is the first join of the
-//! engine, the store and the GitHub adapter.
+//! the start of ORCH-8, the claim (8.2) with its status comment (5.4), the
+//! stages of M1a's pipeline to `publish`, and the wait at `ci` (ORCH-12). It
+//! is the first join of the engine, the store and the GitHub adapter.
 //!
 //! - Before anything else the value of the subscription token is read, and
 //!   a value that is too short ends the command (SEC-13).
@@ -69,9 +69,14 @@
 //! run at `publish`, and `sf run` goes on there, as it does on a run of the
 //! store at `publish`: the push of the candidate and the draft pull
 //! request, as its module `publish` says. A publish leaves the run at `ci`,
-//! where a build of M1a ends its pipeline: `sf run` reports the pull request
-//! and exits with 0, and so it does on a run of the store at `ci`
-//! (ORCH-12). A session that
+//! and `sf run` waits there, as it does on a run of the store at `ci`: it
+//! polls the check runs of the head and reads GitHub as ORCH-9 says, as its
+//! module `ci` says (ORCH-12). Every required check satisfied leaves the run
+//! at `ready`, whose writes this build does not make: `sf run` reports the
+//! pull request and exits with 0, and so it does on a run of the store at
+//! `ready`. A check still missing at the end of the wait stops the run at
+//! `ci` (ORCH-11), and a red check, whose return to `implement` this build
+//! does not make, ends `sf run` with the run at `ci`. A session that
 //! returns no result to capture, a capture that rejects, one that finds
 //! nothing changed, an integrity `fail` and a failed verify return the run
 //! to `implement` (ORCH-10); a failed setup command, a result with the
@@ -102,11 +107,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use factory_agent::session::Token;
 use factory_core::base_tree::{self, Fault};
-use factory_core::config::OperatorConfig;
+use factory_core::ci::CheckState;
+use factory_core::config::{OperatorConfig, RequiredCheck};
 use factory_core::ecosystem::HostTriple;
 use factory_core::engine::{
-    self, CancelCause, Clock, Effect, EngineConfig, Event, IdGen, IssueKey, Mode, PublicState,
-    Rest, Return, RunId, RunStatus, Sha, Stage, State, Timestamp, Write, WriteOutcome,
+    self, CancelCause, CiConclusion, Clock, Effect, EngineConfig, Event, IdGen, IssueKey, Mode,
+    PublicState, Rest, Return, RunId, RunStatus, Sha, Stage, State, Timestamp, Write, WriteOutcome,
 };
 use factory_core::integrity::Listing;
 use factory_core::issue::{ClaimRule, IdFault, Reason, claim_rules};
@@ -135,6 +141,7 @@ use crate::sandbox_exec;
 
 mod at_commit;
 mod capture;
+mod ci;
 mod command;
 pub mod implement;
 mod integrity;
@@ -251,8 +258,11 @@ pub enum Outcome {
         session: SessionReport,
     },
     /// The candidate is pushed and the draft pull request written, and the
-    /// run stands at `ci`, where a build of M1a ends its pipeline (ORCH-12).
-    /// `sf run` exits with 0.
+    /// run waited at `ci` (ORCH-12): every required check satisfied, the run
+    /// stands at `ready`, whose writes this build does not make, and `sf
+    /// run` exits with 0. A red check, which this build does not return to
+    /// `implement` on yet, or a check still missing at the end of the wait
+    /// (ORCH-11) leaves the run at `ci`, and `sf run` exits with a failure.
     Published {
         run: RunId,
         stage: Stage,
@@ -260,6 +270,9 @@ pub enum Outcome {
         /// The verify that this `sf run` made before it published, where it
         /// made one.
         verified: Option<Box<Verified>>,
+        /// The `ci` wait that this `sf run` made, where it made one: none of
+        /// a run that it found at `ready`.
+        wait: Option<Wait>,
     },
     /// The session returned no result to capture, or capture rejected or
     /// found nothing changed, and the run returned to `implement` with its
@@ -392,6 +405,22 @@ pub struct Flag {
     pub listing: Listing,
 }
 
+/// What the `ci` wait of this `sf run` read, and how it ended (ORCH-12,
+/// VAL-8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wait {
+    /// The head that the factory last pushed, whose check runs were read.
+    pub head: Sha,
+    /// Each required check, with where it stood at the last poll.
+    pub checks: Vec<(RequiredCheck, CheckState)>,
+    /// How the wait ended.
+    pub ended: CiConclusion,
+    /// `[ci] timeout_secs` of the policy.
+    pub timeout_secs: u64,
+    /// How many polls this `sf run` made.
+    pub polls: u32,
+}
+
 /// A capture that built the candidate, journalled on the run row before
 /// any push (9.4, ORCH-6).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -505,16 +534,20 @@ impl Report {
         }
     }
 
-    /// Whether `sf run` exits with 0: a run that is published, where a
-    /// build of M1a ends its pipeline (ORCH-12), and one that is finished or
-    /// cancelled (ORCH-9). Every other outcome of this build is a failure
-    /// (CLI-3, ORCH-10, ORCH-11).
+    /// Whether `sf run` exits with 0: a run whose required checks are
+    /// satisfied, which stands at `ready`, where this build ends its
+    /// pipeline (ORCH-12), and one that is finished or cancelled (ORCH-9).
+    /// Every other outcome of this build is a failure (CLI-3, ORCH-10,
+    /// ORCH-11).
     #[must_use]
     pub fn succeeded(&self) -> bool {
-        matches!(
-            self.outcome,
-            Outcome::Published { .. } | Outcome::Finished { .. } | Outcome::Cancelled { .. }
-        )
+        match &self.outcome {
+            Outcome::Published { wait, .. } => wait
+                .as_ref()
+                .is_none_or(|wait| wait.ended == CiConclusion::Green),
+            Outcome::Finished { .. } | Outcome::Cancelled { .. } => true,
+            _ => false,
+        }
     }
 
     /// The status to exit with ([`Report::succeeded`]).
@@ -656,20 +689,35 @@ impl Report {
                 stage,
                 published,
                 verified,
-            } => json!({
-                "outcome": "published",
-                "run": run_id_text(*run),
-                "stage": stage.name(),
-                "branch": published.branch,
-                "pull_request": published.pull_request,
-                "url": published.url,
-                "head": published.head.as_ref().map(|head| &head.0),
-                "now": published.now,
-                "created": published.created,
-                "verified": verified.as_deref().map(verified_json),
-                "text": "the draft pull request is published, and a build of M1a ends its \
-                         pipeline at `ci` (ORCH-12)",
-            }),
+                wait,
+            } => {
+                let (outcome, reason) = match wait.as_ref().map(|wait| wait.ended) {
+                    None | Some(CiConclusion::Green) => ("published", None),
+                    Some(CiConclusion::Red) => ("red_check", Some("red_check")),
+                    Some(CiConclusion::Missing) => ("stopped", Some("checks_missing")),
+                };
+                json!({
+                    "outcome": outcome,
+                    "reason": reason,
+                    "run": run_id_text(*run),
+                    "stage": stage.name(),
+                    "branch": published.branch,
+                    "pull_request": published.pull_request,
+                    "url": published.url,
+                    "head": published.head.as_ref().map(|head| &head.0),
+                    "now": published.now,
+                    "created": published.created,
+                    "verified": verified.as_deref().map(verified_json),
+                    "checks": wait.as_ref().map(|wait| json!({
+                        "head": wait.head.0,
+                        "conclusion": ci::conclusion_name(wait.ended),
+                        "required": ci::checks_json(&wait.checks),
+                        "timeout_secs": wait.timeout_secs,
+                        "polls": wait.polls,
+                    })),
+                    "text": wait_text(wait.as_ref()),
+                })
+            }
             Outcome::Returned {
                 run,
                 cause,
@@ -873,6 +921,7 @@ pub(crate) fn outcome_text(target: &str, outcome: &Outcome) -> String {
             stage,
             published,
             verified,
+            wait,
         } => {
             let run = run_id_text(*run);
             if let Some(verified) = verified {
@@ -903,12 +952,37 @@ pub(crate) fn outcome_text(target: &str, outcome: &Outcome) -> String {
             if let Some(head) = &published.head {
                 let _ = writeln!(text, "  head: {}", head.0);
             }
+            if let Some(wait) = wait {
+                let _ = writeln!(
+                    text,
+                    "sf run: the required checks of {} after {} poll(s) (VAL-8):",
+                    wait.head.0, wait.polls,
+                );
+                if wait.checks.is_empty() {
+                    let _ = writeln!(text, "  - none is required");
+                }
+                for (check, state) in &wait.checks {
+                    let _ = writeln!(
+                        text,
+                        "  - `{}` of the App {}: {}",
+                        check.name,
+                        check.app_id,
+                        ci::state_text(state)
+                    );
+                }
+            }
             let _ = writeln!(
                 text,
-                "The run stands at the stage `{}`, where this build ends its pipeline \
-                 (ORCH-12).",
+                "{} The run stands at the stage `{}`.",
+                wait_text(wait.as_ref()),
                 stage.name(),
             );
+            match wait.as_ref().map(|wait| wait.ended) {
+                Some(CiConclusion::Missing) => {
+                    let _ = writeln!(text, "Run `sf run` again, which waits again (ORCH-11).");
+                }
+                None | Some(CiConclusion::Red | CiConclusion::Green) => {}
+            }
         }
         Outcome::Returned {
             run,
@@ -1134,6 +1208,31 @@ pub(crate) fn outcome_text(target: &str, outcome: &Outcome) -> String {
         }
     }
     text
+}
+
+/// What the report says of how the `ci` wait ended, or of a run found at
+/// `ready`.
+fn wait_text(wait: Option<&Wait>) -> String {
+    match wait {
+        None => "The required checks were satisfied, and the writes of `ready` are not built, \
+                 so this build ends its pipeline there (ORCH-12)."
+            .to_owned(),
+        Some(wait) => match wait.ended {
+            CiConclusion::Green => "Every required check is satisfied (VAL-8), and the writes \
+                                    of `ready` are not built, so this build ends its pipeline \
+                                    there (ORCH-12)."
+                .to_owned(),
+            CiConclusion::Red => "A required check is red (VAL-8). The return to `implement` \
+                                  of ORCH-10 is not built, so nothing is written to GitHub."
+                .to_owned(),
+            CiConclusion::Missing => format!(
+                "A required check is still missing at the end of the wait of {} s from the \
+                 push of the head or the start of this `sf run` (VAL-8, ORCH-12). The run \
+                 keeps its stage (ORCH-11).",
+                wait.timeout_secs
+            ),
+        },
+    }
 }
 
 fn verified_lines(text: &mut String, target: &str, run: &str, verified: &Verified) {
@@ -1861,6 +1960,9 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
         sessions,
         shutdown,
     } = inputs;
+    // ORCH-12: the `ci` wait ends no earlier than its length after this.
+    let started = timer.wall();
+    let waits = Arc::clone(&timer);
     // SEC-13: before anything else, the first step of ORCH-8 among it.
     let token = match &config.credentials.subscription_token_file {
         None => None,
@@ -1998,9 +2100,9 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
     };
     // ORCH-8, step 3: a run at `implement`, `capture`, `integrity`,
     // `verify` or `publish` goes on at the start of its stage, the one that
-    // a complete claim leaves among them; one at `ci` is reported as
-    // published (ORCH-12); one whose row records a hit reports it and
-    // starts nothing.
+    // a complete claim leaves among them; one at `ci` waits again (ORCH-12);
+    // one at `ready` is reported as published; one whose row records a hit
+    // reports it and starts nothing.
     let outcome = match (outcome, &sessions) {
         (
             Ok(
@@ -2013,7 +2115,8 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
                         | Stage::Integrity
                         | Stage::Verify
                         | Stage::Publish
-                        | Stage::Ci,
+                        | Stage::Ci
+                        | Stage::Ready,
                 },
             ),
             Some(sessions),
@@ -2028,6 +2131,8 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
                 token: token.as_ref(),
                 sessions,
                 shutdown: &shutdown,
+                timer: waits.as_ref(),
+                started,
             };
             go_on(&context, run).await
         }
@@ -2205,25 +2310,17 @@ async fn claim(
 /// stage execution, with a `<seq>` that no activity of the run has, or the
 /// writes of `publish`. A stage that leaves the run at the next of them is
 /// followed by it in the same `sf run`, started from the row as the next
-/// `sf run` would start it. A run at `ci` is published, which is where a
-/// build of M1a ends (ORCH-12).
+/// `sf run` would start it. A run at `ci` waits for its checks, as its
+/// module `ci` says, and one at `ready` is published, which is where this
+/// build ends its pipeline (ORCH-12).
 async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, String> {
-    let stored = |error: factory_store::StoreError| error.to_string();
     let store = context.store;
     let mut implemented = None;
     let mut captured: Option<Capture> = None;
     let mut checked: Option<Vec<Flag>> = None;
     let mut verified: Option<Box<Verified>> = None;
     loop {
-        let row = store
-            .run(run)
-            .map_err(stored)?
-            .ok_or_else(|| format!("the store has no run {}", run_id_text(run)))?;
-        let next_seq = store
-            .activities(run)
-            .map_err(stored)?
-            .last()
-            .map_or(0, |activity| activity.id.seq + 1);
+        let (row, next_seq) = stored_run(store, run)?;
         let mut state = State::new(engine_config());
         state.runs.insert(row.id, engine_run(&row, next_seq));
         let (state, effects) = engine::step(
@@ -2284,8 +2381,14 @@ async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, 
             Effect::StartActivity { id, stage } => Some((*id, *stage)),
             _ => None,
         });
-        if rest == Some(Rest::Published) {
+        // The writes of `ready` are not built: the run rests there.
+        if rest == Some(Rest::Ready) {
             return publish::published(context, &row, false, false);
+        }
+        // ORCH-12: a `sf run` that starts on a run at `ci` waits once more.
+        if row.stage == Stage::Ci {
+            let published = publish::published(context, &row, false, false)?;
+            return ci::wait(context, run, None, published).await;
         }
         match started {
             // `publish` starts no activity: its writes are the effects.
@@ -2296,9 +2399,13 @@ async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, 
                     _ => {
                         let captured = verified.and_then(|verified| verified.captured);
                         with_session(&mut outcome, captured);
+                        return Ok(outcome);
                     }
                 }
-                return Ok(outcome);
+                // The head is pushed at the end of `publish`, and the run
+                // waits at `ci` (ORCH-12).
+                let pushed = context.timer.wall();
+                return ci::wait(context, run, Some(pushed), outcome).await;
             }
             Some((id, Stage::Implement)) => match implement::run(context, row, state, id).await? {
                 Outcome::Implemented {
@@ -2350,6 +2457,26 @@ async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, 
             }
         }
     }
+}
+
+/// The row of the run `run`, and the sequence number that its next stage
+/// execution takes: one above the last that the store records (ORCH-8).
+///
+/// # Errors
+///
+/// What failed in the store, or a run that it does not hold.
+fn stored_run(store: &SqliteStore, run: RunId) -> Result<(RunRow, u64), String> {
+    let stored = |error: factory_store::StoreError| error.to_string();
+    let row = store
+        .run(run)
+        .map_err(stored)?
+        .ok_or_else(|| format!("the store has no run {}", run_id_text(run)))?;
+    let next_seq = store
+        .activities(run)
+        .map_err(stored)?
+        .last()
+        .map_or(0, |activity| activity.id.seq + 1);
+    Ok((row, next_seq))
 }
 
 /// Commits what the writes of the status comment that `shown` made came to,

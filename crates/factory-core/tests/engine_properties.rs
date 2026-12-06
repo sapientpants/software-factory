@@ -36,8 +36,9 @@ enum Action {
     End(Index, Outcome),
     /// Abandon one of the live activities.
     Abandon(Index),
-    /// Conclude the checks of a run, on its head or on another commit.
-    Checks(Index, bool, bool),
+    /// Conclude the checks of a run, green, red or missing (0, 1, 2), on its
+    /// head or on another commit.
+    Checks(Index, u8, bool),
     /// Submit a review on a run.
     Review(Index, ReviewChoice),
     /// Merge a run's pull request.
@@ -156,8 +157,12 @@ fn action() -> impl Strategy<Value = Action> {
         48 => (any::<Index>(), written).prop_map(|(i, w)| Action::Complete(i, w)),
         48 => (any::<Index>(), outcome).prop_map(|(i, o)| Action::End(i, o)),
         2 => any::<Index>().prop_map(Action::Abandon),
-        12 => (any::<Index>(), prop::bool::weighted(0.7), prop::bool::weighted(0.9))
-            .prop_map(|(i, green, on_head)| Action::Checks(i, green, on_head)),
+        12 => (
+            any::<Index>(),
+            prop_oneof![7 => Just(0u8), 2 => Just(1u8), 1 => Just(2u8)],
+            prop::bool::weighted(0.9)
+        )
+            .prop_map(|(i, conclusion, on_head)| Action::Checks(i, conclusion, on_head)),
         16 => (any::<Index>(), review).prop_map(|(i, r)| Action::Review(i, r)),
         1 => any::<Index>().prop_map(Action::Merged),
         1 => any::<Index>().prop_map(Action::Cancel),
@@ -292,15 +297,15 @@ impl Driver {
                 let activity = self.activities.remove(index.index(self.activities.len()));
                 Event::ActivityAbandoned { activity }
             }
-            Action::Checks(index, green, on_head) => {
+            Action::Checks(index, conclusion, on_head) => {
                 let run = self.pick_run(index)?;
                 Event::ChecksConcluded {
                     run,
                     head: self.head_or_other(run, *on_head),
-                    conclusion: if *green {
-                        CiConclusion::Green
-                    } else {
-                        CiConclusion::Red
+                    conclusion: match conclusion {
+                        0 => CiConclusion::Green,
+                        1 => CiConclusion::Red,
+                        _ => CiConclusion::Missing,
                     },
                 }
             }
@@ -650,8 +655,8 @@ fn generated_sequences_reach_a_merge() {
     );
 }
 
-/// The generated foreground sequences reach `ci`, return to `implement`,
-/// stop and record a hit: without them the properties of 8.8 would hold for
+/// The generated foreground sequences reach `ci` and `ready`, return to
+/// `implement`, stop and record a hit: without them the properties of 8.8 would hold for
 /// want of a case.
 #[test]
 fn generated_foreground_sequences_reach_each_rest() {
@@ -661,6 +666,7 @@ fn generated_foreground_sequences_reach_each_rest() {
     let mut runner = TestRunner::deterministic();
     let sequences = prop::collection::vec(action(), 300);
     let (mut published, mut returned, mut stopped, mut hits, mut cancelled) = (0, 0, 0, 0, 0);
+    let mut ready = 0;
     for _ in 0..200 {
         let actions = sequences
             .new_tree(&mut runner)
@@ -673,6 +679,7 @@ fn generated_foreground_sequences_reach_each_rest() {
                 match run.rest {
                     Some(Rest::Returned) => returned += 1,
                     Some(Rest::Stopped(_)) => stopped += 1,
+                    Some(Rest::Ready) => ready += 1,
                     _ => {}
                 }
             }
@@ -684,8 +691,13 @@ fn generated_foreground_sequences_reach_each_rest() {
         }
     }
     assert!(
-        published >= 20 && returned >= 20 && stopped >= 20 && hits >= 5 && cancelled >= 5,
-        "{published} published, {returned} returned, {stopped} stopped, {hits} hits, \
-         {cancelled} cancelled"
+        published >= 20
+            && ready >= 5
+            && returned >= 20
+            && stopped >= 20
+            && hits >= 5
+            && cancelled >= 5,
+        "{published} published, {ready} ready, {returned} returned, {stopped} stopped, \
+         {hits} hits, {cancelled} cancelled"
     );
 }

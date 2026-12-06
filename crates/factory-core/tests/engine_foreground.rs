@@ -157,7 +157,7 @@ impl Harness {
         assert_eq!(self.run().stage, stage);
     }
 
-    /// A harness whose run has published and rests at `ci`.
+    /// A harness whose run has published and waits at `ci`.
     fn published() -> Self {
         let mut h = Self::implementing();
         h.reach(Stage::Publish);
@@ -307,7 +307,7 @@ fn a_claim_cut_off_in_its_writes_is_completed_at_the_next_start() {
 }
 
 #[test]
-fn the_pipeline_runs_through_integrity_to_publish_and_rests_at_ci() {
+fn the_pipeline_runs_through_integrity_to_publish_and_waits_at_ci() {
     let mut h = Harness::implementing();
     assert_eq!(
         started(&h.end(ActivityOutcome::Succeeded)),
@@ -333,8 +333,11 @@ fn the_pipeline_runs_through_integrity_to_publish_and_rests_at_ci() {
             Write::UpdateStatusComment
         ]
     );
+    // The run waits at `ci` (ORCH-12).
     assert_eq!(h.run().stage, Stage::Ci);
-    assert_eq!(h.run().rest, Some(Rest::Published));
+    assert_eq!(h.run().rest, None);
+    assert_eq!(h.run().awaiting, None);
+    assert_eq!(h.run().activity, None);
     assert_eq!(h.run().head, Some(sha("c1")));
     assert!(h.run().pull_request);
     assert!(
@@ -432,19 +435,86 @@ fn a_merged_run_is_done_once_its_final_status_comment_has_its_result() {
 }
 
 #[test]
-fn a_run_at_ci_asks_for_nothing_but_its_status_comment() {
+fn a_run_at_ci_waits_and_asks_for_nothing_but_its_status_comment() {
     let mut h = Harness::published();
-    // Run again on the issue, `sf run` reads GitHub and reports (ORCH-12).
+    // Run again on the issue, `sf run` reads GitHub and waits again
+    // (ORCH-12).
     assert_eq!(writes(&h.resume(&[])), [Write::UpdateStatusComment]);
     assert!(started(&h.last).is_empty());
-    assert_eq!(h.run().rest, Some(Rest::Published));
+    assert_eq!(h.run().rest, None);
+    assert_eq!(h.run().awaiting, None);
     assert_eq!(h.run().stage, Stage::Ci);
-    // The waits of M1b are not built.
-    h.ignored(Event::ChecksConcluded {
+}
+
+fn checks(conclusion: CiConclusion, head: &str) -> Event {
+    Event::ChecksConcluded {
         run: RUN,
-        head: sha("c1"),
-        conclusion: CiConclusion::Red,
+        head: sha(head),
+        conclusion,
+    }
+}
+
+#[test]
+fn satisfied_checks_move_the_run_to_ready_where_it_rests() {
+    let mut h = Harness::published();
+    // GH-4: the status comment shows the stage `ready`.
+    assert_eq!(
+        writes(h.send(checks(CiConclusion::Green, "c1"))),
+        [Write::UpdateStatusComment]
+    );
+    assert_eq!(h.run().stage, Stage::Ready);
+    assert!(h.complete(WriteOutcome::Succeeded).is_empty());
+    // The writes of `ready` are not built: the run rests there.
+    assert_eq!(h.run().stage, Stage::Ready);
+    assert_eq!(h.run().rest, Some(Rest::Ready));
+    assert_eq!(h.run().awaiting, None);
+    // Run again, it rests there again, and starts nothing.
+    assert_eq!(writes(&h.resume(&[])), [Write::UpdateStatusComment]);
+    assert!(started(&h.last).is_empty());
+    assert_eq!(h.run().stage, Stage::Ready);
+    assert_eq!(h.run().rest, Some(Rest::Ready));
+}
+
+#[test]
+fn checks_of_another_head_or_of_a_run_not_waiting_are_ignored() {
+    let mut h = Harness::published();
+    h.ignored(checks(CiConclusion::Green, "c0"));
+    h.ignored(checks(CiConclusion::Missing, "c0"));
+    // While the status comment of `ci` has no result, nothing is concluded.
+    h.send(Event::Resume {
+        run: RUN,
+        observed: Vec::new(),
     });
+    assert!(h.run().awaiting.is_some());
+    h.ignored(checks(CiConclusion::Green, "c1"));
+    // Before `ci`.
+    let mut h = Harness::implementing();
+    h.reach(Stage::Verify);
+    h.ignored(checks(CiConclusion::Green, "c1"));
+}
+
+#[test]
+fn a_check_missing_at_the_end_of_the_wait_stops_the_run_at_ci() {
+    let mut h = Harness::published();
+    // ORCH-11: the report goes into the status comment.
+    assert_eq!(
+        writes(&h.settle(checks(CiConclusion::Missing, "c1"))),
+        [Write::UpdateStatusComment]
+    );
+    h.assert_stopped(Stop::ChecksMissing, Stage::Ci);
+    assert_eq!(h.run().rounds, Default::default());
+    // Run again, it waits again (ORCH-11).
+    assert_eq!(writes(&h.resume(&[])), [Write::UpdateStatusComment]);
+    assert_eq!(h.run().rest, None);
+    assert_eq!(h.run().stage, Stage::Ci);
+}
+
+#[test]
+fn a_red_check_is_not_answered_in_the_foreground_yet() {
+    // The return of ORCH-10 on a red check is not built: `sf run` reports
+    // it, and the run keeps `ci`.
+    let mut h = Harness::published();
+    h.ignored(checks(CiConclusion::Red, "c1"));
 }
 
 /// Each outcome of the table of ORCH-10 that M1a has, from the stage it

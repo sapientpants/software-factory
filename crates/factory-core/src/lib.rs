@@ -19,5 +19,6 @@ pub mod path_pattern;
 pub mod policy;
 pub mod readiness;
 pub mod snapshot;
+pub mod status;
 mod toml_file;
 pub mod usage;

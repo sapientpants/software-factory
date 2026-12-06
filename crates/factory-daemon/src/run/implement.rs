@@ -37,7 +37,7 @@ use factory_agent::session::{self, SessionId, Token};
 use factory_core::config::OperatorConfig;
 use factory_core::ecosystem::HostTriple;
 use factory_core::engine::{
-    self, ActivityId, ActivityOutcome, Clock, Effect, Event, Rest, Stage, State, Stop,
+    self, ActivityId, ActivityOutcome, Clock, Event, Rest, Stage, State, Stop,
 };
 use factory_core::implementer::{
     self, Feedback, FeedbackFile, Handoff, ImplementerResult, Status, check_result,
@@ -315,7 +315,7 @@ pub(super) async fn run(
         denied: ran.denied,
         ..report
     };
-    end(context, row, state, id, &dirs, ran, report)
+    end(context, row, state, id, &dirs, ran, report).await
 }
 
 /// What the stage execution is started with.
@@ -1162,8 +1162,10 @@ fn abandon(
 }
 
 /// Writes what the host keeps of the session, steps the engine on the end
-/// of the activity, and commits the end with the run row (ORCH-3, ORCH-10).
-fn end(
+/// of the activity, writes the report of a return or a stop into the status
+/// comment, and commits the end with the run row (ORCH-3, ORCH-10,
+/// ORCH-11).
+async fn end(
     context: &Context<'_>,
     mut row: RunRow,
     state: State,
@@ -1195,7 +1197,9 @@ fn end(
     let run = state
         .runs
         .get(&row.id)
+        .cloned()
         .ok_or("the engine lost the run of the session")?;
+    let kept = super::status::Kept::of(&row);
     // ORCH-10, step 1: the feedback, before the transaction that names it.
     let mut feedback_file = None;
     // A return with no feedback of the supervisor's or of the checks is that
@@ -1246,32 +1250,10 @@ fn end(
             "category": "infrastructure",
         });
     }
-    context
-        .store
-        .commit(
-            Transition::event(NewEvent {
-                run: row.id,
-                at: context.clock.now(),
-                kind: "activity_ended".to_owned(),
-                detail: detail.to_string(),
-            })
-            .with_activity(ActivityWrite::End {
-                id,
-                end: ActivityEnd {
-                    at: context.clock.now(),
-                    outcome: ran.outcome.clone(),
-                    usage: ran.usage,
-                    chain_digest: ran.chain_digest.clone(),
-                },
-            })
-            .with_run(RunWrite::Update(row.clone())),
-        )
-        .map_err(|error| error.to_string())?;
-    let next = effects.iter().find_map(|effect| match effect {
-        Effect::StartActivity { stage, .. } => Some(*stage),
-        _ => None,
-    });
-    match (run.rest, next) {
+    // The next stage, which `go_on` starts: a run at rest stays in
+    // `implement`.
+    let next = run.rest.is_none().then_some(run.stage);
+    let outcome = match (run.rest, next) {
         (Some(Rest::Returned), _) => {
             let cause = engine::session_return(&ran.outcome)
                 .ok_or("the engine returned the run for no cause")?;
@@ -1318,7 +1300,40 @@ fn end(
             "the engine left the run at the stage `{}`, at rest as {rest:?}",
             run.stage.name()
         )),
-    }
+    }?;
+    // ORCH-10, step 2, and ORCH-11: the report, before the transaction.
+    let outcome = if matches!(run.rest, Some(Rest::Returned | Rest::Stopped(_))) {
+        let (outcome, written) =
+            super::status::reported(context, &mut row, kept, state, effects, outcome).await?;
+        if let Some(written) = written {
+            detail["status_comment"] = written;
+        }
+        outcome
+    } else {
+        outcome
+    };
+    context
+        .store
+        .commit(
+            Transition::event(NewEvent {
+                run: row.id,
+                at: context.clock.now(),
+                kind: "activity_ended".to_owned(),
+                detail: detail.to_string(),
+            })
+            .with_activity(ActivityWrite::End {
+                id,
+                end: ActivityEnd {
+                    at: context.clock.now(),
+                    outcome: ran.outcome.clone(),
+                    usage: ran.usage,
+                    chain_digest: ran.chain_digest.clone(),
+                },
+            })
+            .with_run(RunWrite::Update(row.clone())),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(outcome)
 }
 
 /// The name of an outcome, as the journal records it.

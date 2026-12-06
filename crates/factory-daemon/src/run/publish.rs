@@ -44,7 +44,10 @@ use factory_store::{NewEvent, RunRow, RunWrite, Store as _, Transition};
 use serde_json::{Value, json};
 
 use super::implement::{Context, RunDir};
-use super::{Halt, Outcome, Published, WriteStop, Written, decode, deterministic, run_id_text};
+use super::{
+    Halt, Outcome, Published, WriteStop, Written, decode, deterministic, outcome_text, run_id_text,
+    status,
+};
 use crate::failpoint;
 
 /// The user name of an installation token in git's protocol.
@@ -93,6 +96,24 @@ pub(super) async fn run(
                 created = made;
                 written
             }
+            // The marker of `ci`, with the head and the pull request, or the
+            // report of a stop as the last error (5.4, ORCH-11).
+            Write::UpdateStatusComment => {
+                let run = state
+                    .runs
+                    .get(&row.id)
+                    .cloned()
+                    .ok_or("the engine lost the run of the publish")?;
+                let last_error = match run.rest {
+                    Some(Rest::Stopped(_)) => {
+                        let outcome = ended(context, &row, &run, stop.clone(), created)?;
+                        let target = format!("{}#{}", context.repository, row.issue.number);
+                        Some(outcome_text(&target, &outcome))
+                    }
+                    _ => None,
+                };
+                status::make(context, &mut row, &run, &write, last_error.as_deref()).await?
+            }
             other => {
                 return Err(format!(
                     "the engine asked for {other:?} at `publish`, which this build does not make"
@@ -134,7 +155,9 @@ pub(super) async fn run(
                 .with_run(RunWrite::Update(row.clone())),
             )
             .map_err(|error| error.to_string())?;
-        if written.stop.is_some() {
+        // The first stop is the one reported: a write of the status comment
+        // that fails after it keeps it (ORCH-11).
+        if stop.is_none() {
             stop = written.stop;
         }
     }
@@ -142,8 +165,20 @@ pub(super) async fn run(
         .runs
         .get(&row.id)
         .ok_or("the engine lost the run of the publish")?;
+    ended(context, &row, run, stop, created)
+}
+
+/// Where the run of `row`, whose engine is `run`, stands after the writes of
+/// `publish`, with `stop`, what stopped it where a write failed.
+fn ended(
+    context: &Context<'_>,
+    row: &RunRow,
+    run: &engine::Run,
+    stop: Option<WriteStop>,
+    created: bool,
+) -> Result<Outcome, String> {
     match (run.rest, stop) {
-        (Some(Rest::Published), _) => published(context, &row, true, created),
+        (Some(Rest::Published), _) => published(context, row, true, created),
         (Some(Rest::Stopped(Stop::Hit)), _) => Ok(Outcome::Halted {
             run: row.id,
             stage: run.stage,

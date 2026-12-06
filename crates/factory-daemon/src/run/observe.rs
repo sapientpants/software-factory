@@ -15,13 +15,15 @@
 //!   the claim's (8.2). A head that is `base_sha`, the head last pushed or
 //!   the candidate of the row is the factory's own; any other, or none, is a
 //!   foreign commit.
-//! - **The answer.** A merged pull request: the run enters `done`, with the
-//!   writes that M1a has built, which are none. A closed issue or
-//!   `state:triage`: the cancel, which closes the pull request and takes
-//!   the state label that the run had set, each write under its key of 8.5
-//!   and with its result committed with the row (ORCH-7); the row is
-//!   `cancelled` once both have their results. A row that stops: the run
-//!   keeps its stage (ORCH-11). `state:ready` on the run is removed and
+//! - **The answer.** A merged pull request: the run enters `done`, and the
+//!   final status comment, whose marker is `done`, is its write (GH-4). A
+//!   closed issue or `state:triage`: the cancel, which closes the pull
+//!   request, takes the state label that the run had set and writes the
+//!   final status comment, whose marker is `cancelled`, each write under its
+//!   key of 8.5 and with its result committed with the row (ORCH-7); the row
+//!   is `cancelled` once every write has its result. A row that stops: the
+//!   run keeps its stage, and the report goes into the status comment as its
+//!   last error (ORCH-11). `state:ready` on the run is removed and
 //!   ignored. Otherwise the run goes on at the start of its recorded stage,
 //!   which is [`super::go_on`]'s; a run that a hit stopped reports it there
 //!   (SEC-13).
@@ -29,7 +31,8 @@
 use std::collections::VecDeque;
 
 use factory_core::engine::{
-    self, CancelCause, Clock, Effect, Event, Observation, RunId, RunStatus, Sha, State, Stop, Write,
+    self, CancelCause, Clock, Effect, Event, Observation, Rest, RunId, RunStatus, Sha, Stage,
+    State, Stop, Write,
 };
 use factory_core::labels::{HOLD, IN_PROGRESS, IN_REVIEW, NEEDS_HUMAN, READY, RESTART, TRIAGE};
 use factory_core::readiness::is_class;
@@ -41,7 +44,10 @@ use factory_github::reads::work_branch;
 use factory_store::{NewEvent, RunRow, RunWrite, SqliteStore, Store as _, Transition};
 use serde_json::{Value, json};
 
-use super::{Found, Outcome, Written, claimed_classes, deterministic, engine_config, engine_run};
+use super::{
+    Found, Outcome, WriteStop, Written, claimed_classes, deterministic, engine_config, engine_run,
+    outcome_text, status,
+};
 use crate::failpoint;
 
 /// The state labels that a run sets: `state:in-progress` from its claim,
@@ -252,6 +258,34 @@ impl Settling<'_> {
                     written
                 }
                 Write::ClosePullRequest => self.close(&row).await?,
+                Write::UpdateStatusComment => {
+                    let now = engine_run(&state)?;
+                    let stopped =
+                        matches!(now.rest, Some(Rest::Stopped(stopped)) if stopped != Stop::Hit);
+                    let last_error = if stopped {
+                        // ORCH-11: the report of the stop, as its last error.
+                        let outcome =
+                            stopped_outcome(&row, &now, stop.clone(), (&read, &observed, &claimed));
+                        let target = format!("{}#{}", self.repository, row.issue.number);
+                        outcome.map(|outcome| outcome_text(&target, &outcome))
+                    } else if now.cancelling || now.stage == Stage::Done {
+                        // GH-4: the final status comment.
+                        None
+                    } else {
+                        // The write of a stage that goes on is `go_on`'s, as
+                        // is the report of a hit (SEC-13).
+                        continue;
+                    };
+                    status::write_comment(
+                        self.app,
+                        self.repository,
+                        &mut row,
+                        &now,
+                        &write,
+                        (last_error.as_deref(), true),
+                    )
+                    .await?
+                }
                 _ => continue,
             };
             let (next, more) = engine::step(
@@ -275,7 +309,7 @@ impl Settling<'_> {
                 detail.extend(more);
             }
             self.commit(&row, "write_completed", detail)?;
-            if written.stop.is_some() {
+            if stop.is_none() {
                 stop = written.stop;
             }
         }
@@ -315,43 +349,14 @@ impl Settling<'_> {
             }
             RunStatus::Active => {}
         }
-        let found = match now.rest {
-            Some(engine::Rest::Stopped(Stop::WriteFailed)) => {
-                return Ok(stop.map(|stop| Outcome::Stopped {
-                    run,
-                    stage: row.stage,
-                    status: row.status,
-                    stop,
-                }));
-            }
-            Some(engine::Rest::Stopped(Stop::NeedsHumanApplied)) => Found::NeedsHuman,
-            Some(engine::Rest::Stopped(Stop::Hold)) => Found::Hold,
-            Some(engine::Rest::Stopped(Stop::Restart)) => Found::Restart,
-            Some(engine::Rest::Stopped(Stop::SpecChanged))
-                if observed.contains(&Observation::LabelsChanged) =>
-            {
-                Found::Classes {
-                    claimed: sorted(&claimed),
-                    carried: carried_classes(&read.issue),
-                }
-            }
-            Some(engine::Rest::Stopped(Stop::SpecChanged)) => Found::TitleOrBody,
-            Some(engine::Rest::Stopped(Stop::PullRequestClosed)) => Found::PullRequestClosed {
-                number: row.pull_request.unwrap_or_default(),
-            },
-            Some(engine::Rest::Stopped(Stop::ForeignCommit)) => Found::ForeignCommit {
-                branch: work_branch(row.issue.number),
-                sha: read.head,
-            },
-            // A hit, or no row that stops: `go_on` starts the stage or
-            // reports the hit (SEC-13).
-            _ => return Ok(None),
-        };
-        Ok(Some(Outcome::Found {
-            run,
-            stage: row.stage,
-            found,
-        }))
+        // A hit, or no row that stops: `go_on` starts the stage or reports
+        // the hit (SEC-13).
+        Ok(stopped_outcome(
+            &row,
+            &now,
+            stop,
+            (&read, &observed, &claimed),
+        ))
     }
 
     /// Commits an event of `kind` with `detail`, and the row.
@@ -404,6 +409,51 @@ impl Settling<'_> {
         failpoint::hit("close-pull-request");
         Ok(Written::succeeded(json!({ "pull_request": number })))
     }
+}
+
+/// The outcome of the run of `row`, whose engine is `now`, where it stopped
+/// for a row of 7.7 or for `stop`, a write that failed: `None` for a run
+/// that goes on or that a hit stopped.
+fn stopped_outcome(
+    row: &RunRow,
+    now: &engine::Run,
+    stop: Option<WriteStop>,
+    (read, observed, claimed): (&Read, &[Observation], &[String]),
+) -> Option<Outcome> {
+    let Some(Rest::Stopped(stopped)) = now.rest else {
+        return None;
+    };
+    let found = match stopped {
+        Stop::WriteFailed => {
+            return stop.map(|stop| Outcome::Stopped {
+                run: row.id,
+                stage: row.stage,
+                status: row.status,
+                stop,
+            });
+        }
+        Stop::NeedsHumanApplied => Found::NeedsHuman,
+        Stop::Hold => Found::Hold,
+        Stop::Restart => Found::Restart,
+        Stop::SpecChanged if observed.contains(&Observation::LabelsChanged) => Found::Classes {
+            claimed: sorted(claimed),
+            carried: carried_classes(&read.issue),
+        },
+        Stop::SpecChanged => Found::TitleOrBody,
+        Stop::PullRequestClosed => Found::PullRequestClosed {
+            number: row.pull_request.unwrap_or_default(),
+        },
+        Stop::ForeignCommit => Found::ForeignCommit {
+            branch: work_branch(row.issue.number),
+            sha: read.head.clone(),
+        },
+        _ => return None,
+    };
+    Some(Outcome::Found {
+        run: row.id,
+        stage: row.stage,
+        found,
+    })
 }
 
 fn reviews_json(reviews: &[Review]) -> Value {

@@ -1,7 +1,7 @@
 //! `sf run <owner/repo#n>` (CLI-3, 8.8), as far as this build has made it:
-//! the start of ORCH-8, the claim (8.2) without its status comment, which
-//! is M1b's (ORCH-7), and the stages of M1a's pipeline to `publish`. It is the first join of the engine, the store and the
-//! GitHub adapter.
+//! the start of ORCH-8, the claim (8.2) with its status comment (5.4), and
+//! the stages of M1a's pipeline to `publish`. It is the first join of the
+//! engine, the store and the GitHub adapter.
 //!
 //! - Before anything else the value of the subscription token is read, and
 //!   a value that is too short ends the command (SEC-13).
@@ -38,7 +38,7 @@
 //! - Step 2 inserts the run row with what the claim read, in one transaction
 //!   with its event (ORCH-3, ORCH-6). The run's state is the engine's: the row
 //!   is made from what [`engine::step`] makes of [`Event::Claim`].
-//! - Steps 3 and 4 are the writes that [`engine::step`] returns, each made
+//! - Steps 3 to 5 are the writes that [`engine::step`] returns, each made
 //!   by `sf run` itself in the order returned, through the serial queue of
 //!   GH-13 and under its key of 8.5, with no outbox (ORCH-7). The attempt of
 //!   the create is on the row before the create is sent. The result of each
@@ -47,6 +47,11 @@
 //!   result. A Transient failure that the gateway's retries did not end
 //!   reaches no engine (8.6): the command ends, the row keeps `claim`, and
 //!   the next `sf run` completes the claim.
+//! - The status comment is edited in place at the start of each stage,
+//!   before its stage execution starts, at `ci`, at each return and stop,
+//!   whose report it takes as its last error before the transaction that
+//!   commits it, and when the run ends, as its module `status` says (GH-4,
+//!   ORCH-10, ORCH-11).
 //!
 //! A claim that is complete leaves the run at `implement`, and `sf run` goes
 //! on there in the same invocation, as it does on a run of the store at
@@ -136,6 +141,7 @@ mod integrity;
 mod observe;
 mod publish;
 pub mod reap;
+mod status;
 mod verify;
 
 use implement::Sessions;
@@ -537,336 +543,7 @@ impl Report {
                 other.stage.name(),
             );
         }
-        let target = &self.target;
-        match &self.outcome {
-            Outcome::Refused(why) | Outcome::Failed(why) => {
-                let _ = writeln!(text, "sf run: {why}");
-            }
-            Outcome::Ended(ended) => {
-                let _ = writeln!(
-                    text,
-                    "sf run: {target} is not claimed: {}",
-                    ended.headline()
-                );
-                for item in ended.items() {
-                    let _ = writeln!(text, "  - {}", item.text);
-                }
-                if let Some(way_on) = ended.way_on() {
-                    let _ = writeln!(text, "{way_on}");
-                }
-            }
-            Outcome::Claimed { run, stage, branch } => {
-                let _ = writeln!(
-                    text,
-                    "sf run: {target} is claimed as run {}: the ref `{branch}` is created and \
-                     the issue carries `state:in-progress`. The run stands at the stage `{}`, \
-                     whose session this build does not start, so it stops here.",
-                    run_id_text(*run),
-                    stage.name(),
-                );
-            }
-            Outcome::Stopped {
-                run, stage, stop, ..
-            } => {
-                let _ = writeln!(text, "sf run: {}", stop.headline(target, *run, *stage));
-                for item in stop.items() {
-                    let _ = writeln!(text, "  - {}", item.text);
-                }
-                let _ = writeln!(text, "{}", stop.way_on());
-            }
-            Outcome::Exists { run, stage } => {
-                let _ = writeln!(
-                    text,
-                    "sf run: {target} has the non-terminal run {}, at the stage `{}`, so nothing \
-                     is claimed anew. Going on from that stage is not built.",
-                    run_id_text(*run),
-                    stage.name(),
-                );
-            }
-            Outcome::Implemented {
-                run,
-                stage,
-                summary,
-                session,
-            } => {
-                let _ = writeln!(
-                    text,
-                    "sf run: the session of run {} of {target} ended with the status `success`. \
-                     The run stands at the stage `{}`, which this build does not start, so it \
-                     stops here.",
-                    run_id_text(*run),
-                    stage.name(),
-                );
-                let _ = writeln!(text, "  summary: {}", summary.escape_debug());
-                session_lines(&mut text, session);
-            }
-            Outcome::Published {
-                run,
-                stage,
-                published,
-                verified,
-            } => {
-                let run = run_id_text(*run);
-                if let Some(verified) = verified {
-                    verified_lines(&mut text, target, &run, verified);
-                }
-                let number = published.pull_request;
-                if published.now {
-                    let made = if published.created {
-                        "created"
-                    } else {
-                        "found open, and wrote its body again"
-                    };
-                    let _ = writeln!(
-                        text,
-                        "sf run: run {run} of {target} is published: the candidate is pushed to \
-                         `{}`, and the draft pull request #{number} is {made} (9.4).",
-                        published.branch,
-                    );
-                } else {
-                    let _ = writeln!(
-                        text,
-                        "sf run: run {run} of {target} is published already: the draft pull \
-                         request #{number} of `{}`.",
-                        published.branch,
-                    );
-                }
-                let _ = writeln!(text, "  pull request: {}", published.url);
-                if let Some(head) = &published.head {
-                    let _ = writeln!(text, "  head: {}", head.0);
-                }
-                let _ = writeln!(
-                    text,
-                    "The run stands at the stage `{}`, where this build ends its pipeline \
-                     (ORCH-12).",
-                    stage.name(),
-                );
-            }
-            Outcome::Returned {
-                run,
-                cause,
-                feedback,
-                session,
-            } => {
-                let _ = write!(
-                    text,
-                    "sf run: run {} of {target} returned to the stage `implement`: {} (ORCH-10).",
-                    run_id_text(*run),
-                    return_text(*cause),
-                );
-                if matches!(cause, Return::IntegrityFailed | Return::VerifyFailed) {
-                    let _ = write!(text, " The candidate is not published.");
-                } else if session.is_some() {
-                    let _ = write!(text, " Nothing of the session is captured.");
-                }
-                let _ = writeln!(text);
-                let _ = writeln!(text, "  feedback: {}", feedback.display());
-                if let Some(session) = session {
-                    session_lines(&mut text, session);
-                }
-                let _ = writeln!(
-                    text,
-                    "Run `sf run` again to start a fresh session with this feedback in its \
-                     handoff (ORCH-10)."
-                );
-            }
-            Outcome::Finished {
-                run,
-                pull_request,
-                head,
-                foreign_merge,
-            } => {
-                let _ = writeln!(
-                    text,
-                    "sf run: the pull request #{pull_request} of run {} of {target} is merged, and \
-                     the run is done (7.7, ORCH-9).",
-                    run_id_text(*run),
-                );
-                if let Some(head) = head {
-                    let _ = writeln!(text, "  merged head: {}", head.0);
-                }
-                if *foreign_merge {
-                    let _ = writeln!(
-                        text,
-                        "  The merged head is not the one that the factory pushed (foreign-merge)."
-                    );
-                }
-            }
-            Outcome::Cancelled {
-                run,
-                stage,
-                cause,
-                pull_request,
-                removed,
-            } => {
-                let why = match cause {
-                    CancelCause::IssueClosed => "the issue is closed",
-                    CancelCause::TriageApplied => "the issue carries `state:triage`",
-                };
-                let _ = writeln!(
-                    text,
-                    "sf run: run {} of {target} is cancelled at the stage `{}`: {why} (7.7, \
-                     ORCH-9).",
-                    run_id_text(*run),
-                    stage.name(),
-                );
-                if let Some(number) = pull_request {
-                    let _ = writeln!(text, "  closed: pull request #{number}");
-                }
-                for label in removed {
-                    let _ = writeln!(text, "  removed: `{label}`");
-                }
-                let _ = writeln!(
-                    text,
-                    "To have the issue worked on again, apply `state:ready` and run `sf run` once \
-                     more: the claim takes the branch that this run left (ORCH-9, 8.2)."
-                );
-            }
-            Outcome::Found { run, stage, found } => {
-                let _ = writeln!(
-                    text,
-                    "sf run: run {} of {target} stops at the stage `{}`: {} The run keeps its \
-                     stage (ORCH-9, ORCH-11).",
-                    run_id_text(*run),
-                    stage.name(),
-                    found.headline(),
-                );
-                for item in found.items() {
-                    let _ = writeln!(text, "  - {}", item.text);
-                }
-                let _ = writeln!(text, "{}", found.way_on());
-            }
-            Outcome::Interrupted { run, stage, seq } => {
-                let _ = write!(text, "sf run: interrupted by SIGINT or SIGTERM (19.3)");
-                if let Some(seq) = seq {
-                    let _ = write!(
-                        text,
-                        ": stage execution {seq} was stopped by the stop sequence (AG-12) and is \
-                         recorded as ended"
-                    );
-                }
-                let _ = writeln!(text, ".");
-                if let (Some(run), Some(stage)) = (run, stage) {
-                    let _ = writeln!(
-                        text,
-                        "Run {} of {target} keeps the stage `{}`. Run `sf run` again to start it \
-                         over (ORCH-8).",
-                        run_id_text(*run),
-                        stage.name(),
-                    );
-                }
-            }
-            Outcome::Halted { run, stage, halt } => {
-                let run = run_id_text(*run);
-                match halt {
-                    Halt::SetupFailed { command, how, log } => {
-                        let _ = writeln!(
-                            text,
-                            "sf run: run {run} of {target} stops at the stage `{}`: the setup \
-                             command {:?} failed: {how} (WS-4). The run keeps its stage \
-                             (ORCH-11).",
-                            stage.name(),
-                            command,
-                        );
-                        let _ = writeln!(text, "  setup log: {}", log.display());
-                        let _ = writeln!(
-                            text,
-                            "Remove the cause where there is one, and run `sf run` again \
-                             (ORCH-11)."
-                        );
-                    }
-                    Halt::NeedsHuman { questions, session } => {
-                        let _ = writeln!(
-                            text,
-                            "sf run: run {run} of {target} stops at the stage `{}`: the session \
-                             returned the status `needs_human` (7.5). The run keeps its stage \
-                             (ORCH-11). Its questions:",
-                            stage.name(),
-                        );
-                        for question in questions {
-                            let _ = writeln!(text, "  - {}", question.escape_debug());
-                        }
-                        session_lines(&mut text, session);
-                        let _ = writeln!(
-                            text,
-                            "Answer by editing the issue, then cancel the run and approve the \
-                             issue again (ORCH-11)."
-                        );
-                    }
-                    Halt::CaptureTimedOut { seconds } => {
-                        let _ = writeln!(
-                            text,
-                            "sf run: run {run} of {target} stops at the stage `{}`: the staging \
-                             step of the capture ran into its timeout of {seconds} s, and the \
-                             activity is abandoned (9.4). The run keeps its stage (ORCH-11).",
-                            stage.name(),
-                        );
-                        let _ =
-                            writeln!(text, "Run `sf run` again: `capture` starts over (ORCH-11).");
-                    }
-                    Halt::CouldNotRun { error } => {
-                        let _ = writeln!(
-                            text,
-                            "sf run: run {run} of {target} stops at the stage `{}`: it could not \
-                             run: {error} (8.6). The run keeps its stage (ORCH-11).",
-                            stage.name(),
-                        );
-                        let _ =
-                            writeln!(text, "Remove the cause, and run `sf run` again (ORCH-11).");
-                    }
-                    Halt::Hit { places } => {
-                        let _ = writeln!(
-                            text,
-                            "sf run: run {run} of {target} stops at the stage `{}`: the \
-                             literal-token scan found the value of the subscription token (SEC-13). \
-                             {} No stage of this run starts again. Where it was found:",
-                            stage.name(),
-                            if *stage == Stage::Publish {
-                                "The candidate is pushed and holds no hit; the write that holds \
-                                 the value is not made."
-                            } else {
-                                "Nothing is pushed."
-                            },
-                        );
-                        for place in places {
-                            let _ = writeln!(text, "  - {place}");
-                        }
-                        let _ = writeln!(
-                            text,
-                            "Cancel the run and approve the issue again, and keep the token in \
-                             its file (SEC-13, D-56)."
-                        );
-                    }
-                    Halt::WorkflowChange {
-                        candidate,
-                        host_git,
-                        paths,
-                    } => {
-                        let _ = writeln!(
-                            text,
-                            "sf run: run {run} of {target} stops at the stage `{}`: the candidate \
-                             changes a workflow, which the App cannot push, in a `type:ci` issue \
-                             (11.3). The run keeps its stage (ORCH-11). The workflow paths:",
-                            stage.name(),
-                        );
-                        for path in paths {
-                            let _ = writeln!(text, "  - {path}");
-                        }
-                        let _ = writeln!(
-                            text,
-                            "  candidate: {} in {}",
-                            candidate.0,
-                            host_git.display()
-                        );
-                        let _ = writeln!(
-                            text,
-                            "Commit the workflow by hand, then cancel the run and approve the \
-                             issue again (ORCH-11)."
-                        );
-                    }
-                }
-            }
-        }
+        text.push_str(&outcome_text(&self.target, &self.outcome));
         text
     }
 
@@ -1124,6 +801,341 @@ impl Report {
 
 /// The lines of what this `sf run` made before it published: the capture,
 /// the integrity check and the verify.
+/// What the report says of `outcome`, for the issue `target`: the text that
+/// the status comment also takes as its last error, for a return and a stop
+/// (5.4, ORCH-10, ORCH-11).
+pub(crate) fn outcome_text(target: &str, outcome: &Outcome) -> String {
+    let mut text = String::new();
+    match outcome {
+        Outcome::Refused(why) | Outcome::Failed(why) => {
+            let _ = writeln!(text, "sf run: {why}");
+        }
+        Outcome::Ended(ended) => {
+            let _ = writeln!(
+                text,
+                "sf run: {target} is not claimed: {}",
+                ended.headline()
+            );
+            for item in ended.items() {
+                let _ = writeln!(text, "  - {}", item.text);
+            }
+            if let Some(way_on) = ended.way_on() {
+                let _ = writeln!(text, "{way_on}");
+            }
+        }
+        Outcome::Claimed { run, stage, branch } => {
+            let _ = writeln!(
+                text,
+                "sf run: {target} is claimed as run {}: the ref `{branch}` is created and \
+                 the issue carries `state:in-progress`. The run stands at the stage `{}`, \
+                 whose session this build does not start, so it stops here.",
+                run_id_text(*run),
+                stage.name(),
+            );
+        }
+        Outcome::Stopped {
+            run, stage, stop, ..
+        } => {
+            let _ = writeln!(text, "sf run: {}", stop.headline(target, *run, *stage));
+            for item in stop.items() {
+                let _ = writeln!(text, "  - {}", item.text);
+            }
+            let _ = writeln!(text, "{}", stop.way_on());
+        }
+        Outcome::Exists { run, stage } => {
+            let _ = writeln!(
+                text,
+                "sf run: {target} has the non-terminal run {}, at the stage `{}`, so nothing \
+                 is claimed anew. Going on from that stage is not built.",
+                run_id_text(*run),
+                stage.name(),
+            );
+        }
+        Outcome::Implemented {
+            run,
+            stage,
+            summary,
+            session,
+        } => {
+            let _ = writeln!(
+                text,
+                "sf run: the session of run {} of {target} ended with the status `success`. \
+                 The run stands at the stage `{}`, which this build does not start, so it \
+                 stops here.",
+                run_id_text(*run),
+                stage.name(),
+            );
+            let _ = writeln!(text, "  summary: {}", summary.escape_debug());
+            session_lines(&mut text, session);
+        }
+        Outcome::Published {
+            run,
+            stage,
+            published,
+            verified,
+        } => {
+            let run = run_id_text(*run);
+            if let Some(verified) = verified {
+                verified_lines(&mut text, target, &run, verified);
+            }
+            let number = published.pull_request;
+            if published.now {
+                let made = if published.created {
+                    "created"
+                } else {
+                    "found open, and wrote its body again"
+                };
+                let _ = writeln!(
+                    text,
+                    "sf run: run {run} of {target} is published: the candidate is pushed to \
+                     `{}`, and the draft pull request #{number} is {made} (9.4).",
+                    published.branch,
+                );
+            } else {
+                let _ = writeln!(
+                    text,
+                    "sf run: run {run} of {target} is published already: the draft pull \
+                     request #{number} of `{}`.",
+                    published.branch,
+                );
+            }
+            let _ = writeln!(text, "  pull request: {}", published.url);
+            if let Some(head) = &published.head {
+                let _ = writeln!(text, "  head: {}", head.0);
+            }
+            let _ = writeln!(
+                text,
+                "The run stands at the stage `{}`, where this build ends its pipeline \
+                 (ORCH-12).",
+                stage.name(),
+            );
+        }
+        Outcome::Returned {
+            run,
+            cause,
+            feedback,
+            session,
+        } => {
+            let _ = write!(
+                text,
+                "sf run: run {} of {target} returned to the stage `implement`: {} (ORCH-10).",
+                run_id_text(*run),
+                return_text(*cause),
+            );
+            if matches!(cause, Return::IntegrityFailed | Return::VerifyFailed) {
+                let _ = write!(text, " The candidate is not published.");
+            } else if session.is_some() {
+                let _ = write!(text, " Nothing of the session is captured.");
+            }
+            let _ = writeln!(text);
+            let _ = writeln!(text, "  feedback: {}", feedback.display());
+            if let Some(session) = session {
+                session_lines(&mut text, session);
+            }
+            let _ = writeln!(
+                text,
+                "Run `sf run` again to start a fresh session with this feedback in its \
+                 handoff (ORCH-10)."
+            );
+        }
+        Outcome::Finished {
+            run,
+            pull_request,
+            head,
+            foreign_merge,
+        } => {
+            let _ = writeln!(
+                text,
+                "sf run: the pull request #{pull_request} of run {} of {target} is merged, and \
+                 the run is done (7.7, ORCH-9).",
+                run_id_text(*run),
+            );
+            if let Some(head) = head {
+                let _ = writeln!(text, "  merged head: {}", head.0);
+            }
+            if *foreign_merge {
+                let _ = writeln!(
+                    text,
+                    "  The merged head is not the one that the factory pushed (foreign-merge)."
+                );
+            }
+        }
+        Outcome::Cancelled {
+            run,
+            stage,
+            cause,
+            pull_request,
+            removed,
+        } => {
+            let why = match cause {
+                CancelCause::IssueClosed => "the issue is closed",
+                CancelCause::TriageApplied => "the issue carries `state:triage`",
+            };
+            let _ = writeln!(
+                text,
+                "sf run: run {} of {target} is cancelled at the stage `{}`: {why} (7.7, \
+                 ORCH-9).",
+                run_id_text(*run),
+                stage.name(),
+            );
+            if let Some(number) = pull_request {
+                let _ = writeln!(text, "  closed: pull request #{number}");
+            }
+            for label in removed {
+                let _ = writeln!(text, "  removed: `{label}`");
+            }
+            let _ = writeln!(
+                text,
+                "To have the issue worked on again, apply `state:ready` and run `sf run` once \
+                 more: the claim takes the branch that this run left (ORCH-9, 8.2)."
+            );
+        }
+        Outcome::Found { run, stage, found } => {
+            let _ = writeln!(
+                text,
+                "sf run: run {} of {target} stops at the stage `{}`: {} The run keeps its \
+                 stage (ORCH-9, ORCH-11).",
+                run_id_text(*run),
+                stage.name(),
+                found.headline(),
+            );
+            for item in found.items() {
+                let _ = writeln!(text, "  - {}", item.text);
+            }
+            let _ = writeln!(text, "{}", found.way_on());
+        }
+        Outcome::Interrupted { run, stage, seq } => {
+            let _ = write!(text, "sf run: interrupted by SIGINT or SIGTERM (19.3)");
+            if let Some(seq) = seq {
+                let _ = write!(
+                    text,
+                    ": stage execution {seq} was stopped by the stop sequence (AG-12) and is \
+                     recorded as ended"
+                );
+            }
+            let _ = writeln!(text, ".");
+            if let (Some(run), Some(stage)) = (run, stage) {
+                let _ = writeln!(
+                    text,
+                    "Run {} of {target} keeps the stage `{}`. Run `sf run` again to start it \
+                     over (ORCH-8).",
+                    run_id_text(*run),
+                    stage.name(),
+                );
+            }
+        }
+        Outcome::Halted { run, stage, halt } => {
+            let run = run_id_text(*run);
+            match halt {
+                Halt::SetupFailed { command, how, log } => {
+                    let _ = writeln!(
+                        text,
+                        "sf run: run {run} of {target} stops at the stage `{}`: the setup \
+                         command {:?} failed: {how} (WS-4). The run keeps its stage \
+                         (ORCH-11).",
+                        stage.name(),
+                        command,
+                    );
+                    let _ = writeln!(text, "  setup log: {}", log.display());
+                    let _ = writeln!(
+                        text,
+                        "Remove the cause where there is one, and run `sf run` again \
+                         (ORCH-11)."
+                    );
+                }
+                Halt::NeedsHuman { questions, session } => {
+                    let _ = writeln!(
+                        text,
+                        "sf run: run {run} of {target} stops at the stage `{}`: the session \
+                         returned the status `needs_human` (7.5). The run keeps its stage \
+                         (ORCH-11). Its questions:",
+                        stage.name(),
+                    );
+                    for question in questions {
+                        let _ = writeln!(text, "  - {}", question.escape_debug());
+                    }
+                    session_lines(&mut text, session);
+                    let _ = writeln!(
+                        text,
+                        "Answer by editing the issue, then cancel the run and approve the \
+                         issue again (ORCH-11)."
+                    );
+                }
+                Halt::CaptureTimedOut { seconds } => {
+                    let _ = writeln!(
+                        text,
+                        "sf run: run {run} of {target} stops at the stage `{}`: the staging \
+                         step of the capture ran into its timeout of {seconds} s, and the \
+                         activity is abandoned (9.4). The run keeps its stage (ORCH-11).",
+                        stage.name(),
+                    );
+                    let _ = writeln!(text, "Run `sf run` again: `capture` starts over (ORCH-11).");
+                }
+                Halt::CouldNotRun { error } => {
+                    let _ = writeln!(
+                        text,
+                        "sf run: run {run} of {target} stops at the stage `{}`: it could not \
+                         run: {error} (8.6). The run keeps its stage (ORCH-11).",
+                        stage.name(),
+                    );
+                    let _ = writeln!(text, "Remove the cause, and run `sf run` again (ORCH-11).");
+                }
+                Halt::Hit { places } => {
+                    let _ = writeln!(
+                        text,
+                        "sf run: run {run} of {target} stops at the stage `{}`: the \
+                         literal-token scan found the value of the subscription token (SEC-13). \
+                         {} No stage of this run starts again. Where it was found:",
+                        stage.name(),
+                        if *stage == Stage::Publish {
+                            "The candidate is pushed and holds no hit; the write that holds \
+                             the value is not made."
+                        } else {
+                            "Nothing is pushed."
+                        },
+                    );
+                    for place in places {
+                        let _ = writeln!(text, "  - {place}");
+                    }
+                    let _ = writeln!(
+                        text,
+                        "Cancel the run and approve the issue again, and keep the token in \
+                         its file (SEC-13, D-56)."
+                    );
+                }
+                Halt::WorkflowChange {
+                    candidate,
+                    host_git,
+                    paths,
+                } => {
+                    let _ = writeln!(
+                        text,
+                        "sf run: run {run} of {target} stops at the stage `{}`: the candidate \
+                         changes a workflow, which the App cannot push, in a `type:ci` issue \
+                         (11.3). The run keeps its stage (ORCH-11). The workflow paths:",
+                        stage.name(),
+                    );
+                    for path in paths {
+                        let _ = writeln!(text, "  - {path}");
+                    }
+                    let _ = writeln!(
+                        text,
+                        "  candidate: {} in {}",
+                        candidate.0,
+                        host_git.display()
+                    );
+                    let _ = writeln!(
+                        text,
+                        "Commit the workflow by hand, then cancel the run and approve the \
+                         issue again (ORCH-11)."
+                    );
+                }
+            }
+        }
+    }
+    text
+}
+
 fn verified_lines(text: &mut String, target: &str, run: &str, verified: &Verified) {
     let candidate = &verified.candidate.0;
     if let Some(captured) = &verified.captured {
@@ -2221,27 +2233,57 @@ async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, 
                 observed: Vec::new(),
             },
         );
+        let mut row = row;
+        let hit = |row: &RunRow| Outcome::Halted {
+            run,
+            stage: row.stage,
+            halt: Halt::Hit {
+                places: row
+                    .hit
+                    .as_deref()
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
+            },
+        };
+        // SEC-13: a run that a hit stopped never goes on. Its status comment
+        // holds the report since the stop (GH-4), so nothing is written.
+        if state.runs.get(&run).and_then(|run| run.rest) == Some(Rest::Stopped(engine::Stop::Hit)) {
+            let halted = hit(&row);
+            let (shown, outcome) =
+                status::report(context, &mut row, state, effects, halted).await?;
+            journal_status(context, &row, &shown)?;
+            return Ok(outcome);
+        }
+        // GH-4: the status comment shows the stage before its stage
+        // execution starts, or the rest at `ci`.
+        let shown = status::show(context, &mut row, state, effects).await?;
+        journal_status(context, &row, &shown)?;
+        let status::Shown {
+            state,
+            others: effects,
+            stop,
+            ..
+        } = shown;
+        let rest = state.runs.get(&run).and_then(|run| run.rest);
+        // A write of the comment that failed stops the run before its stage
+        // execution starts; one that the scan refused holds a hit.
+        if let Some(Rest::Stopped(_)) = rest {
+            return Ok(stop.map_or_else(
+                || hit(&row),
+                |stop| Outcome::Stopped {
+                    run,
+                    stage: row.stage,
+                    status: row.status,
+                    stop,
+                },
+            ));
+        }
         let started = effects.iter().find_map(|effect| match effect {
             Effect::StartActivity { id, stage } => Some((*id, *stage)),
             _ => None,
         });
-        let rest = state.runs.get(&run).and_then(|run| run.rest);
-        // SEC-13: a run that a hit stopped never goes on.
-        if rest == Some(Rest::Stopped(engine::Stop::Hit)) {
-            return Ok(Outcome::Halted {
-                run,
-                stage: row.stage,
-                halt: Halt::Hit {
-                    places: row
-                        .hit
-                        .as_deref()
-                        .unwrap_or_default()
-                        .lines()
-                        .map(str::to_owned)
-                        .collect(),
-                },
-            });
-        }
         if rest == Some(Rest::Published) {
             return publish::published(context, &row, false, false);
         }
@@ -2310,6 +2352,30 @@ async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, 
     }
 }
 
+/// Commits what the writes of the status comment that `shown` made came to,
+/// with the row, where it made any (ORCH-7).
+fn journal_status(
+    context: &implement::Context<'_>,
+    row: &RunRow,
+    shown: &status::Shown,
+) -> Result<(), String> {
+    if shown.detail.is_empty() {
+        return Ok(());
+    }
+    context
+        .store
+        .commit(
+            Transition::event(NewEvent {
+                run: row.id,
+                at: context.clock.now(),
+                kind: "write_completed".to_owned(),
+                detail: json!({ "writes": shown.detail }).to_string(),
+            })
+            .with_run(RunWrite::Update(row.clone())),
+        )
+        .map_err(|error| error.to_string())
+}
+
 /// A return of a gate after capture names the session whose work it
 /// returned, where this `sf run` ran it.
 fn with_session(outcome: &mut Outcome, captured: Option<Capture>) {
@@ -2341,8 +2407,8 @@ fn claiming(row: &RunRow) -> engine::Run {
 /// at `next_seq`: what the row holds of those stages. A row at
 /// `integrity`, `verify` or `publish` holds its candidate (ORCH-6), one that
 /// pushed holds the head that the factory last pushed, one that wrote its
-/// pull request holds its number, and one that a hit stopped records it
-/// (SEC-13). The feedback of a return is named on the row and read from its
+/// pull request holds its number, one that wrote its status comment holds
+/// its id, and one that a hit stopped records it (SEC-13). The feedback of a return is named on the row and read from its
 /// file (ORCH-10).
 fn engine_run(row: &RunRow, next_seq: u64) -> engine::Run {
     engine::Run {
@@ -2359,6 +2425,7 @@ fn engine_run(row: &RunRow, next_seq: u64) -> engine::Run {
         restarts: 0,
         abandoned: 0,
         activity: None,
+        starting: None,
         awaiting: None,
         awaited: None,
         queued: std::collections::VecDeque::new(),
@@ -2373,6 +2440,8 @@ fn engine_run(row: &RunRow, next_seq: u64) -> engine::Run {
         head: row.pushed_head.clone(),
         pushed: row.pushed_head.iter().cloned().collect(),
         pull_request: row.pull_request.is_some(),
+        status_comment: row.status_comment.is_some(),
+        returned_from: None,
         approval: None,
         reviews: std::collections::BTreeSet::new(),
         next_seq,
@@ -2480,7 +2549,12 @@ impl Claiming<'_> {
             let Effect::Write { id, write } = effect else {
                 continue;
             };
-            let written = self.make(&mut row, &write).await?;
+            let run = state
+                .runs
+                .get(&row.id)
+                .cloned()
+                .ok_or_else(|| "the engine lost the run of the claim".to_owned())?;
+            let written = self.make(&mut row, &run, &write).await?;
             let (next, more) = engine::step(
                 state,
                 Event::WriteCompleted {
@@ -2543,6 +2617,20 @@ impl Claiming<'_> {
                 status: run.status,
                 stop,
             }),
+            // SEC-13: a hit in the text of the status comment.
+            (Some(Rest::Stopped(engine::Stop::Hit)), None) => Ok(Outcome::Halted {
+                run: run.id,
+                stage: run.stage,
+                halt: Halt::Hit {
+                    places: row
+                        .hit
+                        .as_deref()
+                        .unwrap_or_default()
+                        .lines()
+                        .map(str::to_owned)
+                        .collect(),
+                },
+            }),
             (rest, _) => Err(format!(
                 "the engine left the run of the claim at the stage `{}`, at rest as {rest:?}",
                 run.stage.name()
@@ -2550,11 +2638,29 @@ impl Claiming<'_> {
         }
     }
 
-    /// Makes one write of the claim.
-    async fn make(&self, row: &mut RunRow, write: &Write) -> Result<Written, String> {
+    /// Makes one write of the claim, for the run of `row` whose engine is
+    /// `run`.
+    async fn make(
+        &self,
+        row: &mut RunRow,
+        run: &engine::Run,
+        write: &Write,
+    ) -> Result<Written, String> {
         match write {
             Write::CreateBranch { base_sha } => self.create_branch(row, base_sha).await,
             Write::SetState(PublicState::InProgress) => self.set_in_progress().await,
+            // Step 5 of 8.2, under its key of 8.5 (ORCH-7).
+            Write::CreateStatusComment => {
+                status::write_comment(
+                    self.app,
+                    self.repository,
+                    row,
+                    run,
+                    write,
+                    (None, self.replay),
+                )
+                .await
+            }
             other => Err(format!(
                 "the engine asked for {other:?} during the claim, which this build does not make"
             )),

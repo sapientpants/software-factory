@@ -1,7 +1,7 @@
 //! `sf run` killed with SIGKILL after each external write of `claim`, and
 //! run again (the row "One foreground run (M1)" of 19.4, ORCH-7): the next
-//! `sf run` completes the claim, and `fake-github` holds no second ref and
-//! no second label change (INV-7).
+//! `sf run` completes the claim, and `fake-github` holds no second ref, no
+//! second label change and no second status comment (INV-7, GH-5).
 //!
 //! This test binary has a harness of its own, so that it can also be the
 //! `sf run` that is killed: run with [`ROLE`] set, it runs the command on
@@ -26,6 +26,7 @@ use factory_core::engine::{
     Clock, IdGen, IssueKey, RepoId, Rounds, RunId, RunStatus, Sha, Stage, Timestamp,
 };
 use factory_core::labels::LABELS;
+use factory_core::status::Marker;
 use factory_daemon::failpoint;
 use factory_daemon::process::{Command, Line};
 use factory_daemon::run::{self, Inputs, Target};
@@ -132,7 +133,7 @@ fn main() -> ExitCode {
 }
 
 /// The tests, by name.
-const TESTS: [(&str, fn()); 4] = [
+const TESTS: [(&str, fn()); 5] = [
     (
         "killed_after_the_create_of_the_ref",
         killed_after_the_create_of_the_ref,
@@ -148,6 +149,10 @@ const TESTS: [(&str, fn()); 4] = [
     (
         "killed_after_a_label_is_removed",
         killed_after_a_label_is_removed,
+    ),
+    (
+        "killed_after_the_create_of_the_status_comment",
+        killed_after_the_create_of_the_status_comment,
     ),
 ];
 
@@ -327,7 +332,8 @@ impl World {
     }
 
     /// Kills `sf run` at `failpoint`, runs it again, and asserts that the
-    /// claim is complete with one ref and one change of each label.
+    /// claim is complete with one ref, one change of each label and one
+    /// status comment.
     fn killed_at(&self, failpoint: &str, removed: &[&str]) {
         assert_eq!(self.sf_run(Some(failpoint)), None);
         {
@@ -377,7 +383,26 @@ impl World {
             self.fake.issue_labels(SCRATCH, self.number),
             ["state:in-progress"]
         );
+        // One status comment, whose id the row holds (GH-5, 8.5).
+        let comments = self.fake.comments(SCRATCH, self.number);
+        assert_eq!(comments.len(), 1, "{failpoint}: {comments:?}");
+        let marker = Marker::read(&comments[0].body).unwrap();
+        assert_eq!(marker.run_id, run::run_id_text(RUN), "{failpoint}");
+        assert_eq!(row.status_comment, Some(comments[0].id), "{failpoint}");
     }
+}
+
+fn killed_after_the_create_of_the_status_comment() {
+    let world = World::new("status", &[]);
+    world.killed_at("create-status-comment", &["state:ready"]);
+    // The next `sf run` found it by its marker and made no second create.
+    let creates = world
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "POST" && request.path.ends_with("/comments"))
+        .count();
+    assert_eq!(creates, 1);
 }
 
 fn killed_after_the_create_of_the_ref() {

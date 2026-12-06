@@ -50,7 +50,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::command::{self, Ended as CommandEnded, SetupEnded};
 use super::implement::{self, Context, DeniedLog, LOGS, RunDir, remove};
-use super::{Halt, Outcome, Verified, at_commit};
+use super::{Halt, Outcome, Verified, at_commit, status};
 use crate::failpoint;
 use crate::sandbox_exec::{self, Layout};
 
@@ -120,7 +120,7 @@ pub(super) async fn run(
         prepared = prepare(context, &row, &dirs, id, candidate) => prepared?,
     };
     let ran = in_the_instance(context, &dirs, id, &prepared).await?;
-    end(context, row, state, id, &dirs, &prepared, ran)
+    end(context, row, state, id, &dirs, &prepared, ran).await
 }
 
 /// Everything before the instance: the policy commit, the toolchain, the
@@ -429,7 +429,7 @@ fn gate_feedback(failed: &CommandRan, timeout: Duration) -> Result<Feedback, Str
 /// Steps the engine on the end of the activity, writes its result and the
 /// feedback of a return, and commits the end with the run row (ORCH-3,
 /// ORCH-6, ORCH-10, VAL-14a).
-fn end(
+async fn end(
     context: &Context<'_>,
     mut row: RunRow,
     state: State,
@@ -446,7 +446,7 @@ fn end(
         Ran::Interrupted => ActivityOutcome::Interrupted,
         Ran::CouldNotRun(_) => ActivityOutcome::Failed,
     };
-    let (state, _) = engine::step(
+    let (state, effects) = engine::step(
         state,
         Event::ActivityEnded {
             activity: id,
@@ -457,7 +457,9 @@ fn end(
     let run = state
         .runs
         .get(&row.id)
+        .cloned()
         .ok_or("the engine lost the run of the verify")?;
+    let kept = status::Kept::of(&row);
     let mut detail = json!({
         "seq": id.seq,
         "stage": Stage::Verify.name(),
@@ -509,30 +511,7 @@ fn end(
     row.status = run.status;
     row.attempt = run.attempt;
     row.rounds = run.rounds;
-    let at = context.clock.now();
-    context
-        .store
-        .commit(
-            Transition::event(NewEvent {
-                run: row.id,
-                at,
-                kind: "activity_ended".to_owned(),
-                detail: detail.to_string(),
-            })
-            .with_activity(ActivityWrite::End {
-                id,
-                end: ActivityEnd {
-                    at,
-                    outcome: outcome.clone(),
-                    usage: factory_store::Usage::default(),
-                    chain_digest: None,
-                },
-            })
-            .with_run(RunWrite::Update(row.clone())),
-        )
-        .map_err(|error| error.to_string())?;
-    failpoint::hit("verify-ended");
-    match (run.rest, ran) {
+    let ended = match (run.rest, ran) {
         (Some(Rest::Returned), _) => Ok(stopped(Outcome::Returned {
             run: row.id,
             cause: Return::VerifyFailed,
@@ -572,7 +551,43 @@ fn end(
             "the engine left the run at the stage `{}`, at rest as {rest:?}",
             run.stage.name()
         )),
-    }
+    }?;
+    // ORCH-10, step 2, and ORCH-11: the report, before the transaction.
+    let ended = match ended {
+        Ended::Stopped(outcome) => {
+            let (outcome, written) =
+                status::reported(context, &mut row, kept, state, effects, *outcome).await?;
+            if let Some(written) = written {
+                detail["status_comment"] = written;
+            }
+            stopped(outcome)
+        }
+        ended => ended,
+    };
+    let at = context.clock.now();
+    context
+        .store
+        .commit(
+            Transition::event(NewEvent {
+                run: row.id,
+                at,
+                kind: "activity_ended".to_owned(),
+                detail: detail.to_string(),
+            })
+            .with_activity(ActivityWrite::End {
+                id,
+                end: ActivityEnd {
+                    at,
+                    outcome: outcome.clone(),
+                    usage: factory_store::Usage::default(),
+                    chain_digest: None,
+                },
+            })
+            .with_run(RunWrite::Update(row.clone())),
+        )
+        .map_err(|error| error.to_string())?;
+    failpoint::hit("verify-ended");
+    Ok(ended)
 }
 
 /// [`Ended::Stopped`] with `outcome`.

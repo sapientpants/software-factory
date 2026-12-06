@@ -3,15 +3,16 @@
 //!
 //! Migration `n` takes the store from version `n - 1` to `n`, in one
 //! transaction with the new version. M1a creates four tables of 18.1:
-//! `runs`, `events`, `activities` and `spend` (ORCH-6). `outbox`, `etags` and
-//! `probes` arrive each with a migration of its own.
+//! `runs`, `events`, `activities` and `spend` (ORCH-6), and M1b gives `runs`
+//! the enforcement mode (DEP-1). `outbox`, `etags` and `probes` arrive each
+//! with a migration of its own.
 
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::StoreError;
 
 /// The migrations, in order; the store's version is the count it has run.
-const MIGRATIONS: &[&str] = &[M1];
+const MIGRATIONS: &[&str] = &[M1, M2];
 
 /// The four tables of M1a (ORCH-6).
 ///
@@ -125,6 +126,10 @@ CREATE TABLE spend (
 
 CREATE INDEX spend_run ON spend (run_id);
 ";
+
+/// The enforcement mode that the claim detected (4.1, DEP-1), by its key.
+/// A row claimed before it is `NULL`: its mode was not detected.
+const M2: &str = "ALTER TABLE runs ADD COLUMN enforcement_mode TEXT;";
 
 /// Sets the connection up and runs every migration the store has not run.
 ///

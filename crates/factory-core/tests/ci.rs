@@ -1,8 +1,8 @@
 //! The required checks of a repository and when they are satisfied (VAL-8),
 //! by example.
 
-use factory_core::ci::{CheckState, Seen, conclusion, required, states};
-use factory_core::config::RequiredCheck;
+use factory_core::ci::{CheckState, Seen, conclusion, of_repository, required, states};
+use factory_core::config::{OperatorConfig, RequiredCheck};
 use factory_core::engine::CiConclusion;
 
 const ACTIONS: u64 = 15_368;
@@ -127,4 +127,24 @@ fn the_wait_ends_green_red_or_missing() {
         assert_eq!(conclusion(&list, false), None);
         assert_eq!(conclusion(&list, true), Some(CiConclusion::Missing));
     }
+}
+
+#[test]
+fn the_list_of_a_repository_is_its_own_entry_s_with_the_policy_s() {
+    let config = OperatorConfig::parse(
+        b"schema_version = 1\ndata_dir = \"/srv/sf/data\"\n\
+          [sandbox]\nlevel = \"process\"\n\
+          [[repository]]\nname = \"o/other\"\n\
+          required_checks = [{ name = \"other\", app_id = 99 }]\n\
+          [[repository]]\nname = \"o/r\"\n\
+          required_checks = [{ name = \"test\", app_id = 15368 }]\n",
+    )
+    .unwrap();
+    let policy = [check("e2e", ACTIONS)];
+    assert_eq!(
+        of_repository(&config, "o/r", &policy),
+        [check("test", ACTIONS), check("e2e", ACTIONS)]
+    );
+    // A repository that the configuration does not name has the policy's.
+    assert_eq!(of_repository(&config, "o/none", &policy), policy);
 }

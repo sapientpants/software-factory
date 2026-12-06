@@ -140,18 +140,14 @@ async fn required(
     let host_git = RunDir::new(context.config.data_dir.as_path(), row.id).host_git();
     let commit = Oid::parse(&row.policy_sha.0).map_err(|error| error.to_string())?;
     let governing = at_commit::read(context.sessions.git, &host_git, &commit).await?;
-    let name = context.repository.to_string();
-    let operator = context
-        .config
-        .repositories
-        .iter()
-        .find(|repository| repository.name == name)
-        .map(|repository| repository.required_checks.as_slice())
-        .unwrap_or_default();
-    let ci = &governing.policy.ci;
+    let policy = &governing.policy.ci;
     Ok((
-        ci::required(operator, &ci.extra_required_checks),
-        ci.timeout_secs.get(),
+        ci::of_repository(
+            context.config,
+            &context.repository.to_string(),
+            &policy.extra_required_checks,
+        ),
+        policy.timeout_secs.get(),
     ))
 }
 

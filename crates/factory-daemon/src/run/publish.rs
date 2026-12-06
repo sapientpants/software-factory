@@ -508,8 +508,9 @@ impl Body {
     /// outcome and `Closes #n`, the flags with their listings, the risk and
     /// the tier, the results of integrity and verify, the run id and the
     /// factory version. The outcome and every listing pass through the
-    /// encoder (GH-5a, GH-5c). The enforcement mode is shown only where the
-    /// run holds it (DEP-1), and no run of M1a does.
+    /// encoder (GH-5a, GH-5c). The enforcement mode is shown where the run
+    /// holds it (DEP-1): a run claimed by a build that detected none holds
+    /// none.
     fn text(&self, row: &RunRow) -> Result<Text, String> {
         let snapshot = decode(&row.snapshot)?;
         let classes: Value = serde_json::from_slice(&row.snapshot.bytes)
@@ -553,10 +554,14 @@ impl Body {
         let risk = classes["risk"]
             .as_str()
             .map_or_else(String::new, |risk| format!("| Risk | {risk} |\n"));
+        let mode = row.enforcement_mode.map_or_else(String::new, |mode| {
+            format!("| Enforcement mode | {mode} |\n")
+        });
         Ok(text.host(format!(
             "\n## Run\n\n| | |\n|---|---|\n{risk}{tier}\
              | Integrity | {}, stage execution {} |\n\
              | Verify | {}, stage execution {} |\n\
+             {mode}\
              | Run | `{}` |\n\
              | Factory version | {} |\n",
             result_word(&self.integrity_outcome),

@@ -5,6 +5,7 @@ pub mod check_tool;
 pub mod ci;
 pub mod config;
 pub mod ecosystem;
+pub mod enforcement;
 pub mod engine;
 pub mod fold;
 mod html_comment;

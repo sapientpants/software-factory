@@ -37,6 +37,7 @@ use factory_agent::driver::{AgentDriver, Capabilities, Error, SessionHandle, Ses
 use factory_core::ci::CheckState;
 use factory_core::config::OperatorConfig;
 use factory_core::ecosystem::{Ecosystem as _, HostTriple, Rust};
+use factory_core::enforcement::Mode;
 use factory_core::engine::{
     ActivityId, ActivityOutcome, CiConclusion, Clock, IdGen, IssueKey, Return, RunId, Stage,
     Timestamp,
@@ -1306,7 +1307,10 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
         assert_eq!(marker.rounds.verify, 0);
         assert!(body.contains("| Stage | `ready` |"), "{body}");
         assert!(body.contains("pull/2/checks"), "{body}");
-        assert!(body.contains("| Enforcement mode |"), "{body}");
+        assert!(
+            body.contains("| Enforcement mode | factory-enforced |"),
+            "{body}"
+        );
         assert!(!body.contains("Last error"), "{body}");
         // implement, capture, integrity, verify, publish, ci and ready.
         assert_eq!(status_edits(&world), 7);
@@ -3375,6 +3379,7 @@ fn left_live(world: &World, run: RunId, seq: u64, tmp: &Path) -> IssueKey {
         pushed_head: None,
         feedback: None,
         hit: None,
+        enforcement_mode: None,
         spend: Usage::default(),
     };
     let event = |kind: &str| NewEvent {
@@ -3718,6 +3723,86 @@ fn requests_to(world: &World, method: &str, end: &str) -> usize {
         .count()
 }
 
+/// The rules of the ruleset of 20.3 on `main`, with [`GREEN`]'s check as the
+/// CI check, each as GitHub lists it with the id of the ruleset (P-38).
+fn recommended_rules(world: &World) {
+    let entry = |kind: &str, parameters: Value| {
+        json!({
+            "type": kind,
+            "ruleset_source_type": "Repository",
+            "ruleset_source": SCRATCH,
+            "ruleset_id": 28_133_233,
+            "parameters": parameters,
+        })
+    };
+    for rule in [
+        entry(
+            "pull_request",
+            json!({
+                "required_approving_review_count": 1,
+                "dismiss_stale_reviews_on_push": true,
+                "require_code_owner_review": true,
+                "require_last_push_approval": true,
+                "required_review_thread_resolution": false,
+            }),
+        ),
+        entry(
+            "required_status_checks",
+            json!({
+                "strict_required_status_checks_policy": false,
+                "do_not_enforce_on_create": false,
+                "required_status_checks": [
+                    { "context": "factory/integrity", "integration_id": APP },
+                    { "context": "factory/verify", "integration_id": APP },
+                    { "context": "factory/review", "integration_id": APP },
+                    { "context": "test", "integration_id": ACTIONS },
+                ],
+            }),
+        ),
+        json!({ "type": "non_fast_forward", "ruleset_id": 28_133_233 }),
+        json!({ "type": "deletion", "ruleset_id": 28_133_233 }),
+    ] {
+        world.fake.add_rule(SCRATCH, "main", rule);
+    }
+}
+
+/// 4.1, DEP-1, DEP-4: the claim detects the mode from the rules of the
+/// default branch and records it on the row and in its event, and the
+/// status comment and the body of the draft show it, with the bypass list
+/// unverified.
+fn the_mode_that_the_claim_detects_is_shown_in_the_comment_and_the_body() {
+    within(async {
+        let world = World::new("mode", &[ADD_FILE]);
+        recommended_rules(&world);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let config = world.config("");
+
+        let report = world.run(&config, number).await;
+
+        assert!(
+            matches!(report.outcome, Outcome::Published { .. }),
+            "{:?}\n{}",
+            report.outcome,
+            report.text()
+        );
+        let shown = "| Enforcement mode | enforced (bypass list unverified) |";
+        let (comment, _) = status_comment(&world, number);
+        assert!(comment.contains(shown), "{comment}");
+        let pulls = world.fake.pull_requests(SCRATCH);
+        assert!(pulls[0].body.contains(shown), "{}", pulls[0].body);
+        assert_eq!(
+            run_row(&world).enforcement_mode,
+            Some(Mode::EnforcedUnverified)
+        );
+        let claimed = event(&world, "claim");
+        assert_eq!(
+            claimed["enforcement_mode"],
+            "enforced (bypass list unverified)"
+        );
+    });
+}
+
 /// 9.4, 8.5, VAL-14a, ORCH-12: a candidate that verify passed is pushed to
 /// the work branch, and one draft pull request is opened for it with the
 /// generated title, the cut of the template as its body and `factory:origin`.
@@ -3772,6 +3857,7 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
             "| Tier | ".to_owned(),
             "| Integrity | passed, stage execution 2 |".to_owned(),
             "| Verify | passed, stage execution 2 |".to_owned(),
+            "| Enforcement mode | factory-enforced |".to_owned(),
             format!("| Run | `{}` |", run::run_id_text(RUN)),
             format!("| Factory version | {} |", env!("CARGO_PKG_VERSION")),
         ] {
@@ -5194,6 +5280,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_verified_candidate_is_pushed_and_published_as_one_draft",
         a_verified_candidate_is_pushed_and_published_as_one_draft,
+    ),
+    (
+        "the_mode_that_the_claim_detects_is_shown_in_the_comment_and_the_body",
+        the_mode_that_the_claim_detects_is_shown_in_the_comment_and_the_body,
     ),
     (
         "killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request",

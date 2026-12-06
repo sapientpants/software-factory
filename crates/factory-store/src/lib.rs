@@ -23,6 +23,7 @@ mod sqlite;
 
 use std::path::PathBuf;
 
+use factory_core::enforcement::Mode;
 use factory_core::engine::{
     ActivityId, ActivityOutcome, IssueKey, Rounds, RunId, RunStatus, Sha, Stage, Timestamp,
 };
@@ -96,6 +97,9 @@ pub struct RunRow {
     /// Where the literal-token scan found the value, where a hit stopped the
     /// run (SEC-13). It never holds the value.
     pub hit: Option<String>,
+    /// The enforcement mode that the claim detected (4.1, DEP-1), or `None`
+    /// for a run claimed by a build that detected none.
+    pub enforcement_mode: Option<Mode>,
     /// The sums of the run's `spend` rows (ORCH-6). The store keeps them: a
     /// row that is inserted or updated has its sums left as the store holds
     /// them, and a new row starts at zero.

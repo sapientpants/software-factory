@@ -17,7 +17,7 @@
 //!   green, and at the end of the wait a check that is pending or missing
 //!   ends it as missing: it has no conclusion that satisfies it.
 
-use crate::config::RequiredCheck;
+use crate::config::{OperatorConfig, RequiredCheck};
 use crate::engine::CiConclusion;
 
 /// The conclusions that satisfy a required check (VAL-8, GH-8).
@@ -62,6 +62,24 @@ pub fn required(operator: &[RequiredCheck], policy: &[RequiredCheck]) -> Vec<Req
         }
     }
     list
+}
+
+/// The required checks of the repository `name`: those of its entry in
+/// `config`, then each of `policy`'s that they lack (VAL-8). A repository
+/// that `config` does not name has `policy`'s alone.
+#[must_use]
+pub fn of_repository(
+    config: &OperatorConfig,
+    name: &str,
+    policy: &[RequiredCheck],
+) -> Vec<RequiredCheck> {
+    let operator = config
+        .repositories
+        .iter()
+        .find(|repository| repository.name == name)
+        .map(|repository| repository.required_checks.as_slice())
+        .unwrap_or_default();
+    required(operator, policy)
 }
 
 /// Where each check of `required` stands among the check runs `seen`.

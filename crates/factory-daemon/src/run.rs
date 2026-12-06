@@ -110,6 +110,7 @@ use factory_core::base_tree::{self, Fault};
 use factory_core::ci::CheckState;
 use factory_core::config::{OperatorConfig, RequiredCheck};
 use factory_core::ecosystem::HostTriple;
+use factory_core::enforcement::Detection;
 use factory_core::engine::{
     self, CancelCause, CiConclusion, Clock, Effect, EngineConfig, Event, IdGen, IssueKey, Mode,
     PublicState, Rest, Return, RunId, RunStatus, Sha, Stage, State, Timestamp, Write, WriteOutcome,
@@ -1947,6 +1948,8 @@ struct Claim {
     approver: Account,
     approved_at: String,
     head: Sha,
+    /// The enforcement mode of the repository (4.1, DEP-1).
+    enforcement: Detection,
 }
 
 /// `sf run` on `target` with `config` (CLI-3): the report of what it did.
@@ -2273,6 +2276,7 @@ async fn claim(
         pushed_head: None,
         feedback: None,
         hit: None,
+        enforcement_mode: Some(read.enforcement.mode),
         spend: Usage::default(),
     };
     let event = NewEvent {
@@ -2285,6 +2289,7 @@ async fn claim(
             "base_sha": read.head.0,
             "policy_sha": read.head.0,
             "classes": classes_json(&read.classes),
+            "enforcement_mode": read.enforcement.mode.name(),
             "snapshot_sha256": read.snapshot.snapshot_sha256,
             "title_body_sha256": read.snapshot.title_body_sha256,
         })
@@ -3003,6 +3008,16 @@ async fn read(
             missing,
         }));
     }
+    // 4.1: the mode, with the required checks of this policy (VAL-8).
+    let ci = factory_core::ci::of_repository(
+        config,
+        &repository.to_string(),
+        &governing.policy.ci.extra_required_checks,
+    );
+    let enforcement = app
+        .enforcement(repository, &ci)
+        .await
+        .map_err(failed("the rules of the default branch"))?;
 
     // The snapshot is sanitised (SEC-4), and the rules of WI-4 read what the
     // sanitisation left.
@@ -3024,6 +3039,7 @@ async fn read(
         approver,
         approved_at,
         head,
+        enforcement,
     }))
 }
 

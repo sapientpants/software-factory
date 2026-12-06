@@ -1,5 +1,5 @@
 //! `sf doctor` (CLI-1): reports on the installation with the checks of the
-//! M0 and M1a rows of CLI-1.
+//! M0, M1a and M1b rows of CLI-1.
 //!
 //! - The operator configuration parses as version 1 (CFG-2, 16.4), and where
 //!   it does not, the check names the key and what is wrong with it (CFG-6).
@@ -29,6 +29,9 @@
 //!   missing or invalid fails its check, and no other check of the
 //!   repository is made. Without `[github]` the checks say that the policy
 //!   is not read, and pass, as the App check does.
+//! - For each repository whose policy is valid, its enforcement mode (4.1),
+//!   with the required checks of VAL-8. Either mode passes, and a read that
+//!   fails does not.
 //!
 //! A check that needs the configuration is not made where the configuration
 //! is invalid, and says so. Each program is asked for its version on the
@@ -45,7 +48,7 @@ use std::time::Duration;
 use factory_agent::claude::{self, Flag, HostFiles, Version as AgentVersion};
 use factory_agent::session::{self, Token};
 use factory_core::check_tool::CheckTool;
-use factory_core::config::OperatorConfig;
+use factory_core::config::{OperatorConfig, Repository as RepositoryConfig};
 use factory_core::ecosystem::{HostTriple, Rust, ToolchainFileError};
 use factory_core::engine::Sha;
 use factory_core::literal_scan::{MIN_VALUE_BYTES, Scan};
@@ -732,6 +735,9 @@ async fn installation_permissions(app: &App, name: &str) -> Result<String, Strin
 /// - `<repository>: price of <stage>` for each stage that this build runs a
 ///   session of, [`SessionStage::BUILT`]: the row of the price table for
 ///   the model that the policy names for it, there or not (BUD-3).
+/// - `<repository>: enforcement mode`, the mode of 4.1 with the required
+///   checks of VAL-8, which passes in either mode and fails where the rules
+///   cannot be read (CLI-1).
 ///
 /// Without `[github]` the one check of each repository says that its
 /// policy is not read, and passes, as [`github_app`] does (16.4, GH-11b).
@@ -780,10 +786,45 @@ pub async fn repositories(
                     format!("`{}` at {} is valid", factory_core::policy::PATH, commit.0),
                 ));
                 checks.extend(held_to_the_host(config, name, &governing, triple));
+                checks.push(Check::outcome(
+                    format!("{name}: enforcement mode"),
+                    enforcement(&app, repository, &governing).await,
+                ));
             }
         }
     }
     checks
+}
+
+/// The enforcement mode of `repository` (4.1, CLI-1), with the required
+/// checks of the operator's list and of `governing` (VAL-8). Either mode
+/// passes, `factory-enforced` with what of 20.3 is not met; a read that
+/// fails does not.
+async fn enforcement(
+    app: &App,
+    repository: &RepositoryConfig,
+    governing: &Governing,
+) -> Result<String, String> {
+    let name = &repository.name;
+    let parsed = Repository::parse(name)
+        .ok_or_else(|| format!("`{name}` is no repository of the form `owner/repo`"))?;
+    let ci = factory_core::ci::required(
+        &repository.required_checks,
+        &governing.policy.ci.extra_required_checks,
+    );
+    let detection = app
+        .enforcement(&parsed, &ci)
+        .await
+        .map_err(|error| format!("the rules of the default branch cannot be read: {error}"))?;
+    if detection.unmet.is_empty() {
+        return Ok(detection.mode.to_string());
+    }
+    let unmet: Vec<String> = detection
+        .unmet
+        .iter()
+        .map(|unmet| unmet.describe(app.id(), &ci))
+        .collect();
+    Ok(format!("{}: {}", detection.mode, unmet.join("; ")))
 }
 
 /// The valid policy at the head of the default branch of `name`, with the
@@ -987,7 +1028,7 @@ impl Drop for Work {
     }
 }
 
-/// Every check of the M0 and M1a rows of CLI-1, with the operator
+/// Every check of the M0, M1a and M1b rows of CLI-1, with the operator
 /// configuration of this user, the programs that the `PATH` finds and
 /// GitHub's REST API.
 async fn checks() -> Report {

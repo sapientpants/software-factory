@@ -724,7 +724,7 @@ Before the daemon exists (M2), `sf run` does at its start what ORCH-8 says. `sf 
 | Labels | The issue's labels are read before a change of them: a label is added only where the issue lacks it and removed only where it carries it, each with the endpoints of GH-1. A replay so changes no label a second time. |
 | Status comment | Comment id in the journal; on rebuild, GH-5. |
 | Other comments | First-line marker `<!-- factory:event <run>/<seq> -->` in an App-authored comment, looked up before posting. |
-| Check run | List check runs for the head SHA filtered by name and App id; update the one whose `external_id` matches, else create. |
+| Check run | List check runs for the head SHA filtered by name and App id; update the one whose `external_id` matches, the newest where more than one does, else create. |
 | Merge | Read the pull request before every merge call: merged with our head SHA is success. A 409 from `merge-async` means a request is pending: poll the pull request's merged state for up to 10 minutes, then re-check eligibility. |
 | Agent session | Session id generated and journalled before spawn; a restarted activity gets a new id. |
 | Follow-up issue, sub-issue | First-line marker `<!-- factory:followup <run>/<index> -->` or `<!-- factory:subissue <run>/<key> -->` in the body; lookup by listing issues created by the App since the run started, never the search API. |

@@ -397,7 +397,7 @@ pub(super) struct Repository {
     /// The pull requests, by their numbers, which are those of their issues.
     pub pulls: BTreeMap<u64, super::pulls::Pull>,
     /// The check runs, the oldest first.
-    pub checks: Vec<super::checks::Stored>,
+    pub checks: Vec<super::checks::StoredCheckRun>,
 }
 
 impl Repository {

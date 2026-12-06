@@ -5,9 +5,9 @@
 
 use factory_core::engine::{
     ActivityId, ActivityOutcome, Actor, ActorKind, CancelCause, CiConclusion, Effect, EffectId,
-    EngineConfig, EscalationCategory, Event, IssueKey, MergeStrategy, Mode, Observation,
-    PublicState, RepoId, ReviewId, ReviewVerdict, RoundCaps, Run, RunId, RunStatus, Sha, Stage,
-    State, Timestamp, Write, WriteOutcome, step,
+    EngineConfig, EscalationCategory, Event, FactoryCheck, IssueKey, MergeStrategy, Mode,
+    Observation, PublicState, RepoId, ReviewId, ReviewVerdict, RoundCaps, Run, RunId, RunStatus,
+    Sha, Stage, State, Timestamp, Write, WriteOutcome, step,
 };
 use factory_core::implementer::Limit;
 use factory_core::usage::UsageBatch;
@@ -408,7 +408,24 @@ fn the_pipeline_runs_to_human_review_and_the_human_merges() {
             candidate: sha("c1")
         }]
     );
-    assert_eq!(h.run().queued, [Write::UpsertPullRequest]);
+    assert_eq!(
+        h.run().queued,
+        [
+            Write::UpsertPullRequest,
+            Write::ReportCheck {
+                check: FactoryCheck::Integrity,
+                head: sha("c1")
+            },
+            Write::ReportCheck {
+                check: FactoryCheck::Verify,
+                head: sha("c1")
+            },
+            Write::ReportCheck {
+                check: FactoryCheck::Review,
+                head: sha("c1")
+            }
+        ]
+    );
     assert_eq!(h.run().stage, Stage::Publish);
     assert!(h.complete_writes().is_empty());
     assert_eq!(h.run().stage, Stage::Ci);
@@ -1138,6 +1155,13 @@ fn each_write_and_each_outcome_of_a_write_has_the_name_the_journal_records() {
                 candidate: sha.clone(),
             },
             "push",
+        ),
+        (
+            Write::ReportCheck {
+                check: FactoryCheck::Verify,
+                head: sha.clone(),
+            },
+            "report_check",
         ),
         (Write::UpsertPullRequest, "upsert_pull_request"),
         (Write::MarkReady, "mark_ready"),

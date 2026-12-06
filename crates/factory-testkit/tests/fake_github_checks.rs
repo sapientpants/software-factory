@@ -1,8 +1,10 @@
 //! `fake-github` against what it says it answers to the read of the check
 //! runs of a commit (VAL-8, D-46): the runs that a test made, with
-//! `filter=latest` and `filter=all`, in pages of an object. No probe read a
-//! check run, so the answers are those that GitHub documents. The requests
-//! here are not the adapter's, so that a wrong fake fails here.
+//! `filter=latest` and `filter=all`, in pages of an object, and with
+//! `check_name` and `app_id`; and to the create and the update of a check
+//! run by an App (5.5, 8.5). No probe read or wrote a check run, so the
+//! answers are those that GitHub documents. The requests here are not the
+//! adapter's, so that a wrong fake fails here.
 
 #![expect(
     clippy::unwrap_used,
@@ -21,42 +23,62 @@ use factory_testkit::fake_github::{CheckRun, FakeGitHub};
 use factory_testkit::timer::FakeTimer;
 use http::StatusCode;
 use http::header::LINK;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const SCRATCH: &str = "sapientpants/sf-scratch";
 const ACTIONS: u64 = 15_368;
 const HEAD: &str = "1111111111111111111111111111111111111111";
 const OTHER: &str = "2222222222222222222222222222222222222222";
 
+/// An App that may read the repository and write nothing.
+const READER: u64 = 7;
+
 struct World {
     fake: FakeGitHub,
     gateway: Arc<Gateway>,
+    /// A token of App 1, which may write check runs.
     token: Auth,
+    /// A token of the App of GitHub Actions, which may write check runs.
+    actions: Auth,
+    /// A token of [`READER`].
+    reader: Auth,
 }
 
 async fn world() -> World {
-    let key = MadeUpKey::generate();
     let fake = FakeGitHub::start().unwrap();
-    fake.add_app(1, "app-a", &key, &[]);
-    fake.add_app(ACTIONS, "github-actions", &MadeUpKey::generate(), &[]);
-    fake.install(1, &[SCRATCH], &[]);
     let backoff = Backoff {
         attempts: 1,
         ..Backoff::DEFAULT
     };
     let gateway =
         Arc::new(Gateway::new(fake.url(), Arc::new(FakeTimer::new(0.0)), backoff).unwrap());
-    let pem = AppKey::from_pem(key.private_pem.as_bytes()).unwrap();
-    let app = App::new(1, pem, Arc::clone(&gateway), Scan::default());
-    let token = app
-        .token(&Repository::parse(SCRATCH).unwrap())
-        .await
-        .unwrap()
-        .auth();
+    let mut tokens = Vec::new();
+    for (id, slug, permissions) in [
+        (1, "app-a", &[("checks", "write")][..]),
+        (ACTIONS, "github-actions", &[("checks", "write")][..]),
+        (READER, "reader", &[("checks", "read")][..]),
+    ] {
+        let key = MadeUpKey::generate();
+        fake.add_app(id, slug, &key, &[]);
+        fake.install(id, &[SCRATCH], permissions);
+        let pem = AppKey::from_pem(key.private_pem.as_bytes()).unwrap();
+        let app = App::new(id, pem, Arc::clone(&gateway), Scan::default());
+        let token = app
+            .token(&Repository::parse(SCRATCH).unwrap())
+            .await
+            .unwrap()
+            .auth();
+        tokens.push(token);
+    }
+    let reader = tokens.pop().unwrap();
+    let actions = tokens.pop().unwrap();
+    let token = tokens.pop().unwrap();
     World {
         fake,
         gateway,
         token,
+        actions,
+        reader,
     }
 }
 
@@ -77,6 +99,32 @@ impl World {
             .get(LINK)
             .map(|link| link.to_str().unwrap().to_owned());
         (response.json().unwrap(), link)
+    }
+}
+
+impl World {
+    /// The answer to `request`: its status and its body.
+    async fn send(&self, request: Request) -> (StatusCode, Value) {
+        let response = tokio::time::timeout(Duration::from_secs(5), self.gateway.send(&request))
+            .await
+            .unwrap()
+            .unwrap();
+        (
+            response.status,
+            serde_json::from_slice(&response.body).unwrap(),
+        )
+    }
+
+    /// The create of a check run with `body`, with `auth`.
+    async fn create(&self, auth: &Auth, body: Value) -> (StatusCode, Value) {
+        let path = format!("/repos/{SCRATCH}/check-runs");
+        self.send(Request::post(path, auth.clone(), body)).await
+    }
+
+    /// The update of the check run `id` with `body`, with `auth`.
+    async fn update(&self, auth: &Auth, id: u64, body: Value) -> (StatusCode, Value) {
+        let path = format!("/repos/{SCRATCH}/check-runs/{id}");
+        self.send(Request::patch(path, auth.clone(), body)).await
     }
 }
 
@@ -184,4 +232,168 @@ async fn the_check_runs_come_in_pages_of_an_object() {
     assert_eq!(second["total_count"], 130);
     assert_eq!(second["check_runs"].as_array().unwrap().len(), 30);
     assert_eq!(link, None);
+}
+
+#[tokio::test]
+async fn an_app_creates_a_check_run_with_what_the_request_names() {
+    let world = world().await;
+
+    let (status, created) = world
+        .create(
+            &world.token,
+            json!({
+                "name": "factory/verify",
+                "head_sha": HEAD,
+                "external_id": "run-1",
+                "status": "completed",
+                "conclusion": "success",
+                "output": { "title": "Passed", "summary": "All of it." },
+            }),
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_u64().unwrap();
+    assert_eq!(created["name"], "factory/verify");
+    assert_eq!(created["head_sha"], HEAD);
+    assert_eq!(created["external_id"], "run-1");
+    assert_eq!(created["status"], "completed");
+    assert_eq!(created["conclusion"], "success");
+    assert_eq!(created["output"]["title"], "Passed");
+    assert_eq!(created["output"]["summary"], "All of it.");
+    assert_eq!(created["app"]["id"], 1);
+    assert_eq!(created["app"]["slug"], "app-a");
+    let stored = world.fake.check_runs(SCRATCH);
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert_eq!(stored[0].id, id);
+    assert_eq!(stored[0].app_id, 1);
+    assert_eq!(stored[0].head_sha.as_deref(), Some(HEAD));
+    assert_eq!(stored[0].summary.as_deref(), Some("All of it."));
+
+    // A conclusion completes a run whatever its status says, and a run
+    // without one is queued.
+    let (_, concluded) = world
+        .create(
+            &world.actions,
+            json!({ "name": "test", "head_sha": HEAD, "conclusion": "failure" }),
+        )
+        .await;
+    assert_eq!(concluded["status"], "completed");
+    assert_eq!(concluded["app"]["id"], ACTIONS);
+    assert_eq!(concluded["external_id"], "");
+    let (_, queued) = world
+        .create(&world.token, json!({ "name": "lint", "head_sha": HEAD }))
+        .await;
+    assert_eq!(queued["status"], "queued");
+    assert_eq!(queued["conclusion"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_create_needs_a_name_a_head_and_the_permission() {
+    let world = world().await;
+    for body in [json!({ "head_sha": HEAD }), json!({ "name": "x" })] {
+        let (status, _) = world.create(&world.token, body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let (status, _) = world
+        .create(&world.reader, json!({ "name": "x", "head_sha": HEAD }))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(world.fake.check_runs(SCRATCH), []);
+}
+
+#[tokio::test]
+async fn an_update_changes_what_it_names_on_a_run_of_its_own_app_alone() {
+    let world = world().await;
+    let (_, created) = world
+        .create(
+            &world.token,
+            json!({
+                "name": "factory/verify",
+                "head_sha": HEAD,
+                "external_id": "run-1",
+                "conclusion": "failure",
+                "output": { "title": "Failed", "summary": "No." },
+            }),
+        )
+        .await;
+    let id = created["id"].as_u64().unwrap();
+
+    let (status, updated) = world
+        .update(
+            &world.token,
+            id,
+            json!({
+                "status": "completed",
+                "conclusion": "success",
+                "output": { "title": "Passed", "summary": "Yes." },
+            }),
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["id"], id);
+    assert_eq!(updated["head_sha"], HEAD);
+    assert_eq!(updated["external_id"], "run-1");
+    assert_eq!(updated["conclusion"], "success");
+    assert_eq!(updated["output"]["summary"], "Yes.");
+    let stored = world.fake.check_runs(SCRATCH);
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].title.as_deref(), Some("Passed"));
+    assert_eq!(stored[0].conclusion.as_deref(), Some("success"));
+
+    let (status, _) = world
+        .update(&world.actions, id, json!({ "conclusion": "failure" }))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = world
+        .update(&world.reader, id, json!({ "conclusion": "failure" }))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = world
+        .update(&world.token, id + 1_000, json!({ "conclusion": "failure" }))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        world.fake.check_runs(SCRATCH)[0].conclusion.as_deref(),
+        Some("success")
+    );
+}
+
+#[tokio::test]
+async fn check_name_and_app_id_keep_the_runs_of_that_name_and_that_app() {
+    let world = world().await;
+    let fake = &world.fake;
+    let ours = fake.add_check_run(SCRATCH, HEAD, run("factory/verify", 1, Some("success")));
+    let theirs = fake.add_check_run(SCRATCH, HEAD, run("factory/verify", ACTIONS, None));
+    let lint = fake.add_check_run(SCRATCH, HEAD, run("lint", 1, Some("success")));
+    let s = |text: &str| text.to_owned();
+
+    let (answer, _) = world
+        .checks(HEAD, "filter=all&check_name=factory%2Fverify")
+        .await;
+    assert_eq!(
+        listed(&answer),
+        [
+            (theirs, s("factory/verify"), ACTIONS, None),
+            (ours, s("factory/verify"), 1, Some(s("success"))),
+        ]
+    );
+    let (answer, _) = world.checks(HEAD, "filter=all&app_id=1").await;
+    assert_eq!(
+        listed(&answer),
+        [
+            (lint, s("lint"), 1, Some(s("success"))),
+            (ours, s("factory/verify"), 1, Some(s("success"))),
+        ]
+    );
+    let (answer, _) = world
+        .checks(HEAD, "filter=all&check_name=factory%2Fverify&app_id=1")
+        .await;
+    assert_eq!(
+        listed(&answer),
+        [(ours, s("factory/verify"), 1, Some(s("success")))]
+    );
+    assert_eq!(answer["check_runs"][0]["external_id"], "");
+    assert_eq!(answer["check_runs"][0]["output"]["summary"], Value::Null);
 }

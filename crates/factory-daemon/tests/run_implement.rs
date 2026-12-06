@@ -39,7 +39,7 @@ use factory_core::config::OperatorConfig;
 use factory_core::ecosystem::{Ecosystem as _, HostTriple, Rust};
 use factory_core::enforcement::Mode;
 use factory_core::engine::{
-    ActivityId, ActivityOutcome, CiConclusion, Clock, IdGen, IssueKey, Return, RunId, Stage,
+    ActivityId, ActivityOutcome, CiConclusion, Clock, IdGen, IssueKey, Return, RunId, Sha, Stage,
     Timestamp,
 };
 use factory_core::labels::LABELS;
@@ -57,7 +57,7 @@ use factory_store::{ActivityState, SpendKind, SqliteStore, Store as _};
 use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_agent;
 use factory_testkit::fake_github::{
-    Actor, Change, CheckRun, Entry, FakeGitHub, PullChange, PullState, Refusal,
+    Actor, Change, CheckRun, Entry, FakeGitHub, PullChange, PullState, Refusal, StoredCheckRun,
 };
 use factory_testkit::passthrough::Passthrough;
 use factory_testkit::timer::FakeTimer;
@@ -2769,9 +2769,13 @@ fn a_flag_goes_into_the_journal_with_its_listing_and_the_run_goes_on() {
         let body = &pull.body;
         assert!(body.contains("## Integrity flags"), "{body}");
         assert!(body.contains("The rule `protected path`:"), "{body}");
+        // VAL-3b: the summary and the paths, each a block under a caption.
         assert!(
             body.contains(
-                "```agent-output\nclippy.toml (1)\n.claude/** (51)\nclippy.toml (clippy.toml)\n"
+                "The rule `protected path`:\n\nEach pattern, with the number of paths that it \
+                 matched:\n\n```agent-output\nclippy.toml (1)\n.claude/** (51)\n```\n\nEach \
+                 path, with the pattern that it matched:\n\n```agent-output\nclippy.toml \
+                 (clippy.toml)\n.claude/f10 (.claude/**)\n"
             ),
             "{body}"
         );
@@ -2790,6 +2794,35 @@ fn a_flag_goes_into_the_journal_with_its_listing_and_the_run_goes_on() {
         assert!(
             body.contains("| Integrity | flagged, stage execution 2 |"),
             "{body}"
+        );
+        // GH-8: `factory/integrity` is `neutral`, with the flagged rules and
+        // their listings in its summary (GH-5c).
+        let checks = factory_checks(&world, &row.candidate.unwrap().sha);
+        let integrity = &checks[0];
+        assert_eq!(integrity.conclusion.as_deref(), Some("neutral"));
+        assert_eq!(integrity.title.as_deref(), Some("Flagged"));
+        let summary = integrity.summary.as_deref().unwrap();
+        assert!(summary.contains("The rule `protected path`:"), "{summary}");
+        assert!(
+            summary.contains(
+                "Each pattern, with the number of paths that it matched:\n\n```agent-output\n\
+                 clippy.toml (1)\n.claude/** (51)\n```\n"
+            ),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("```agent-output\nclippy.toml (clippy.toml)\n"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains(
+                "The rule `symbolic link`:\n\n```agent-output\nlib-link -> src/lib.rs\n```\n"
+            ),
+            "{summary}"
+        );
+        assert!(
+            summary.contains("\nand 1 more, which the journal holds.\n"),
+            "{summary}"
         );
     });
 }
@@ -3319,12 +3352,15 @@ fn status_comment(world: &World, number: u64) -> (String, Marker) {
 }
 
 /// The REST writes of a publish that creates the pull request `pull`, after
-/// the push, which goes to the bare repository (19.4): the create, and the
-/// label of 5.6.
+/// the push, which goes to the bare repository (19.4): the create, the
+/// label of 5.6, and the create of the three factory checks (5.5).
 fn published_writes(pull: u64) -> Vec<String> {
     vec![
         format!("POST /repos/{SCRATCH}/pulls"),
         format!("POST /repos/{SCRATCH}/issues/{pull}/labels"),
+        format!("POST /repos/{SCRATCH}/check-runs"),
+        format!("POST /repos/{SCRATCH}/check-runs"),
+        format!("POST /repos/{SCRATCH}/check-runs"),
     ]
 }
 
@@ -3723,6 +3759,48 @@ fn requests_to(world: &World, method: &str, end: &str) -> usize {
         .count()
 }
 
+/// The check runs of the App on `head`, each with the run id as its
+/// `external_id`, by their names, after asserting that each is there once
+/// (5.5, GH-9).
+fn factory_checks(world: &World, head: &Sha) -> Vec<StoredCheckRun> {
+    let mut checks: Vec<StoredCheckRun> = world
+        .fake
+        .check_runs(SCRATCH)
+        .into_iter()
+        .filter(|check| check.app_id == APP)
+        .collect();
+    checks.sort_by(|a, b| a.name.cmp(&b.name));
+    let names: Vec<_> = checks.iter().map(|check| check.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["factory/integrity", "factory/review", "factory/verify"],
+        "{checks:?}"
+    );
+    for check in &checks {
+        assert_eq!(
+            check.head_sha.as_deref(),
+            Some(head.0.as_str()),
+            "{check:?}"
+        );
+        assert_eq!(check.external_id, run::run_id_text(RUN), "{check:?}");
+        assert_eq!(check.status, "completed", "{check:?}");
+    }
+    checks
+}
+
+/// The reads of the check runs of a head that the `ci` wait made (VAL-8):
+/// those that name no `check_name`, which the lookup of a factory check at
+/// `publish` names (8.5).
+fn ci_reads(world: &World) -> usize {
+    world
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "GET" && request.path.contains("/check-runs?"))
+        .filter(|request| !request.path.contains("check_name="))
+        .count()
+}
+
 /// The rules of the ruleset of 20.3 on `main`, with [`GREEN`]'s check as the
 /// CI check, each as GitHub lists it with the id of the ruleset (P-38).
 fn recommended_rules(world: &World) {
@@ -3882,6 +3960,68 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
         assert_eq!(completed[0]["from"], world.head.as_str());
         assert_eq!(completed[1]["created"], true);
         assert_eq!(completed[1]["labels"], json!(["factory:origin"]));
+        // 9.4, ORCH-7: the three checks after the pull request, each with
+        // its result event.
+        let order: Vec<Value> = events(&world)
+            .into_iter()
+            .filter(|(kind, detail)| kind == "write_completed" && detail["effect"].is_u64())
+            .map(|(_, detail)| detail["write"].clone())
+            .filter(|write| write != "update_status_comment")
+            .skip_while(|write| write != "push")
+            .collect();
+        assert_eq!(
+            order,
+            json!([
+                "push",
+                "upsert_pull_request",
+                "report_check",
+                "report_check",
+                "report_check"
+            ])
+            .as_array()
+            .unwrap()
+            .clone()
+        );
+        // GH-8, GH-9: each check on the head pushed, by the App, with the run
+        // id as its `external_id`.
+        let checks = factory_checks(&world, candidate);
+        let conclusions: Vec<_> = checks
+            .iter()
+            .map(|check| (check.name.as_str(), check.conclusion.as_deref()))
+            .collect();
+        assert_eq!(
+            conclusions,
+            [
+                ("factory/integrity", Some("success")),
+                ("factory/review", Some("skipped")),
+                ("factory/verify", Some("success")),
+            ]
+        );
+        let summary = |name: &str| {
+            checks
+                .iter()
+                .find(|check| check.name == name)
+                .and_then(|check| check.summary.clone())
+                .unwrap()
+        };
+        let tree = row.candidate.as_ref().unwrap().tree.0.clone();
+        let integrity = summary("factory/integrity");
+        assert!(
+            integrity.starts_with(&format!(
+                "The integrity check passed on the candidate `{}`, tree `{tree}`, in stage \
+                 execution 2.",
+                candidate.0
+            )),
+            "{integrity}"
+        );
+        let verify = summary("factory/verify");
+        assert!(
+            verify.contains(&format!("```agent-output\n{}\n```", VERIFY[0])),
+            "{verify}"
+        );
+        assert!(verify.contains(&tree), "{verify}");
+        let review = summary("factory/review");
+        assert!(review.contains("is not built yet"), "{review}");
         let text = report.text();
         assert!(
             text.contains(&format!(
@@ -4012,7 +4152,7 @@ fn the_ci_wait_ends_at_its_timeout_with_a_check_missing_and_again_from_the_start
         // ORCH-9 on each poll: the pull request's reviews are read by that
         // read alone.
         let pull = report_pull(&report);
-        assert_eq!(requests_to(&world, "GET", "/check-runs"), 4);
+        assert_eq!(ci_reads(&world), 4);
         assert_eq!(
             requests_to(&world, "GET", &format!("/pulls/{pull}/reviews")),
             4
@@ -4242,7 +4382,7 @@ fn a_hold_applied_during_the_wait_stops_the_run_at_ci() {
         };
         assert_eq!(*stage, Stage::Ci);
         assert_eq!(*found, run::Found::Hold);
-        assert_eq!(requests_to(&world, "GET", "/check-runs"), 1);
+        assert_eq!(ci_reads(&world), 1);
         assert_eq!(run_row(&world).stage, Stage::Ci);
         let (body, _) = status_comment(&world, number);
         assert!(body.contains("factory:hold"), "{body}");
@@ -4265,7 +4405,7 @@ fn a_repository_with_no_required_check_is_waited_for_by_none() {
         assert!(why.contains("lists no `required_checks`"), "{why}");
         assert_eq!(report.exit_code(), ExitCode::FAILURE);
         assert_eq!(run_row(&world).stage, Stage::Ci);
-        assert_eq!(requests_to(&world, "GET", "/check-runs"), 0);
+        assert_eq!(ci_reads(&world), 0);
     });
 }
 
@@ -4292,7 +4432,7 @@ fn interrupted_during_the_wait_the_next_run_waits_once_more() {
             "{}",
             report.text()
         );
-        assert_eq!(requests_to(&world, "GET", "/check-runs"), 1);
+        assert_eq!(ci_reads(&world), 1);
         let row = run_row(&world);
         assert_eq!(row.stage, Stage::Ci);
         let head = row.pushed_head.unwrap();
@@ -4330,6 +4470,9 @@ fn killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request() {
         ("kp-1", "push"),
         ("kp-2", "create-pull-request"),
         ("kp-3", "add-pull-request-labels"),
+        ("kp-4", "report-check-integrity"),
+        ("kp-5", "report-check-verify"),
+        ("kp-6", "report-check-review"),
     ] {
         within(async {
             let world = World::new(tag, &[ADD_FILE]);
@@ -4351,8 +4494,14 @@ fn killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request() {
             let Outcome::Published { published, .. } = &report.outcome else {
                 panic!("{failpoint}: {:?}\n{}", report.outcome, report.text());
             };
-            let made_before =
-                matches!(failpoint, "create-pull-request" | "add-pull-request-labels");
+            let made_before = matches!(
+                failpoint,
+                "create-pull-request"
+                    | "add-pull-request-labels"
+                    | "report-check-integrity"
+                    | "report-check-verify"
+                    | "report-check-review"
+            );
             assert_eq!(published.created, !made_before, "{failpoint}");
             let row = run_row(&world);
             assert_eq!(row.stage, Stage::Ready, "{failpoint}");
@@ -4386,8 +4535,99 @@ fn killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request() {
                 usize::from(made_before),
                 "{failpoint}"
             );
+            // 8.5, ORCH-7: one check of each name on the head; a check that
+            // the killed `sf run` reported is found by its key and updated.
+            factory_checks(&world, &candidate_sha(&world));
+            let reported_before = match failpoint {
+                "report-check-integrity" => 1,
+                "report-check-verify" => 2,
+                "report-check-review" => 3,
+                _ => 0,
+            };
+            assert_eq!(requests_to(&world, "POST", "/check-runs"), 3, "{failpoint}");
+            assert_eq!(
+                world
+                    .fake
+                    .requests()
+                    .iter()
+                    .filter(|request| request.method == "PATCH"
+                        && request.path.contains("/check-runs/"))
+                    .count(),
+                reported_before,
+                "{failpoint}"
+            );
         });
     }
+}
+
+/// The candidate on the run row of `world`.
+fn candidate_sha(world: &World) -> Sha {
+    run_row(world).candidate.unwrap().sha
+}
+
+/// SEC-13, 19.4: a value of the literal-token scan in a text for the output
+/// of a check run, here a verify command of the policy, which the summary
+/// of `factory/verify` names, stops the run at that write: no
+/// `factory/verify` reaches `fake-github`, the pull request and the check
+/// written before it do, and run again, `sf run` writes nothing.
+fn a_value_in_a_verify_command_stops_the_write_of_its_check() {
+    within(async {
+        let command = format!("true {TOKEN}");
+        let world = World::verifying("hit-chk", &[ADD_FILE], &[command.as_str()], VERIFY_TIMEOUT);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let config = world.config("");
+
+        let report = world.run(&config, number).await;
+
+        let Outcome::Halted {
+            stage,
+            halt: Halt::Hit { places },
+            ..
+        } = &report.outcome
+        else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        let place = "the output of the check run `factory/verify`";
+        assert_eq!(*stage, Stage::Publish);
+        assert_eq!(places, &[place]);
+        let names: Vec<String> = world
+            .fake
+            .check_runs(SCRATCH)
+            .into_iter()
+            .filter(|check| check.app_id == APP)
+            .map(|check| check.name)
+            .collect();
+        assert_eq!(names, ["factory/integrity"]);
+        assert_eq!(world.fake.pull_requests(SCRATCH).len(), 1);
+        let row = run_row(&world);
+        assert_eq!(row.hit.as_deref(), Some(place));
+        for text in [report.text(), report.json()] {
+            assert!(!text.contains(TOKEN), "{text}");
+        }
+        for request in world.fake.requests() {
+            let body = request
+                .body
+                .map(|body| body.to_string())
+                .unwrap_or_default();
+            assert!(!body.contains(TOKEN), "{} {}", request.method, request.path);
+        }
+
+        let written = writes(&world);
+        let again = world.run(&config, number).await;
+        assert!(
+            matches!(
+                &again.outcome,
+                Outcome::Halted {
+                    halt: Halt::Hit { .. },
+                    ..
+                }
+            ),
+            "{}",
+            again.text()
+        );
+        assert_eq!(writes(&world), written);
+    });
 }
 
 /// 8.5, ORCH-9, ORCH-11: a head of the work branch that the factory did not
@@ -5288,6 +5528,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request",
         killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request,
+    ),
+    (
+        "a_value_in_a_verify_command_stops_the_write_of_its_check",
+        a_value_in_a_verify_command_stops_the_write_of_its_check,
     ),
     (
         "a_foreign_commit_on_the_work_branch_stops_the_push",

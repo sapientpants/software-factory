@@ -242,7 +242,7 @@ impl App {
 
 /// `text` as the value of a parameter of a query: every byte but a letter,
 /// a digit and `-._~` escaped.
-fn query_value(text: &str) -> String {
+pub(crate) fn query_value(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for byte in text.bytes() {
         if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {

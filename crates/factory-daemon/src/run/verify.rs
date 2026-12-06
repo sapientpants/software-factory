@@ -25,7 +25,8 @@
 //!   command that fails stops the run (ORCH-11).
 //! - The result is written to `stages/<seq>-verify.json` before the
 //!   transaction that ends the activity, where the body of the pull request
-//!   reads it (VAL-14a). The check run `factory/verify` is M1b's (VAL-2).
+//!   reads it (VAL-14a), and the check run `factory/verify` that `publish`
+//!   reports from it (VAL-2).
 
 use std::ffi::OsString;
 use std::os::unix::process::ExitStatusExt as _;

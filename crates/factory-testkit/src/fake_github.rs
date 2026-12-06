@@ -34,7 +34,9 @@
 //! | `GET /repos/{o}/{r}/pulls/{n}` | | the pull request with its `state` and `merged`, and the head that it had when it was closed or merged, as GitHub documents it, which was not observed; `404 Not Found` for a number that is none |
 //! | `GET /repos/{o}/{r}/pulls/{n}/reviews` | | the reviews that a test submitted, the oldest first, each with its `state` and `commit_id`, as GitHub documents it, which was not observed |
 //! | `POST /repos/{o}/{r}/pulls` | `pull_requests: write` | `201` with the pull request, a draft where `draft` says so, opened by the App's bot under the next number of the repository's issues, whose labels are its own; a `422 Validation Failed` where the head or the base is no branch, or an open pull request has the head already, as GitHub documents it, which was not observed |
-//! | `GET /repos/{o}/{r}/commits/{sha}/check-runs` | an installation token of the repository | `{ total_count, check_runs }` with the check runs that a test made on the commit ([`FakeGitHub::add_check_run`]), the newest first, in pages; with `filter=latest`, the default, the newest of each name from each App, and with `filter=all` every one, as GitHub documents it, which was not observed |
+//! | `GET /repos/{o}/{r}/commits/{sha}/check-runs` | an installation token of the repository | `{ total_count, check_runs }` with the check runs on the commit, those that a test made ([`FakeGitHub::add_check_run`]) and those that an App created, the newest first, in pages, each with its `external_id` and its `output`; with `filter=latest`, the default, the newest of each name from each App, and with `filter=all` every one; with `check_name` and `app_id`, those of that name and of that App, as GitHub documents it, which was not observed |
+//! | `POST /repos/{o}/{r}/check-runs` | `checks: write` | `201` with the check run of the token's App on `head_sha`, with the `name`, the `external_id`, the `status`, the `conclusion` and the `output` that the request names, a `conclusion` making it `completed`; `422` for a request without `name` or `head_sha`, as GitHub documents it, which was not observed |
+//! | `PATCH /repos/{o}/{r}/check-runs/{id}` | `checks: write` | `200` with the check run, changed as the request names; `404 Not Found` for an id that is none, and `403 Resource not accessible by integration` for a run of another App, which is a guess. None of it was observed |
 //! | `PATCH /repos/{o}/{r}/pulls/{n}` | `pull_requests: write` | the pull request with the `title`, the `body` and the `state` that the request names: `closed` closes it, as GitHub documents it, which was not observed |
 //! | `GET`, `POST /{o}/{r}.git/{info/refs, git-upload-pack, git-receive-pack}` | none for a fetch; for a push an installation token of the repository that holds `contents: write`, as the password of HTTP Basic | git's smart HTTP protocol, served by `git http-backend` over the bare repository of [`FakeGitHub::attach_git`]. A push without a credential gets `401` with `WWW-Authenticate: Basic`, which makes git ask its credential helper. A push that [`FakeGitHub::refuse_push`] refuses meets a `pre-receive` hook that prints the lines of the test, as a rule's refusal names its rule (P-45) |
 //! | `POST /graphql` | | a query of one issue, with the fields that it selects of its state, title, body, labels, edit history, events and comments, each list in pages as in P-8: the claim's, and the read of ORCH-9, which selects no list but the labels. An issue that is not there is null, with an error of type `NOT_FOUND`, as GitHub answered the adapter's query on 2026-12-01, sent with the operator's token. And a query of the `node` of a comment, with its `bodyHTML` rendered after what P-15 saw (`render.rs`); a node that is not there is null, with an error of type `NOT_FOUND` |
@@ -83,7 +85,7 @@ use tokio::task::JoinSet;
 
 use crate::app_key::MadeUpKey;
 
-pub use self::checks::CheckRun;
+pub use self::checks::{CheckRun, StoredCheckRun};
 pub use self::git::{DEFAULT_BRANCH, Entry};
 use self::graphql::{Failed, Node, Query};
 pub use self::pulls::{PullChange, PullRequest, PullState};
@@ -502,7 +504,7 @@ impl FakeGitHub {
         state
             .repository(repository)
             .checks
-            .push(checks::Stored::new(id, Some(sha), run));
+            .push(checks::StoredCheckRun::new(id, Some(sha), run));
         id
     }
 
@@ -514,8 +516,20 @@ impl FakeGitHub {
         state
             .repository(repository)
             .checks
-            .push(checks::Stored::new(id, None, run));
+            .push(checks::StoredCheckRun::new(id, None, run));
         id
+    }
+
+    /// Every check run of `repository`, the oldest first: those that a test
+    /// made and those that an App created.
+    #[must_use]
+    pub fn check_runs(&self, repository: &str) -> Vec<StoredCheckRun> {
+        let state = lock(&self.state);
+        state
+            .repositories
+            .get(repository)
+            .map(|repository| repository.checks.clone())
+            .unwrap_or_default()
     }
 
     /// The head of `branch` of `repository`, where it is there.
@@ -1060,6 +1074,27 @@ fn route(
                 Err(refused) => refused,
             }
         }
+        (&Method::POST, ["repos", owner, repo, "check-runs"]) => {
+            let name = format!("{owner}/{repo}");
+            match checks_app(state, token.as_ref(), bearer, &name) {
+                Ok((app, slug)) => {
+                    let id = state.id();
+                    let stored = &mut state.repository(&name).checks;
+                    checks::create(stored, &name, id, app, &slug, body)
+                }
+                Err(refused) => refused,
+            }
+        }
+        (&Method::PATCH, ["repos", owner, repo, "check-runs", id]) => {
+            let name = format!("{owner}/{repo}");
+            match checks_app(state, token.as_ref(), bearer, &name) {
+                Ok((app, slug)) => {
+                    let stored = &mut state.repository(&name).checks;
+                    checks::update(stored, &name, id, app, &slug, body)
+                }
+                Err(refused) => refused,
+            }
+        }
         (&Method::PATCH, ["repos", owner, repo, "pulls", number]) => {
             let name = format!("{owner}/{repo}");
             match writer(state, token.as_ref(), bearer, &name, "pull_requests") {
@@ -1240,6 +1275,28 @@ fn writer(
     installation
         .and_then(|installation| state.apps.iter().find(|app| app.id == installation.app))
         .map(|app| app.bot.clone())
+        .ok_or_else(not_found)
+}
+
+/// The App, by its id and its slug, that writes a check run to the
+/// repository `name` with `token`, whose installation must hold `checks` at
+/// `write`; or the answer that refuses the write, as [`writer`] gives it.
+fn checks_app(
+    state: &State,
+    token: Option<&Issued>,
+    bearer: Option<&str>,
+    name: &str,
+) -> Result<(u64, String), (StatusCode, Value)> {
+    writer(state, token, bearer, name, "checks")?;
+    token
+        .and_then(|token| {
+            state
+                .installations
+                .iter()
+                .find(|installation| installation.id == token.installation)
+        })
+        .and_then(|installation| state.apps.iter().find(|app| app.id == installation.app))
+        .map(|app| (app.id, app.slug.clone()))
         .ok_or_else(not_found)
 }
 

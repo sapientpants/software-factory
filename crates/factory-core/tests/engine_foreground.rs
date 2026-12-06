@@ -6,9 +6,9 @@
 
 use factory_core::engine::{
     ActivityId, ActivityOutcome, CancelCause, CiConclusion, Effect, EffectId, EngineConfig, Event,
-    Feedback, IssueKey, MergeStrategy, Mode, Observation, PublicState, RepoId, Rest, Return,
-    RoundCaps, Run, RunId, RunStatus, Sha, Stage, State, Stop, Timestamp, Write, WriteOutcome,
-    step,
+    FactoryCheck, Feedback, IssueKey, MergeStrategy, Mode, Observation, PublicState, RepoId, Rest,
+    Return, RoundCaps, Run, RunId, RunStatus, Sha, Stage, State, Stop, Timestamp, Write,
+    WriteOutcome, step,
 };
 
 const RUN: RunId = RunId(7);
@@ -329,6 +329,19 @@ fn the_pipeline_runs_through_integrity_to_publish_and_waits_at_ci() {
                 candidate: sha("c1")
             },
             Write::UpsertPullRequest,
+            // 9.4, 5.5, GH-9: the three checks, on the head just pushed.
+            Write::ReportCheck {
+                check: FactoryCheck::Integrity,
+                head: sha("c1")
+            },
+            Write::ReportCheck {
+                check: FactoryCheck::Verify,
+                head: sha("c1")
+            },
+            Write::ReportCheck {
+                check: FactoryCheck::Review,
+                head: sha("c1")
+            },
             // The marker of `ci`, with the head and the pull request (5.4).
             Write::UpdateStatusComment
         ]

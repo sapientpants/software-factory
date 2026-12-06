@@ -323,6 +323,13 @@ impl World {
             (".factory/policy.toml", policy.as_bytes()),
             (Rust.toolchain_file(), TOOLCHAIN.as_bytes()),
             ("src/lib.rs", b"pub fn it() {}\n"),
+            // Under the coverage run of DEV-2 the fake agent is
+            // instrumented, and in the sandbox, which clears its
+            // environment, it writes its profile into the workspace.
+            // Capture leaves out what the workspace ignores (9.4), so no
+            // candidate holds that binary file, which the binary rule
+            // would flag (VAL-5i).
+            (".gitignore", b"default_*.profraw\n"),
         ];
         let (upstream, head) = upstream(&dir, &files);
         let entries: Vec<(&str, Entry<'_>)> = files
@@ -2646,6 +2653,53 @@ fn an_integrity_fail_returns_to_implement_with_the_rules_that_failed() {
         // The report gives the session whose candidate failed.
         assert_eq!(session(&report).seq, 0);
         assert!(!report.text().contains("and 0 more"));
+        nothing_published(&world);
+    });
+}
+
+/// 11.3, VAL-5i: an attribute that the candidate adds fails the attribute
+/// rule, whose feedback names the path that gained it; the journal holds
+/// the attribute beside the rule; and a binary file draws the binary rule.
+fn an_attribute_added_in_the_candidate_fails_and_a_binary_file_is_flagged() {
+    within(async {
+        let world = World::new(
+            "int-attr",
+            &[
+                "printf '*.dat -diff\\n' > .gitattributes",
+                "printf 'text\\n' > a.dat",
+                "printf 'PNG\\000x' > img.png",
+            ],
+        );
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+
+        let report = world.run(&world.config(""), number).await;
+
+        let (cause, feedback) = returned(&report);
+        assert_eq!(cause, Return::IntegrityFailed);
+        let text = std::fs::read_to_string(&feedback).unwrap();
+        assert!(text.contains("The rule `attribute`"), "{text}");
+        assert!(text.contains("a.dat"), "{text}");
+        let checked = event(&world, "integrity_checked");
+        let rules = checked["rules"].as_array().unwrap();
+        let rule = |name: &str| {
+            rules
+                .iter()
+                .find(|rule| rule["rule"] == name)
+                .unwrap()
+                .clone()
+        };
+        let attribute = rule("attribute");
+        assert_eq!(attribute["outcome"], "fail");
+        assert_eq!(attribute["findings"], json!(["a.dat"]));
+        assert_eq!(
+            attribute["attributes"],
+            json!([{ "path": "a.dat", "names": ["diff"], "changed": true }])
+        );
+        let binary = rule("binary");
+        assert_eq!(binary["outcome"], "flag");
+        assert_eq!(binary["findings"], json!(["img.png"]));
+        assert!(binary.get("attributes").is_none(), "{binary}");
         nothing_published(&world);
     });
 }
@@ -5804,6 +5858,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "an_integrity_fail_returns_to_implement_with_the_rules_that_failed",
         an_integrity_fail_returns_to_implement_with_the_rules_that_failed,
+    ),
+    (
+        "an_attribute_added_in_the_candidate_fails_and_a_binary_file_is_flagged",
+        an_attribute_added_in_the_candidate_fails_and_a_binary_file_is_flagged,
     ),
     (
         "killed_between_the_steps_of_an_integrity_return_moves_the_counter_once",

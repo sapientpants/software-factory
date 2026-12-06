@@ -692,13 +692,21 @@ pub(crate) struct Output {
 impl Output {
     /// The output of a command that succeeded, or its failure as an error.
     pub(crate) fn checked(self) -> Result<Self, Error> {
-        if self.status.success() && !self.overflow {
-            Ok(self)
-        } else if self.overflow {
+        if self.overflow {
             Err(Error::Output {
                 command: self.command,
                 reason: "more than the cap".to_owned(),
             })
+        } else {
+            self.succeeded()
+        }
+    }
+
+    /// The output of a command that succeeded, its stdout cut at the cap
+    /// where it held more, or its failure as an error.
+    pub(crate) fn succeeded(self) -> Result<Self, Error> {
+        if self.status.success() {
+            Ok(self)
         } else {
             Err(Error::Failed {
                 command: self.command,

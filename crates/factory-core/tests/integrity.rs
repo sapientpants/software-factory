@@ -1,12 +1,12 @@
-//! The path rules of the integrity check that M1a builds (11.3): the
+//! The path rules of the integrity check that M1a and M1b build (11.3): the
 //! examples of VAL-5e and VAL-5f as tables, the built-in lists, the patterns
 //! of policy beside them, and the listing of VAL-3 and VAL-3b with the cases
 //! of the row "Outbound text" of 19.4.
 
 use factory_core::ecosystem::{Ecosystem, Rust};
 use factory_core::integrity::{
-    Blob, Contents, DENIED, Entry, INSTRUCTION_SET, LISTING_CAP, Lists, Matched, Outcome,
-    PROTECTED, Report, Rule, SPECIFICATIONS, WORKFLOWS, check,
+    ATTRIBUTES, Attributes, Blob, Contents, DENIED, Entry, INSTRUCTION_SET, LISTING_CAP, Lists,
+    Matched, Outcome, PROTECTED, Report, Rule, SPECIFICATIONS, State, WORKFLOWS, check,
 };
 use factory_core::path_pattern::PathPattern;
 use factory_core::policy::Policy;
@@ -24,7 +24,8 @@ fn added(path: &str) -> Entry {
     Entry {
         path: path.into(),
         base: None,
-        candidate: Some(Blob::File),
+        candidate: Some(text()),
+        ..Entry::default()
     }
 }
 
@@ -32,8 +33,22 @@ fn added(path: &str) -> Entry {
 fn changed(path: &str) -> Entry {
     Entry {
         path: path.into(),
-        base: Some(Blob::File),
-        candidate: Some(Blob::File),
+        base: Some(text()),
+        candidate: Some(text()),
+        ..Entry::default()
+    }
+}
+
+/// A text file, by its blob.
+fn text() -> Blob {
+    file("t", false)
+}
+
+/// A file whose blob is `object`, binary or text by content (VAL-5a).
+fn file(object: &str, binary: bool) -> Blob {
+    Blob::File {
+        object: object.to_owned(),
+        binary,
     }
 }
 
@@ -115,8 +130,9 @@ fn the_examples_of_val_5e() {
     // A build script that the candidate removes is neither new nor changed.
     let removed = Entry {
         path: "crates/a/build.rs".into(),
-        base: Some(Blob::File),
+        base: Some(text()),
         candidate: None,
+        ..Entry::default()
     };
     assert_eq!(outcomes(&checked(&[removed])), []);
 }
@@ -134,6 +150,7 @@ fn the_examples_of_val_5f() {
         path: path.into(),
         base: None,
         candidate: Some(link(target)),
+        ..Entry::default()
     };
     let cases: Vec<(Entry, &[(Rule, Outcome)])> = vec![
         (new_link(".cargo", "tools/cfg"), link_only),
@@ -143,6 +160,7 @@ fn the_examples_of_val_5f() {
                 path: "clippy.toml".into(),
                 base: Some(link("cfg/a.toml")),
                 candidate: Some(link("cfg/b.toml")),
+                ..Entry::default()
             },
             with_protected,
         ),
@@ -150,7 +168,8 @@ fn the_examples_of_val_5f() {
             Entry {
                 path: "notes.md".into(),
                 base: Some(link("other.md")),
-                candidate: Some(Blob::File),
+                candidate: Some(text()),
+                ..Entry::default()
             },
             link_only,
         ),
@@ -178,6 +197,7 @@ fn the_examples_of_val_5f() {
             path: "cfg".into(),
             base: Some(link("tools/cfg")),
             candidate: None,
+            ..Entry::default()
         },
     ]);
     assert_eq!(outcomes(&moved), link_only);
@@ -194,11 +214,13 @@ fn the_listing_of_a_link_shows_the_target_the_candidate_holds() {
             path: "a".into(),
             base: Some(link("old")),
             candidate: Some(link("new target")),
+            ..Entry::default()
         },
         Entry {
             path: "b".into(),
             base: Some(link("gone")),
-            candidate: Some(Blob::File),
+            candidate: Some(text()),
+            ..Entry::default()
         },
     ]);
     assert_eq!(
@@ -340,8 +362,9 @@ fn the_deny_list_reads_added_paths() {
     );
     let removed = Entry {
         path: "CLAUDE.local.md".into(),
-        base: Some(Blob::File),
+        base: Some(text()),
         candidate: None,
+        ..Entry::default()
     };
     assert_eq!(
         outcomes(&checked(&[removed])),
@@ -352,6 +375,7 @@ fn the_deny_list_reads_added_paths() {
         path: "CLAUDE.local.md".into(),
         base: None,
         candidate: Some(link("AGENTS.md")),
+        ..Entry::default()
     };
     assert_eq!(
         outcomes(&checked(&[linked])),
@@ -696,8 +720,9 @@ fn check_files(entries: &[Entry], base: &[(&str, &str)], candidate: &[(&str, &st
 fn removed(path: &str) -> Entry {
     Entry {
         path: path.into(),
-        base: Some(Blob::File),
+        base: Some(text()),
         candidate: None,
+        ..Entry::default()
     }
 }
 
@@ -715,6 +740,8 @@ fn drawn(rule: &factory_core::integrity::RuleReport) -> Vec<(String, String)> {
                 }
                 Matched::BuildKey => "key".to_owned(),
                 Matched::Reason { reason, names } => format!("{} {}", reason.name(), names.len()),
+                Matched::Attribute { names, .. } => names.join(", "),
+                Matched::Binary => "binary".to_owned(),
             };
             (path, what)
         })
@@ -856,8 +883,9 @@ fn a_change_of_the_key_is_flagged_whatever_its_values() {
     let flagged = |base: Option<&str>, candidate: Option<&str>| {
         let entry = Entry {
             path: "a/Cargo.toml".into(),
-            base: base.map(|_| Blob::File),
-            candidate: candidate.map(|_| Blob::File),
+            base: base.map(|_| text()),
+            candidate: candidate.map(|_| text()),
+            ..Entry::default()
         };
         let base: Vec<(&str, &str)> = base
             .map(|text| ("a/Cargo.toml", text))
@@ -901,6 +929,7 @@ fn a_manifest_that_is_a_link_or_has_no_bytes_names_no_build_script_and_cannot_be
         path: "a/Cargo.toml".into(),
         base: None,
         candidate: Some(link("../b/Cargo.toml")),
+        ..Entry::default()
     };
     let report = check_files(&[linked, changed("a/gen.rs")], &[], &[]);
     assert_eq!(drawn(&report.build_script), []);
@@ -1099,4 +1128,238 @@ fn the_cap_of_the_dependency_rule_keeps_the_first_paths_in_byte_order() {
     );
     // `c048` and `c049` are left out: two paths.
     assert_eq!(listing.left_out, 2);
+}
+
+/// The attributes of one tree for one path, each `(name, state)`.
+fn attributes(states: &[(&str, State)]) -> Attributes {
+    states
+        .iter()
+        .map(|(name, state)| ((*name).to_owned(), state.clone()))
+        .collect()
+}
+
+/// The attribute rule of 11.3: each attribute of the table, in each state
+/// that hides or alters a diff, flags a changed path that carries it in
+/// both trees, and fails one where the diff added or changed it. A state
+/// that the table does not name, and a path that carries nothing, pass.
+#[test]
+fn the_attribute_rule() {
+    let value = |text: &str| State::Value(text.into());
+    let carried: &[(&str, State)] = &[
+        ("diff", State::Unset),
+        ("diff", value("lfs")),
+        ("binary", State::Set),
+        ("merge", State::Set),
+        ("merge", value("ours")),
+        ("filter", value("lfs")),
+        ("working-tree-encoding", value("UTF-16")),
+        ("linguist-generated", State::Set),
+        ("linguist-vendored", State::Set),
+    ];
+    for (name, state) in carried {
+        assert!(ATTRIBUTES.contains(name), "{name}");
+        let states = attributes(&[(name, state.clone())]);
+        let kept = Entry {
+            base_attributes: states.clone(),
+            candidate_attributes: states.clone(),
+            ..changed("src/a.rs")
+        };
+        let report = checked(&[kept]).attribute;
+        assert_eq!(report.outcome, Outcome::Flag, "{name} {state:?}");
+        assert_eq!(
+            report.findings[0].matched,
+            Matched::Attribute {
+                names: vec![(*name).to_owned()],
+                changed: false,
+            }
+        );
+        for base in [Attributes::new(), attributes(&[(name, value("other"))])] {
+            let added = Entry {
+                base_attributes: base,
+                candidate_attributes: states.clone(),
+                ..changed("src/a.rs")
+            };
+            let report = checked(&[added]).attribute;
+            assert_eq!(report.outcome, Outcome::Fail, "{name} {state:?}");
+            assert_eq!(
+                report.findings[0].matched,
+                Matched::Attribute {
+                    names: vec![(*name).to_owned()],
+                    changed: true,
+                }
+            );
+        }
+    }
+    // `diff` set asks for a text diff, and an attribute unset, or a
+    // `linguist-` attribute that is `false`, asks for nothing that hides
+    // one: none is a form of the table.
+    for (name, state) in [
+        ("diff", State::Set),
+        ("binary", State::Unset),
+        ("merge", State::Unset),
+        ("filter", State::Unset),
+        ("working-tree-encoding", State::Unset),
+        ("linguist-generated", State::Unset),
+        ("linguist-generated", value("false")),
+        ("linguist-vendored", State::Unset),
+        ("linguist-vendored", value("false")),
+    ] {
+        let entry = Entry {
+            candidate_attributes: attributes(&[(name, state)]),
+            ..changed("src/a.rs")
+        };
+        assert_eq!(checked(&[entry]).attribute.outcome, Outcome::Pass, "{name}");
+    }
+    assert_eq!(
+        checked(&[changed("src/a.rs")]).attribute.outcome,
+        Outcome::Pass
+    );
+    // A path that the candidate adds or removes is a changed path too, and
+    // the rule reads the attributes that each tree gives its path.
+    let removed_with = Entry {
+        path: "a.png".into(),
+        base: Some(file("p", true)),
+        candidate: None,
+        base_attributes: attributes(&[("binary", State::Set)]),
+        candidate_attributes: attributes(&[("binary", State::Set)]),
+    };
+    assert_eq!(checked(&[removed_with]).attribute.outcome, Outcome::Flag);
+    let added_with = Entry {
+        candidate_attributes: attributes(&[("filter", value("lfs"))]),
+        ..added("data/a.bin")
+    };
+    assert_eq!(checked(&[added_with]).attribute.outcome, Outcome::Fail);
+    // An attribute that the diff removed hides nothing in the candidate;
+    // the change to `.gitattributes` is the protected-path rule's.
+    let dropped = Entry {
+        base_attributes: attributes(&[("diff", State::Unset)]),
+        ..changed("src/a.rs")
+    };
+    assert_eq!(checked(&[dropped]).attribute.outcome, Outcome::Pass);
+}
+
+/// One path that keeps its attribute and one that gained it: the rule
+/// fails, lists both, and names the attributes in the order of the table.
+#[test]
+fn the_attribute_rule_fails_where_any_path_gained_its_attribute() {
+    let kept = attributes(&[("merge", State::Set), ("diff", State::Unset)]);
+    let entries = [
+        Entry {
+            base_attributes: kept.clone(),
+            candidate_attributes: kept,
+            ..changed("a.txt")
+        },
+        Entry {
+            candidate_attributes: attributes(&[("linguist-generated", State::Set)]),
+            ..changed("b.txt")
+        },
+    ];
+    let report = checked(&entries).attribute;
+    assert_eq!(report.outcome, Outcome::Fail);
+    let got: Vec<(&[u8], &Matched)> = report
+        .findings
+        .iter()
+        .map(|finding| (finding.path.as_slice(), &finding.matched))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (
+                b"a.txt".as_slice(),
+                &Matched::Attribute {
+                    names: vec!["diff".to_owned(), "merge".to_owned()],
+                    changed: false,
+                }
+            ),
+            (
+                b"b.txt".as_slice(),
+                &Matched::Attribute {
+                    names: vec!["linguist-generated".to_owned()],
+                    changed: true,
+                }
+            ),
+        ]
+    );
+    // The listing names the paths alone, in the form of GH-5c (VAL-14c).
+    assert_eq!(report.listing().paths, ["a.txt", "b.txt"]);
+    // The path that gained its attribute is what failed the rule, and the
+    // one that kept it is no offending path (VAL-4).
+    let offending: Vec<&[u8]> = report
+        .offending()
+        .map(|finding| finding.path.as_slice())
+        .collect();
+    assert_eq!(offending, [b"b.txt".as_slice()]);
+    // Of every other rule, each finding offends.
+    let workflow = checked(&[changed(".github/workflows/a.yml")]).workflow;
+    assert_eq!(workflow.offending().count(), workflow.findings.len());
+}
+
+/// The binary rule as the row "Binary and large files" of 19.4 has it
+/// (VAL-5i): a blob that is binary at the base alone, in the candidate
+/// alone and on both sides, added, changed and removed; a binary file that
+/// becomes a symbolic link and a link that becomes a binary file, each
+/// flagged; and a link whose target changes, which this rule does not flag.
+#[test]
+fn the_binary_rule() {
+    let bin = |object: &str| Some(file(object, true));
+    let txt = |object: &str| Some(file(object, false));
+    let cases: &[(&str, Option<Blob>, Option<Blob>, bool)] = &[
+        ("binary added", None, bin("b"), true),
+        ("text added", None, txt("t"), false),
+        ("binary changed", bin("a"), bin("b"), true),
+        ("text that is binary", txt("a"), bin("b"), true),
+        ("binary that is text", bin("a"), txt("b"), true),
+        ("text changed", txt("a"), txt("b"), false),
+        ("binary removed", bin("a"), None, false),
+        ("text removed", txt("a"), None, false),
+        // A change of mode alone holds the same blob on both sides.
+        ("binary whose mode changed", bin("a"), bin("a"), false),
+        (
+            "binary that becomes a link",
+            bin("a"),
+            Some(link("x")),
+            true,
+        ),
+        (
+            "link that becomes a binary file",
+            Some(link("x")),
+            bin("a"),
+            true,
+        ),
+        ("text that becomes a link", txt("a"), Some(link("x")), false),
+        (
+            "link that becomes a text file",
+            Some(link("x")),
+            txt("a"),
+            false,
+        ),
+        (
+            "link whose target changes",
+            Some(link("x")),
+            Some(link("y")),
+            false,
+        ),
+        ("link added", None, Some(link("y")), false),
+    ];
+    for (case, base, candidate, flagged) in cases {
+        let entry = Entry {
+            path: "assets/a".into(),
+            base: base.clone(),
+            candidate: candidate.clone(),
+            ..Entry::default()
+        };
+        let report = checked(&[entry]).binary;
+        let expected = if *flagged {
+            Outcome::Flag
+        } else {
+            Outcome::Pass
+        };
+        assert_eq!(report.outcome, expected, "{case}");
+        if *flagged {
+            assert_eq!(report.findings[0].matched, Matched::Binary, "{case}");
+            // The link rule flags the same path where a side is a link
+            // (VAL-5f); the listing of this rule names the path alone.
+            assert_eq!(report.listing().paths, ["assets/a"], "{case}");
+        }
+    }
 }

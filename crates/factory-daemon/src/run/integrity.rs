@@ -197,7 +197,10 @@ async fn check(
                         *name = String::from_utf8_lossy(&scan.redact(name.as_bytes())).into_owned();
                     }
                 }
-                Matched::Pattern(_) | Matched::BuildKey => {}
+                Matched::Pattern(_)
+                | Matched::BuildKey
+                | Matched::Attribute { .. }
+                | Matched::Binary => {}
             }
         }
     }
@@ -232,7 +235,9 @@ async fn read_contents(
 /// The line of a finding (GH-5c): the path, a link's target, the pattern,
 /// the manifest that names a build script, or the reason of the dependency
 /// rule with the entries or packages that drew it. The journal holds their
-/// names beside the line (VAL-5g).
+/// names beside the line (VAL-5g), and the attributes that drew the
+/// attribute rule beside its lines (11.3). A binary file is its path alone
+/// (VAL-5i).
 fn finding_line(finding: &Finding) -> String {
     match &finding.matched {
         Matched::Pattern(pattern) => {
@@ -243,6 +248,7 @@ fn finding_line(finding: &Finding) -> String {
             listing_line(&finding.path, None, Some(Note::Pattern(manifest)))
         }
         Matched::BuildKey => listing_line(&finding.path, None, Some(Note::Pattern(b"[build-key]"))),
+        Matched::Attribute { .. } | Matched::Binary => listing_line(&finding.path, None, None),
         Matched::Reason { reason, names } => {
             let count = reason.counted().then_some(Note::Count(names.len()));
             format!(
@@ -264,6 +270,22 @@ fn dependency_names(rule: &integrity::RuleReport) -> Vec<Value> {
                 "path": listing_line(&finding.path, None, None),
                 "reason": reason.name(),
                 "names": names,
+            })),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The attributes that drew the attribute rule, for the journal (11.3):
+/// one object for each path, with whether the diff added or changed one.
+fn attribute_names(rule: &integrity::RuleReport) -> Vec<Value> {
+    rule.findings
+        .iter()
+        .filter_map(|finding| match &finding.matched {
+            Matched::Attribute { names, changed } => Some(json!({
+                "path": listing_line(&finding.path, None, None),
+                "names": names,
+                "changed": changed,
             })),
             _ => None,
         })
@@ -342,6 +364,9 @@ async fn end(
             if rule.rule == integrity::Rule::Dependency {
                 value["dependencies"] = json!(dependency_names(rule));
             }
+            if rule.rule == integrity::Rule::Attribute {
+                value["attributes"] = json!(attribute_names(rule));
+            }
             if rule.outcome == RuleOutcome::Flag {
                 let listing = rule.listing();
                 value["listing"] = json!({
@@ -373,7 +398,7 @@ async fn end(
                 .map(|rule| {
                     (
                         rule.rule.name().to_owned(),
-                        rule.findings.iter().map(finding_line).collect(),
+                        rule.offending().map(finding_line).collect(),
                     )
                 })
                 .collect(),

@@ -509,6 +509,7 @@ mod tests {
             pushed_head: Some(sha("pushed")),
             feedback: None,
             hit: None,
+            enforcement_mode: None,
             spend: Usage::default(),
         }
     }

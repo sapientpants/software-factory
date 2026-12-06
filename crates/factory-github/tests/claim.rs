@@ -10,6 +10,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use factory_core::config::RequiredCheck;
+use factory_core::enforcement::{Detection, Mode, Unmet};
 use factory_core::labels;
 use factory_core::literal_scan::Scan;
 use factory_core::readiness::{
@@ -202,6 +204,7 @@ async fn every_rule_on_the_work_branch_is_read_of_whatever_type_and_on_whatever_
         ruleset_id: Some(id),
         ruleset_source_type: Some("Repository".to_owned()),
         ruleset_source: Some(SCRATCH.to_owned()),
+        parameters: serde_json::Value::Null,
     };
     assert_eq!(
         world.app.branch_rules(&scratch(), &branch).await.unwrap(),
@@ -223,7 +226,13 @@ async fn every_rule_on_the_work_branch_is_read_of_whatever_type_and_on_whatever_
     let rules = world.app.branch_rules(&scratch(), &branch).await.unwrap();
     assert_eq!(rules.len(), 102);
     assert_eq!(rules[0], rule("creation", 0));
-    assert_eq!(rules[100], rule("a_rule_of_tomorrow", 100));
+    assert_eq!(
+        rules[100],
+        BranchRule {
+            parameters: json!({ "a": [1] }),
+            ..rule("a_rule_of_tomorrow", 100)
+        }
+    );
     assert_eq!(
         rules[101],
         BranchRule {
@@ -231,6 +240,7 @@ async fn every_rule_on_the_work_branch_is_read_of_whatever_type_and_on_whatever_
             ruleset_id: None,
             ruleset_source_type: None,
             ruleset_source: None,
+            parameters: serde_json::Value::Null,
         }
     );
     let paths: Vec<String> = world
@@ -240,6 +250,109 @@ async fn every_rule_on_the_work_branch_is_read_of_whatever_type_and_on_whatever_
         .collect();
     let page = |page| format!("/repos/{SCRATCH}/rules/branches/{branch}?per_page=100&page={page}");
     assert_eq!(paths, [page(1), page(1), page(2)]);
+}
+
+/// The rules of the ruleset of 20.3 for the default branch, with `ci` as
+/// its one CI check, from the App 15368.
+fn recommended(ruleset: u64) -> Vec<serde_json::Value> {
+    let entry = |kind: &str, parameters: serde_json::Value| {
+        json!({
+            "type": kind,
+            "ruleset_source_type": "Repository",
+            "ruleset_source": SCRATCH,
+            "ruleset_id": ruleset,
+            "parameters": parameters,
+        })
+    };
+    vec![
+        entry(
+            "pull_request",
+            json!({
+                "required_approving_review_count": 1,
+                "dismiss_stale_reviews_on_push": true,
+                "require_code_owner_review": true,
+                "require_last_push_approval": true,
+                "required_review_thread_resolution": false,
+            }),
+        ),
+        entry(
+            "required_status_checks",
+            json!({
+                "strict_required_status_checks_policy": false,
+                "do_not_enforce_on_create": false,
+                "required_status_checks": [
+                    { "context": "factory/integrity", "integration_id": APP },
+                    { "context": "factory/verify", "integration_id": APP },
+                    { "context": "factory/review", "integration_id": APP },
+                    { "context": "ci", "integration_id": 15_368 },
+                ],
+            }),
+        ),
+        json!({ "type": "non_fast_forward", "ruleset_id": ruleset }),
+        json!({ "type": "deletion", "ruleset_id": ruleset }),
+    ]
+}
+
+fn ci() -> Vec<RequiredCheck> {
+    vec![RequiredCheck {
+        name: "ci".to_owned(),
+        app_id: 15_368,
+    }]
+}
+
+#[tokio::test]
+async fn the_mode_is_read_from_the_rules_of_the_default_branch() {
+    let world = world();
+    world.fake.set_default_branch(SCRATCH, "trunk");
+    for entry in recommended(28_133_233) {
+        world.fake.add_rule(SCRATCH, "trunk", entry);
+    }
+    let detection = world.app.enforcement(&scratch(), &ci()).await.unwrap();
+    assert_eq!(detection.mode, Mode::EnforcedUnverified);
+    assert_eq!(
+        world.sent("/rules/")[0].path,
+        format!("/repos/{SCRATCH}/rules/branches/trunk?per_page=100&page=1")
+    );
+}
+
+#[tokio::test]
+async fn the_rules_of_another_branch_or_from_another_app_are_factory_enforced() {
+    let world = world();
+    for entry in recommended(1) {
+        world.fake.add_rule(SCRATCH, "develop", entry);
+    }
+    let detection = world.app.enforcement(&scratch(), &ci()).await.unwrap();
+    assert_eq!(detection.mode, Mode::FactoryEnforced);
+    assert_eq!(detection.unmet.len(), 4);
+    for entry in recommended(1) {
+        world.fake.add_rule(SCRATCH, "main", entry);
+    }
+    let other = [RequiredCheck {
+        name: "ci".to_owned(),
+        app_id: 1,
+    }];
+    let detection = world.app.enforcement(&scratch(), &other).await.unwrap();
+    assert_eq!(detection.unmet, [Unmet::StatusChecks]);
+}
+
+#[tokio::test]
+async fn a_403_of_the_rules_read_is_factory_enforced() {
+    let world = world();
+    world.fake.without_rulesets(SCRATCH);
+    let detection = world.app.enforcement(&scratch(), &ci()).await.unwrap();
+    assert_eq!(detection, Detection::refused());
+}
+
+#[tokio::test]
+async fn another_failure_of_the_rules_read_is_an_error() {
+    let world = world();
+    world.fake.refuse_once(
+        "GET",
+        &format!("/repos/{SCRATCH}/rules/branches/main"),
+        &Answer::new(404, &[], "Not Found"),
+    );
+    let error = world.app.enforcement(&scratch(), &ci()).await.unwrap_err();
+    assert!(error.to_string().contains("404"), "{error}");
 }
 
 #[tokio::test]

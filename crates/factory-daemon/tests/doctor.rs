@@ -698,7 +698,7 @@ mod repositories {
     use factory_core::ecosystem::{Ecosystem as _, HostTriple, Rust};
     use factory_daemon::doctor::{self, Check};
     use factory_testkit::app_key::MadeUpKey;
-    use factory_testkit::fake_github::{Entry, FakeGitHub};
+    use factory_testkit::fake_github::{Entry, FakeGitHub, Refusal};
     use factory_testkit::timer::FakeTimer;
 
     use super::{MINIMAL, Scratch, block_on};
@@ -747,6 +747,16 @@ mod repositories {
     /// `files`, on a host that holds what `host` says, and the paths that the
     /// fake was asked for with an installation token.
     fn held(test: &str, files: &[(&str, Entry<'_>)], host: &Host) -> (Vec<Check>, Vec<String>) {
+        held_with(test, files, host, |_| {})
+    }
+
+    /// As [`held`], with `setup` made on the fake before the checks.
+    fn held_with(
+        test: &str,
+        files: &[(&str, Entry<'_>)],
+        host: &Host,
+        setup: impl Fn(&FakeGitHub),
+    ) -> (Vec<Check>, Vec<String>) {
         let scratch = Scratch::new(test);
         let toolchains = scratch.0.join("toolchains");
         let tools = scratch.0.join("tools");
@@ -776,6 +786,7 @@ mod repositories {
         fake.add_app(APP, "sf-scratch-app", &key, &[]);
         fake.install(APP, &[SCRATCH], &[]);
         fake.commit(SCRATCH, files);
+        setup(&fake);
 
         let mut text = format!(
             "schema_version = 1\ndata_dir = \"/srv/sf/data\"\ntools_dir = {tools:?}\n\
@@ -836,6 +847,7 @@ mod repositories {
                 "sapientpants/sf-scratch: check tool nextest 0.9.105",
                 "sapientpants/sf-scratch: check tool typos 1.40.0",
                 "sapientpants/sf-scratch: price of implement",
+                "sapientpants/sf-scratch: enforcement mode",
             ]
         );
         assert!(failed(&checks).is_empty(), "{checks:#?}");
@@ -860,6 +872,95 @@ mod repositories {
             .filter(|path| path.contains("/git/ref/"))
             .count();
         assert_eq!(heads, 1, "{reads:?}");
+    }
+
+    /// The rules of the ruleset of 20.3 on `main`, with no CI check, as
+    /// GitHub lists them (P-38).
+    fn recommended(fake: &FakeGitHub) {
+        let checks: Vec<serde_json::Value> = factory_core::enforcement::FACTORY_CHECKS
+            .iter()
+            .map(|context| serde_json::json!({ "context": context, "integration_id": APP }))
+            .collect();
+        for rule in [
+            serde_json::json!({ "type": "pull_request", "ruleset_id": 1, "parameters": {
+                "required_approving_review_count": 1,
+                "dismiss_stale_reviews_on_push": true,
+                "require_code_owner_review": true,
+                "require_last_push_approval": true,
+            } }),
+            serde_json::json!({ "type": "required_status_checks", "ruleset_id": 1, "parameters": {
+                "strict_required_status_checks_policy": false,
+                "required_status_checks": checks,
+            } }),
+            serde_json::json!({ "type": "non_fast_forward", "ruleset_id": 1 }),
+            serde_json::json!({ "type": "deletion", "ruleset_id": 1 }),
+        ] {
+            fake.add_rule(SCRATCH, "main", rule);
+        }
+    }
+
+    /// The check of the mode, the last of the repository's.
+    fn mode(checks: &[Check]) -> &Check {
+        let check = checks.last().unwrap();
+        assert_eq!(check.name, "sapientpants/sf-scratch: enforcement mode");
+        check
+    }
+
+    #[test]
+    fn the_mode_of_the_rules_of_20_3_is_enforced_with_its_bypass_list_unverified() {
+        let (checks, reads) = held_with("mode-enforced", &committed(), &EVERYTHING, recommended);
+        assert!(mode(&checks).ok);
+        assert_eq!(mode(&checks).text, "enforced (bypass list unverified)");
+        assert!(
+            reads.contains(&format!(
+                "/repos/{SCRATCH}/rules/branches/main?per_page=100&page=1"
+            )),
+            "{reads:?}"
+        );
+    }
+
+    #[test]
+    fn a_factory_enforced_mode_passes_and_names_what_is_unmet() {
+        let (checks, _) = held("mode-none", &committed(), &EVERYTHING);
+        assert!(mode(&checks).ok);
+        assert_eq!(
+            mode(&checks).text,
+            format!(
+                "factory-enforced: no `pull_request` rule asks for one approval or more, \
+                 dismisses stale approvals, asks for the approval of the last push and for \
+                 code-owner review; no `required_status_checks` rule requires \
+                 `factory/integrity`, `factory/verify` and `factory/review` from App {APP}; \
+                 no `non_fast_forward` rule; no `deletion` rule"
+            )
+        );
+        let (checks, _) = held_with("mode-403", &committed(), &EVERYTHING, |fake| {
+            fake.without_rulesets(SCRATCH);
+        });
+        assert!(mode(&checks).ok);
+        assert_eq!(
+            mode(&checks).text,
+            "factory-enforced: GitHub refused the read of the rules with a 403"
+        );
+    }
+
+    #[test]
+    fn a_rules_read_that_fails_fails_the_check_with_the_bounds_of_the_app_check() {
+        let path = format!("/repos/{SCRATCH}/rules/branches/main");
+        let (checks, reads) = held_with("mode-5xx", &committed(), &EVERYTHING, |fake| {
+            for _ in 0..3 {
+                fake.refuse_once("GET", &path, &Refusal::new(502, &[], "Bad Gateway"));
+            }
+        });
+        assert!(!mode(&checks).ok);
+        assert!(
+            mode(&checks)
+                .text
+                .starts_with("the rules of the default branch cannot be read: "),
+            "{}",
+            mode(&checks).text
+        );
+        let sent = reads.iter().filter(|read| read.starts_with(&path)).count();
+        assert_eq!(sent, 3, "{reads:?}");
     }
 
     #[test]

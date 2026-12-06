@@ -176,6 +176,27 @@ async fn a_label_and_a_rule_are_those_that_a_test_added() {
 }
 
 #[tokio::test]
+async fn a_repository_without_rulesets_refuses_the_rules_read_with_a_403() {
+    let world = world().await;
+    world.fake.add_rule(
+        SCRATCH,
+        "main",
+        json!({ "type": "deletion", "ruleset_id": 1 }),
+    );
+    world.fake.without_rulesets(SCRATCH);
+    let main = world
+        .get(&format!("/repos/{SCRATCH}/rules/branches/main"))
+        .await;
+    assert_eq!(
+        (main.status, body(&main)["message"].clone()),
+        (
+            StatusCode::FORBIDDEN,
+            json!("Upgrade to GitHub Pro or make this repository public to enable this feature.")
+        )
+    );
+}
+
+#[tokio::test]
 async fn the_permission_is_that_of_the_role() {
     let world = world().await;
     let stranger = Actor::user("octocat", 583_231);

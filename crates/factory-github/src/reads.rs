@@ -1,9 +1,12 @@
 //! The reads of a repository that the claim makes with an installation
-//! token: its labels (GH-3a), the rules on the name of a branch (GH-22), the
+//! token: its labels (GH-3a), the rules on the name of a branch (GH-22) and
+//! on the default branch, for the enforcement mode (4.1), the
 //! permission of an account (SEC-1), the bot account of the App (SEC-2), and
 //! for the writes of the claim the head of a branch by its exact name and the
 //! labels of an issue (8.2).
 
+use factory_core::config::RequiredCheck;
+use factory_core::enforcement::{self, Detection, Rule};
 use factory_core::engine::Sha;
 use factory_core::readiness::{Account, Authority};
 use http::StatusCode;
@@ -32,6 +35,9 @@ pub struct BranchRule {
     pub ruleset_source_type: Option<String>,
     /// Where it comes from, such as the name of the repository.
     pub ruleset_source: Option<String>,
+    /// Its parameters, `null` where GitHub gives none.
+    #[serde(default)]
+    pub parameters: serde_json::Value,
 }
 
 /// An account as REST gives it.
@@ -92,6 +98,43 @@ impl App {
     ) -> Result<Vec<BranchRule>, Error> {
         self.list(repository, &format!("rules/branches/{branch}"))
             .await
+    }
+
+    /// The enforcement mode of `repository` (4.1): the rules that GitHub
+    /// lists for the name of its default branch, read against those of
+    /// 20.3 with this App as the factory App and `ci` as the CI checks of
+    /// VAL-8. A 403 of the read is `factory-enforced`.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::token`], and [`Error::Status`] for any other status that
+    /// is no success.
+    pub async fn enforcement(
+        &self,
+        repository: &Repository,
+        ci: &[RequiredCheck],
+    ) -> Result<Detection, Error> {
+        let branch = self.default_branch(repository).await?;
+        let rules = match self
+            .list::<BranchRule>(repository, &format!("rules/branches/{}", escape(&branch)))
+            .await
+        {
+            Ok(rules) => rules,
+            Err(Error::Status {
+                status: StatusCode::FORBIDDEN,
+                ..
+            }) => return Ok(Detection::refused()),
+            Err(error) => return Err(error),
+        };
+        let rules: Vec<Rule> = rules
+            .into_iter()
+            .map(|rule| Rule {
+                kind: rule.kind,
+                ruleset_id: rule.ruleset_id,
+                parameters: rule.parameters,
+            })
+            .collect();
+        Ok(enforcement::detect(&rules, self.id(), ci))
     }
 
     /// The id of the bot account of this App, by which SEC-2 knows it. It

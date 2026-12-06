@@ -457,6 +457,7 @@ fn other_row(id: u128, issue: IssueKey, stage: Stage) -> RunRow {
         pushed_head: None,
         feedback: None,
         hit: None,
+        enforcement_mode: None,
         spend: Usage::default(),
     }
 }
@@ -745,6 +746,9 @@ async fn step_1_is_made_in_its_order() {
             "head",
             "tree",
             "blob",
+            // 4.1: the mode, with the required checks of the policy.
+            "repository",
+            "rules",
         ]
     );
     let trees: Vec<String> = world
@@ -1330,7 +1334,7 @@ async fn a_create_refused_while_the_ref_is_absent_reports_a_second_read_of_the_r
         .fake
         .requests()
         .into_iter()
-        .filter(|request| request.path.contains("/rules/branches/"))
+        .filter(|request| request.path.contains("/rules/branches/factory/"))
         .count();
     assert_eq!(reads, 2);
 

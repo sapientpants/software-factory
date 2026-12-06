@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use factory_core::enforcement::Mode;
 use factory_core::engine::{
     ActivityId, ActivityOutcome, IssueKey, RepoId, Rounds, RunId, RunStatus, Sha, Stage, Timestamp,
 };
@@ -62,7 +63,7 @@ fn opening_creates_the_four_tables_of_m1a_in_wal_mode() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
 }
 
 #[test]
@@ -108,6 +109,7 @@ fn claimed(id: u128) -> RunRow {
         pushed_head: None,
         feedback: None,
         hit: None,
+        enforcement_mode: None,
         spend: Usage::default(),
     }
 }
@@ -671,17 +673,48 @@ fn a_row_of_an_unknown_state_version_is_reported() {
 }
 
 #[test]
+fn the_enforcement_mode_of_a_row_reads_back_and_a_row_without_one_reads_none() {
+    let scratch = Scratch::new("mode");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    assert_eq!(store.run(RunId(1)).unwrap().unwrap().enforcement_mode, None);
+    for mode in [Mode::FactoryEnforced, Mode::EnforcedUnverified] {
+        let mut row = store.run(RunId(1)).unwrap().unwrap();
+        row.enforcement_mode = Some(mode);
+        store
+            .commit(Transition::event(event(1, "mode")).with_run(RunWrite::Update(row)))
+            .unwrap();
+        assert_eq!(
+            store.run(RunId(1)).unwrap().unwrap().enforcement_mode,
+            Some(mode)
+        );
+    }
+    drop(store);
+    {
+        let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
+        db.execute("UPDATE runs SET enforcement_mode = 'enforced'", [])
+            .unwrap();
+    }
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    let error = store.run(RunId(1)).unwrap_err();
+    assert!(
+        matches!(&error, StoreError::Corrupt(what) if what.contains("`enforced`")),
+        "{error:?}"
+    );
+}
+
+#[test]
 fn a_store_migrated_by_a_newer_release_is_refused() {
     let scratch = Scratch::new("newer");
     drop(SqliteStore::open(scratch.path()).unwrap());
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
-        db.pragma_update(None, "user_version", 2).unwrap();
+        db.pragma_update(None, "user_version", 3).unwrap();
     }
 
     let error = SqliteStore::open(scratch.path()).unwrap_err();
     assert!(
-        matches!(error, StoreError::NewerSchema { found: 2, known: 1 }),
+        matches!(error, StoreError::NewerSchema { found: 3, known: 2 }),
         "{error:?}"
     );
 }

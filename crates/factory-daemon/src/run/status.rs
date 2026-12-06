@@ -123,7 +123,7 @@ fn text(
          | Rounds | plan {}, verify {}, CI {}, review {}, human {}, merge conflict {} |\n\
          | Spend | ${:.2} |\n\
          | Pull request | {pull_request} |\n\
-         | Enforcement mode | not detected |\n\
+         | Enforcement mode | {} |\n\
          | Comments left out of the snapshot | {left_out} |\n\
          | Run | `{}` |\n",
         marker.stage,
@@ -135,6 +135,8 @@ fn text(
         rounds.human,
         rounds.merge_conflict,
         marker.spend_usd,
+        row.enforcement_mode
+            .map_or("not detected", factory_core::enforcement::Mode::name),
         marker.run_id,
     );
     let text = Text::new(marker.block()).host(human);

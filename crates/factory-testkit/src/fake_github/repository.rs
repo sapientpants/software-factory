@@ -385,6 +385,9 @@ pub(super) struct Repository {
     pub labels: Vec<String>,
     /// The entries of the rules read, by the name of the branch.
     pub rules: BTreeMap<String, Vec<Value>>,
+    /// Whether the plan of the repository has no rulesets, which makes
+    /// GitHub refuse the rules read with a 403 (4.1).
+    pub without_rulesets: bool,
     /// The role of an account, by its login in REST.
     pub roles: BTreeMap<String, String>,
     /// The issues, by their numbers.

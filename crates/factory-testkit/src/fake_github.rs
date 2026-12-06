@@ -5,8 +5,8 @@
 //! App check of `sf doctor` (CLI-1), and each later call joins it in the
 //! change that adds the call to the adapter. Where a probe saw GitHub answer
 //! a call, the fake answers as GitHub did: `docs/research/17-scratch-app.md`
-//! and probes P-5, P-8, P-25 and P-45 of `docs/research/probes.md`, as the
-//! scratch App.
+//! and probes P-5, P-8, P-25, P-38 and P-45 of `docs/research/probes.md`, as
+//! the scratch App.
 //!
 //! | Call | Credential | Answer |
 //! |---|---|---|
@@ -15,7 +15,7 @@
 //! | `POST /app/installations/{id}/access_tokens` | the App's token | `201` with a token valid for one hour, its permissions and the repositories that `repositories` named, as in P-5 |
 //! | `GET /installation/repositories` | an installation token | the repositories that the token was restricted to, as in P-5 |
 //! | `GET /repos/{o}/{r}/labels` | an installation token of the repository, as for each call below | its labels, as in P-25 |
-//! | `GET /repos/{o}/{r}/rules/branches/{branch}` | | the rules that a test gave the name, whether or not there is such a ref, as in P-45 |
+//! | `GET /repos/{o}/{r}/rules/branches/{branch}` | | the rules that a test gave the name, whether or not there is such a ref, as in P-45, each entry as the test wrote it, with its `parameters`: each rule once for each ruleset that holds it, as in P-38. Of a repository that a test gave no rulesets ([`FakeGitHub::without_rulesets`]), `403 Upgrade to GitHub Pro or make this repository public to enable this feature.`, the answer that report 07 saw to `GET /repos/{o}/{r}/rulesets` on such a repository. This call was not sent there, so the answer is an inference |
 //! | `GET /repos/{o}/{r}/collaborators/{username}/permission` | | the permission and the role, as in P-8: `read` for a User without a role, `none` and an empty role for a bot. An account that the fake does not know gets a 404, which was not observed |
 //! | `GET /users/{login}` | any installation token | the account, a bot under its login with `[bot]`, as in P-8 |
 //! | `POST /repos/{o}/{r}/issues/{n}/comments` | an installation token that holds `issues: write` | `201` with the comment, written by the App's bot account, as GitHub documents it; `403 Resource not accessible by integration` for a token without that permission, and `404 Not Found` for an issue that is not there. None of it was observed |
@@ -401,6 +401,13 @@ impl FakeGitHub {
         let mut state = lock(&self.state);
         let rules = &mut state.repository(repository).rules;
         rules.entry(branch.to_owned()).or_default().push(entry);
+    }
+
+    /// Gives `repository` the plan of a private repository of a Free
+    /// personal account, which has no rulesets: the rules read gets a 403
+    /// (4.1, `docs/research/07-gaps.md`).
+    pub fn without_rulesets(&self, repository: &str) {
+        lock(&self.state).repository(repository).without_rulesets = true;
     }
 
     /// Commits a tree of `files`, each at its path from the root with `/`
@@ -920,6 +927,11 @@ fn json_answer((status, value): (StatusCode, Value)) -> Answer {
     response
 }
 
+/// The message of GitHub's 403 to a read of rulesets on a repository whose
+/// plan has none, as report 07 saw it for `GET /repos/{o}/{r}/rulesets`.
+const WITHOUT_RULESETS: &str =
+    "Upgrade to GitHub Pro or make this repository public to enable this feature.";
+
 fn error(status: StatusCode, message: &str) -> (StatusCode, Value) {
     (
         status,
@@ -1162,6 +1174,9 @@ fn read(
                 StatusCode::OK,
                 checks::list(name, &repository.checks, sha, query, slug).into(),
             )
+        }
+        ["rules", "branches", ..] if repository.without_rulesets => {
+            error(StatusCode::FORBIDDEN, WITHOUT_RULESETS)
         }
         ["rules", "branches", branch @ ..] => {
             let rules = repository.rules.get(&branch.join("/"));

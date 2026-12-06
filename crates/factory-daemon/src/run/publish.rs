@@ -35,6 +35,7 @@
 
 use std::path::Path;
 
+use factory_core::ecosystem::Reason;
 use factory_core::engine::{
     self, Effect, Event, Rest, Sha, Stage, State, Stop, Write, WriteOutcome,
 };
@@ -449,6 +450,9 @@ pub(super) struct FlagListing {
     /// The summary of the protected-path rule (VAL-3b), empty for another.
     summary: Vec<String>,
     paths: Vec<String>,
+    /// The groups of the dependency rule, each reason with its lines
+    /// (VAL-5g), empty for another.
+    reasons: Vec<(String, Vec<String>)>,
     left_out: u64,
 }
 
@@ -463,8 +467,8 @@ impl FlagListing {
             .filter(|rule| rule["outcome"] == "flag")
             .map(|rule| {
                 let listing = &rule["listing"];
-                let strings = |key: &str| -> Vec<String> {
-                    listing[key]
+                let strings = |value: &Value| -> Vec<String> {
+                    value
                         .as_array()
                         .into_iter()
                         .flatten()
@@ -474,8 +478,19 @@ impl FlagListing {
                 };
                 Self {
                     rule: rule["rule"].as_str().unwrap_or_default().to_owned(),
-                    summary: strings("summary"),
-                    paths: strings("paths"),
+                    summary: strings(&listing["summary"]),
+                    paths: strings(&listing["paths"]),
+                    reasons: listing["reasons"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|group| {
+                            (
+                                group["reason"].as_str().unwrap_or_default().to_owned(),
+                                strings(&group["paths"]),
+                            )
+                        })
+                        .collect(),
                     left_out: listing["left_out"].as_u64().unwrap_or_default(),
                 }
             })
@@ -486,7 +501,8 @@ impl FlagListing {
     /// as GH-5c writes its paths, and how many lines the block does not
     /// name (VAL-3). The listing of the protected-path rule is two blocks,
     /// each under a caption of the host's: the summary, and the paths
-    /// (VAL-3b).
+    /// (VAL-3b). That of the dependency rule is one block for each reason,
+    /// under the reason in the host's words (VAL-5g).
     pub(super) fn listed(mut text: Text, flags: &[Self]) -> Text {
         for flag in flags {
             let more = flag.not_named();
@@ -497,7 +513,15 @@ impl FlagListing {
                     .fenced(flag.summary.join("\n"), LISTING_CAP)
                     .host("\nEach path, with the pattern that it matched:\n\n");
             }
-            text = text.fenced(flag.paths.join("\n"), LISTING_CAP);
+            if flag.reasons.is_empty() {
+                text = text.fenced(flag.paths.join("\n"), LISTING_CAP);
+            }
+            for (i, (reason, lines)) in flag.reasons.iter().enumerate() {
+                let gap = if i == 0 { "" } else { "\n" };
+                text = text
+                    .host(format!("{gap}{}:\n\n", caption(reason)))
+                    .fenced(lines.join("\n"), LISTING_CAP);
+            }
             if more > 0 {
                 text = text.host(format!("\nand {more} more, which the journal holds.\n"));
             }
@@ -509,9 +533,33 @@ impl FlagListing {
     /// the listing left out and those that the cap of the block leaves out
     /// (VAL-3).
     fn not_named(&self) -> u64 {
-        let dropped = fence(&self.paths.join("\n"), LISTING_CAP).dropped_lines;
+        let dropped = std::iter::once(&self.paths)
+            .chain(self.reasons.iter().map(|(_, lines)| lines))
+            .map(|lines| fence(&lines.join("\n"), LISTING_CAP).dropped_lines)
+            .sum::<usize>();
         self.left_out + u64::try_from(dropped).unwrap_or(u64::MAX)
     }
+}
+
+/// The caption of a reason of the dependency rule, in the host's words
+/// (VAL-5g): the reason, and for one that counts, what the number counts.
+/// A reason that this build does not know is written as the result holds
+/// it, since the host wrote that result.
+fn caption(reason: &str) -> String {
+    let counted = Reason::ALL
+        .iter()
+        .find(|known| known.name() == reason)
+        .is_some_and(|known| known.counted());
+    let mut caption = String::new();
+    let mut chars = reason.chars();
+    if let Some(first) = chars.next() {
+        caption.extend(first.to_uppercase());
+        caption.push_str(chars.as_str());
+    }
+    if counted {
+        caption.push_str(", with the number of entries or packages that drew it");
+    }
+    caption
 }
 
 /// What the body of the pull request reads of the results of the candidate
@@ -655,7 +703,9 @@ mod tests {
     use factory_core::engine::Sha;
     use serde_json::json;
 
-    use super::{FlagListing, LISTING_CAP, latest};
+    use factory_github::text::Text;
+
+    use super::{FlagListing, LISTING_CAP, caption, latest};
 
     #[test]
     fn the_lines_that_the_cap_leaves_out_are_counted_with_those_the_listing_left_out() {
@@ -663,6 +713,7 @@ mod tests {
             rule: "protected path".to_owned(),
             summary: vec!["a (1)".to_owned()],
             paths: vec!["a (a)".to_owned()],
+            reasons: Vec::new(),
             left_out: 2,
         };
         assert_eq!(short.not_named(), 2);
@@ -671,11 +722,88 @@ mod tests {
         let long = FlagListing {
             rule: "protected path".to_owned(),
             summary: Vec::new(),
-            paths: vec![line; LISTING_CAP / 100 + 10],
+            paths: vec![line.clone(); LISTING_CAP / 100 + 10],
+            reasons: Vec::new(),
             left_out: 1,
         };
         let fits = (LISTING_CAP - 20) / 100;
         assert_eq!(long.not_named(), 1 + (LISTING_CAP / 100 + 10 - fits) as u64);
+        // The block of each reason of the dependency rule has its own cap.
+        let by_reason = FlagListing {
+            rule: "dependency".to_owned(),
+            summary: Vec::new(),
+            paths: Vec::new(),
+            reasons: vec![
+                (
+                    "new dependency".to_owned(),
+                    vec![line.clone(); LISTING_CAP / 100 + 10],
+                ),
+                (
+                    "cannot be read".to_owned(),
+                    vec![line; LISTING_CAP / 100 + 12],
+                ),
+            ],
+            left_out: 3,
+        };
+        let lines = 2 * (LISTING_CAP / 100) + 10 + 12;
+        assert_eq!(by_reason.not_named(), 3 + (lines - 2 * fits) as u64);
+    }
+
+    #[test]
+    fn the_dependency_rule_is_listed_under_each_reason() {
+        let integrity = json!({
+            "rules": [
+                { "rule": "workflow", "outcome": "pass" },
+                {
+                    "rule": "dependency",
+                    "outcome": "flag",
+                    "listing": {
+                        "summary": [],
+                        "paths": [],
+                        "reasons": [
+                            { "reason": "new dependency", "paths": ["deps.toml (2)", "a/deps.lock (1)"] },
+                            { "reason": "lockfile removed", "paths": ["b/deps.lock"] },
+                        ],
+                        "left_out": 0,
+                    },
+                },
+            ],
+        });
+        let flags = FlagListing::of(&integrity);
+        assert_eq!(flags.len(), 1);
+        assert_eq!(
+            flags[0].reasons,
+            [
+                (
+                    "new dependency".to_owned(),
+                    vec!["deps.toml (2)".to_owned(), "a/deps.lock (1)".to_owned()]
+                ),
+                (
+                    "lockfile removed".to_owned(),
+                    vec!["b/deps.lock".to_owned()]
+                ),
+            ]
+        );
+        assert_eq!(
+            FlagListing::listed(Text::new(""), &flags),
+            Text::new("")
+                .host("\nThe rule `dependency`:\n\n")
+                .host("New dependency, with the number of entries or packages that drew it:\n\n")
+                .fenced("deps.toml (2)\na/deps.lock (1)".to_owned(), LISTING_CAP)
+                .host("\nLockfile removed:\n\n")
+                .fenced("b/deps.lock".to_owned(), LISTING_CAP)
+        );
+    }
+
+    #[test]
+    fn a_caption_says_what_a_reason_counts() {
+        assert_eq!(
+            caption("checksum changed"),
+            "Checksum changed, with the number of entries or packages that drew it"
+        );
+        assert_eq!(caption("cannot be read"), "Cannot be read");
+        assert_eq!(caption("unknown"), "Unknown");
+        assert_eq!(caption(""), "");
     }
 
     #[test]

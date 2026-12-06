@@ -1,15 +1,16 @@
-//! The path rules of the integrity check of SPEC 11.3 that M1a builds, and
-//! the listing of VAL-3 and VAL-3b.
+//! The rules of the integrity check of SPEC 11.3 that read paths and the
+//! files that name dependencies, and the listing of VAL-3, VAL-3b and
+//! VAL-5g.
 //!
-//! The rules are pure functions: the entries of a diff and the pattern
-//! lists in, and out `pass`, `flag` or `fail` for each rule with the paths
-//! that drew it. Which entries a diff holds is said by the host's diff
-//! (VAL-5a); the stage that applies the outcomes is the engine's. The rules
-//! are the workflow rule and the build script by its name (VAL-5e), the
-//! protected paths, the link rule (VAL-5f) and the deny list. The dependency
-//! rule, the build script that a manifest names, the attribute rule, the
-//! binary rule and the size budget are M1b's, and the locked paths M3's
-//! (22).
+//! The rules are pure functions: the entries of a diff, the bytes of the
+//! manifests and lockfiles of the two trees and the pattern lists in, and
+//! out `pass`, `flag` or `fail` for each rule with the paths that drew it.
+//! Which entries a diff holds is said by the host's diff (VAL-5a); the stage
+//! that applies the outcomes is the engine's. The rules are the workflow
+//! rule, the build script by its name and by the manifest that names it, the
+//! dependency rule (VAL-5e, VAL-5g), the protected paths, the link rule
+//! (VAL-5f) and the deny list. The attribute rule, the binary rule and the
+//! size budget join them in M1b, and the locked paths in M3 (22).
 //!
 //! Every pattern is matched as VAL-5b to VAL-5d say ([`PathPattern`]), and
 //! a file of the instruction set as an exact path, which equals a path of
@@ -17,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ecosystem::Ecosystem;
+use crate::ecosystem::{BuildKey, Content, DependencyFinding, Ecosystem, Reason};
 use crate::fold::fold_bytes;
 use crate::path_form::{Note, listing_line};
 use crate::path_pattern::PathPattern;
@@ -91,6 +92,34 @@ pub struct Entry {
     pub candidate: Option<Blob>,
 }
 
+/// The bytes of the files that the build script rule and the dependency
+/// rule read (VAL-5e): each regular file of each tree that a manifest or a
+/// lockfile pattern of the ecosystem matches ([`reads_content`]), by its
+/// path as the tree spells it. A file of the diff whose bytes are missing
+/// here is one that the host cannot read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Contents {
+    /// The files of the base tree.
+    pub base: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// The files of the candidate's tree.
+    pub candidate: BTreeMap<Vec<u8>, Vec<u8>>,
+}
+
+/// Whether the rules read the content of the file at `path`: a manifest or a
+/// lockfile of `ecosystem`, at any depth (VAL-5e).
+#[must_use]
+pub fn reads_content(ecosystem: &dyn Ecosystem, path: &[u8]) -> bool {
+    patterns(
+        ecosystem
+            .manifest_patterns()
+            .iter()
+            .chain(ecosystem.lockfile_patterns())
+            .copied(),
+    )
+    .iter()
+    .any(|pattern| pattern.matches_bytes(path))
+}
+
 /// The lists that the rules read beside the entries.
 #[derive(Clone, Copy)]
 pub struct Lists<'a> {
@@ -131,13 +160,17 @@ impl Outcome {
     }
 }
 
-/// A path rule of 11.3 that M1a builds.
+/// A rule of 11.3 that this module holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
     /// A change under `.github/workflows` at the root: `fail` (VAL-5e).
     Workflow,
-    /// A new or changed build script by its name: `flag` (VAL-5e).
+    /// A new or changed build script, by its name or by the manifest that
+    /// names it, and a change of the key that names it: `flag` (VAL-5e).
     BuildScript,
+    /// A new dependency or a changed dependency source in a manifest or a
+    /// lockfile: `flag` (VAL-5e, VAL-5g).
+    Dependency,
     /// A change under a protected path: `flag` (11.3).
     ProtectedPath,
     /// A symbolic link on either side: `flag` (VAL-5f).
@@ -152,7 +185,9 @@ impl Rule {
     pub const fn outcome(self) -> Outcome {
         match self {
             Self::Workflow | Self::DenyList => Outcome::Fail,
-            Self::BuildScript | Self::ProtectedPath | Self::SymbolicLink => Outcome::Flag,
+            Self::BuildScript | Self::Dependency | Self::ProtectedPath | Self::SymbolicLink => {
+                Outcome::Flag
+            }
         }
     }
 
@@ -164,6 +199,7 @@ impl Rule {
         match self {
             Self::Workflow => "workflow",
             Self::BuildScript => "build script",
+            Self::Dependency => "dependency",
             Self::ProtectedPath => "protected path",
             Self::SymbolicLink => "symbolic link",
             Self::DenyList => "deny list",
@@ -193,6 +229,22 @@ pub enum Matched {
         /// a link that the candidate no longer holds (VAL-5f).
         target: Vec<u8>,
     },
+    /// A file that a manifest names as its build script, an exact path
+    /// (VAL-5e).
+    NamedBy {
+        /// The manifest that names it, at the base or in the candidate.
+        manifest: Vec<u8>,
+    },
+    /// A manifest in which the key that names a build script was added,
+    /// removed or given another value (VAL-5e).
+    BuildKey,
+    /// A reason of the dependency rule (VAL-5g).
+    Reason {
+        /// The reason.
+        reason: Reason,
+        /// The entries or packages that drew it, for the journal.
+        names: Vec<String>,
+    },
 }
 
 /// What one rule made of the diff.
@@ -213,8 +265,10 @@ pub struct RuleReport {
 pub struct Report {
     /// The workflow rule.
     pub workflow: RuleReport,
-    /// The build script by its name.
+    /// The build script.
     pub build_script: RuleReport,
+    /// The dependency rule.
+    pub dependency: RuleReport,
     /// The protected paths.
     pub protected_path: RuleReport,
     /// The link rule.
@@ -226,11 +280,12 @@ pub struct Report {
 impl Report {
     /// The report of each rule, in the order of the table of 11.3.
     #[must_use]
-    pub fn rules(&self) -> [&RuleReport; 5] {
+    pub fn rules(&self) -> [&RuleReport; 6] {
         [
             &self.workflow,
             &self.protected_path,
             &self.build_script,
+            &self.dependency,
             &self.symbolic_link,
             &self.deny_list,
         ]
@@ -239,11 +294,12 @@ impl Report {
     /// [`Report::rules`], each to change: the host writes a value that the
     /// literal-token scan found as its marker in every path and target
     /// (SEC-13).
-    pub fn rules_mut(&mut self) -> [&mut RuleReport; 5] {
+    pub fn rules_mut(&mut self) -> [&mut RuleReport; 6] {
         [
             &mut self.workflow,
             &mut self.protected_path,
             &mut self.build_script,
+            &mut self.dependency,
             &mut self.symbolic_link,
             &mut self.deny_list,
         ]
@@ -260,8 +316,16 @@ pub struct Listing {
     /// other rule.
     pub summary: Vec<String>,
     /// The paths, at most [`LISTING_CAP`] for the rule, or for each pattern
-    /// of the protected-path rule.
+    /// of the protected-path rule. Empty for the dependency rule.
     pub paths: Vec<String>,
+    /// For the dependency rule, each reason that a file drew, in the
+    /// host's words, with the paths that drew it, each with the count of
+    /// the entries or packages where the reason has one (VAL-5g, GH-5c):
+    /// the reasons in the order of [`Reason::ALL`], the paths of one reason
+    /// in their byte order. The cap of [`LISTING_CAP`] holds for the rule,
+    /// over the paths in their byte order (VAL-3).
+    /// Empty for every other rule.
+    pub reasons: Vec<(String, Vec<String>)>,
     /// How many lines the cap left out, which the host says after the fence.
     pub left_out: usize,
 }
@@ -271,12 +335,17 @@ impl RuleReport {
     /// that of VAL-3b: the patterns by rising count, and those of one count
     /// in the byte order of the patterns as they are written, in both
     /// parts; the paths of one pattern together, in their byte order. For
-    /// the others, the paths in their byte order, a link with its target.
+    /// the dependency rule it is that of VAL-5g, by reason. For the others,
+    /// the paths in their byte order, a link with its target.
     #[must_use]
     pub fn listing(&self) -> Listing {
+        if self.rule == Rule::Dependency {
+            return self.listing_by_reason();
+        }
         if self.rule != Rule::ProtectedPath {
             return Listing {
                 summary: Vec::new(),
+                reasons: Vec::new(),
                 paths: self
                     .findings
                     .iter()
@@ -284,7 +353,10 @@ impl RuleReport {
                     .map(|finding| {
                         let target = match &finding.matched {
                             Matched::Link { target } => Some(target.as_slice()),
-                            Matched::Pattern(_) => None,
+                            Matched::Pattern(_)
+                            | Matched::NamedBy { .. }
+                            | Matched::BuildKey
+                            | Matched::Reason { .. } => None,
                         };
                         listing_line(&finding.path, target, None)
                     })
@@ -305,6 +377,7 @@ impl RuleReport {
         let mut listing = Listing {
             summary: Vec::new(),
             paths: Vec::new(),
+            reasons: Vec::new(),
             left_out: 0,
         };
         for (pattern, paths) in groups {
@@ -324,12 +397,51 @@ impl RuleReport {
         }
         listing
     }
+
+    /// The listing of the dependency rule (VAL-5g): one group for each
+    /// reason, and one cap for the rule over the paths in their byte order
+    /// (VAL-3): a path that it names is named under every reason it drew.
+    fn listing_by_reason(&self) -> Listing {
+        let paths: BTreeSet<&[u8]> = self
+            .findings
+            .iter()
+            .map(|finding| finding.path.as_slice())
+            .collect();
+        let named: BTreeSet<&[u8]> = paths.iter().copied().take(LISTING_CAP).collect();
+        let mut listing = Listing {
+            summary: Vec::new(),
+            paths: Vec::new(),
+            reasons: Vec::new(),
+            left_out: paths.len() - named.len(),
+        };
+        for reason in Reason::ALL {
+            let mut lines = Vec::new();
+            for finding in &self.findings {
+                let Matched::Reason {
+                    reason: drawn,
+                    names,
+                } = &finding.matched
+                else {
+                    continue;
+                };
+                if *drawn == reason && named.contains(finding.path.as_slice()) {
+                    let count = reason.counted().then_some(Note::Count(names.len()));
+                    lines.push(listing_line(&finding.path, None, count));
+                }
+            }
+            if !lines.is_empty() {
+                listing.reasons.push((reason.name().to_owned(), lines));
+            }
+        }
+        listing
+    }
 }
 
-/// The path rules of 11.3 that M1a builds, applied to the entries of
-/// `base_sha..candidate` with `lists`.
+/// The rules of this module, applied to the entries of
+/// `base_sha..candidate` with `lists`, and to the manifests and lockfiles
+/// of the two trees in `contents`.
 #[must_use]
-pub fn check(entries: &[Entry], lists: &Lists<'_>) -> Report {
+pub fn check(entries: &[Entry], lists: &Lists<'_>, contents: &Contents) -> Report {
     let mut entries: Vec<&Entry> = entries.iter().collect();
     entries.sort_by(|a, b| a.path.cmp(&b.path));
 
@@ -372,12 +484,8 @@ pub fn check(entries: &[Entry], lists: &Lists<'_>) -> Report {
         .iter()
         .filter_map(|entry| first_match(&workflows, entry))
         .collect();
-    // A new or changed build script: a path that the candidate holds (11.3).
-    let build_script = entries
-        .iter()
-        .filter(|entry| entry.candidate.is_some())
-        .filter_map(|entry| first_match(&build_scripts, entry))
-        .collect();
+    let build_script = build_scripts_of(&entries, &build_scripts, lists.ecosystem, contents);
+    let dependency = dependencies_of(&entries, lists.ecosystem, contents);
     let deny_list = entries
         .iter()
         .filter(|entry| entry.base.is_none())
@@ -420,9 +528,155 @@ pub fn check(entries: &[Entry], lists: &Lists<'_>) -> Report {
     Report {
         workflow: report(Rule::Workflow, workflow),
         build_script: report(Rule::BuildScript, build_script),
+        dependency: report(Rule::Dependency, dependency),
         protected_path: report(Rule::ProtectedPath, protected_path),
         symbolic_link: report(Rule::SymbolicLink, symbolic_link),
         deny_list: report(Rule::DenyList, deny_list),
+    }
+}
+
+/// The build script rule (VAL-5e): a path that the candidate holds and that
+/// a pattern of `by_name` matches, or that a manifest of either tree names
+/// as its build script; and a manifest of the diff that the candidate holds
+/// and whose key that names a build script differs between the two sides. A
+/// removed manifest is not flagged, as a removed build script is not. One
+/// finding for each path.
+fn build_scripts_of(
+    entries: &[&Entry],
+    by_name: &[PathPattern],
+    ecosystem: &dyn Ecosystem,
+    contents: &Contents,
+) -> Vec<Finding> {
+    let manifests = patterns(ecosystem.manifest_patterns().iter().copied());
+    let is_manifest = |path: &[u8]| manifests.iter().any(|pattern| pattern.matches_bytes(path));
+    let mut named: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for files in [&contents.base, &contents.candidate] {
+        for (manifest, bytes) in files.iter().filter(|(path, _)| is_manifest(path)) {
+            if let Some(script) = ecosystem
+                .build_key(bytes)
+                .file()
+                .and_then(|name| named_path(manifest, name))
+            {
+                named
+                    .entry(fold_bytes(&script))
+                    .or_insert_with(|| manifest.clone());
+            }
+        }
+    }
+    let key = |blob: &Option<Blob>, files: &BTreeMap<Vec<u8>, Vec<u8>>, path: &[u8]| match content(
+        blob.as_ref(),
+        files,
+        path,
+    ) {
+        Content::Bytes(bytes) => ecosystem.build_key(bytes),
+        Content::Absent | Content::Unreadable => BuildKey::Absent,
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            // A path that the candidate removes is neither new nor changed.
+            entry.candidate.as_ref()?;
+            let matched = if let Some(pattern) = by_name
+                .iter()
+                .find(|pattern| pattern.matches_bytes(&entry.path))
+            {
+                Some(Matched::Pattern(pattern.as_str().to_owned()))
+            } else {
+                named
+                    .get(&fold_bytes(&entry.path))
+                    .map(|manifest| Matched::NamedBy {
+                        manifest: manifest.clone(),
+                    })
+            };
+            let matched = matched.or_else(|| {
+                (is_manifest(&entry.path)
+                    && key(&entry.base, &contents.base, &entry.path)
+                        != key(&entry.candidate, &contents.candidate, &entry.path))
+                .then_some(Matched::BuildKey)
+            })?;
+            Some(Finding {
+                path: entry.path.clone(),
+                matched,
+            })
+        })
+        .collect()
+}
+
+/// The exact path of the file that the manifest at `manifest` names as
+/// `name`, relative to the manifest's directory (VAL-5e). The name is split
+/// at each `/`: a component `.` or empty is dropped, and `..` takes away the
+/// one before it. A name that begins with `/`, that leaves the repository or
+/// whose last component is empty, `.` or `..`, which names a directory,
+/// names no file.
+fn named_path(manifest: &[u8], name: &str) -> Option<Vec<u8>> {
+    let last = name.rsplit('/').next().unwrap_or_default();
+    if name.starts_with('/') || matches!(last, "" | "." | "..") {
+        return None;
+    }
+    let mut components: Vec<&[u8]> = manifest.split(|byte| *byte == b'/').collect();
+    components.pop();
+    for component in name.as_bytes().split(|byte| *byte == b'/') {
+        match component {
+            b"" | b"." => {}
+            b".." => {
+                components.pop()?;
+            }
+            component => components.push(component),
+        }
+    }
+    Some(components.join(&b'/'))
+}
+
+/// The dependency rule (VAL-5g): each manifest and each lockfile of the
+/// diff, compared with the file at the same path in the base tree. A side
+/// that is a symbolic link, or a file whose bytes `contents` does not hold,
+/// is one that the host cannot read.
+fn dependencies_of(
+    entries: &[&Entry],
+    ecosystem: &dyn Ecosystem,
+    contents: &Contents,
+) -> Vec<Finding> {
+    let manifests = patterns(ecosystem.manifest_patterns().iter().copied());
+    let lockfiles = patterns(ecosystem.lockfile_patterns().iter().copied());
+    let matches =
+        |list: &[PathPattern], path: &[u8]| list.iter().any(|pattern| pattern.matches_bytes(path));
+    let mut findings = Vec::new();
+    for entry in entries {
+        let read = if matches(&manifests, &entry.path) {
+            Ecosystem::manifest_findings
+        } else if matches(&lockfiles, &entry.path) {
+            Ecosystem::lockfile_findings
+        } else {
+            continue;
+        };
+        let drawn: Vec<DependencyFinding> = read(
+            ecosystem,
+            content(entry.base.as_ref(), &contents.base, &entry.path),
+            content(entry.candidate.as_ref(), &contents.candidate, &entry.path),
+        );
+        findings.extend(drawn.into_iter().map(|finding| Finding {
+            path: entry.path.clone(),
+            matched: Matched::Reason {
+                reason: finding.reason,
+                names: finding.names,
+            },
+        }));
+    }
+    findings
+}
+
+/// What one side of an entry is to the dependency rule.
+fn content<'a>(
+    blob: Option<&Blob>,
+    files: &'a BTreeMap<Vec<u8>, Vec<u8>>,
+    path: &[u8],
+) -> Content<'a> {
+    match blob {
+        None => Content::Absent,
+        Some(Blob::Link { .. }) => Content::Unreadable,
+        Some(Blob::File) => files
+            .get(path)
+            .map_or(Content::Unreadable, |bytes| Content::Bytes(bytes)),
     }
 }
 

@@ -6,9 +6,11 @@
 //! returns data. Where the answer lies on the host's disk, as for the
 //! toolchain, it returns what to look for, and `factory-daemon` looks (WS-7,
 //! 19.1). What this build holds of the interface is the toolchain, the
-//! environment for build output, the registry's hosts and the paths of the
-//! integrity check that the ecosystem names (11.3, VAL-5e, VAL-5j); the other
-//! concerns of 9.5 join it in the change that builds each.
+//! environment for build output, the registry's hosts, the paths of the
+//! integrity check that the ecosystem names (11.3, VAL-5e, VAL-5j), the build
+//! script that a manifest names and what the dependency rule finds in a
+//! manifest and a lockfile (VAL-5e, VAL-5g); the other concerns of 9.5 join
+//! it in the change that builds each.
 
 mod rust;
 
@@ -58,6 +60,133 @@ pub trait Ecosystem {
 
     /// The patterns that name a build script by its name alone (VAL-5e).
     fn build_script_patterns(&self) -> &'static [&'static str];
+
+    /// The patterns that name a manifest: a file that can name a build
+    /// script and that the dependency rule reads (VAL-5e).
+    fn manifest_patterns(&self) -> &'static [&'static str];
+
+    /// The patterns that name a lockfile, which the dependency rule reads
+    /// (VAL-5e).
+    fn lockfile_patterns(&self) -> &'static [&'static str];
+
+    /// The key of `manifest` that names its build script, as data (VAL-5e).
+    /// A manifest that the host cannot read names none.
+    fn build_key(&self, manifest: &[u8]) -> BuildKey;
+
+    /// What the dependency rule finds in a manifest at the base and in the
+    /// candidate (VAL-5g): each reason that the file draws, with the
+    /// entries that drew it.
+    fn manifest_findings(
+        &self,
+        base: Content<'_>,
+        candidate: Content<'_>,
+    ) -> Vec<DependencyFinding>;
+
+    /// What the dependency rule finds in a lockfile at the base and in the
+    /// candidate (VAL-5g).
+    fn lockfile_findings(
+        &self,
+        base: Content<'_>,
+        candidate: Content<'_>,
+    ) -> Vec<DependencyFinding>;
+}
+
+/// The key of a manifest that names its build script (VAL-5e), compared as
+/// data: a change of it is flagged whatever the old and the new value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BuildKey {
+    /// The manifest does not hold the key, or cannot be read.
+    Absent,
+    /// A string, which names a file relative to the manifest's directory.
+    File(String),
+    /// Another value, which names no file.
+    Other(toml::Value),
+}
+
+impl BuildKey {
+    /// The name of the file that the key names, as the manifest writes it.
+    #[must_use]
+    pub fn file(&self) -> Option<&str> {
+        match self {
+            Self::File(name) => Some(name),
+            Self::Absent | Self::Other(_) => None,
+        }
+    }
+}
+
+/// What a file is on one side of the diff, to a rule that reads its content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Content<'a> {
+    /// The tree holds nothing at the path.
+    Absent,
+    /// The tree holds something that the host does not read as a file: a
+    /// symbolic link (VAL-5f), or a file whose bytes it was not given.
+    Unreadable,
+    /// The bytes of a regular file.
+    Bytes(&'a [u8]),
+}
+
+/// Why the dependency rule flagged a file (VAL-5g). The order is that in
+/// which the listing names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Reason {
+    /// An entry or a package that the base file did not hold.
+    NewDependency,
+    /// An entry that changed in a key that names a source, or a package
+    /// from another place.
+    ChangedSource,
+    /// A change to `[patch]` or `[replace]`.
+    PatchOrReplaceChanged,
+    /// A checksum that changed under the same package.
+    ChecksumChanged,
+    /// A lockfile that the candidate removes.
+    LockfileRemoved,
+    /// A file that the host cannot read as a manifest or a lockfile.
+    CannotBeRead,
+}
+
+impl Reason {
+    /// Every reason, in the order of the listing.
+    pub const ALL: [Self; 6] = [
+        Self::NewDependency,
+        Self::ChangedSource,
+        Self::PatchOrReplaceChanged,
+        Self::ChecksumChanged,
+        Self::LockfileRemoved,
+        Self::CannotBeRead,
+    ];
+
+    /// The reason in the host's words, as the listing writes it outside the
+    /// fence (VAL-5g).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::NewDependency => "new dependency",
+            Self::ChangedSource => "changed source",
+            Self::PatchOrReplaceChanged => "patch or replace changed",
+            Self::ChecksumChanged => "checksum changed",
+            Self::LockfileRemoved => "lockfile removed",
+            Self::CannotBeRead => "cannot be read",
+        }
+    }
+
+    /// Whether a line of the listing counts the entries or packages that
+    /// drew the reason: the first four do (VAL-5g, GH-5c).
+    #[must_use]
+    pub const fn counted(self) -> bool {
+        !matches!(self, Self::LockfileRemoved | Self::CannotBeRead)
+    }
+}
+
+/// One reason for which the dependency rule flagged a file (VAL-5g).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyFinding {
+    /// The reason.
+    pub reason: Reason,
+    /// The entries or packages that drew it, as the file names them, for the
+    /// journal: text that an agent chose. Empty for a reason that counts
+    /// nothing.
+    pub names: Vec<String>,
 }
 
 /// The host triple of the architecture that `sf` was built for (WS-7, 4.4).

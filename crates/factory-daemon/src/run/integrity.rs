@@ -1,10 +1,13 @@
-//! The stage `integrity` of `sf run` (11.3): the path rules that M1a builds
-//! and the literal-token scan (SEC-13), run by the host on the candidate of
-//! the `runs` row.
+//! The stage `integrity` of `sf run` (11.3): the path rules, the build
+//! script and dependency rules and the literal-token scan (SEC-13), run by
+//! the host on the candidate of the `runs` row.
 //!
 //! - The diff of `base_sha..candidate` is made in `host.git` as VAL-5a says,
 //!   and the rules read its entries with the built-in lists, the lists of the
-//!   policy commit and its instruction set (VAL-5b, VAL-5e).
+//!   policy commit and its instruction set (VAL-5b, VAL-5e). The manifests
+//!   and lockfiles of both trees are read from the object database as data,
+//!   each regular file that a pattern of the ecosystem names (VAL-5e,
+//!   VAL-5g).
 //! - The scan reads every blob that the candidate's tree holds where it
 //!   differs from the base tree, whole, every path of the diff and the commit
 //!   message (SEC-13). A hit stops the run and is recorded on the row: no
@@ -25,11 +28,15 @@
 //! next one makes the check again from the start, which gives the same
 //! answer on the same candidate.
 
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use factory_core::ecosystem::Ecosystem;
 use factory_core::engine::{
     self, ActivityId, ActivityOutcome, Event, Rest, Return, Sha, Stage, State, Stop,
 };
 use factory_core::implementer::Feedback;
-use factory_core::integrity::{self, Finding, Lists, Matched, Outcome as RuleOutcome};
+use factory_core::integrity::{self, Contents, Finding, Lists, Matched, Outcome as RuleOutcome};
 use factory_core::literal_scan::Scan;
 use factory_core::path_form::{Note, listing_line};
 use factory_git::{Git as _, Mode, Oid};
@@ -132,14 +139,24 @@ async fn check(
         .integrity_entries(&host_git, &base, &commit)
         .await
         .map_err(failed)?;
+    let ecosystem = governing.policy.ecosystem.ecosystem();
+    let contents = Contents {
+        base: read_contents(git, &host_git, &base, ecosystem)
+            .await
+            .map_err(failed)?,
+        candidate: read_contents(git, &host_git, &commit, ecosystem)
+            .await
+            .map_err(failed)?,
+    };
     let mut report = integrity::check(
         &entries,
         &Lists {
-            ecosystem: governing.policy.ecosystem.ecosystem(),
+            ecosystem,
             policy: &governing.policy,
             instruction_set: &instruction_set,
             spec_delta: issue_type.spec_delta,
         },
+        &contents,
     );
 
     let mut hits = Vec::new();
@@ -172,22 +189,94 @@ async fn check(
     for rule in report.rules_mut() {
         for finding in &mut rule.findings {
             finding.path = scan.redact(&finding.path);
-            if let Matched::Link { target } = &mut finding.matched {
-                *target = scan.redact(target);
+            match &mut finding.matched {
+                Matched::Link { target } => *target = scan.redact(target),
+                Matched::NamedBy { manifest } => *manifest = scan.redact(manifest),
+                Matched::Reason { names, .. } => {
+                    for name in names {
+                        *name = String::from_utf8_lossy(&scan.redact(name.as_bytes())).into_owned();
+                    }
+                }
+                Matched::Pattern(_) | Matched::BuildKey => {}
             }
         }
     }
     Ok(Checked { report, hits })
 }
 
-/// The line of a finding (GH-5c): the path, a link's target, the pattern.
+/// The bytes of each regular file of the tree of `commit` whose content the
+/// rules read: the manifests and lockfiles of `ecosystem`, at any depth,
+/// read from the object database as data (VAL-5e, INV-2). A symbolic link
+/// is not read: the rules read its mode (VAL-5f).
+async fn read_contents(
+    git: &impl factory_git::Git,
+    host_git: &Path,
+    commit: &Oid,
+    ecosystem: &dyn Ecosystem,
+) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, factory_git::Error> {
+    let mut files = BTreeMap::new();
+    for (path, entry) in git.listing(host_git, commit).await? {
+        if matches!(entry.mode.as_str(), "100644" | "100755")
+            && integrity::reads_content(ecosystem, &path)
+        {
+            let oid = Oid::parse(&entry.oid).map_err(|error| factory_git::Error::Output {
+                command: "git ls-tree".to_owned(),
+                reason: error.to_string(),
+            })?;
+            files.insert(path, git.read_blob(host_git, &oid).await?);
+        }
+    }
+    Ok(files)
+}
+
+/// The line of a finding (GH-5c): the path, a link's target, the pattern,
+/// the manifest that names a build script, or the reason of the dependency
+/// rule with the entries or packages that drew it. The journal holds their
+/// names beside the line (VAL-5g).
 fn finding_line(finding: &Finding) -> String {
     match &finding.matched {
         Matched::Pattern(pattern) => {
             listing_line(&finding.path, None, Some(Note::Pattern(pattern.as_bytes())))
         }
         Matched::Link { target } => listing_line(&finding.path, Some(target), None),
+        Matched::NamedBy { manifest } => {
+            listing_line(&finding.path, None, Some(Note::Pattern(manifest)))
+        }
+        Matched::BuildKey => listing_line(&finding.path, None, Some(Note::Pattern(b"[build-key]"))),
+        Matched::Reason { reason, names } => {
+            let count = reason.counted().then_some(Note::Count(names.len()));
+            format!(
+                "{}: {}",
+                reason.name(),
+                listing_line(&finding.path, None, count)
+            )
+        }
     }
+}
+
+/// The names of the entries and packages that drew the dependency rule,
+/// for the journal (VAL-5g): one object for each file and reason.
+fn dependency_names(rule: &integrity::RuleReport) -> Vec<Value> {
+    rule.findings
+        .iter()
+        .filter_map(|finding| match &finding.matched {
+            Matched::Reason { reason, names } => Some(json!({
+                "path": listing_line(&finding.path, None, None),
+                "reason": reason.name(),
+                "names": names,
+            })),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The groups of the listing of the dependency rule, as the result of
+/// integrity holds them: each reason with its lines (VAL-5g).
+pub(super) fn reasons_json(reasons: &[(String, Vec<String>)]) -> Value {
+    reasons
+        .iter()
+        .map(|(reason, lines)| json!({ "reason": reason, "paths": lines }))
+        .collect()
 }
 
 /// Steps the engine on the end of the check, writes its result and the
@@ -250,11 +339,15 @@ async fn end(
                 // VAL-3: the journal holds every path.
                 "findings": rule.findings.iter().map(finding_line).collect::<Vec<_>>(),
             });
+            if rule.rule == integrity::Rule::Dependency {
+                value["dependencies"] = json!(dependency_names(rule));
+            }
             if rule.outcome == RuleOutcome::Flag {
                 let listing = rule.listing();
                 value["listing"] = json!({
                     "summary": listing.summary,
                     "paths": listing.paths,
+                    "reasons": reasons_json(&listing.reasons),
                     "left_out": listing.left_out,
                 });
             }

@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use common::{Forge, Scratch, cli, git, git_dir};
 use factory_core::ecosystem::Rust;
-use factory_core::integrity::{Blob, Entry, Lists, Matched, Outcome, check};
+use factory_core::integrity::{Blob, Contents, Entry, Lists, Matched, Outcome, check};
 use factory_core::policy::Policy;
 use factory_git::{Git as _, Mode, Oid};
 
@@ -82,6 +82,7 @@ fn rules(entries: &[Entry]) -> factory_core::integrity::Report {
             instruction_set: &[],
             spec_delta: false,
         },
+        &Contents::default(),
     )
 }
 

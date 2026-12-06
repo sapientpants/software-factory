@@ -1296,6 +1296,7 @@ fn verified_json(verified: &Verified) -> Value {
             "rule": flag.rule,
             "summary": flag.listing.summary,
             "paths": flag.listing.paths,
+            "reasons": integrity::reasons_json(&flag.listing.reasons),
             "left_out": flag.listing.left_out,
         })).collect::<Vec<_>>()),
         "verify_seq": verified.seq,
@@ -1307,11 +1308,17 @@ fn verified_json(verified: &Verified) -> Value {
 }
 
 /// The lines of a flagged rule: its name, and its listing in the order of
-/// VAL-3b.
+/// VAL-3b, or by reason for the dependency rule (VAL-5g).
 fn flag_lines(text: &mut String, flag: &Flag) {
     let _ = writeln!(text, "  flagged by the rule `{}`:", flag.rule);
     for line in flag.listing.summary.iter().chain(&flag.listing.paths) {
         let _ = writeln!(text, "    {line}");
+    }
+    for (reason, lines) in &flag.listing.reasons {
+        let _ = writeln!(text, "    {reason}:");
+        for line in lines {
+            let _ = writeln!(text, "      {line}");
+        }
     }
     if flag.listing.left_out > 0 {
         let _ = writeln!(

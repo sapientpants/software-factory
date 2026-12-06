@@ -5,8 +5,8 @@
 
 use factory_core::ecosystem::{Ecosystem, Rust};
 use factory_core::integrity::{
-    Blob, DENIED, Entry, INSTRUCTION_SET, LISTING_CAP, Lists, Matched, Outcome, PROTECTED, Report,
-    Rule, SPECIFICATIONS, WORKFLOWS, check,
+    Blob, Contents, DENIED, Entry, INSTRUCTION_SET, LISTING_CAP, Lists, Matched, Outcome,
+    PROTECTED, Report, Rule, SPECIFICATIONS, WORKFLOWS, check,
 };
 use factory_core::path_pattern::PathPattern;
 use factory_core::policy::Policy;
@@ -58,6 +58,7 @@ fn check_set(entries: &[Entry], policy: &Policy, instruction_set: &[Vec<u8>]) ->
             instruction_set,
             spec_delta: false,
         },
+        &Contents::default(),
     )
 }
 
@@ -80,9 +81,10 @@ fn outcomes(report: &Report) -> Vec<(Rule, Outcome)> {
         .collect()
 }
 
-/// The examples of VAL-5e that M1a builds: the workflow rule and the name
-/// of a build script. The rows of `package.build` and of the dependency
-/// rule are M1b's, and the locked paths M3's (22).
+/// The examples of VAL-5e that match a path alone: the workflow rule and the
+/// name of a build script. The rows of `package.build` and of the dependency
+/// rule read a file ([`the_examples_of_val_5e_that_read_a_manifest`]), and
+/// the locked paths are M3's (22).
 #[test]
 fn the_examples_of_val_5e() {
     let cases: &[(&str, &[(Rule, Outcome)])] = &[
@@ -216,7 +218,7 @@ fn protected(report: &Report) -> Vec<(String, String)> {
                 String::from_utf8_lossy(&finding.path).into_owned(),
                 match &finding.matched {
                     Matched::Pattern(pattern) => pattern.clone(),
-                    Matched::Link { .. } => String::new(),
+                    _ => String::new(),
                 },
             )
         })
@@ -231,6 +233,8 @@ fn every_built_in_pattern_is_readable() {
         Rust.protected_patterns(),
         Rust.denied_patterns(),
         Rust.build_script_patterns(),
+        Rust.manifest_patterns(),
+        Rust.lockfile_patterns(),
         &[WORKFLOWS, SPECIFICATIONS],
     ];
     for pattern in lists.concat() {
@@ -427,10 +431,13 @@ fn a_spec_delta_issue_changes_the_specifications_without_a_flag() {
         spec_delta,
     };
     assert_eq!(
-        protected(&check(&entries, &lists(false))),
+        protected(&check(&entries, &lists(false), &Contents::default())),
         [("sub/docs/specs/a.md".to_owned(), "docs/specs/**".to_owned())]
     );
-    assert_eq!(protected(&check(&entries, &lists(true))), []);
+    assert_eq!(
+        protected(&check(&entries, &lists(true), &Contents::default())),
+        []
+    );
 }
 
 /// A file of the instruction set is an exact path, equal to a path of the
@@ -620,6 +627,7 @@ fn each_rule_has_a_name_of_its_own() {
         Rule::Workflow,
         Rule::ProtectedPath,
         Rule::BuildScript,
+        Rule::Dependency,
         Rule::SymbolicLink,
         Rule::DenyList,
     ]
@@ -630,6 +638,7 @@ fn each_rule_has_a_name_of_its_own() {
             "workflow",
             "protected path",
             "build script",
+            "dependency",
             "symbolic link",
             "deny list"
         ]
@@ -652,4 +661,442 @@ fn the_rules_to_change_are_the_rules_in_their_order() {
     let names: Vec<Rule> = report.rules().iter().map(|rule| rule.rule).collect();
     let changed: Vec<Rule> = report.rules_mut().iter().map(|rule| rule.rule).collect();
     assert_eq!(names, changed);
+}
+
+// The build script that a manifest names, and the dependency rule (VAL-5e,
+// VAL-5g).
+
+const PACKAGE: &str = "[package]\nname = \"a\"\nversion = \"0.1.0\"\n";
+
+/// The check with the files of each tree in `base` and `candidate`.
+fn check_files(entries: &[Entry], base: &[(&str, &str)], candidate: &[(&str, &str)]) -> Report {
+    let files = |files: &[(&str, &str)]| {
+        files
+            .iter()
+            .map(|(path, text)| (path.as_bytes().to_vec(), text.as_bytes().to_vec()))
+            .collect()
+    };
+    let policy = policy("");
+    check(
+        entries,
+        &Lists {
+            ecosystem: &Rust,
+            policy: &policy,
+            instruction_set: &[],
+            spec_delta: false,
+        },
+        &Contents {
+            base: files(base),
+            candidate: files(candidate),
+        },
+    )
+}
+
+/// A regular file that the candidate removes.
+fn removed(path: &str) -> Entry {
+    Entry {
+        path: path.into(),
+        base: Some(Blob::File),
+        candidate: None,
+    }
+}
+
+/// The paths of a rule's findings, each with what drew it, in short.
+fn drawn(rule: &factory_core::integrity::RuleReport) -> Vec<(String, String)> {
+    rule.findings
+        .iter()
+        .map(|finding| {
+            let path = String::from_utf8_lossy(&finding.path).into_owned();
+            let what = match &finding.matched {
+                Matched::Pattern(pattern) => pattern.clone(),
+                Matched::Link { .. } => "link".to_owned(),
+                Matched::NamedBy { manifest } => {
+                    format!("named by {}", String::from_utf8_lossy(manifest))
+                }
+                Matched::BuildKey => "key".to_owned(),
+                Matched::Reason { reason, names } => format!("{} {}", reason.name(), names.len()),
+            };
+            (path, what)
+        })
+        .collect()
+}
+
+fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()))
+        .collect()
+}
+
+#[test]
+fn the_examples_of_val_5e_that_read_a_manifest() {
+    let manifest = format!("{PACKAGE}build = \"gen.rs\"\n");
+    // `crates/a/gen.rs`, where `crates/a/Cargo.toml` holds `build = "gen.rs"`.
+    let report = check_files(
+        &[changed("crates/a/gen.rs")],
+        &[("crates/a/Cargo.toml", &manifest)],
+        &[("crates/a/Cargo.toml", &manifest)],
+    );
+    assert_eq!(outcomes(&report), [(Rule::BuildScript, Outcome::Flag)]);
+    assert_eq!(
+        drawn(&report.build_script),
+        pairs(&[("crates/a/gen.rs", "named by crates/a/Cargo.toml")])
+    );
+    // `fuzz/Cargo.lock`, with a changed dependency source.
+    let lock = |commit: &str| {
+        format!(
+            "version = 4\n[[package]]\nname = \"g\"\nversion = \"0.1.0\"\nsource = \"git+https://example.com/g#{commit}\"\n"
+        )
+    };
+    let report = check_files(
+        &[changed("fuzz/Cargo.lock")],
+        &[("fuzz/Cargo.lock", &lock("1111"))],
+        &[("fuzz/Cargo.lock", &lock("2222"))],
+    );
+    assert_eq!(outcomes(&report), [(Rule::Dependency, Outcome::Flag)]);
+    assert_eq!(
+        drawn(&report.dependency),
+        pairs(&[("fuzz/Cargo.lock", "changed source 1")])
+    );
+}
+
+#[test]
+fn a_build_script_named_at_the_base_or_in_the_candidate_is_flagged() {
+    let names = |name: &str| format!("{PACKAGE}build = {name:?}\n");
+    // Named at the base alone: the candidate switched it off and changed it.
+    let report = check_files(
+        &[changed("a/gen.rs"), changed("a/Cargo.toml")],
+        &[("a/Cargo.toml", &names("gen.rs"))],
+        &[("a/Cargo.toml", &format!("{PACKAGE}build = false\n"))],
+    );
+    assert_eq!(
+        drawn(&report.build_script),
+        pairs(&[
+            ("a/Cargo.toml", "key"),
+            ("a/gen.rs", "named by a/Cargo.toml")
+        ])
+    );
+    // Named in the candidate alone, which makes an unchanged file of the
+    // base the build script: the key is flagged, and a new file is too.
+    let report = check_files(
+        &[changed("a/Cargo.toml"), added("a/tools/gen.rs")],
+        &[("a/Cargo.toml", PACKAGE)],
+        &[("a/Cargo.toml", &names("./tools//x/../gen.rs"))],
+    );
+    assert_eq!(
+        drawn(&report.build_script),
+        pairs(&[
+            ("a/Cargo.toml", "key"),
+            ("a/tools/gen.rs", "named by a/Cargo.toml")
+        ])
+    );
+    // An unchanged manifest in another directory, matched under the fold.
+    let report = check_files(
+        &[changed("B/Gen.RS")],
+        &[("b/Cargo.toml", &names("gen.rs"))],
+        &[("b/Cargo.toml", &names("gen.rs"))],
+    );
+    assert_eq!(
+        drawn(&report.build_script),
+        pairs(&[("B/Gen.RS", "named by b/Cargo.toml")])
+    );
+    // A removed build script is neither new nor changed.
+    let report = check_files(
+        &[removed("b/gen.rs")],
+        &[("b/Cargo.toml", &names("gen.rs"))],
+        &[("b/Cargo.toml", &names("gen.rs"))],
+    );
+    assert_eq!(drawn(&report.build_script), []);
+    // A file that only a lockfile or another file would name.
+    let report = check_files(
+        &[changed("b/gen.rs")],
+        &[
+            ("b/Cargo.lock", &names("gen.rs")),
+            ("b/other.toml", &names("gen.rs")),
+        ],
+        &[],
+    );
+    assert_eq!(drawn(&report.build_script), []);
+}
+
+#[test]
+fn a_name_is_resolved_against_the_directory_of_the_manifest() {
+    let names = |name: &str| format!("{PACKAGE}build = {name:?}\n");
+    let flagged = |manifest: &str, name: &str, path: &str| {
+        let files = [(manifest, names(name))];
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        !check_files(&[changed(path)], &files, &files)
+            .build_script
+            .findings
+            .is_empty()
+    };
+    assert!(flagged("Cargo.toml", "gen.rs", "gen.rs"));
+    assert!(flagged("a/b/Cargo.toml", "../gen.rs", "a/gen.rs"));
+    assert!(flagged("a/b/Cargo.toml", "../../gen.rs", "gen.rs"));
+    assert!(flagged("a/Cargo.toml", "x/./y.rs", "a/x/y.rs"));
+    assert!(flagged("a/Cargo.toml", "x\\y.rs", "a/x\\y.rs"));
+    assert!(!flagged("a/Cargo.toml", "x\\y.rs", "a/x/y.rs"));
+    assert!(!flagged("a/Cargo.toml", "gen.rs", "gen.rs"));
+    // A name that leaves the repository, that begins with `/`, or that
+    // names the directory itself names no file.
+    assert!(!flagged("a/Cargo.toml", "../../gen.rs", "gen.rs"));
+    assert!(!flagged("Cargo.toml", "../gen.rs", "gen.rs"));
+    assert!(!flagged("a/Cargo.toml", "/a/gen.rs", "a/gen.rs"));
+    assert!(!flagged("a/Cargo.toml", "/gen.rs", "gen.rs"));
+    assert!(!flagged("a/Cargo.toml", "..", "a"));
+    assert!(!flagged("a/Cargo.toml", ".", "a"));
+    assert!(!flagged("a/Cargo.toml", "x/..", "a"));
+    assert!(!flagged("a/Cargo.toml", "x/", "a/x"));
+    assert!(!flagged("a/Cargo.toml", "", "a"));
+}
+
+#[test]
+fn a_change_of_the_key_is_flagged_whatever_its_values() {
+    let key = |value: &str| format!("{PACKAGE}build = {value}\n");
+    let flagged = |base: Option<&str>, candidate: Option<&str>| {
+        let entry = Entry {
+            path: "a/Cargo.toml".into(),
+            base: base.map(|_| Blob::File),
+            candidate: candidate.map(|_| Blob::File),
+        };
+        let base: Vec<(&str, &str)> = base
+            .map(|text| ("a/Cargo.toml", text))
+            .into_iter()
+            .collect();
+        let candidate: Vec<(&str, &str)> = candidate
+            .map(|text| ("a/Cargo.toml", text))
+            .into_iter()
+            .collect();
+        drawn(&check_files(&[entry], &base, &candidate).build_script)
+            == pairs(&[("a/Cargo.toml", "key")])
+    };
+    let (none, file, off, other) = (
+        PACKAGE.to_owned(),
+        key("\"gen.rs\""),
+        key("false"),
+        key("\"other.rs\""),
+    );
+    assert!(flagged(Some(&none), Some(&file)));
+    assert!(flagged(Some(&file), Some(&none)));
+    assert!(flagged(Some(&file), Some(&off)));
+    assert!(flagged(Some(&off), Some(&none)));
+    assert!(flagged(Some(&file), Some(&other)));
+    assert!(flagged(None, Some(&off)));
+    // A removed manifest, as a removed build script, is not flagged.
+    assert!(!flagged(Some(&file), None));
+    // The same value, written in another way, is no change.
+    assert!(!flagged(
+        Some(&file),
+        Some("[package]\nbuild='gen.rs'\nname=\"a\"\nversion=\"0.1.0\"\n")
+    ));
+    assert!(!flagged(Some(&off), Some(&format!("# off\n{off}"))));
+    assert!(!flagged(None, Some(&none)));
+    assert!(!flagged(Some(&none), None));
+}
+
+#[test]
+fn a_manifest_that_is_a_link_or_has_no_bytes_names_no_build_script_and_cannot_be_read() {
+    let manifest = format!("{PACKAGE}build = \"gen.rs\"\n");
+    let linked = Entry {
+        path: "a/Cargo.toml".into(),
+        base: None,
+        candidate: Some(link("../b/Cargo.toml")),
+    };
+    let report = check_files(&[linked, changed("a/gen.rs")], &[], &[]);
+    assert_eq!(drawn(&report.build_script), []);
+    assert_eq!(
+        drawn(&report.dependency),
+        pairs(&[("a/Cargo.toml", "cannot be read 0")])
+    );
+    // A file whose bytes the host was not given.
+    let report = check_files(
+        &[changed("a/Cargo.toml")],
+        &[("a/Cargo.toml", &manifest)],
+        &[],
+    );
+    assert_eq!(
+        drawn(&report.dependency),
+        pairs(&[("a/Cargo.toml", "cannot be read 0")])
+    );
+    assert_eq!(
+        drawn(&report.build_script),
+        pairs(&[("a/Cargo.toml", "key")])
+    );
+    let report = check_files(
+        &[changed("Cargo.lock")],
+        &[],
+        &[("Cargo.lock", "version = 4\n")],
+    );
+    assert_eq!(
+        drawn(&report.dependency),
+        pairs(&[("Cargo.lock", "cannot be read 0")])
+    );
+}
+
+#[test]
+fn every_manifest_and_lockfile_of_the_diff_is_read_at_any_depth() {
+    let new = format!("{PACKAGE}[dependencies]\ncfg-if = \"1\"\nlibc = \"0.2\"\n");
+    let lock = "version = 4\n[[package]]\nname = \"a\"\nversion = \"0.1.0\"\n";
+    let report = check_files(
+        &[
+            changed("Cargo.toml"),
+            added("fuzz/CARGO.toml"),
+            removed("x/Cargo.lock"),
+            changed("notes/Cargo.toml.md"),
+            changed("y/Cargo.lock"),
+        ],
+        &[
+            ("Cargo.toml", PACKAGE),
+            ("x/Cargo.lock", lock),
+            ("y/Cargo.lock", lock),
+        ],
+        &[
+            ("Cargo.toml", &new),
+            ("fuzz/CARGO.toml", &new),
+            ("y/Cargo.lock", "version = 4\n"),
+        ],
+    );
+    assert_eq!(
+        drawn(&report.dependency),
+        pairs(&[
+            ("Cargo.toml", "new dependency 2"),
+            ("fuzz/CARGO.toml", "new dependency 2"),
+            ("x/Cargo.lock", "lockfile removed 0"),
+        ])
+    );
+    assert_eq!(outcomes(&report), [(Rule::Dependency, Outcome::Flag)]);
+    // A file at its base draws nothing, and neither does a removed manifest.
+    let report = check_files(
+        &[removed("Cargo.toml"), changed("y/Cargo.lock")],
+        &[("Cargo.toml", &new), ("y/Cargo.lock", lock)],
+        &[("y/Cargo.lock", lock)],
+    );
+    assert_eq!(outcomes(&report), []);
+}
+
+#[test]
+fn the_listing_names_each_file_under_its_reasons_with_the_count() {
+    let base = format!("{PACKAGE}[dependencies]\na = \"1\"\n");
+    let candidate = format!(
+        "{PACKAGE}[dependencies]\na = {{ version = \"1\", git = \"g\" }}\nb = \"1\"\nc = \"1\"\n"
+    );
+    let report = check_files(
+        &[
+            changed("Cargo.toml"),
+            removed("Cargo.lock"),
+            added("z/Cargo.toml"),
+        ],
+        &[("Cargo.toml", &base), ("Cargo.lock", "version = 4\n")],
+        &[("Cargo.toml", &candidate), ("z/Cargo.toml", "[x\n")],
+    );
+    let listing = report.dependency.listing();
+    let reasons: Vec<(&str, Vec<&str>)> = listing
+        .reasons
+        .iter()
+        .map(|(reason, lines)| (reason.as_str(), lines.iter().map(String::as_str).collect()))
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            ("new dependency", vec!["Cargo.toml (2)"]),
+            ("changed source", vec!["Cargo.toml (1)"]),
+            ("lockfile removed", vec!["Cargo.lock"]),
+            ("cannot be read", vec!["z/Cargo.toml"]),
+        ]
+    );
+    assert!(listing.summary.is_empty() && listing.paths.is_empty());
+    assert_eq!(listing.left_out, 0);
+    // Another rule's listing has no reasons.
+    assert!(
+        checked(&[changed("AGENTS.md")])
+            .protected_path
+            .listing()
+            .reasons
+            .is_empty()
+    );
+    assert!(
+        checked(&[changed("a/build.rs")])
+            .build_script
+            .listing()
+            .reasons
+            .is_empty()
+    );
+}
+
+#[test]
+fn the_listing_of_the_dependency_rule_names_at_most_the_cap() {
+    let paths: Vec<String> = (0..LISTING_CAP + 3)
+        .map(|n| format!("c{n:03}/Cargo.toml"))
+        .collect();
+    let entries: Vec<Entry> = paths.iter().map(|path| added(path)).collect();
+    let new = format!("{PACKAGE}[dependencies]\na = \"1\"\n");
+    let candidate: Vec<(&str, &str)> = paths
+        .iter()
+        .take(LISTING_CAP + 1)
+        .map(|path| (path.as_str(), new.as_str()))
+        .collect();
+    // 51 files with a new dependency, then 2 that cannot be read.
+    let report = check_files(&entries, &[], &candidate);
+    let listing = report.dependency.listing();
+    assert_eq!(listing.reasons.len(), 1);
+    assert_eq!(listing.reasons[0].0, "new dependency");
+    assert_eq!(listing.reasons[0].1.len(), LISTING_CAP);
+    assert_eq!(listing.reasons[0].1[0], "c000/Cargo.toml (1)");
+    assert_eq!(listing.left_out, 3);
+}
+
+#[test]
+fn the_rules_read_the_content_of_manifests_and_lockfiles_alone() {
+    use factory_core::integrity::reads_content;
+    for path in [
+        "Cargo.toml",
+        "a/b/cargo.TOML",
+        "Cargo.lock",
+        "fuzz/Cargo.lock",
+    ] {
+        assert!(reads_content(&Rust, path.as_bytes()), "{path}");
+    }
+    for path in ["Cargo.toml.orig", "a/build.rs", "Cargo", "a/Cargo.toml/x"] {
+        assert!(!reads_content(&Rust, path.as_bytes()), "{path}");
+    }
+}
+
+#[test]
+fn the_cap_of_the_dependency_rule_keeps_the_first_paths_in_byte_order() {
+    // 50 files with a new dependency, after a file that cannot be read and
+    // one that draws two reasons, in byte order.
+    let mut paths: Vec<String> = (0..LISTING_CAP)
+        .map(|n| format!("c{n:03}/Cargo.toml"))
+        .collect();
+    paths.extend(["a/Cargo.toml".to_owned(), "b/Cargo.toml".to_owned()]);
+    let new = format!("{PACKAGE}[dependencies]\na = \"1\"\n");
+    let both = format!("{PACKAGE}[dependencies]\na = \"1\"\n[patch.x]\np = \"1\"\n");
+    let mut entries: Vec<Entry> = paths.iter().map(|path| added(path)).collect();
+    entries.reverse();
+    let candidate: Vec<(&str, &str)> = paths
+        .iter()
+        .filter(|path| path.starts_with('c'))
+        .map(|path| (path.as_str(), new.as_str()))
+        .chain([("b/Cargo.toml", both.as_str())])
+        .collect();
+    let listing = check_files(&entries, &[], &candidate).dependency.listing();
+    let reasons: Vec<(&str, usize, &str)> = listing
+        .reasons
+        .iter()
+        .map(|(reason, lines)| (reason.as_str(), lines.len(), lines[0].as_str()))
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            ("new dependency", LISTING_CAP - 1, "b/Cargo.toml (1)"),
+            ("patch or replace changed", 1, "b/Cargo.toml (1)"),
+            ("cannot be read", 1, "a/Cargo.toml"),
+        ]
+    );
+    assert_eq!(
+        listing.reasons[0].1.last().map(String::as_str),
+        Some("c047/Cargo.toml (1)")
+    );
+    // `c048` and `c049` are left out: two paths.
+    assert_eq!(listing.left_out, 2);
 }

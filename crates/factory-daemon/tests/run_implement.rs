@@ -2827,6 +2827,118 @@ fn a_flag_goes_into_the_journal_with_its_listing_and_the_run_goes_on() {
     });
 }
 
+/// VAL-5e, VAL-5g: the host reads the manifests and lockfiles of both trees
+/// from the object database, flags the file that a manifest names as its
+/// build script with the key that names it, and lists the dependency rule
+/// under each reason with its count. The files are named by the patterns of
+/// the ecosystem, which is the one place that names them (9.5).
+fn a_new_dependency_and_a_named_build_script_are_flagged_with_their_reasons() {
+    within(async {
+        let manifest = Rust.manifest_patterns()[0];
+        let lockfile = Rust.lockfile_patterns()[0];
+        let world = World::new(
+            "int-deps",
+            &[
+                &format!(
+                    "printf '[package]\\nname = \"a\"\\nbuild = \"tools/gen.rs\"\\n\
+                     [dependencies]\\nx = \"1\"\\ny = \"2\"\\n' > {manifest}"
+                ),
+                "mkdir -p tools && printf 'fn main() {}\\n' > tools/gen.rs",
+                &format!("mkdir -p sub && printf 'not a lockfile\\n' > sub/{lockfile}"),
+                // VAL-5f: a manifest that is a link is not read as the text
+                // of its target, which here would name `l/g.rs`.
+                &format!(
+                    "mkdir -p l && printf x > l/g.rs && ln -sfn 'package.build=\"g.rs\"' l/{manifest}"
+                ),
+            ],
+        );
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+
+        let report = world.run(&world.config(""), number).await;
+
+        let (
+            run::Verified {
+                flags: Some(flags), ..
+            },
+            stage,
+        ) = verified(&report)
+        else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(stage, Stage::Ready);
+        let rules: Vec<&str> = flags.iter().map(|flag| flag.rule).collect();
+        assert_eq!(
+            rules,
+            ["build script", "dependency", "symbolic link"],
+            "{flags:?}"
+        );
+        // The key of a new manifest, and the file that it names.
+        assert_eq!(
+            flags[0].listing.paths,
+            [manifest.to_owned(), "tools/gen.rs".to_owned()]
+        );
+        assert_eq!(
+            flags[1].listing.reasons,
+            [
+                ("new dependency".to_owned(), vec![format!("{manifest} (2)")]),
+                (
+                    "cannot be read".to_owned(),
+                    vec![format!("l/{manifest}"), format!("sub/{lockfile}")]
+                ),
+            ]
+        );
+        let text = report.text();
+        assert!(text.contains("    new dependency:\n"), "{text}");
+        // The journal holds the names of the entries.
+        let checked = event(&world, "integrity_checked");
+        let rule = checked["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["rule"] == "dependency")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            rule["findings"],
+            json!([
+                format!("new dependency: {manifest} (2)"),
+                format!("cannot be read: l/{manifest}"),
+                format!("cannot be read: sub/{lockfile}"),
+            ])
+        );
+        assert_eq!(
+            rule["dependencies"][0]["names"],
+            json!(["dependencies.x", "dependencies.y"])
+        );
+        let build = checked["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["rule"] == "build script")
+            .unwrap()
+            .clone();
+        assert!(build.get("dependencies").is_none(), "{build}");
+        assert_eq!(
+            build["findings"],
+            json!([
+                format!("{manifest} ([build-key])"),
+                format!("tools/gen.rs ({manifest})"),
+            ])
+        );
+        // VAL-5g: each reason under a caption of the host's, in a block.
+        let body = &world.fake.pull_requests(SCRATCH)[0].body;
+        assert!(
+            body.contains(&format!(
+                "The rule `dependency`:\n\nNew dependency, with the number of entries or \
+                 packages that drew it:\n\n```agent-output\n{manifest} (2)\n```\n\n\
+                 Cannot be read:\n\n```agent-output\nl/{manifest}\nsub/{lockfile}\n```\n"
+            )),
+            "{body}"
+        );
+    });
+}
+
 /// The verify of a world whose session succeeded, run with `shutdown` as
 /// the token that SIGINT or SIGTERM cancels (19.3).
 async fn run_until_cancelled(world: &World, number: u64, shutdown: &CancellationToken) -> Report {
@@ -5700,6 +5812,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_flag_goes_into_the_journal_with_its_listing_and_the_run_goes_on",
         a_flag_goes_into_the_journal_with_its_listing_and_the_run_goes_on,
+    ),
+    (
+        "a_new_dependency_and_a_named_build_script_are_flagged_with_their_reasons",
+        a_new_dependency_and_a_named_build_script_are_flagged_with_their_reasons,
     ),
     (
         "a_workflow_change_in_a_type_ci_issue_stops_the_run_and_names_the_candidate",

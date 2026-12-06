@@ -34,6 +34,7 @@
 //! | `GET /repos/{o}/{r}/pulls/{n}` | | the pull request with its `state` and `merged`, and the head that it had when it was closed or merged, as GitHub documents it, which was not observed; `404 Not Found` for a number that is none |
 //! | `GET /repos/{o}/{r}/pulls/{n}/reviews` | | the reviews that a test submitted, the oldest first, each with its `state` and `commit_id`, as GitHub documents it, which was not observed |
 //! | `POST /repos/{o}/{r}/pulls` | `pull_requests: write` | `201` with the pull request, a draft where `draft` says so, opened by the App's bot under the next number of the repository's issues, whose labels are its own; a `422 Validation Failed` where the head or the base is no branch, or an open pull request has the head already, as GitHub documents it, which was not observed |
+//! | `GET /repos/{o}/{r}/commits/{sha}/check-runs` | an installation token of the repository | `{ total_count, check_runs }` with the check runs that a test made on the commit ([`FakeGitHub::add_check_run`]), the newest first, in pages; with `filter=latest`, the default, the newest of each name from each App, and with `filter=all` every one, as GitHub documents it, which was not observed |
 //! | `PATCH /repos/{o}/{r}/pulls/{n}` | `pull_requests: write` | the pull request with the `title`, the `body` and the `state` that the request names: `closed` closes it, as GitHub documents it, which was not observed |
 //! | `GET`, `POST /{o}/{r}.git/{info/refs, git-upload-pack, git-receive-pack}` | none for a fetch; for a push an installation token of the repository that holds `contents: write`, as the password of HTTP Basic | git's smart HTTP protocol, served by `git http-backend` over the bare repository of [`FakeGitHub::attach_git`]. A push without a credential gets `401` with `WWW-Authenticate: Basic`, which makes git ask its credential helper. A push that [`FakeGitHub::refuse_push`] refuses meets a `pre-receive` hook that prints the lines of the test, as a rule's refusal names its rule (P-45) |
 //! | `POST /graphql` | | a query of one issue, with the fields that it selects of its state, title, body, labels, edit history, events and comments, each list in pages as in P-8: the claim's, and the read of ORCH-9, which selects no list but the labels. An issue that is not there is null, with an error of type `NOT_FOUND`, as GitHub answered the adapter's query on 2026-12-01, sent with the operator's token. And a query of the `node` of a comment, with its `bodyHTML` rendered after what P-15 saw (`render.rs`); a node that is not there is null, with an error of type `NOT_FOUND` |
@@ -52,6 +53,7 @@
 //! requests ([`FakeGitHub::refuse_after`]), or the next requests whatever
 //! they are ([`FakeGitHub::refuse_next`]).
 
+mod checks;
 mod git;
 mod graphql;
 mod pulls;
@@ -81,6 +83,7 @@ use tokio::task::JoinSet;
 
 use crate::app_key::MadeUpKey;
 
+pub use self::checks::CheckRun;
 pub use self::git::{DEFAULT_BRANCH, Entry};
 use self::graphql::{Failed, Node, Query};
 pub use self::pulls::{PullChange, PullRequest, PullState};
@@ -483,6 +486,31 @@ impl FakeGitHub {
         }
     }
 
+    /// Makes `run` on the commit `sha` of `repository`, as its App would,
+    /// and gives its id. A later run of the same name and App is newer, as a
+    /// re-run of a job is.
+    pub fn add_check_run(&self, repository: &str, sha: &str, run: CheckRun<'_>) -> u64 {
+        let mut state = lock(&self.state);
+        let id = state.id();
+        state
+            .repository(repository)
+            .checks
+            .push(checks::Stored::new(id, Some(sha), run));
+        id
+    }
+
+    /// Makes `run` stand on every commit of `repository`, as the job of a
+    /// workflow that runs on each push would, and gives its id.
+    pub fn add_check_run_on_every_commit(&self, repository: &str, run: CheckRun<'_>) -> u64 {
+        let mut state = lock(&self.state);
+        let id = state.id();
+        state
+            .repository(repository)
+            .checks
+            .push(checks::Stored::new(id, None, run));
+        id
+    }
+
     /// The head of `branch` of `repository`, where it is there.
     #[must_use]
     pub fn branch(&self, repository: &str, branch: &str) -> Option<String> {
@@ -780,6 +808,12 @@ async fn answer(request: Request<Incoming>, state: &Mutex<State>) -> Answer {
         ),
     };
     let (value, link) = match value {
+        // The one list that GitHub gives in an object (`checks`).
+        Value::Array(items) if bare.ends_with("/check-runs") => {
+            let total = items.len();
+            let (items, link) = page(items, &path);
+            (json!({ "total_count": total, "check_runs": items }), link)
+        }
         Value::Array(items) => page(items, &path),
         value => (value, None),
     };
@@ -1116,6 +1150,19 @@ fn read(
         ["pulls"] => (StatusCode::OK, pulls::list(repository, name, query)),
         ["pulls", number] => pulls::get(repository, name, number),
         ["pulls", number, "reviews"] => pulls::reviews(repository, number),
+        ["commits", sha, "check-runs"] => {
+            let slug = |id: u64| {
+                state
+                    .apps
+                    .iter()
+                    .find(|app| app.id == id)
+                    .map_or_else(|| format!("app-{id}"), |app| app.slug.clone())
+            };
+            (
+                StatusCode::OK,
+                checks::list(name, &repository.checks, sha, query, slug).into(),
+            )
+        }
         ["rules", "branches", branch @ ..] => {
             let rules = repository.rules.get(&branch.join("/"));
             (StatusCode::OK, rules.cloned().unwrap_or_default().into())

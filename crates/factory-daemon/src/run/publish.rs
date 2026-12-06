@@ -26,8 +26,8 @@
 //!   `factory:origin` (5.6) and, where the integrity check flagged the
 //!   candidate, `factory:protected-change` (VAL-3, VAL-14a).
 //!
-//! A build of M1a ends its pipeline here: the run stands at `ci` and `sf
-//! run` reports the pull request (ORCH-12).
+//! The run then stands at `ci`, where `sf run` waits for its checks, as its
+//! module `ci` says (ORCH-12).
 
 use std::path::Path;
 
@@ -178,7 +178,8 @@ fn ended(
     created: bool,
 ) -> Result<Outcome, String> {
     match (run.rest, stop) {
-        (Some(Rest::Published), _) => published(context, row, true, created),
+        // The run waits at `ci` (ORCH-12).
+        (None, _) => published(context, row, true, created),
         (Some(Rest::Stopped(Stop::Hit)), _) => Ok(Outcome::Halted {
             run: row.id,
             stage: run.stage,
@@ -205,8 +206,8 @@ fn ended(
     }
 }
 
-/// The outcome of a run that the row has at `ci`, published: by this `sf
-/// run` where `now`, and with a pull request that it created where
+/// The outcome of a run that the row has at `ci` or later, published: by
+/// this `sf run` where `now`, and with a pull request that it created where
 /// `created`.
 pub(super) fn published(
     context: &Context<'_>,
@@ -229,6 +230,7 @@ pub(super) fn published(
             created,
         },
         verified: None,
+        wait: None,
     })
 }
 

@@ -34,10 +34,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use factory_agent::driver::{AgentDriver, Capabilities, Error, SessionHandle, SessionSpec};
+use factory_core::ci::CheckState;
 use factory_core::config::OperatorConfig;
 use factory_core::ecosystem::{Ecosystem as _, HostTriple, Rust};
 use factory_core::engine::{
-    ActivityId, ActivityOutcome, Clock, IdGen, IssueKey, Return, RunId, Stage, Timestamp,
+    ActivityId, ActivityOutcome, CiConclusion, Clock, IdGen, IssueKey, Return, RunId, Stage,
+    Timestamp,
 };
 use factory_core::labels::LABELS;
 use factory_core::status::Marker;
@@ -45,6 +47,7 @@ use factory_daemon::run::implement::{Agent, RunDir, Sessions};
 use factory_daemon::run::{self, Halt, Inputs, Outcome, Report, SessionReport, Target};
 use factory_git::{GitCli, Remote};
 use factory_github::permissions::TABLE;
+use factory_github::timer::{Timer, Wait as TimerWait};
 use factory_proc::StopTimes;
 use factory_sandbox::{
     BoxFuture, ExecSpec, Level, Sandbox, SandboxCaps, SandboxInstance, SandboxPolicy, SandboxRecord,
@@ -53,7 +56,7 @@ use factory_store::{ActivityState, SpendKind, SqliteStore, Store as _};
 use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_agent;
 use factory_testkit::fake_github::{
-    Actor, Change, Entry, FakeGitHub, PullChange, PullState, Refusal,
+    Actor, Change, CheckRun, Entry, FakeGitHub, PullChange, PullState, Refusal,
 };
 use factory_testkit::passthrough::Passthrough;
 use factory_testkit::timer::FakeTimer;
@@ -80,6 +83,20 @@ const VERIFY: &[&str] = &["test -f src/lib.rs && test ! -e .git && test -z \"${S
 
 /// The command timeout of verify in the policy, in seconds.
 const VERIFY_TIMEOUT: u64 = 20;
+
+/// The `[ci] timeout_secs` of the policy: three polls after the first.
+const CI_TIMEOUT: u64 = 90;
+
+/// The App of GitHub Actions, which runs the required check of a test.
+const ACTIONS: u64 = 15_368;
+
+/// The required check of every world (VAL-8), which `fake-github` reports
+/// green on every commit, as a workflow on each push would.
+const GREEN: &str = "required_checks = [{ name = \"test\", app_id = 15368 }]\n";
+
+/// The required check of a test of the `ci` wait, which only the test
+/// reports.
+const REQUIRED: &str = "required_checks = [{ name = \"wait\", app_id = 15368 }]\n";
 
 /// A setup command that adds a file to the workspace, which capture then
 /// takes into a candidate.
@@ -224,7 +241,8 @@ fn policy(setup: &[&str], (verify, timeout): (&[&str], u64)) -> String {
          [models]\nimplement = {{ id = \"{MODEL}\", effort = \"medium\" }}\n\
          [setup]\ncommands = [{}]\ntimeout_secs = 20\n\
          [verify]\ncommands = [{}]\ntimeout_secs = {timeout}\n\
-         [instructions]\ndirectories = [\"/docs/**\"]\n",
+         [instructions]\ndirectories = [\"/docs/**\"]\n\
+         [ci]\ntimeout_secs = {CI_TIMEOUT}\n",
         list(setup),
         list(verify),
     )
@@ -314,6 +332,15 @@ impl World {
         // 19.4: the branches live in the repository that the host pushes
         // to.
         fake.attach_git(SCRATCH, &upstream);
+        fake.add_check_run_on_every_commit(
+            SCRATCH,
+            CheckRun {
+                name: "test",
+                app_id: ACTIONS,
+                status: "completed",
+                conclusion: Some("success"),
+            },
+        );
         let operator = Actor::user("sapientpants", 305_936);
         fake.set_role(SCRATCH, &operator, "admin");
         Self {
@@ -380,7 +407,8 @@ exec '{}' \"$@\"
         self.dir.join("data")
     }
 
-    /// The operator configuration, with `extra` at its end.
+    /// The operator configuration, with `extra` at its end, and the
+    /// repository's required check [`GREEN`] unless `extra` names its own.
     fn config(&self, extra: &str) -> OperatorConfig {
         OperatorConfig::parse(self.config_text(extra).as_bytes()).unwrap()
     }
@@ -408,9 +436,14 @@ exec '{}' \"$@\"
              [sandbox]\nlevel = \"process\"\n\
              [github]\napp_id = {APP}\nprivate_key_file = {:?}\n\
              [ecosystem.rust]\ntoolchains_dir = {toolchains:?}\n\
-             {PRICE}[[repository]]\nname = \"{SCRATCH}\"\n{extra}",
+             {PRICE}[[repository]]\nname = \"{SCRATCH}\"\n{}{extra}",
             self.data_dir(),
             self.key,
+            if extra.contains("required_checks") {
+                ""
+            } else {
+                GREEN
+            },
         )
     }
 
@@ -433,6 +466,15 @@ exec '{}' \"$@\"
             Change::Label("state:ready"),
         );
         number
+    }
+
+    /// Moves the clock of `fake-github` on to the timer's, which the waits
+    /// of `sf run` moved on, so that the App's next token is valid there
+    /// (GH-12).
+    fn sync_clocks(&self) {
+        if let Ok(ahead) = self.timer.wall().duration_since(self.fake.now()) {
+            self.fake.advance(ahead);
+        }
     }
 
     /// The directory of the fake agent's files.
@@ -507,6 +549,26 @@ exec '{}' \"$@\"
         idle: Duration,
         shutdown: &CancellationToken,
     ) -> Report {
+        self.run_timed(
+            config,
+            number,
+            (sandbox, agent, idle),
+            shutdown,
+            self.timer.clone(),
+        )
+        .await
+    }
+
+    /// [`World::run_until`] with `timer` as the timer of the gateway and of
+    /// the `ci` wait.
+    async fn run_timed(
+        &self,
+        config: &OperatorConfig,
+        number: u64,
+        (sandbox, agent, idle): (Result<&dyn Sandbox, &str>, Agent<'_>, Duration),
+        shutdown: &CancellationToken,
+        timer: Arc<dyn Timer>,
+    ) -> Report {
         let target = Target::parse(&format!("{SCRATCH}#{number}")).unwrap();
         let (git, remote) = self.git_and_remote();
         let remote = move |_: &factory_github::app::Repository| Ok(remote.clone());
@@ -515,7 +577,7 @@ exec '{}' \"$@\"
             &target,
             Inputs {
                 api: self.fake.url(),
-                timer: self.timer.clone(),
+                timer,
                 triple: Some(HOST),
                 clock: &FixedClock,
                 ids: &mut OneId,
@@ -954,7 +1016,7 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
         };
         // 11.3: `src/new.rs` draws no rule; verify passes, and the run
         // stands at `publish` (11.2).
-        assert_eq!(stage, Stage::Ci);
+        assert_eq!(stage, Stage::Ready);
         assert_eq!(*flags, Some(Vec::new()));
         assert_eq!(*seq, 1);
         assert_eq!(summary, "Did the thing.");
@@ -1101,7 +1163,7 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
         assert_eq!(spend[0].activity, activity(0));
         assert_eq!(spend[0].usage.input_tokens, 100);
         let run = store.run(RUN).unwrap().unwrap();
-        assert_eq!(run.stage, Stage::Ci);
+        assert_eq!(run.stage, Stage::Ready);
         assert_eq!(run.hit, None);
         assert_eq!(run.spend.input_tokens, 100);
         assert_eq!(run.feedback, None);
@@ -1164,7 +1226,8 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
             format!("built the candidate {}", candidate.0),
             "(stage execution 1)".to_owned(),
             "passed".to_owned(),
-            "`ci`".to_owned(),
+            "Every required check is satisfied".to_owned(),
+            "`ready`".to_owned(),
             "the draft pull request #2 is created".to_owned(),
             format!("pull request: https://github.com/{SCRATCH}/pull/2"),
             format!("tree: {}", tree.0),
@@ -1185,7 +1248,10 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
         let json = json(&report);
         assert_eq!(json["ok"], true);
         assert_eq!(json["outcome"], "published");
-        assert_eq!(json["stage"], "ci");
+        assert_eq!(json["stage"], "ready");
+        assert_eq!(json["checks"]["conclusion"], "satisfied");
+        assert_eq!(json["checks"]["required"][0]["name"], "test");
+        assert_eq!(json["checks"]["required"][0]["state"], "satisfied");
         assert_eq!(json["pull_request"], 2);
         assert_eq!(json["head"], candidate.0.as_str());
         assert_eq!(json["created"], true);
@@ -1230,20 +1296,20 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
         assert_eq!(ended["outcome"], "succeeded");
         assert_eq!(ended["stage"], "capture");
         // 5.4, GH-4: one status comment, edited in place at the start of
-        // each stage and at `ci`, whose marker holds the pull request and the
-        // head from the transition to `ci` on.
+        // each stage, `ci` and `ready` among them, whose marker holds the
+        // pull request and the head from the transition to `ci` on.
         let (body, marker) = status_comment(&world, number);
-        assert_eq!(marker.stage, "ci");
+        assert_eq!(marker.stage, "ready");
         assert_eq!(marker.pr, Some(2));
         assert_eq!(marker.head_sha.as_deref(), Some(candidate.0.as_str()));
         assert_eq!(marker.run_id, run::run_id_text(RUN));
         assert_eq!(marker.rounds.verify, 0);
-        assert!(body.contains("| Stage | `ci` |"), "{body}");
+        assert!(body.contains("| Stage | `ready` |"), "{body}");
         assert!(body.contains("pull/2/checks"), "{body}");
         assert!(body.contains("| Enforcement mode |"), "{body}");
         assert!(!body.contains("Last error"), "{body}");
-        // implement, capture, integrity, verify, publish and ci.
-        assert_eq!(status_edits(&world), 6);
+        // implement, capture, integrity, verify, publish, ci and ready.
+        assert_eq!(status_edits(&world), 7);
         assert_eq!(
             store.run(RUN).unwrap().unwrap().status_comment,
             Some(world.fake.comments(SCRATCH, number)[0].id)
@@ -2641,7 +2707,7 @@ fn a_flag_goes_into_the_journal_with_its_listing_and_the_run_goes_on() {
         else {
             panic!("{:?}\n{}", report.outcome, report.text());
         };
-        assert_eq!(stage, Stage::Ci);
+        assert_eq!(stage, Stage::Ready);
         assert_eq!(flags.len(), 2, "{flags:?}");
         assert_eq!(flags[0].rule, "protected path");
         // VAL-5f: the link with its target, and nothing left out.
@@ -2682,7 +2748,7 @@ fn a_flag_goes_into_the_journal_with_its_listing_and_the_run_goes_on() {
         assert_eq!(findings[51], "clippy.toml (clippy.toml)");
         assert_eq!(rule["listing"]["left_out"], 1);
         let row = run_row(&world);
-        assert_eq!(row.stage, Stage::Ci);
+        assert_eq!(row.stage, Stage::Ready);
         assert!(row.candidate.is_some());
         assert_eq!(row.rounds.verify, 0);
         // VAL-3, VAL-14a: the pull request carries the label of a flag and
@@ -2940,7 +3006,7 @@ fn killed_during_verify_the_next_run_reaps_it_and_verifies_on_a_new_export() {
         assert_eq!(report.reaped.len(), 1, "{}", report.text());
         assert_eq!(report.reaped[0].activity, activity(2));
         let (run::Verified { seq, export, .. }, stage) = verified(&report);
-        assert_eq!(stage, Stage::Ci);
+        assert_eq!(stage, Stage::Ready);
         assert_eq!(*seq, 3);
         assert_eq!(*export, dirs.exec().join("3/export"));
         assert!(export.join("src/new.rs").exists());
@@ -3675,7 +3741,7 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
         else {
             panic!("{:?}\n{}", report.outcome, report.text());
         };
-        assert_eq!(*stage, Stage::Ci);
+        assert_eq!(*stage, Stage::Ready);
         assert_eq!(report.exit_code(), ExitCode::SUCCESS);
         let candidate = &verified.candidate;
         let branch = work_branch(number);
@@ -3714,7 +3780,7 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
         assert!(!body.contains("Integrity flags"), "{body}");
         // ORCH-6: the row holds the head pushed and the pull request.
         let row = run_row(&world);
-        assert_eq!(row.stage, Stage::Ci);
+        assert_eq!(row.stage, Stage::Ready);
         assert_eq!(row.pull_request, Some(pull.number));
         assert_eq!(row.pushed_head.as_ref(), Some(candidate));
         // ORCH-7: each write has its result event, in the order asked.
@@ -3746,9 +3812,20 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
             "{text}"
         );
 
-        // ORCH-12: run again, it reports the pull request and writes nothing.
+        // ORCH-12: run again on the run at `ready`, it reports the pull
+        // request and writes nothing but its status comment.
         let written = writes(&world);
         let queries = requests_to(&world, "POST", "/graphql");
+        let reads: Vec<String> = [
+            format!("/git/ref/heads/{branch}"),
+            format!("/pulls/{}", pull.number),
+            format!("/pulls/{}/reviews", pull.number),
+        ]
+        .into();
+        let before: Vec<usize> = reads
+            .iter()
+            .map(|end| requests_to(&world, "GET", end))
+            .collect();
         let again = world.run(&config, number).await;
         let Outcome::Published {
             published,
@@ -3771,13 +3848,386 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
         // ORCH-9: before it reported, it read the issue in one query, the
         // head of the work branch, and the pull request with its reviews.
         assert_eq!(requests_to(&world, "POST", "/graphql"), queries + 1);
-        for end in [
-            format!("/git/ref/heads/{branch}"),
-            format!("/pulls/{}", pull.number),
-            format!("/pulls/{}/reviews", pull.number),
-        ] {
-            assert_eq!(requests_to(&world, "GET", &end), 1, "{end}");
+        for (end, before) in reads.iter().zip(before) {
+            assert_eq!(requests_to(&world, "GET", end), before + 1, "{end}");
         }
+    });
+}
+
+/// The `ci` wait of a run of `world` that `report` published.
+fn wait_of(report: &Report) -> (Stage, &run::Wait) {
+    let Outcome::Published {
+        stage,
+        wait: Some(wait),
+        ..
+    } = &report.outcome
+    else {
+        panic!("{:?}\n{}", report.outcome, report.text());
+    };
+    (*stage, wait)
+}
+
+/// A run of the check `wait` of `app`.
+fn test_check<'a>(app: u64, status: &'a str, conclusion: Option<&'a str>) -> CheckRun<'a> {
+    CheckRun {
+        name: "wait",
+        app_id: app,
+        status,
+        conclusion,
+    }
+}
+
+/// ORCH-12, VAL-8, ORCH-11, ORCH-9: `sf run` waits at `ci`, polling every
+/// 30 s and reading GitHub as ORCH-9 says on each poll. A required check
+/// still missing `[ci] timeout_secs` after the push stops the run at `ci`
+/// with the report in the status comment; run again, it waits that long
+/// after its own start, though the push is older, and a check of another
+/// App or one not concluded satisfies nothing. Once the check is green, the
+/// run goes on to `ready`.
+fn the_ci_wait_ends_at_its_timeout_with_a_check_missing_and_again_from_the_start() {
+    within(async {
+        let world = World::new("ciw", &[ADD_FILE]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let config = world.config(REQUIRED);
+
+        let report = world.run(&config, number).await;
+        let (stage, wait) = wait_of(&report);
+        assert_eq!(stage, Stage::Ci);
+        assert_eq!(wait.ended, CiConclusion::Missing);
+        // At the push, then 30, 60 and 90 s after it.
+        assert_eq!(wait.polls, 4);
+        assert_eq!(wait.timeout_secs, CI_TIMEOUT);
+        assert_eq!(wait.checks.len(), 1);
+        assert_eq!(wait.checks[0].0.name, "wait");
+        assert_eq!(wait.checks[0].1, CheckState::Missing);
+        let sleeps = world.timer.sleeps();
+        assert_eq!(
+            sleeps[sleeps.len() - 3..],
+            [Duration::from_secs(30); 3],
+            "{sleeps:?}"
+        );
+        assert_eq!(report.exit_code(), ExitCode::FAILURE);
+        let head = wait.head.clone();
+        assert_eq!(run_row(&world).pushed_head.as_ref(), Some(&head));
+        let text = report.text();
+        assert!(text.contains("`wait` of the App 15368: missing"), "{text}");
+        assert!(
+            text.contains("still missing at the end of the wait of 90 s"),
+            "{text}"
+        );
+        assert!(text.contains("which waits again (ORCH-11)"), "{text}");
+        let value = json(&report);
+        assert_eq!(value["outcome"], "stopped");
+        assert_eq!(value["reason"], "checks_missing");
+        assert_eq!(value["stage"], "ci");
+        assert_eq!(value["checks"]["polls"], 4);
+        assert_eq!(value["checks"]["required"][0]["state"], "missing");
+        // ORCH-9 on each poll: the pull request's reviews are read by that
+        // read alone.
+        let pull = report_pull(&report);
+        assert_eq!(requests_to(&world, "GET", "/check-runs"), 4);
+        assert_eq!(
+            requests_to(&world, "GET", &format!("/pulls/{pull}/reviews")),
+            4
+        );
+        // ORCH-11: the run keeps `ci`, with the report as the last error.
+        assert_eq!(run_row(&world).stage, Stage::Ci);
+        let (body, marker) = status_comment(&world, number);
+        assert_eq!(marker.stage, "ci");
+        assert!(body.contains("Last error"), "{body}");
+        assert!(body.contains("still missing"), "{body}");
+        let concluded = event(&world, "checks_concluded");
+        assert_eq!(concluded["conclusion"], "missing");
+        assert_eq!(concluded["rest"], "checks_missing");
+
+        // Long after the push, a check of another App and one not concluded.
+        world.timer.advance(Duration::from_secs(10_000));
+        world.sync_clocks();
+        world.fake.add_check_run(
+            SCRATCH,
+            &head.0,
+            test_check(99, "completed", Some("success")),
+        );
+        world
+            .fake
+            .add_check_run(SCRATCH, &head.0, test_check(ACTIONS, "in_progress", None));
+        let again = world.run(&config, number).await;
+        let (stage, wait) = wait_of(&again);
+        assert_eq!(stage, Stage::Ci);
+        assert_eq!(wait.ended, CiConclusion::Missing);
+        // ORCH-12: from the start of this `sf run`.
+        assert_eq!(wait.polls, 4);
+        assert_eq!(
+            wait.checks[0].1,
+            CheckState::Pending("in_progress".to_owned())
+        );
+
+        world.fake.add_check_run(
+            SCRATCH,
+            &head.0,
+            test_check(ACTIONS, "completed", Some("success")),
+        );
+        let edits = status_edits(&world);
+        let written = writes(&world);
+        world.sync_clocks();
+        let last = world.run(&config, number).await;
+        let (stage, wait) = wait_of(&last);
+        assert_eq!(stage, Stage::Ready);
+        assert_eq!(wait.ended, CiConclusion::Green);
+        assert_eq!(wait.polls, 1);
+        assert_eq!(
+            wait.checks[0].1,
+            CheckState::Satisfied("success".to_owned())
+        );
+        assert_eq!(last.exit_code(), ExitCode::SUCCESS);
+        assert_eq!(json(&last)["outcome"], "published");
+        assert_eq!(run_row(&world).stage, Stage::Ready);
+        // GH-4: at `ci`, and at `ready`. Nothing else is written.
+        assert_eq!(status_edits(&world), edits + 2);
+        assert_eq!(writes(&world), written);
+        let (body, marker) = status_comment(&world, number);
+        assert_eq!(marker.stage, "ready");
+        assert!(!body.contains("Last error"), "{body}");
+    });
+}
+
+/// The number of the pull request of a published run.
+fn report_pull(report: &Report) -> u64 {
+    let Outcome::Published { published, .. } = &report.outcome else {
+        panic!("{:?}", report.outcome);
+    };
+    published.pull_request
+}
+
+/// VAL-8, ORCH-12: a red required check ends the wait at once. The return of
+/// ORCH-10 is not built, so `sf run` reports the check, writes nothing to
+/// GitHub, and the run keeps `ci`.
+fn a_red_check_ends_the_wait_and_the_run_keeps_ci() {
+    within(async {
+        let world = World::new("cir", &[ADD_FILE]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let config = world.config(REQUIRED);
+        let report = world.run(&config, number).await;
+        let (_, wait) = wait_of(&report);
+        let head = wait.head.clone();
+
+        world.fake.add_check_run(
+            SCRATCH,
+            &head.0,
+            test_check(ACTIONS, "completed", Some("failure")),
+        );
+        let edits = status_edits(&world);
+        let written = writes(&world);
+        world.sync_clocks();
+        let again = world.run(&config, number).await;
+        let (stage, wait) = wait_of(&again);
+        assert_eq!(stage, Stage::Ci);
+        assert_eq!(wait.ended, CiConclusion::Red);
+        assert_eq!(wait.polls, 1);
+        assert_eq!(wait.checks[0].1, CheckState::Red("failure".to_owned()));
+        assert_eq!(again.exit_code(), ExitCode::FAILURE);
+        let value = json(&again);
+        assert_eq!(value["outcome"], "red_check");
+        assert_eq!(value["checks"]["required"][0]["detail"], "failure");
+        assert!(
+            again
+                .text()
+                .contains("`wait` of the App 15368: red, `failure`")
+        );
+        assert_eq!(run_row(&world).stage, Stage::Ci);
+        // The edit at `ci` alone.
+        assert_eq!(status_edits(&world), edits + 1);
+        assert_eq!(writes(&world), written);
+        assert_eq!(run_row(&world).rounds.ci, 0);
+    });
+}
+
+/// A timer that, when the `ci` wait first sleeps between two polls, cancels
+/// `polled` and sleeps until `resume` is cancelled, so that a test acts
+/// between the two; otherwise it is [`FakeTimer`].
+struct Pausing {
+    timer: Arc<FakeTimer>,
+    polled: CancellationToken,
+    resume: CancellationToken,
+    paused: std::sync::atomic::AtomicBool,
+}
+
+impl Pausing {
+    fn new(timer: Arc<FakeTimer>) -> Self {
+        Self {
+            timer,
+            polled: CancellationToken::new(),
+            resume: CancellationToken::new(),
+            paused: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl Timer for Pausing {
+    fn now(&self) -> tokio::time::Instant {
+        self.timer.now()
+    }
+
+    fn wall(&self) -> std::time::SystemTime {
+        self.timer.wall()
+    }
+
+    fn sleep(&self, duration: Duration) -> TimerWait<'_> {
+        if duration == Duration::from_secs(30)
+            && !self.paused.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.polled.cancel();
+            let resume = self.resume.clone();
+            let sleep = self.timer.sleep(duration);
+            return Box::pin(async move {
+                resume.cancelled().await;
+                sleep.await;
+            });
+        }
+        self.timer.sleep(duration)
+    }
+
+    fn jitter(&self) -> f64 {
+        self.timer.jitter()
+    }
+}
+
+/// `sf run` on `number` of `world`, with `between` made once the `ci` wait
+/// has made its first poll and before its second, and with `shutdown` as
+/// the token that SIGINT cancels.
+async fn run_pausing(
+    world: &World,
+    number: u64,
+    config: &OperatorConfig,
+    shutdown: &CancellationToken,
+    between: impl Future<Output = ()>,
+) -> Report {
+    let fake = FakeAgent {
+        program: std::env::current_exe().unwrap(),
+        script: world.fake_dir().join("script"),
+        pids: world.fake_dir().join("pids"),
+    };
+    let backend = OnTheHost::new(&world.fake_dir());
+    let agent = Agent::Driver {
+        driver: &fake,
+        mounts: Vec::new(),
+        cli: FAKE_CLI,
+    };
+    let timer = Arc::new(Pausing::new(world.timer.clone()));
+    let (polled, resume) = (timer.polled.clone(), timer.resume.clone());
+    let (report, ()) = tokio::join!(
+        world.run_timed(
+            config,
+            number,
+            (Ok(&backend), agent, Duration::from_secs(3_600)),
+            shutdown,
+            timer,
+        ),
+        async {
+            polled.cancelled().await;
+            between.await;
+            resume.cancel();
+        }
+    );
+    report
+}
+
+/// ORCH-12, ORCH-9: a row of 7.7 that GitHub shows between two polls ends
+/// the wait: `factory:hold`, which stops the run at `ci` (ORCH-11).
+fn a_hold_applied_during_the_wait_stops_the_run_at_ci() {
+    within(async {
+        let world = World::new("cih", &[ADD_FILE]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let config = world.config(REQUIRED);
+        let report = run_pausing(&world, number, &config, &CancellationToken::new(), async {
+            world.fake.change_issue(
+                SCRATCH,
+                number,
+                Some(&world.operator),
+                Change::Label("factory:hold"),
+            );
+        })
+        .await;
+        let Outcome::Found { stage, found, .. } = &report.outcome else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(*stage, Stage::Ci);
+        assert_eq!(*found, run::Found::Hold);
+        assert_eq!(requests_to(&world, "GET", "/check-runs"), 1);
+        assert_eq!(run_row(&world).stage, Stage::Ci);
+        let (body, _) = status_comment(&world, number);
+        assert!(body.contains("factory:hold"), "{body}");
+    });
+}
+
+/// VAL-8: where neither the operator configuration nor the policy lists a
+/// required check, no check would gate the pull request: `sf run` reports
+/// it and ends, and the run keeps `ci`.
+fn a_repository_with_no_required_check_is_waited_for_by_none() {
+    within(async {
+        let world = World::new("cin", &[ADD_FILE]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let config = world.config("required_checks = []\n");
+        let report = world.run(&config, number).await;
+        let Outcome::Failed(why) = &report.outcome else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert!(why.contains("lists no `required_checks`"), "{why}");
+        assert_eq!(report.exit_code(), ExitCode::FAILURE);
+        assert_eq!(run_row(&world).stage, Stage::Ci);
+        assert_eq!(requests_to(&world, "GET", "/check-runs"), 0);
+    });
+}
+
+/// ORCH-12, ORCH-8: SIGINT during the wait ends `sf run` with the run at
+/// `ci`, and run again, `sf run` waits once more.
+fn interrupted_during_the_wait_the_next_run_waits_once_more() {
+    within(async {
+        let world = World::new("cii", &[ADD_FILE]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let config = world.config(REQUIRED);
+        let shutdown = CancellationToken::new();
+        let report = run_pausing(&world, number, &config, &shutdown, async {
+            shutdown.cancel();
+        })
+        .await;
+        assert_eq!(
+            report.outcome,
+            Outcome::Interrupted {
+                run: Some(RUN),
+                stage: Some(Stage::Ci),
+                seq: None,
+            },
+            "{}",
+            report.text()
+        );
+        assert_eq!(requests_to(&world, "GET", "/check-runs"), 1);
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::Ci);
+        let head = row.pushed_head.unwrap();
+
+        world.sync_clocks();
+        let again = world.run(&config, number).await;
+        let (stage, wait) = wait_of(&again);
+        assert_eq!(stage, Stage::Ci);
+        assert_eq!(wait.ended, CiConclusion::Missing);
+        assert_eq!(wait.polls, 4);
+
+        world.fake.add_check_run(
+            SCRATCH,
+            &head.0,
+            test_check(ACTIONS, "completed", Some("neutral")),
+        );
+        world.sync_clocks();
+        let last = world.run(&config, number).await;
+        let (stage, wait) = wait_of(&last);
+        assert_eq!(stage, Stage::Ready);
+        assert_eq!(wait.polls, 1);
     });
 }
 
@@ -3819,7 +4269,7 @@ fn killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request() {
                 matches!(failpoint, "create-pull-request" | "add-pull-request-labels");
             assert_eq!(published.created, !made_before, "{failpoint}");
             let row = run_row(&world);
-            assert_eq!(row.stage, Stage::Ci, "{failpoint}");
+            assert_eq!(row.stage, Stage::Ready, "{failpoint}");
             let candidate = row.candidate.unwrap().sha;
             assert_eq!(
                 world.fake.branch(SCRATCH, &work_branch(number)),
@@ -4066,7 +4516,7 @@ fn a_cancel_closes_the_pull_request_and_takes_the_state_label() {
             );
             let row = run_row(&world);
             assert_eq!(row.status, factory_core::engine::RunStatus::Cancelled);
-            assert_eq!(row.stage, Stage::Ci);
+            assert_eq!(row.stage, Stage::Ready);
             let text = report.text();
             assert!(
                 text.contains(&format!("closed: pull request #{pull}")),
@@ -4105,11 +4555,11 @@ fn a_pull_request_closed_without_a_merge_stops_the_run() {
         let Outcome::Found { stage, found, .. } = &report.outcome else {
             panic!("{:?}\n{}", report.outcome, report.text());
         };
-        assert_eq!(*stage, Stage::Ci);
+        assert_eq!(*stage, Stage::Ready);
         assert_eq!(found, &run::Found::PullRequestClosed { number: pull });
         assert_eq!(report.exit_code(), ExitCode::FAILURE);
         assert_eq!(writes(&world), written);
-        assert_eq!(run_row(&world).stage, Stage::Ci);
+        assert_eq!(run_row(&world).stage, Stage::Ready);
     });
 }
 
@@ -4657,7 +5107,7 @@ mod linux {
             else {
                 panic!("{:?}\n{}", report.outcome, report.text());
             };
-            assert_eq!(stage, Stage::Ci);
+            assert_eq!(stage, Stage::Ready);
             assert_eq!(session.denied, 0);
             let dirs = world.run_dir();
             assert_eq!(git(&dirs.workspace(), &["rev-parse", "HEAD"]), world.head);
@@ -4709,6 +5159,26 @@ mod linux {
 
 /// The tests that run on every host.
 const TESTS: &[(&str, fn())] = &[
+    (
+        "the_ci_wait_ends_at_its_timeout_with_a_check_missing_and_again_from_the_start",
+        the_ci_wait_ends_at_its_timeout_with_a_check_missing_and_again_from_the_start,
+    ),
+    (
+        "a_red_check_ends_the_wait_and_the_run_keeps_ci",
+        a_red_check_ends_the_wait_and_the_run_keeps_ci,
+    ),
+    (
+        "interrupted_during_the_wait_the_next_run_waits_once_more",
+        interrupted_during_the_wait_the_next_run_waits_once_more,
+    ),
+    (
+        "a_hold_applied_during_the_wait_stops_the_run_at_ci",
+        a_hold_applied_during_the_wait_stops_the_run_at_ci,
+    ),
+    (
+        "a_repository_with_no_required_check_is_waited_for_by_none",
+        a_repository_with_no_required_check_is_waited_for_by_none,
+    ),
     (
         "a_refused_edit_at_the_start_of_a_stage_starts_no_stage_execution",
         a_refused_edit_at_the_start_of_a_stage_starts_no_stage_execution,

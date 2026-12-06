@@ -574,6 +574,18 @@ fn ci_rounds_are_capped_at_two() {
 }
 
 #[test]
+fn a_check_missing_at_the_timeout_escalates_with_no_ci_round() {
+    let mut h = Harness::planning(MergeStrategy::Human);
+    h.end(ActivityOutcome::Succeeded);
+    h.reach_ci("c");
+    h.checks(CiConclusion::Missing);
+    // VAL-8: not a CI round, and no return to `implement`.
+    h.assert_escalated(EscalationCategory::Infrastructure);
+    assert_eq!(h.run().rounds.ci, 0);
+    assert_eq!(h.run().stage, Stage::Ci);
+}
+
+#[test]
 fn review_rounds_are_capped_at_two() {
     let mut h = Harness::planning(MergeStrategy::Human);
     h.end(ActivityOutcome::Succeeded);

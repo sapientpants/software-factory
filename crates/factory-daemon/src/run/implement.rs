@@ -46,6 +46,7 @@ use factory_core::issue::{self, Criterion, SectionName};
 use factory_core::usage::{SpendKind, UsageBatch};
 use factory_git::{Branch, Git as _, GitCli, Oid, Remote};
 use factory_github::app::{App, Repository};
+use factory_github::timer::Timer;
 use factory_net::proxy::{self, Allowlist, Denial, Failure, Proxy};
 use factory_proc::{Process, Signalled};
 use factory_sandbox::{Access, BoxFuture, Mount, Sandbox, SandboxInstance};
@@ -247,6 +248,22 @@ pub(super) struct Context<'a> {
     pub(super) sessions: &'a Sessions<'a>,
     /// Cancelled when SIGINT or SIGTERM reaches `sf run` (19.3, ORCH-8).
     pub(super) shutdown: &'a CancellationToken,
+    /// The clock and the waits of the `ci` wait (ORCH-12), the gateway's.
+    pub(super) timer: &'a dyn Timer,
+    /// When this `sf run` started, by [`Self::timer`] (ORCH-12).
+    pub(super) started: SystemTime,
+}
+
+impl Context<'_> {
+    /// What the read of ORCH-9 is made with.
+    pub(super) fn settling(&self) -> super::observe::Settling<'_> {
+        super::observe::Settling {
+            app: self.app,
+            store: self.store,
+            repository: self.repository,
+            clock: self.clock,
+        }
+    }
 }
 
 /// The name of the file of a stage execution: `<seq>-implement`.

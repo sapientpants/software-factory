@@ -193,21 +193,10 @@ impl Settling<'_> {
     /// Transient failure that the retries of GH-14 did not end (8.6): the run
     /// then keeps its stage, and the next `sf run` reads again.
     pub(super) async fn settle(&self, run: RunId) -> Result<Option<Outcome>, String> {
-        let stored = |error: factory_store::StoreError| error.to_string();
-        let mut row = self
-            .store
-            .run(run)
-            .map_err(stored)?
-            .ok_or_else(|| format!("the store has no run {}", super::run_id_text(run)))?;
+        let (mut row, next_seq) = super::stored_run(self.store, run)?;
         let read = read(self.app, self.repository, &row).await?;
         let claimed = claimed_classes(&row.snapshot)?;
         let observed = observations(&row, &read, &claimed);
-        let next_seq = self
-            .store
-            .activities(run)
-            .map_err(stored)?
-            .last()
-            .map_or(0, |activity| activity.id.seq + 1);
         let mut state = State::new(engine_config());
         state.runs.insert(row.id, engine_run(&row, next_seq));
         let (mut state, effects) = engine::step(

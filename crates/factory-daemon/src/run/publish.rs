@@ -1,11 +1,11 @@
 //! The stage `publish` of `sf run` (9.4, 8.5): the push of the candidate of
-//! the `runs` row and the draft pull request, the two writes that
-//! [`engine::step`] asks for, each made by `sf run` itself in that order and
-//! under its key of 8.5, with the result of each committed with the row in
-//! one transaction (ORCH-7). The row leaves `publish` only when both have
-//! their results, so a `sf run` that is cut off before that leaves the run
-//! at `publish`, and the next one starts the stage over: the key of each
-//! write finds what is there already.
+//! the `runs` row, the draft pull request and the three factory checks, the
+//! writes that [`engine::step`] asks for, each made by `sf run` itself in
+//! that order and under its key of 8.5, with the result of each committed
+//! with the row in one transaction (ORCH-7). The row leaves `publish` only
+//! when all have their results, so a `sf run` that is cut off before that
+//! leaves the run at `publish`, and the next one starts the stage over: the
+//! key of each write finds what is there already.
 //!
 //! - **The push.** The remote ref is read first (8.5). A head that is the
 //!   candidate counts as pushed; a head that is the one that the factory
@@ -26,6 +26,10 @@
 //!   `factory:origin` (5.6) and, where the integrity check flagged the
 //!   candidate, `factory:protected-change` (VAL-3, VAL-14a).
 //!
+//! - **The checks.** Then the three factory checks are reported on the head
+//!   just pushed, each under its key of 8.5, as its module `checks` says
+//!   (5.5, GH-9).
+//!
 //! The run then stands at `ci`, where `sf run` waits for its checks, as its
 //! module `ci` says (ORCH-12).
 
@@ -39,14 +43,14 @@ use factory_core::outbound::fence;
 use factory_git::{Branch, Credential, Error as GitError, Git as _, Oid};
 use factory_github::gateway::Error as GitHubError;
 use factory_github::reads::work_branch;
-use factory_github::text::Text;
+use factory_github::text::{Surface, Text};
 use factory_store::{NewEvent, RunRow, RunWrite, Store as _, Transition};
 use serde_json::{Value, json};
 
 use super::implement::{Context, RunDir};
 use super::{
-    Halt, Outcome, Published, WriteStop, Written, decode, deterministic, outcome_text, run_id_text,
-    status,
+    Halt, Outcome, Published, WriteStop, Written, checks, decode, deterministic, outcome_text,
+    run_id_text, status,
 };
 use crate::failpoint;
 
@@ -91,6 +95,9 @@ pub(super) async fn run(
         };
         let written = match &write {
             Write::Push { candidate } => push(context, &mut row, candidate).await?,
+            Write::ReportCheck { check, head } => {
+                checks::report(context, &mut row, *check, head).await?
+            }
             Write::UpsertPullRequest => {
                 let (written, made) = pull_request(context, &mut row).await?;
                 created = made;
@@ -372,20 +379,7 @@ async fn pull_request(context: &Context<'_>, row: &mut RunRow) -> Result<(Writte
     };
     let pull = match written {
         Ok(pull) => pull,
-        // SEC-13: the write is not made, and the run never goes on. The
-        // row records the place, never the value.
-        Err(GitHubError::Credential { surface }) => {
-            let place = surface.to_string();
-            row.hit = Some(place.clone());
-            return Ok((
-                Written {
-                    outcome: WriteOutcome::Hit,
-                    detail: json!({ "hits": [place] }),
-                    stop: None,
-                },
-                false,
-            ));
-        }
+        Err(GitHubError::Credential { surface }) => return Ok((hit(row, surface), false)),
         Err(error) => {
             return deterministic("the write of the pull request", Stage::Publish, &error)
                 .map(|written| (written, false));
@@ -435,20 +429,87 @@ async fn pull_request(context: &Context<'_>, row: &mut RunRow) -> Result<(Writte
     ))
 }
 
+/// The result of a write whose text held a value of the literal-token scan
+/// for `surface` (SEC-13): the write is not made, and the run never goes
+/// on. The row records the place, never the value.
+pub(super) fn hit(row: &mut RunRow, surface: Surface) -> Written {
+    let place = surface.to_string();
+    row.hit = Some(place.clone());
+    Written {
+        outcome: WriteOutcome::Hit,
+        detail: json!({ "hits": [place] }),
+        stop: None,
+    }
+}
+
 /// A rule that flagged the candidate, with its listing, as the result of
 /// integrity holds it.
-struct FlagListing {
+pub(super) struct FlagListing {
     rule: String,
-    lines: Vec<String>,
+    /// The summary of the protected-path rule (VAL-3b), empty for another.
+    summary: Vec<String>,
+    paths: Vec<String>,
     left_out: u64,
 }
 
 impl FlagListing {
+    /// The listings of the rules that flagged the candidate in `integrity`,
+    /// a result of the integrity stage.
+    pub(super) fn of(integrity: &Value) -> Vec<Self> {
+        integrity["rules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|rule| rule["outcome"] == "flag")
+            .map(|rule| {
+                let listing = &rule["listing"];
+                let strings = |key: &str| -> Vec<String> {
+                    listing[key]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                };
+                Self {
+                    rule: rule["rule"].as_str().unwrap_or_default().to_owned(),
+                    summary: strings("summary"),
+                    paths: strings("paths"),
+                    left_out: listing["left_out"].as_u64().unwrap_or_default(),
+                }
+            })
+            .collect()
+    }
+
+    /// `text` with each of `flags` after it: the rule, its listing fenced
+    /// as GH-5c writes its paths, and how many lines the block does not
+    /// name (VAL-3). The listing of the protected-path rule is two blocks,
+    /// each under a caption of the host's: the summary, and the paths
+    /// (VAL-3b).
+    pub(super) fn listed(mut text: Text, flags: &[Self]) -> Text {
+        for flag in flags {
+            let more = flag.not_named();
+            text = text.host(format!("\nThe rule `{}`:\n\n", flag.rule));
+            if !flag.summary.is_empty() {
+                text = text
+                    .host("Each pattern, with the number of paths that it matched:\n\n")
+                    .fenced(flag.summary.join("\n"), LISTING_CAP)
+                    .host("\nEach path, with the pattern that it matched:\n\n");
+            }
+            text = text.fenced(flag.paths.join("\n"), LISTING_CAP);
+            if more > 0 {
+                text = text.host(format!("\nand {more} more, which the journal holds.\n"));
+            }
+        }
+        text
+    }
+
     /// How many lines of the listing its block does not name: those that
     /// the listing left out and those that the cap of the block leaves out
     /// (VAL-3).
     fn not_named(&self) -> u64 {
-        let dropped = fence(&self.lines.join("\n"), LISTING_CAP).dropped_lines;
+        let dropped = fence(&self.paths.join("\n"), LISTING_CAP).dropped_lines;
         self.left_out + u64::try_from(dropped).unwrap_or(u64::MAX)
     }
 }
@@ -469,32 +530,7 @@ impl Body {
     fn read(stages: &Path, candidate: &Sha) -> Result<Self, String> {
         let (integrity_seq, integrity) = latest(stages, "integrity", candidate)?;
         let (verify_seq, verify) = latest(stages, "verify", candidate)?;
-        let flags = integrity["rules"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|rule| rule["outcome"] == "flag")
-            .map(|rule| {
-                let listing = &rule["listing"];
-                let strings = |key: &str| -> Vec<String> {
-                    listing[key]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                };
-                FlagListing {
-                    rule: rule["rule"].as_str().unwrap_or_default().to_owned(),
-                    lines: strings("summary")
-                        .into_iter()
-                        .chain(strings("paths"))
-                        .collect(),
-                    left_out: listing["left_out"].as_u64().unwrap_or_default(),
-                }
-            })
-            .collect();
+        let flags = FlagListing::of(&integrity);
         Ok(Self {
             integrity_seq,
             integrity_outcome: integrity["outcome"].as_str().unwrap_or_default().to_owned(),
@@ -530,20 +566,11 @@ impl Body {
         let mut text = if self.flags.is_empty() {
             Text::new("## Outcome\n\n")
         } else {
-            let mut text = Text::new(
+            let text = Text::new(
                 "## Integrity flags\n\nThe integrity check flagged the candidate, and a human \
                  decides the merge (VAL-3).\n",
             );
-            for flag in &self.flags {
-                let more = flag.not_named();
-                text = text
-                    .host(format!("\nThe rule `{}`:\n\n", flag.rule))
-                    .fenced(flag.lines.join("\n"), LISTING_CAP);
-                if more > 0 {
-                    text = text.host(format!("\nand {more} more, which the journal holds.\n"));
-                }
-            }
-            text.host("\n## Outcome\n\n")
+            FlagListing::listed(text, &self.flags).host("\n## Outcome\n\n")
         };
         text = text
             .fenced(outcome.trim(), OUTCOME_CAP)
@@ -586,7 +613,7 @@ fn result_word(outcome: &str) -> &str {
 
 /// The result `stages/<seq>-<stage>.json` of the highest `<seq>` that ran on
 /// `candidate`, with its `<seq>`.
-fn latest(stages: &Path, stage: &str, candidate: &Sha) -> Result<(u64, Value), String> {
+pub(super) fn latest(stages: &Path, stage: &str, candidate: &Sha) -> Result<(u64, Value), String> {
     let suffix = format!("-{stage}.json");
     let entries = std::fs::read_dir(stages)
         .map_err(|error| format!("cannot read {}: {error}", stages.display()))?;
@@ -616,7 +643,7 @@ fn latest(stages: &Path, stage: &str, candidate: &Sha) -> Result<(u64, Value), S
     found.ok_or_else(|| {
         format!(
             "{} holds no result of `{stage}` for the candidate {}, which the body of the pull \
-             request reads (VAL-14a)",
+             request and the check runs read (VAL-14a, 5.5)",
             stages.display(),
             candidate.0
         )
@@ -634,7 +661,8 @@ mod tests {
     fn the_lines_that_the_cap_leaves_out_are_counted_with_those_the_listing_left_out() {
         let short = FlagListing {
             rule: "protected path".to_owned(),
-            lines: vec!["a (a)".to_owned()],
+            summary: vec!["a (1)".to_owned()],
+            paths: vec!["a (a)".to_owned()],
             left_out: 2,
         };
         assert_eq!(short.not_named(), 2);
@@ -642,7 +670,8 @@ mod tests {
         let line = "x".repeat(99);
         let long = FlagListing {
             rule: "protected path".to_owned(),
-            lines: vec![line; LISTING_CAP / 100 + 10],
+            summary: Vec::new(),
+            paths: vec![line; LISTING_CAP / 100 + 10],
             left_out: 1,
         };
         let fits = (LISTING_CAP - 20) / 100;

@@ -15,6 +15,7 @@
 
 use std::fmt;
 
+use factory_core::engine::FactoryCheck;
 use factory_core::literal_scan::Scan;
 use factory_core::outbound::{fence, neutralise};
 
@@ -38,6 +39,8 @@ pub enum Surface {
     PullRequestTitle,
     /// The body of the pull request of the work branch.
     PullRequestBody,
+    /// The output of a factory check run, its title and its summary (5.5).
+    CheckRun(FactoryCheck),
 }
 
 impl fmt::Display for Surface {
@@ -49,6 +52,9 @@ impl fmt::Display for Surface {
             }
             Self::PullRequestTitle => formatter.write_str("the title of the pull request"),
             Self::PullRequestBody => formatter.write_str("the body of the pull request"),
+            Self::CheckRun(check) => {
+                write!(formatter, "the output of the check run `{}`", check.name())
+            }
         }
     }
 }

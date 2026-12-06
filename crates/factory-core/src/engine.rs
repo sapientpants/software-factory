@@ -690,6 +690,14 @@ pub enum Write {
         /// The candidate.
         candidate: Sha,
     },
+    /// Report a factory check on `head`, the head that the stage pushed
+    /// (5.5, GH-9).
+    ReportCheck {
+        /// The check.
+        check: FactoryCheck,
+        /// The head SHA it is reported on.
+        head: Sha,
+    },
     /// Create the draft pull request, or update it.
     UpsertPullRequest,
     /// Mark the pull request ready and request a review (4.2).
@@ -716,10 +724,38 @@ impl Write {
             Self::UpdateStatusComment => "update_status_comment",
             Self::PostEscalation(_) => "post_escalation",
             Self::Push { .. } => "push",
+            Self::ReportCheck { .. } => "report_check",
             Self::UpsertPullRequest => "upsert_pull_request",
             Self::MarkReady => "mark_ready",
             Self::Merge { .. } => "merge",
             Self::ClosePullRequest => "close_pull_request",
+        }
+    }
+}
+
+/// One of the three check runs that the factory reports on every head that
+/// it publishes (5.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FactoryCheck {
+    /// `factory/integrity` (11.3).
+    Integrity,
+    /// `factory/verify` (11.2).
+    Verify,
+    /// `factory/review` (11.5).
+    Review,
+}
+
+impl FactoryCheck {
+    /// The three, in the order in which `publish` reports them.
+    pub const ALL: [Self; 3] = [Self::Integrity, Self::Verify, Self::Review];
+
+    /// The name of the check run on GitHub (5.5).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Integrity => "factory/integrity",
+            Self::Verify => "factory/verify",
+            Self::Review => "factory/review",
         }
     }
 }
@@ -1225,10 +1261,23 @@ impl Step<'_> {
             }
             Stage::Publish => {
                 self.status_update();
-                if let Some(candidate) = self.run.candidate.clone() {
-                    self.await_write(Write::Push { candidate });
+                let candidate = self.run.candidate.clone();
+                if let Some(candidate) = &candidate {
+                    self.await_write(Write::Push {
+                        candidate: candidate.clone(),
+                    });
                 }
                 self.await_write(Write::UpsertPullRequest);
+                // 9.4, 5.5, GH-9: then each check on the head just pushed,
+                // whose tree is the one that the gates ran on.
+                if let Some(candidate) = candidate {
+                    for check in FactoryCheck::ALL {
+                        self.await_write(Write::ReportCheck {
+                            check,
+                            head: candidate.clone(),
+                        });
+                    }
+                }
             }
             // In the foreground the run waits for its checks (ORCH-12).
             Stage::Ci => {

@@ -24,10 +24,15 @@ use std::fmt;
 use serde_json::Value;
 
 use crate::config::RequiredCheck;
+use crate::engine::FactoryCheck;
 
 /// The three checks that the factory reports (5.5), which 20.3 requires
 /// from the factory App.
-pub const FACTORY_CHECKS: [&str; 3] = ["factory/integrity", "factory/verify", "factory/review"];
+pub const FACTORY_CHECKS: [&str; 3] = [
+    FactoryCheck::Integrity.name(),
+    FactoryCheck::Verify.name(),
+    FactoryCheck::Review.name(),
+];
 
 /// A rule that GitHub lists for the default branch.
 #[derive(Debug, Clone, PartialEq, Eq)]

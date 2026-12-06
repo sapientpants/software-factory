@@ -1,5 +1,6 @@
-//! The read of the check runs of a head against `fake-github` (VAL-8,
-//! ORCH-12, D-46).
+//! The check runs of a head against `fake-github` (D-46): the read of the
+//! `ci` wait (VAL-8, ORCH-12), and the factory's own checks under their key
+//! of 8.5 (5.5, SEC-13, GH-5a).
 
 #![expect(
     clippy::unwrap_used,
@@ -8,12 +9,14 @@
 
 use std::sync::Arc;
 
-use factory_core::engine::Sha;
+use factory_core::engine::{FactoryCheck, Sha};
 use factory_core::literal_scan::Scan;
 use factory_github::app::{App, Repository};
-use factory_github::gateway::{Backoff, Gateway};
+use factory_github::checks::{CheckReport, Reported};
+use factory_github::gateway::{Backoff, Error, Gateway};
 use factory_github::key::AppKey;
 use factory_github::permissions::TABLE;
+use factory_github::text::{Surface, Text};
 use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_github::{CheckRun, FakeGitHub};
 use factory_testkit::timer::FakeTimer;
@@ -22,6 +25,7 @@ const APP: u64 = 5_926_866;
 const ACTIONS: u64 = 15_368;
 const SCRATCH: &str = "sapientpants/sf-scratch";
 const HEAD: &str = "1111111111111111111111111111111111111111";
+const VALUE: &str = "sk-ant-oat01-madeup-value-1234567890abcdefghij";
 
 fn world() -> (FakeGitHub, App) {
     let key = MadeUpKey::generate();
@@ -38,7 +42,7 @@ fn world() -> (FakeGitHub, App) {
     };
     let gateway = Gateway::new(fake.url(), Arc::new(FakeTimer::new(0.5)), backoff).unwrap();
     let key = AppKey::from_pem(key.private_pem.as_bytes()).unwrap();
-    let app = App::new(APP, key, Arc::new(gateway), Scan::default());
+    let app = App::new(APP, key, Arc::new(gateway), Scan::new([VALUE]).unwrap());
     (fake, app)
 }
 
@@ -123,4 +127,152 @@ async fn every_page_of_the_check_runs_is_read() {
         .filter(|request| request.path.contains("/check-runs"))
         .count();
     assert_eq!(pages, 2);
+}
+
+/// The report of `check` on `HEAD` for the run `run` with `conclusion`.
+async fn report(
+    app: &App,
+    check: FactoryCheck,
+    run: &str,
+    conclusion: &str,
+    summary: &Text,
+) -> Result<Reported, Error> {
+    let repository = Repository::parse(SCRATCH).unwrap();
+    let head = Sha(HEAD.to_owned());
+    let title = Text::new("Passed");
+    app.report_check(
+        &repository,
+        &CheckReport {
+            check,
+            head: &head,
+            external_id: run,
+            conclusion,
+            title: &title,
+            summary,
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_check_is_created_on_the_head_with_the_run_id_and_updated_under_its_key() {
+    let (fake, app) = world();
+    let summary = Text::new("Every command passed.");
+
+    let created = report(&app, FactoryCheck::Verify, "run-1", "success", &summary)
+        .await
+        .unwrap();
+    assert!(created.created);
+    let runs = fake.check_runs(SCRATCH);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    let run = &runs[0];
+    assert_eq!(run.id, created.id);
+    assert_eq!(run.head_sha.as_deref(), Some(HEAD));
+    assert_eq!(run.name, "factory/verify");
+    assert_eq!(run.app_id, APP);
+    assert_eq!(run.external_id, "run-1");
+    assert_eq!(run.status, "completed");
+    assert_eq!(run.conclusion.as_deref(), Some("success"));
+    assert_eq!(run.title.as_deref(), Some("Passed"));
+    assert_eq!(run.summary.as_deref(), Some("Every command passed."));
+
+    // 8.5: the run of this name, App and run id is found and updated.
+    let again = report(&app, FactoryCheck::Verify, "run-1", "failure", &summary)
+        .await
+        .unwrap();
+    assert_eq!(
+        again,
+        Reported {
+            id: created.id,
+            created: false
+        }
+    );
+    let runs = fake.check_runs(SCRATCH);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].conclusion.as_deref(), Some("failure"));
+    let lookup = fake
+        .requests()
+        .into_iter()
+        .find(|request| request.method == "GET" && request.path.contains("/check-runs"))
+        .unwrap();
+    assert!(
+        lookup.path.starts_with(&format!(
+            "/repos/{SCRATCH}/commits/{HEAD}/check-runs?filter=all&check_name=factory%2Fverify&app_id={APP}"
+        )),
+        "{}",
+        lookup.path
+    );
+}
+
+#[tokio::test]
+async fn a_check_of_another_run_another_name_or_another_app_is_not_taken() {
+    let (fake, app) = world();
+    let summary = Text::new("Passed.");
+    let other_app = fake.add_check_run(
+        SCRATCH,
+        HEAD,
+        CheckRun {
+            name: "factory/verify",
+            app_id: ACTIONS,
+            status: "completed",
+            conclusion: Some("failure"),
+        },
+    );
+    let earlier = report(&app, FactoryCheck::Verify, "run-1", "success", &summary)
+        .await
+        .unwrap();
+    let integrity = report(&app, FactoryCheck::Integrity, "run-2", "success", &summary)
+        .await
+        .unwrap();
+
+    let reported = report(&app, FactoryCheck::Verify, "run-2", "success", &summary)
+        .await
+        .unwrap();
+
+    assert!(reported.created);
+    assert!(![other_app, earlier.id, integrity.id].contains(&reported.id));
+    assert_eq!(fake.check_runs(SCRATCH).len(), 4);
+}
+
+#[tokio::test]
+async fn the_output_passes_through_the_scan_and_the_encoder() {
+    let (fake, app) = world();
+    let flagged =
+        Text::new("The rule `protected path`:\n\n").fenced("@octocat/x.md (x)\nsee #12", 1024);
+
+    report(&app, FactoryCheck::Integrity, "run-1", "neutral", &flagged)
+        .await
+        .unwrap();
+
+    let summary = fake.check_runs(SCRATCH)[0].summary.clone().unwrap();
+    assert!(
+        summary.starts_with("The rule `protected path`:\n\n```"),
+        "{summary}"
+    );
+    assert!(summary.contains("@\u{200B}octocat/x.md (x)"), "{summary}");
+    assert!(summary.contains("#\u{200B}12"), "{summary}");
+
+    // SEC-13: a value of the scan, in a part of the host's or one that the
+    // encoder changes, sends nothing.
+    let before = fake.requests().len();
+    for summary in [
+        Text::new(format!("Passed {VALUE}.")),
+        Text::new("The rule:").fenced(format!("a/{VALUE}"), 1024),
+    ] {
+        let error = report(&app, FactoryCheck::Verify, "run-1", "success", &summary)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                Error::Credential {
+                    surface: Surface::CheckRun(FactoryCheck::Verify)
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(!error.to_string().contains(VALUE), "{error}");
+    }
+    assert_eq!(fake.requests().len(), before);
+    assert_eq!(fake.check_runs(SCRATCH).len(), 1);
 }

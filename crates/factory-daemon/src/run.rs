@@ -67,10 +67,10 @@
 //! `verify`: the setup and the verify commands on an export of the
 //! candidate, as its module `verify` says. A verify that passes leaves the
 //! run at `publish`, and `sf run` goes on there, as it does on a run of the
-//! store at `publish`: the push of the candidate and the draft pull
-//! request, as its module `publish` says. A publish leaves the run at `ci`,
-//! and `sf run` waits there, as it does on a run of the store at `ci`: it
-//! polls the check runs of the head and reads GitHub as ORCH-9 says, as its
+//! store at `publish`: the push of the candidate, the draft pull request
+//! and the three factory checks, as its module `publish` says. A publish
+//! leaves the run at `ci`, and `sf run` waits there, as it does on a run of
+//! the store at `ci`: it polls the check runs of the head and reads GitHub as ORCH-9 says, as its
 //! module `ci` says (ORCH-12). Every required check satisfied leaves the run
 //! at `ready`, whose writes this build does not make: `sf run` reports the
 //! pull request and exits with 0, and so it does on a run of the store at
@@ -142,6 +142,7 @@ use crate::sandbox_exec;
 
 mod at_commit;
 mod capture;
+mod checks;
 mod ci;
 mod command;
 pub mod implement;

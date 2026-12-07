@@ -202,6 +202,21 @@ pub trait Git: Send + Sync {
         export: &Path,
     ) -> impl Future<Output = Result<(), Error>> + Send;
 
+    /// Fetches the head of `remote` one commit deep into `clone`, a
+    /// repository with a work tree, and checks it out: the host's clone of
+    /// the advisory database (VAL-1a, WS-8). Where `clone` holds no
+    /// repository it is created by `git clone --depth=1`, the form that
+    /// probe P-38 showed the check tool to take, in a directory beside it
+    /// that is moved into its place once the clone is complete, so that a
+    /// clone that fails or is cut off leaves nothing there. A later fetch
+    /// writes `FETCH_HEAD` and then resets the work tree to it; one whose
+    /// fetch fails leaves the work tree as it was.
+    fn fetch_database(
+        &self,
+        clone: &Path,
+        remote: &Remote,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
+
     /// The head of `branch` on `remote`, or `None` where it has no such
     /// branch: the read that comes before a push (8.5). `credential` is
     /// offered through the credential helper, where the remote asks for one

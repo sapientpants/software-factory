@@ -36,7 +36,7 @@ use std::time::Duration;
 use factory_agent::driver::{AgentDriver, Capabilities, Error, SessionHandle, SessionSpec};
 use factory_core::ci::CheckState;
 use factory_core::config::OperatorConfig;
-use factory_core::ecosystem::{Ecosystem as _, HostTriple, Rust};
+use factory_core::ecosystem::{AdvisoryDatabase, Ecosystem as _, HostTriple, Rust};
 use factory_core::enforcement::Mode;
 use factory_core::engine::{
     ActivityId, ActivityOutcome, CiConclusion, Clock, IdGen, IssueKey, Return, RunId, Sha, Stage,
@@ -269,6 +269,9 @@ struct World {
     /// transport of `fake-github`, with `sf`'s credential helper, and not by
     /// its path ([`World::over_http`]).
     http: bool,
+    /// The remote that `sf run` fetches the advisory database from, or none
+    /// to fetch nothing ([`World::with_advisory`]).
+    advisory: Option<Remote>,
 }
 
 impl Drop for World {
@@ -361,7 +364,21 @@ impl World {
             upstream,
             head,
             http: false,
+            advisory: None,
         }
+    }
+
+    /// The world with `sf run` fetching the advisory database from a
+    /// repository of the world's own, whose one file is
+    /// [`ADVISORY_FILE`] (VAL-1a), or from `remote` where it is given.
+    fn with_advisory(mut self, remote: Option<Remote>) -> Self {
+        let remote = remote.unwrap_or_else(|| {
+            let dir = self.dir.join("rustsec");
+            let (bare, _) = upstream(&dir, &[(ADVISORY_FILE, b"[advisory]\n")]);
+            Remote::path(&bare).unwrap()
+        });
+        self.advisory = Some(remote);
+        self
     }
 
     /// The world with the host's git reaching the bare repository through
@@ -580,6 +597,12 @@ exec '{}' \"$@\"
         let target = Target::parse(&format!("{SCRATCH}#{number}")).unwrap();
         let (git, remote) = self.git_and_remote();
         let remote = move |_: &factory_github::app::Repository| Ok(remote.clone());
+        let advisory = self.advisory.clone();
+        let advisory = move |_: &AdvisoryDatabase| {
+            advisory
+                .clone()
+                .ok_or_else(|| "the world fetches no database".to_owned())
+        };
         run::run(
             config,
             &target,
@@ -597,6 +620,7 @@ exec '{}' \"$@\"
                     agent,
                     idle,
                     batch_interval: Duration::ZERO,
+                    advisory: self.advisory.is_some().then_some(&advisory),
                 }),
                 shutdown: shutdown.clone(),
             },
@@ -604,6 +628,22 @@ exec '{}' \"$@\"
         .await
     }
 }
+
+/// The one file of the advisory database of [`World::with_advisory`].
+const ADVISORY_FILE: &str = "crates/a/RUSTSEC-0000-0001.md";
+
+/// A command that passes in an instance that shows the database of
+/// [`World::with_advisory`] as VAL-1a says.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(
+        dead_code,
+        reason = "the sandbox backends are compiled for Linux alone (4.4)"
+    )
+)]
+const ADVISORY_SHOWN: &str = "db=\"$CARGO_HOME/advisory-dbs/advisory-db-3157b0e258782691\" \
+     && test -f \"$db/crates/a/RUSTSEC-0000-0001.md\" && ! touch \"$db/x\" 2>/dev/null \
+     && touch \"$CARGO_HOME/advisory-dbs/db.lock\"";
 
 /// A bare repository below `dir` whose default branch `main` holds `files`,
 /// and the commit at its head.
@@ -1379,6 +1419,73 @@ fn a_failed_setup_command_stops_the_run_and_starts_no_session() {
         let ended = event(&world, "activity_ended");
         assert_eq!(ended["outcome"], "setup_failed");
         assert_eq!(ended["setup"]["category"], "infrastructure");
+    });
+}
+
+/// The setup command that stops a run before its session, so that a test
+/// of what comes before it starts none.
+const SETUP_FAILS: &str = "exit 3";
+
+fn setup_failed(report: &Report) -> bool {
+    matches!(
+        &report.outcome,
+        Outcome::Halted {
+            halt: Halt::SetupFailed { .. },
+            ..
+        }
+    )
+}
+
+fn a_run_fetches_the_advisory_database_into_the_data_directory() {
+    within(async {
+        let world = World::new("advisory", &[SETUP_FAILS]).with_advisory(None);
+        let number = world.approved();
+        let config = world.config("");
+
+        let report = world.run(&config, number).await;
+
+        assert!(setup_failed(&report), "{}", report.text());
+        assert_eq!(report.advisory, None);
+        let clone = factory_daemon::advisory::clone_dir(
+            config.data_dir.as_path(),
+            &Rust.advisory_database(),
+        );
+        assert!(clone.join(ADVISORY_FILE).is_file(), "{}", clone.display());
+        assert!(
+            config
+                .data_dir
+                .as_path()
+                .join("advisory-dbs/advisory-db-3157b0e258782691")
+                .is_dir()
+        );
+        assert!(json(&report).get("advisory_fetch").is_none());
+    });
+}
+
+fn a_fetch_of_the_advisory_database_that_fails_is_reported_and_the_run_goes_on() {
+    within(async {
+        let world = World::new("advisory-fails", &[SETUP_FAILS]);
+        let gone = Remote::path(&world.dir.join("gone.git")).unwrap();
+        let world = world.with_advisory(Some(gone));
+        let number = world.approved();
+        let config = world.config("");
+
+        let report = world.run(&config, number).await;
+
+        // The run went on to its stage.
+        assert!(setup_failed(&report), "{}", report.text());
+        let failure = report.advisory.clone().expect("the fetch failed");
+        assert_eq!(failure.age, None);
+        let text = report.text();
+        assert!(
+            text.contains("the advisory database could not be fetched (VAL-1a)"),
+            "{text}"
+        );
+        assert!(text.contains("there is no clone"), "{text}");
+        let json = json(&report);
+        assert_eq!(json["advisory_fetch"]["error"], failure.error.as_str());
+        assert_eq!(json["advisory_fetch"]["last_fetch_age_secs"], Value::Null);
+        assert_eq!(json["reason"], "setup_failed");
     });
 }
 
@@ -5453,6 +5560,7 @@ fn be_sf_run(dir: &Path) -> ExitCode {
                 },
                 idle: Duration::from_secs(3_600),
                 batch_interval: Duration::ZERO,
+                advisory: None,
             }),
             shutdown: CancellationToken::new(),
         },
@@ -5613,6 +5721,11 @@ mod linux {
                     // export, where setup runs again (WS-4).
                     "test \"$SF_SANDBOX\" = process && test \"$PWD\" = /work \
                      && if test -e .git; then test -n \"$SF_BASE_SHA\"; else test -z \"${SF_BASE_SHA+x}\"; fi",
+                    // VAL-1a: the host's clone of the advisory database,
+                    // read-only where the check tool looks, below a directory
+                    // of the instance's own that stays writable, in the
+                    // implementer's instance and in verify's.
+                    super::ADVISORY_SHOWN,
                     super::ADD_FILE,
                 ],
                 // 11.2, VAL-1: verify runs in the sandbox, on the export at
@@ -5624,7 +5737,8 @@ mod linux {
                     ],
                     super::VERIFY_TIMEOUT,
                 ),
-            );
+            )
+            .with_advisory(None);
             let number = world.approved();
             // A stub of the agent CLI: it answers `--version`, echoes the one
             // message and returns a result, and waits for the stop sequence.
@@ -5831,6 +5945,14 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_failed_setup_command_stops_the_run_and_starts_no_session",
         a_failed_setup_command_stops_the_run_and_starts_no_session,
+    ),
+    (
+        "a_run_fetches_the_advisory_database_into_the_data_directory",
+        a_run_fetches_the_advisory_database_into_the_data_directory,
+    ),
+    (
+        "a_fetch_of_the_advisory_database_that_fails_is_reported_and_the_run_goes_on",
+        a_fetch_of_the_advisory_database_that_fails_is_reported_and_the_run_goes_on,
     ),
     (
         "a_session_that_ends_without_a_result_returns_as_an_agent_failure",

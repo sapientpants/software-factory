@@ -329,6 +329,67 @@ impl Git for GitCli {
         Ok(())
     }
 
+    async fn fetch_database(&self, clone: &Path, remote: &Remote) -> Result<(), Error> {
+        absolute(clone)?;
+        let git_dir = clone.join(".git");
+        if !git_dir.exists() {
+            // The clone is made beside its place and moved there whole, so
+            // that one cut off leaves nothing that looks like a clone.
+            let mut partial = clone.as_os_str().to_owned();
+            partial.push(".partial");
+            let partial = PathBuf::from(partial);
+            remove_dir(&partial)?;
+            // `--no-local`, so that a remote on this host is fetched one
+            // commit deep as well.
+            let cloned = self
+                .run(&[
+                    "clone".as_ref(),
+                    "-q".as_ref(),
+                    "--depth=1".as_ref(),
+                    "--no-local".as_ref(),
+                    "--no-tags".as_ref(),
+                    "--template=".as_ref(),
+                    "--".as_ref(),
+                    remote.as_os_str(),
+                    partial.as_os_str(),
+                ])
+                .await;
+            if let Err(error) = cloned {
+                remove_dir(&partial)?;
+                return Err(error);
+            }
+            remove_dir(clone)?;
+            std::fs::rename(&partial, clone)?;
+            return Ok(());
+        }
+        self.run_in(
+            &git_dir,
+            &[
+                "fetch".as_ref(),
+                "-q".as_ref(),
+                "--depth=1".as_ref(),
+                "--no-tags".as_ref(),
+                "--".as_ref(),
+                remote.as_os_str(),
+                "HEAD".as_ref(),
+            ],
+        )
+        .await?;
+        let work_tree = option("--work-tree=", clone);
+        self.run_in(
+            &git_dir,
+            &[
+                work_tree.as_os_str(),
+                "reset".as_ref(),
+                "-q".as_ref(),
+                "--hard".as_ref(),
+                "FETCH_HEAD".as_ref(),
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn branch_head(&self, repository: &Path, branch: &Branch) -> Result<Oid, Error> {
         let revision = format!("{}^{{commit}}", branch.full());
         let lines = self
@@ -673,6 +734,14 @@ impl GitCli {
         .await?;
         Ok(())
     }
+}
+
+/// Removes the directory `dir` and what it holds, where it exists.
+fn remove_dir(dir: &Path) -> Result<(), Error> {
+    if std::fs::symlink_metadata(dir).is_ok() {
+        std::fs::remove_dir_all(dir)?;
+    }
+    Ok(())
 }
 
 /// What a command of [`GitCli::raw`] left.

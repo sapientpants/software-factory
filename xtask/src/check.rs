@@ -70,6 +70,8 @@ fn steps() -> Vec<Step> {
                 "sandbox",
                 "--test",
                 "run_implement",
+                "--test",
+                "sandbox_advisory",
             ],
         )
         .with_variable(SANDBOX_TESTS.0, SANDBOX_TESTS.1)
@@ -722,7 +724,8 @@ mod tests {
         assert_eq!(
             sandbox,
             "SF_SANDBOX_TESTS='process' cargo nextest run --locked --package factory-sandbox \
-             --package factory-git --package factory-daemon --test sandbox --test run_implement"
+             --package factory-git --package factory-daemon --test sandbox --test run_implement \
+             --test sandbox_advisory"
         );
         assert!(!on_the_mac.contains(&sandbox), "{on_the_mac:?}");
         // The plain test run sets no variable, so it runs none of the

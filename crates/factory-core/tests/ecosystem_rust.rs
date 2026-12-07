@@ -4,8 +4,8 @@
 //! tables and the properties of its row of 19.4.
 
 use factory_core::ecosystem::{
-    BuildKey, Content, DependencyFinding, Ecosystem, HostTriple, Part, PartKind, Reason, Rust,
-    ToolchainLookup,
+    AdvisoryDatabase, BuildKey, Content, DependencyFinding, Ecosystem, HostTriple, Part, PartKind,
+    Reason, Rust, ToolchainLookup,
 };
 use proptest::prelude::*;
 
@@ -51,6 +51,29 @@ fn the_registry_is_crates_io() {
     assert_eq!(
         Rust.registry_hosts(),
         ["index.crates.io", "static.crates.io"]
+    );
+}
+
+#[test]
+fn the_advisory_database_is_rustsecs_shown_where_cargo_deny_looks_below_the_home() {
+    assert_eq!(
+        Rust.advisory_database(),
+        AdvisoryDatabase {
+            source: "https://github.com/RustSec/advisory-db",
+            name: "advisory-db-3157b0e258782691",
+            shown_at: ".cargo/advisory-dbs/advisory-db-3157b0e258782691",
+        }
+    );
+    // Below the `CARGO_HOME` of the build output (9.3, VAL-1a).
+    let cargo_home = Rust
+        .build_output("/home/worker", "/target")
+        .into_iter()
+        .find(|(key, _)| *key == "CARGO_HOME")
+        .map(|(_, value)| value)
+        .unwrap_or_default();
+    assert_eq!(
+        format!("/home/worker/{}", Rust.advisory_database().shown_at),
+        format!("{cargo_home}/advisory-dbs/advisory-db-3157b0e258782691")
     );
 }
 

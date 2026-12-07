@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    BuildKey, Content, DependencyFinding, Ecosystem, HostTriple, Part, PartKind, Reason,
-    ToolchainFileError, ToolchainLookup,
+    AdvisoryDatabase, BuildKey, Content, DependencyFinding, Ecosystem, HostTriple, Part, PartKind,
+    Reason, ToolchainFileError, ToolchainLookup,
 };
 use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, Unexpected};
@@ -21,6 +21,13 @@ pub struct Rust;
 /// The file that names the toolchain. The file `rust-toolchain`, which rustup
 /// also reads, is not read (WS-7).
 const TOOLCHAIN_FILE: &str = "rust-toolchain.toml";
+
+/// The directory name that `cargo deny` gives the address of RustSec's
+/// advisory database (VAL-1a, P-38).
+const ADVISORY_DB: &str = "advisory-db-3157b0e258782691";
+
+/// Where `cargo deny` looks for [`ADVISORY_DB`], relative to the home.
+const SHOWN_AT: &str = ".cargo/advisory-dbs/advisory-db-3157b0e258782691";
 
 impl Ecosystem for Rust {
     fn toolchain_file(&self) -> &'static str {
@@ -113,6 +120,18 @@ impl Ecosystem for Rust {
     /// The index and the downloads of crates.io (SEC-11).
     fn registry_hosts(&self) -> &'static [&'static str] {
         &["index.crates.io", "static.crates.io"]
+    }
+
+    /// RustSec's database, under the name that `cargo deny` gives its
+    /// address, shown where `cargo deny` looks for it when its configuration
+    /// names no `db-path`: below `advisory-dbs` of the `CARGO_HOME` of
+    /// [`Ecosystem::build_output`] (VAL-1a, P-38).
+    fn advisory_database(&self) -> AdvisoryDatabase {
+        AdvisoryDatabase {
+            source: "https://github.com/RustSec/advisory-db",
+            name: ADVISORY_DB,
+            shown_at: SHOWN_AT,
+        }
     }
 
     /// The names under which probe P-43 found cargo, rustup, clippy,

@@ -376,6 +376,8 @@ fn message(body: &[u8]) -> String {
 /// The gateway of 5.8.
 pub struct Gateway {
     client: Octocrab,
+    /// The base of the REST API, as [`Gateway::new`] was given it.
+    base: String,
     timer: Arc<dyn Timer>,
     backoff: Backoff,
     /// The serial queue of GH-13: held by a mutation from before its first
@@ -409,10 +411,17 @@ impl Gateway {
     pub fn new(base: &str, timer: Arc<dyn Timer>, backoff: Backoff) -> Result<Self, Error> {
         Ok(Self {
             client: client(base)?,
+            base: base.trim_end_matches('/').to_owned(),
             timer,
             backoff,
             queue: Mutex::new(None),
         })
+    }
+
+    /// The base of the REST API, without a trailing `/`.
+    #[must_use]
+    pub fn base(&self) -> &str {
+        &self.base
     }
 
     /// The timer of the gateway.

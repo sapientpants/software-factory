@@ -22,24 +22,49 @@
 //!   transaction that commits the row, and the run rests there, since the
 //!   writes of `ready` are not built yet. A check still missing at the end:
 //!   the run stops at `ci`, with the report in the status comment as its last
-//!   error (ORCH-11), and the next `sf run` waits again. A red check: the
-//!   return of ORCH-10 is not built yet, so `sf run` reports the check and
-//!   ends, with nothing written to GitHub, and the run keeps `ci`.
+//!   error (ORCH-11), and the next `sf run` waits again. A red check
+//!   returns the run to `implement` (ORCH-10), below.
+//! - **The return on a red check** (VAL-9, ORCH-10). Of the red checks the
+//!   first in the order of the list is read: the job of GitHub Actions whose
+//!   check run it is, and the job's log, before anything is written. The
+//!   engine names the return by the next sequence number of the run, `<seq>`,
+//!   since the wait is no stage execution. Step 1: the full log goes into
+//!   `logs/<seq>-ci.log` and the feedback, the tail of the failing step,
+//!   into `handoff/feedback/<seq>-ci.md`. Step 2: where the issue carries
+//!   `state:in-review` it gets `state:in-progress` in its place (7.2), and
+//!   the status comment takes the report as its last error. Step 3: one
+//!   transaction commits the event and the row at `implement`, with no
+//!   candidate, with the feedback and with the CI counter one higher. A
+//!   check of another App has no job, and its feedback says so. A read of
+//!   the job or the log that fails leaves the run at `ci`, as a failed poll
+//!   does. The pull request stays open, and the next candidate, whose
+//!   parent is the head that was pushed (9.4), goes to the same branch and
+//!   the same pull request (7.6).
 //! - **A shutdown.** SIGINT or SIGTERM ends the wait as a kill would, since
 //!   no activity is live: the run keeps `ci`, and the next `sf run` waits
 //!   again (ORCH-8).
 
 use std::time::{Duration, SystemTime};
 
-use factory_core::ci::{self, CheckState};
+use std::collections::VecDeque;
+use std::path::Path;
+
+use factory_core::ci::{self, CheckState, Seen};
 use factory_core::config::RequiredCheck;
-use factory_core::engine::{self, CiConclusion, Event, Rest, RunId, Stage, State, Stop};
+use factory_core::engine::{
+    self, CiConclusion, Effect, Event, Rest, Return, RunId, Stage, State, Stop, Write,
+};
+use factory_core::implementer::{CheckFeedback, Feedback};
+use factory_core::labels::{IN_PROGRESS, IN_REVIEW};
 use factory_git::Oid;
 use factory_store::{NewEvent, RunRow, RunWrite, Store as _, Transition};
 use serde_json::{Value, json};
 
-use super::implement::{Context, RunDir};
-use super::{Outcome, Wait, at_commit, engine_config, engine_run, status, stored_run};
+use super::implement::{Context, LOGS, RunDir};
+use super::{
+    Outcome, Wait, Written, at_commit, deterministic, engine_config, engine_run, status, stored_run,
+};
+use crate::failpoint;
 
 /// The interval of the polls *(tunable)*, the one of GH-18.
 pub(super) const POLL: Duration = Duration::from_secs(30);
@@ -123,6 +148,9 @@ async fn polls(
                 timeout_secs,
                 polls,
             };
+            if let Some((check, red)) = ci::red(&required, &seen) {
+                return returned(context, run, wait, (check, red.clone())).await;
+            }
             return concluded(context, run, wait, published).await;
         }
         let left = deadline.duration_since(now).unwrap_or_default();
@@ -201,7 +229,7 @@ async fn concluded(
             (outcome, Value::from(shown.detail), shown.state)
         }
         // ORCH-11: a check missing at the end, with the report of the stop
-        // as the last error. A red check asks for no write.
+        // as the last error.
         outcome => {
             let (shown, outcome) =
                 status::report(context, &mut row, state, effects, outcome).await?;
@@ -235,6 +263,236 @@ async fn concluded(
         )
         .map_err(|error| error.to_string())?;
     Ok(outcome)
+}
+
+/// The return of ORCH-10 on the red check `red` that `wait` found, for the
+/// run `run`.
+///
+/// # Errors
+///
+/// What failed on the host or the store, or a read of the job or its log
+/// that met a failure: the run keeps `ci`, and the next `sf run` waits
+/// again and comes to the return again (ORCH-10).
+async fn returned(
+    context: &Context<'_>,
+    run: RunId,
+    wait: Wait,
+    (check, red): (RequiredCheck, Seen),
+) -> Result<Outcome, String> {
+    let unread = |what: &str, error: &dyn std::fmt::Display| {
+        format!(
+            "{what} of the red check `{}` cannot be read: {error}. The run keeps the stage \
+             `ci`, and the next `sf run` waits again (VAL-9, ORCH-12)",
+            check.name
+        )
+    };
+    // VAL-9: the job and its log, before anything is written.
+    let steps = context
+        .app
+        .job_steps(context.repository, red.id)
+        .await
+        .map_err(|error| unread("The job", &error))?;
+    let log = match &steps {
+        Some(_) => context
+            .app
+            .job_log(context.repository, red.id)
+            .await
+            .map_err(|error| unread("The log of the job", &error))?,
+        None => None,
+    };
+    let (mut row, next_seq) = stored_run(context.store, run)?;
+    let kept = status::Kept::of(&row);
+    let mut state = State::new(engine_config());
+    state.runs.insert(row.id, engine_run(&row, next_seq));
+    let (state, effects) = engine::step(
+        state,
+        Event::ChecksConcluded {
+            run,
+            head: wait.head.clone(),
+            conclusion: CiConclusion::Red,
+        },
+    );
+    let now = state
+        .runs
+        .get(&run)
+        .cloned()
+        .ok_or("the engine lost the run of the wait")?;
+    let seq = match (now.rest, now.feedback) {
+        (Some(Rest::Returned), Some(feedback)) => feedback.activity.seq,
+        (rest, _) => {
+            return Err(format!(
+                "the engine did not return the run on a red check: it is at the stage `{}`, \
+                 at rest as {rest:?}",
+                now.stage.name()
+            ));
+        }
+    };
+    // ORCH-10, step 1: the log and the feedback, before the transaction
+    // that names them.
+    let dirs = RunDir::new(context.config.data_dir.as_path(), run);
+    let conclusion = red.conclusion.clone().unwrap_or_default();
+    let named = (
+        check.name.as_str(),
+        conclusion.as_str(),
+        wait.head.0.as_str(),
+    );
+    let mut detail = json!({
+        "conclusion": conclusion_name(CiConclusion::Red),
+        "head": wait.head.0,
+        "checks": checks_json(&wait.checks),
+        "timeout_secs": wait.timeout_secs,
+        "polls": wait.polls,
+        "red": { "name": check.name, "app_id": check.app_id, "check_run": red.id },
+    });
+    let feedback = match (steps, log) {
+        (Some(steps), Some(bytes)) => {
+            let log_name = format!("{seq}-ci.log");
+            let path = dirs.logs().join(&log_name);
+            std::fs::write(&path, &bytes)
+                .map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+            let text = String::from_utf8_lossy(&bytes);
+            let failing = ci::failing_step(&steps, &text);
+            detail["log"] = json!(log_name);
+            detail["step"] = json!(failing.step);
+            CheckFeedback::new(
+                named,
+                failing.step.as_deref(),
+                failing.exit_code,
+                &failing.output,
+                &Path::new(LOGS).join(log_name).to_string_lossy(),
+            )
+        }
+        (None, _) => CheckFeedback::without_log(
+            named,
+            "its check run is no job of GitHub Actions, so GitHub keeps no log of it",
+        ),
+        (Some(_), None) => CheckFeedback::without_log(
+            named,
+            "GitHub has no log of its job, whose retention may have passed",
+        ),
+    };
+    let name = format!("{seq}-ci.md");
+    let feedback_file = dirs.feedback().join(&name);
+    std::fs::write(&feedback_file, Feedback::Check(feedback).render())
+        .map_err(|error| format!("cannot write {}: {error}", feedback_file.display()))?;
+    failpoint::hit("ci-return-feedback");
+    detail["feedback"] = json!(name);
+    // ORCH-10, step 2: the label of 7.2, and then the status comment.
+    let mut state = state;
+    let mut pending: VecDeque<Effect> = effects.into();
+    let mut others = Vec::new();
+    let mut stop = None;
+    while let Some(effect) = pending.pop_front() {
+        let Effect::Write {
+            id,
+            write: Write::LeaveReview,
+        } = effect
+        else {
+            others.push(effect);
+            continue;
+        };
+        let written = leave_review(context, &row).await?;
+        failpoint::hit("ci-return-label");
+        detail["label"] = written.detail.clone();
+        let (next, more) = engine::step(
+            state,
+            Event::WriteCompleted {
+                effect: id,
+                outcome: written.outcome,
+            },
+        );
+        state = next;
+        pending.extend(more);
+        stop = written.stop;
+    }
+    let now = state
+        .runs
+        .get(&run)
+        .ok_or("the engine lost the run of the wait")?;
+    row.stage = now.stage;
+    row.rounds = now.rounds;
+    let outcome = match stop {
+        // The label write failed, which undid the return: the run stops at
+        // `ci` (ORCH-11).
+        Some(stop) => Outcome::Stopped {
+            run,
+            stage: now.stage,
+            status: now.status,
+            stop,
+        },
+        None => {
+            // ORCH-6: the row holds no candidate after a return.
+            row.feedback = Some(name);
+            row.candidate = None;
+            Outcome::Returned {
+                run,
+                cause: Return::ChecksRed,
+                feedback: feedback_file,
+                session: None,
+                wait: Some(Box::new(wait)),
+            }
+        }
+    };
+    let (outcome, written) =
+        status::reported(context, &mut row, kept, state, others, outcome).await?;
+    if let Some(written) = written {
+        detail["writes"] = written;
+    }
+    detail["rest"] = json!(match outcome {
+        Outcome::Returned { .. } => "returned",
+        _ => "stopped",
+    });
+    // ORCH-10, step 3.
+    context
+        .store
+        .commit(
+            Transition::event(NewEvent {
+                run,
+                at: context.clock.now(),
+                kind: "checks_concluded".to_owned(),
+                detail: detail.to_string(),
+            })
+            .with_run(RunWrite::Update(row)),
+        )
+        .map_err(|error| error.to_string())?;
+    failpoint::hit("ci-returned");
+    Ok(outcome)
+}
+
+/// The label of a return after a publish (7.2): where the issue carries
+/// `state:in-review`, `state:in-progress` is added where it lacks it and
+/// `state:in-review` removed, each after a read of its labels, so that a
+/// replay changes no label twice (8.5).
+async fn leave_review(context: &Context<'_>, row: &RunRow) -> Result<Written, String> {
+    let number = row.issue.number;
+    let app = context.app;
+    let carried = match app.issue_labels(context.repository, number).await {
+        Ok(carried) => carried,
+        Err(error) => return deterministic("the read of the issue's labels", row.stage, &error),
+    };
+    let carries = |label: &str| carried.iter().any(|carried| carried == label);
+    if !carries(IN_REVIEW) {
+        return Ok(Written::succeeded(json!({ "added": [], "removed": [] })));
+    }
+    let mut added = Vec::new();
+    if !carries(IN_PROGRESS) {
+        if let Err(error) = app
+            .add_labels(context.repository, number, &[IN_PROGRESS])
+            .await
+        {
+            return deterministic("the add of `state:in-progress`", row.stage, &error);
+        }
+        added.push(IN_PROGRESS);
+    }
+    if let Err(error) = app
+        .remove_label(context.repository, number, IN_REVIEW)
+        .await
+    {
+        return deterministic("the removal of `state:in-review`", row.stage, &error);
+    }
+    Ok(Written::succeeded(
+        json!({ "added": added, "removed": [IN_REVIEW] }),
+    ))
 }
 
 /// `published` with the wait that ended at `stage`.

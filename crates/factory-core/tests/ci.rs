@@ -1,7 +1,10 @@
 //! The required checks of a repository and when they are satisfied (VAL-8),
-//! by example.
+//! and the failing step of a red one (VAL-9), by example.
 
-use factory_core::ci::{CheckState, Seen, conclusion, of_repository, required, states};
+use factory_core::ci::{
+    CheckState, FailingStep, JobStep, Seen, conclusion, failing_step, of_repository, red, required,
+    states,
+};
 use factory_core::config::{OperatorConfig, RequiredCheck};
 use factory_core::engine::CiConclusion;
 
@@ -147,4 +150,110 @@ fn the_list_of_a_repository_is_its_own_entry_s_with_the_policy_s() {
     );
     // A repository that the configuration does not name has the policy's.
     assert_eq!(of_repository(&config, "o/none", &policy), policy);
+}
+
+#[test]
+fn the_red_check_is_the_first_of_the_list_whose_newest_run_is_red() {
+    let required = [check("lint", ACTIONS), check("test", ACTIONS)];
+    let runs = [
+        seen(1, "lint", ACTIONS, "completed", Some("failure")),
+        // A re-run that passed replaces the red run of `lint`.
+        seen(2, "lint", ACTIONS, "completed", Some("success")),
+        seen(3, "test", OTHER, "completed", Some("failure")),
+        seen(4, "test", ACTIONS, "completed", Some("timed_out")),
+        seen(5, "test", ACTIONS, "in_progress", None),
+    ];
+    // The newest `test` has not concluded: nothing is red.
+    assert_eq!(red(&required, &runs), None);
+    let (found, run) = red(&required, &runs[..4]).expect("a red check");
+    assert_eq!(found, check("test", ACTIONS));
+    assert_eq!(run.id, 4);
+    let both = [
+        seen(1, "test", ACTIONS, "completed", Some("failure")),
+        seen(2, "lint", ACTIONS, "completed", Some("cancelled")),
+    ];
+    assert_eq!(red(&required, &both).map(|(_, run)| run.id), Some(2));
+}
+
+fn step(name: &str, conclusion: &str, from: &str, to: &str) -> JobStep {
+    JobStep {
+        name: name.to_owned(),
+        conclusion: Some(conclusion.to_owned()),
+        started_at: Some(format!("2026-12-07T10:00:{from}Z")),
+        completed_at: Some(format!("2026-12-07T10:00:{to}Z")),
+    }
+}
+
+/// A job log as GitHub Actions writes one: each line after its time.
+const LOG: &str = "\
+2026-12-07T10:00:01.1000000Z Current runner version: '2.330.0'
+2026-12-07T10:00:02.2000000Z ##[group]Run actions/checkout@0123
+2026-12-07T10:00:03.3000000Z Fetching the repository
+2026-12-07T10:00:05.0000000Z ##[group]Run make test
+2026-12-07T10:00:05.1000000Z make test
+2026-12-07T10:00:06.0000000Z test tests::adds ... FAILED
+2026-12-07T10:00:07.0000000Z error: test failed
+2026-12-07T10:00:07.5000000Z ##[error]Process completed with exit code 101.
+2026-12-07T10:00:07.9000000Z Post job cleanup.
+2026-12-07T10:00:08.0000000Z Cleaning up orphan processes
+";
+
+#[test]
+fn the_failing_step_is_its_lines_by_time_to_its_last_error() {
+    let steps = [
+        step("Set up job", "success", "01", "01"),
+        step("Checkout", "success", "02", "04"),
+        step("Test", "failure", "05", "07"),
+        step("Post Checkout", "success", "07", "08"),
+    ];
+    assert_eq!(
+        failing_step(&steps, LOG),
+        FailingStep {
+            step: Some("Test".to_owned()),
+            output: "##[group]Run make test\nmake test\ntest tests::adds ... FAILED\n\
+                     error: test failed\n##[error]Process completed with exit code 101.\n"
+                .to_owned(),
+            exit_code: Some(101),
+        }
+    );
+}
+
+#[test]
+fn without_a_failed_step_or_its_lines_the_whole_log_is_taken() {
+    let whole = |exit_code| FailingStep {
+        step: None,
+        output: LOG
+            .lines()
+            .take(8)
+            .map(|line| format!("{}\n", line.split_once(' ').unwrap().1))
+            .collect(),
+        exit_code,
+    };
+    // No step failed.
+    assert_eq!(
+        failing_step(&[step("Test", "success", "05", "07")], LOG),
+        whole(Some(101))
+    );
+    // A step that is cancelled fails, where none concluded with `failure`.
+    let cancelled = failing_step(&[step("Test", "cancelled", "05", "07")], LOG);
+    assert_eq!(cancelled.step.as_deref(), Some("Test"));
+    // A failed step with no line in its time takes the whole log.
+    let elsewhere = failing_step(&[step("Test", "failure", "30", "40")], LOG);
+    assert_eq!(elsewhere.output, whole(Some(101)).output);
+    assert_eq!(elsewhere.step.as_deref(), Some("Test"));
+    // Lines without a time, and no error line: every line, as it is.
+    let plain = failing_step(&[], "one word\r\ntwo\n");
+    assert_eq!(plain.output, "one word\ntwo\n");
+    assert_eq!(plain.exit_code, None);
+    assert_eq!(failing_step(&[], "").output, "");
+}
+
+#[test]
+fn a_time_is_one_of_utc_to_the_second_or_no_time() {
+    // A time that is not of UTC, or not of the form, is part of the line.
+    // A line that is a time alone is an empty line of its step.
+    let log = "2026-12-07T10:00:05+01:00 local\n2026-12-07T10:00:05.1Z utc\n\
+               2026-12-07T10:00:05.2Z\nx2026 y\n";
+    let taken = failing_step(&[step("Test", "failure", "05", "05")], log);
+    assert_eq!(taken.output, "utc\n\n");
 }

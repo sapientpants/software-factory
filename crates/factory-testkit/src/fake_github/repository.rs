@@ -398,6 +398,8 @@ pub(super) struct Repository {
     pub pulls: BTreeMap<u64, super::pulls::Pull>,
     /// The check runs, the oldest first.
     pub checks: Vec<super::checks::StoredCheckRun>,
+    /// The jobs of GitHub Actions, by the ids of their check runs.
+    pub jobs: BTreeMap<u64, super::checks::StoredJob>,
 }
 
 impl Repository {

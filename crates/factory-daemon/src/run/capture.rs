@@ -574,6 +574,7 @@ async fn end(
                 cause,
                 feedback: feedback_file.ok_or("a return without its feedback")?,
                 session: None,
+                wait: None,
             }))
         }
         (Some(Rest::Stopped(Stop::Interrupted)), _) => Ok(stopped(Outcome::Interrupted {

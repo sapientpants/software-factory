@@ -42,14 +42,12 @@ impl GateFeedback {
     /// ends at a line feed, and the last line may have none.
     #[must_use]
     pub fn new(command: &str, exit: Exit, output: &str, hint: Option<&str>, log: &str) -> Self {
-        let ends: Vec<usize> = output.match_indices('\n').map(|(at, _)| at + 1).collect();
-        let lines = ends.len() + usize::from(!output.is_empty() && !output.ends_with('\n'));
-        let start = lines.checked_sub(TAIL_LINES + 1).map_or(0, |cut| ends[cut]);
+        let (lines, tail) = tail(output);
         Self {
             command: command.to_owned(),
             exit,
             lines,
-            tail: output[start..].to_owned(),
+            tail: tail.to_owned(),
             hint: hint.map(str::to_owned),
             log: log.to_owned(),
         }
@@ -88,6 +86,139 @@ impl GateFeedback {
     }
 }
 
+/// The number of lines of `output`, and its last [`TAIL_LINES`] lines with
+/// their endings. A line ends at a line feed, and the last line may have
+/// none.
+fn tail(output: &str) -> (usize, &str) {
+    let ends: Vec<usize> = output.match_indices('\n').map(|(at, _)| at + 1).collect();
+    let lines = ends.len() + usize::from(!output.is_empty() && !output.ends_with('\n'));
+    let start = lines.checked_sub(TAIL_LINES + 1).map_or(0, |cut| ends[cut]);
+    (lines, &output[start..])
+}
+
+/// The feedback of a required check that is red on the head that the
+/// factory published (VAL-8, VAL-9): the tail of the failing step of its
+/// job, or why there is no log to take it from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckFeedback {
+    check: String,
+    conclusion: String,
+    head: String,
+    found: CheckLog,
+}
+
+/// What the log of a red check gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CheckLog {
+    /// The failing step's lines, of which `tail` is the last.
+    Step {
+        step: Option<String>,
+        exit_code: Option<i32>,
+        lines: usize,
+        tail: String,
+        log: String,
+    },
+    /// No log could be read, for this reason.
+    None(String),
+}
+
+impl CheckFeedback {
+    /// The feedback of the check `check`, red with `conclusion` on `head`,
+    /// whose failing step `step` ended with `exit_code` and wrote `output`,
+    /// and whose job's full log lies at `log` in the read-only handoff view.
+    #[must_use]
+    pub fn new(
+        (check, conclusion, head): (&str, &str, &str),
+        step: Option<&str>,
+        exit_code: Option<i32>,
+        output: &str,
+        log: &str,
+    ) -> Self {
+        let (lines, tail) = tail(output);
+        Self {
+            check: check.to_owned(),
+            conclusion: conclusion.to_owned(),
+            head: head.to_owned(),
+            found: CheckLog::Step {
+                step: step.map(str::to_owned),
+                exit_code,
+                lines,
+                tail: tail.to_owned(),
+                log: log.to_owned(),
+            },
+        }
+    }
+
+    /// The feedback of the check `check`, red with `conclusion` on `head`,
+    /// whose log could not be read, for the reason `why`.
+    #[must_use]
+    pub fn without_log((check, conclusion, head): (&str, &str, &str), why: &str) -> Self {
+        Self {
+            check: check.to_owned(),
+            conclusion: conclusion.to_owned(),
+            head: head.to_owned(),
+            found: CheckLog::None(why.to_owned()),
+        }
+    }
+
+    /// The last [`TAIL_LINES`] lines of the failing step, where there is a
+    /// log.
+    #[must_use]
+    pub fn tail(&self) -> Option<&str> {
+        match &self.found {
+            CheckLog::Step { tail, .. } => Some(tail),
+            CheckLog::None(_) => None,
+        }
+    }
+
+    fn render(&self) -> String {
+        let mut text = format!(
+            "A required check is red on the head that was published, `{}`: `{}` concluded \
+             with `{}`. The pull request stays open, and the next candidate is published to \
+             the same branch, on top of that head.\n\n",
+            self.head, self.check, self.conclusion
+        );
+        match &self.found {
+            CheckLog::Step {
+                step,
+                exit_code,
+                lines,
+                tail,
+                log,
+            } => {
+                let shown = if *lines > TAIL_LINES {
+                    format!("the last {TAIL_LINES} are below")
+                } else {
+                    "all are below".to_owned()
+                };
+                let exited = exit_code
+                    .map(|code| format!(", which exited with code {code}"))
+                    .unwrap_or_default();
+                match step {
+                    Some(step) => text.push_str(&format!(
+                        "Its failing step is `{step}`{exited}. The step's output has {lines} \
+                         lines, and {shown}.\n\n"
+                    )),
+                    None => text.push_str(&format!(
+                        "No step of its job is marked as failed, so the log of the whole job \
+                         is taken{exited}. It has {lines} lines, and {shown}.\n\n"
+                    )),
+                }
+                text.push_str(&fenced(tail));
+                text.push_str("\nThe full log of the job is `");
+                text.push_str(log);
+                text.push_str("`.\n");
+            }
+            CheckLog::None(why) => {
+                text.push_str("Its log could not be read: ");
+                text.push_str(why);
+                text.push_str(".\n");
+            }
+        }
+        text
+    }
+}
+
 /// A limit of the session that stopped it (BUD-7 to BUD-9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Limit {
@@ -112,6 +243,8 @@ pub enum Deadline {
 pub enum Feedback {
     /// A command of a gate failed.
     Gate(GateFeedback),
+    /// A required check is red on the published head (VAL-9).
+    Check(CheckFeedback),
     /// The session ended with status `failed`, with no result, or with a
     /// result that the schema rejects (8.6).
     AgentFailure { summary: String },
@@ -156,6 +289,7 @@ impl Feedback {
     pub fn render(&self) -> String {
         match self {
             Self::Gate(gate) => gate.render(),
+            Self::Check(check) => check.render(),
             Self::AgentFailure { summary } => {
                 format!("The last session failed: {summary}.\n\n{CUT_SHORT}")
             }

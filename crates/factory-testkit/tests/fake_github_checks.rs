@@ -19,7 +19,7 @@ use factory_github::app::{App, Repository};
 use factory_github::gateway::{Auth, Backoff, Gateway, Request};
 use factory_github::key::AppKey;
 use factory_testkit::app_key::MadeUpKey;
-use factory_testkit::fake_github::{CheckRun, FakeGitHub};
+use factory_testkit::fake_github::{CheckRun, FakeGitHub, JobStep};
 use factory_testkit::timer::FakeTimer;
 use http::StatusCode;
 use http::header::LINK;
@@ -396,4 +396,72 @@ async fn check_name_and_app_id_keep_the_runs_of_that_name_and_that_app() {
     );
     assert_eq!(answer["check_runs"][0]["external_id"], "");
     assert_eq!(answer["check_runs"][0]["output"]["summary"], Value::Null);
+}
+
+/// VAL-9: the job of a check run with its steps, and its log through a
+/// `302` to a URL of the fake that needs no credential; a check run without
+/// a job has neither.
+#[tokio::test]
+async fn the_job_of_a_check_run_and_its_log_are_read_as_documented() {
+    let world = world().await;
+    let id = world.fake.add_check_run(
+        SCRATCH,
+        HEAD,
+        CheckRun {
+            name: "test",
+            app_id: ACTIONS,
+            status: "completed",
+            conclusion: Some("failure"),
+        },
+    );
+    let step = JobStep {
+        name: "Test",
+        conclusion: Some("failure"),
+        started_at: "2026-12-07T10:00:03Z",
+        completed_at: "2026-12-07T10:00:09Z",
+    };
+    let jobs = format!("/repos/{SCRATCH}/actions/jobs/{id}");
+    let (status, _) = world.send(Request::get(&jobs, world.token.clone())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    world.fake.add_job(SCRATCH, id, &[step], "line one\n");
+    let (status, job) = world.send(Request::get(&jobs, world.token.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(job["id"], id);
+    assert_eq!(
+        job["steps"],
+        json!([{
+            "name": "Test",
+            "status": "completed",
+            "conclusion": "failure",
+            "number": 1,
+            "started_at": "2026-12-07T10:00:03Z",
+            "completed_at": "2026-12-07T10:00:09Z",
+        }])
+    );
+    let logs = world
+        .gateway
+        .send(&Request::get(format!("{jobs}/logs"), world.token.clone()))
+        .await
+        .unwrap();
+    assert_eq!(logs.status, StatusCode::FOUND);
+    assert!(logs.body.is_empty());
+    let location = logs.headers["location"].to_str().unwrap().to_owned();
+    assert_eq!(
+        location,
+        format!("{}/_job-logs/{SCRATCH}/{id}", world.fake.url())
+    );
+    let log = world
+        .gateway
+        .send(&Request::get(location, Auth::None))
+        .await
+        .unwrap();
+    assert_eq!(log.status, StatusCode::OK);
+    assert_eq!(log.body, b"line one\n");
+    assert_eq!(log.headers["content-type"], "text/plain; charset=utf-8");
+    let none = world
+        .gateway
+        .send(&Request::get(format!("{jobs}9/logs"), world.token.clone()))
+        .await
+        .unwrap();
+    assert_eq!(none.status, StatusCode::NOT_FOUND);
 }

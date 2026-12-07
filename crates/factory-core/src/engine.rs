@@ -24,8 +24,11 @@
 //! (7.3); once each has its result the run enters `human_review` and rests
 //! there, since `sf run` does not wait for a review (ORCH-12). A check still
 //! missing at the end of the wait stops it (ORCH-11); a red check returns it
-//! to `implement` (ORCH-10). The engine starts no round, restarts no stage
-//! and escalates nothing. A failure that the full pipeline answers with a
+//! to `implement` (ORCH-10). On a run at rest in `human_review`, a review by
+//! an authorised actor that requests changes, and whose id the run does not
+//! hold, returns it to `implement` with a human round (ORCH-10, PR-1); the
+//! `sf run` that found it then resumes the run. The engine starts no round
+//! by itself, restarts no stage and escalates nothing. A failure that the full pipeline answers with a
 //! round or a restart of `implement` returns the run to
 //! `implement` and leaves it at rest (ORCH-10). One that the full pipeline
 //! answers in any other way stops the run in its stage (ORCH-11). The run goes
@@ -676,6 +679,15 @@ pub enum Event {
         /// The run.
         run: RunId,
     },
+    /// The review that would start a round holds a value of the
+    /// literal-token scan in its body or in a line comment (SEC-13). In
+    /// [`Mode::Foreground`] it stops a run that rests at `human_review`
+    /// (ORCH-11) and starts no round; it is no hit of a candidate, so the
+    /// run is not stopped for good. [`Mode::Daemon`] ignores it.
+    ReviewWithheld {
+        /// The run.
+        run: RunId,
+    },
 }
 
 /// An external write (ORCH-3). The executor finds the repository, the issue,
@@ -841,6 +853,9 @@ pub enum Return {
     LimitReached,
     /// A required check is red (VAL-8, VAL-9). The CI counter moves.
     ChecksRed,
+    /// A review by an authorised actor requests changes (PR-1). The human
+    /// counter moves.
+    ChangesRequested,
 }
 
 impl Return {
@@ -852,6 +867,7 @@ impl Return {
                 Some(Gate::Verify)
             }
             Self::ChecksRed => Some(Gate::Ci),
+            Self::ChangesRequested => Some(Gate::Human),
             Self::Unchanged
             | Self::AgentFailed
             | Self::Stalled
@@ -917,6 +933,9 @@ pub enum Stop {
     /// The test-merge of 12.3 conflicts, or its tree fails a test of WS-12
     /// or WS-13 (ORCH-11).
     MergeConflict,
+    /// The review that would start a round holds a value of the
+    /// literal-token scan (SEC-13, ORCH-11).
+    ReviewHit,
 }
 
 /// Why a run of [`Mode::Foreground`] is at rest, which `sf run` reports
@@ -948,6 +967,8 @@ pub struct Returned {
     pub candidate: Option<Sha>,
     /// The feedback before the return.
     pub feedback: Option<Feedback>,
+    /// The reviews that had started a round before the return.
+    pub reviews: BTreeSet<ReviewId>,
 }
 
 /// The state of one run: what its `runs` row holds (ORCH-2, ORCH-6).
@@ -1086,7 +1107,8 @@ pub fn step(mut state: State, event: Event) -> (State, Vec<Effect>) {
         | Event::ReviewSubmitted { run, .. }
         | Event::PullRequestMerged { run }
         | Event::CancelObserved { run, .. }
-        | Event::MergeConflicted { run } => Some(*run),
+        | Event::MergeConflicted { run }
+        | Event::ReviewWithheld { run } => Some(*run),
     };
     if let Event::Claim {
         run,
@@ -1134,7 +1156,8 @@ pub fn step(mut state: State, event: Event) -> (State, Vec<Effect>) {
         } => step.review_submitted(review, &reviewer, commit, verdict),
         Event::PullRequestMerged { .. } => step.pull_request_merged(),
         Event::CancelObserved { .. } => step.cancel(),
-        Event::MergeConflicted { .. } => step.merge_conflicted(),
+        Event::MergeConflicted { .. } => step.stop_in_review(Stop::MergeConflict),
+        Event::ReviewWithheld { .. } => step.stop_in_review(Stop::ReviewHit),
     }
     (state, effects)
 }
@@ -1477,6 +1500,7 @@ impl Step<'_> {
                 rounds: self.run.rounds,
                 candidate: self.run.candidate.take(),
                 feedback: self.run.feedback.replace(Feedback { activity, cause }),
+                reviews: self.run.reviews.clone(),
             };
             if let Some(gate) = cause.gate() {
                 *gate.counter(&mut self.run.rounds) += 1;
@@ -1613,6 +1637,7 @@ impl Step<'_> {
         self.run.rounds = returned.rounds;
         self.run.candidate = returned.candidate;
         self.run.feedback = returned.feedback;
+        self.run.reviews = returned.reviews;
         true
     }
 
@@ -1861,8 +1886,11 @@ impl Step<'_> {
         commit: Sha,
         verdict: ReviewVerdict,
     ) {
-        if self.foreground()
-            || !self.in_pipeline()
+        if self.foreground() {
+            self.review_found(review, reviewer, verdict);
+            return;
+        }
+        if !self.in_pipeline()
             || self.run.stage != Stage::HumanReview
             || !self.run.reviews.insert(review)
             || !reviewer.is_authorised()
@@ -1885,16 +1913,42 @@ impl Step<'_> {
         }
     }
 
-    /// A test-merge that conflicts (12.3). In the foreground it stops a run
-    /// at rest in `human_review`, with the report in the status comment
-    /// (ORCH-11); the daemon's base update (12.4) is M2's.
-    fn merge_conflicted(&mut self) {
+    /// A review that the `sf run` which starts on a run at rest in
+    /// `human_review` found (ORCH-10, ORCH-12): one by an authorised actor
+    /// that requests changes, and whose id the run does not hold, returns
+    /// the run to `implement` with a human round. The review is no stage
+    /// execution, so the return takes the next sequence number of the run,
+    /// which names its feedback. Its id is held, and a review whose id the
+    /// run holds starts no second round.
+    fn review_found(&mut self, review: ReviewId, reviewer: &Actor, verdict: ReviewVerdict) {
+        // Only an active run at `human_review` rests as `InReview`.
+        if self.run.rest != Some(Rest::InReview)
+            || self.run.awaiting.is_some()
+            || verdict != ReviewVerdict::ChangesRequested
+            || !reviewer.is_authorised()
+            || self.run.reviews.contains(&review)
+        {
+            return;
+        }
+        let activity = ActivityId {
+            run: self.run.id,
+            seq: self.next_seq(),
+        };
+        self.return_to_implement(activity, Return::ChangesRequested);
+        self.run.reviews.insert(review);
+    }
+
+    /// A test-merge that conflicts (12.3), or a review that holds a value
+    /// of the scan (SEC-13). In the foreground either stops a run at rest in
+    /// `human_review`, with the report in the status comment (ORCH-11); the
+    /// daemon's base update (12.4) is M2's.
+    fn stop_in_review(&mut self, stop: Stop) {
         if self.foreground()
             && self.in_pipeline()
             && self.run.stage == Stage::HumanReview
             && self.run.rest == Some(Rest::InReview)
         {
-            self.stop(Stop::MergeConflict);
+            self.stop(stop);
         }
     }
 

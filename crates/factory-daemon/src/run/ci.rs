@@ -465,7 +465,7 @@ async fn returned(
 /// `state:in-review`, `state:in-progress` is added where it lacks it and
 /// `state:in-review` removed, each after a read of its labels, so that a
 /// replay changes no label twice (8.5).
-async fn leave_review(context: &Context<'_>, row: &RunRow) -> Result<Written, String> {
+pub(super) async fn leave_review(context: &Context<'_>, row: &RunRow) -> Result<Written, String> {
     let number = row.issue.number;
     let app = context.app;
     let carried = match app.issue_labels(context.repository, number).await {

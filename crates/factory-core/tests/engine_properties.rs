@@ -522,11 +522,13 @@ impl Driver {
                 .unwrap_or_default();
             prop_assert!(run.rounds.verify <= earlier.verify + 1);
             prop_assert!(run.rounds.ci <= earlier.ci + 1);
+            prop_assert!(run.rounds.human <= earlier.human + 1);
             prop_assert!(
-                run.rounds.verify + run.rounds.ci <= earlier.verify + earlier.ci + 1,
+                run.rounds.verify + run.rounds.ci + run.rounds.human
+                    <= earlier.verify + earlier.ci + earlier.human + 1,
                 "two counters moved"
             );
-            prop_assert_eq!((run.rounds.review, run.rounds.human), (0, 0));
+            prop_assert_eq!(run.rounds.review, 0);
         }
         Ok(())
     }
@@ -666,7 +668,7 @@ fn generated_sequences_reach_a_merge() {
 }
 
 /// The generated foreground sequences reach `ci` and `human_review`, return to
-/// `implement`, stop and record a hit: without them the properties of 8.8 would hold for
+/// `implement`, a human round among the returns, stop and record a hit: without them the properties of 8.8 would hold for
 /// want of a case.
 #[test]
 fn generated_foreground_sequences_reach_each_rest() {
@@ -676,7 +678,7 @@ fn generated_foreground_sequences_reach_each_rest() {
     let mut runner = TestRunner::deterministic();
     let sequences = prop::collection::vec(action(), 300);
     let (mut published, mut returned, mut stopped, mut hits, mut cancelled) = (0, 0, 0, 0, 0);
-    let mut ready = 0;
+    let (mut ready, mut human) = (0, 0);
     for _ in 0..200 {
         let actions = sequences
             .new_tree(&mut runner)
@@ -698,8 +700,11 @@ fn generated_foreground_sequences_reach_each_rest() {
             published += usize::from(run.pull_request);
             hits += usize::from(run.hit);
             cancelled += usize::from(run.status == RunStatus::Cancelled);
+            human += run.rounds.human;
         }
     }
+    // 4 human rounds in the 200 sequences when this was written (ORCH-10).
+    assert!(human >= 1, "no review started a round");
     assert!(
         published >= 20
             && ready >= 5

@@ -6,7 +6,7 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use factory_core::enforcement::Mode;
-use factory_core::engine::{ActivityId, IssueKey, RepoId, Rounds, RunId, Sha, Timestamp};
+use factory_core::engine::{ActivityId, IssueKey, RepoId, ReviewId, Rounds, RunId, Sha, Timestamp};
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Row, ToSql, Transaction, TransactionBehavior,
     named_params,
@@ -312,6 +312,7 @@ fn run_params(row: &RunRow) -> Vec<(&'static str, Box<dyn ToSql + '_>)> {
             Box::new(row.enforcement_mode.map(Mode::key)),
         ),
         (":size_strikes", Box::new(row.size_strikes)),
+        (":review_id", Box::new(row.review.map(|review| review.0))),
     ]
 }
 
@@ -336,14 +337,14 @@ fn insert_run(tx: &Transaction<'_>, run: RunId, row: &RunRow) -> Result<(), Stor
             rounds_merge_conflict, deadline, branch, pull_request, status_comment, snapshot,
             snapshot_sha256, title_body_sha256, base_sha, policy_sha, ref_attempted,
             candidate_sha, candidate_tree, captured_tree, pushed_head, feedback, hit,
-            enforcement_mode, size_strikes
+            enforcement_mode, size_strikes, review_id
         ) VALUES (
             :run_id, :repo_id, :issue, :state_version, :claimed_at, :stage, :status, :attempt,
             :rounds_plan, :rounds_verify, :rounds_ci, :rounds_review, :rounds_human,
             :rounds_merge_conflict, :deadline, :branch, :pull_request, :status_comment, :snapshot,
             :snapshot_sha256, :title_body_sha256, :base_sha, :policy_sha, :ref_attempted,
             :candidate_sha, :candidate_tree, :captured_tree, :pushed_head, :feedback, :hit,
-            :enforcement_mode, :size_strikes
+            :enforcement_mode, :size_strikes, :review_id
         )",
         row,
     )?;
@@ -368,7 +369,7 @@ fn update_run(tx: &Transaction<'_>, run: RunId, row: &RunRow) -> Result<(), Stor
             candidate_sha = :candidate_sha, candidate_tree = :candidate_tree,
             captured_tree = :captured_tree, pushed_head = :pushed_head,
             feedback = :feedback, hit = :hit, enforcement_mode = :enforcement_mode,
-            size_strikes = :size_strikes
+            size_strikes = :size_strikes, review_id = :review_id
         WHERE run_id = :run_id AND repo_id = :repo_id AND issue = :issue
             AND claimed_at = :claimed_at",
         row,
@@ -588,6 +589,7 @@ fn read_run(row: &Row<'_>) -> rusqlite::Result<Result<RunRow, StoreError>> {
     let hit = row.get("hit")?;
     let enforcement_mode: Option<String> = row.get("enforcement_mode")?;
     let size_strikes = row.get("size_strikes")?;
+    let review = row.get::<_, Option<u64>>("review_id")?.map(ReviewId);
     let spend = Usage {
         input_tokens: row.get("spend_input_tokens")?,
         output_tokens: row.get("spend_output_tokens")?,
@@ -637,6 +639,7 @@ fn read_run(row: &Row<'_>) -> rusqlite::Result<Result<RunRow, StoreError>> {
                 })
                 .transpose()?,
             size_strikes,
+            review,
             spend,
         })
     })())

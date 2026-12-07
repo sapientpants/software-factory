@@ -34,7 +34,8 @@
 //! | `DELETE /repos/{o}/{r}/issues/{n}/labels/{name}` | `issues: write` | removes the label as the App's bot, `200` with the labels left; `404 Label does not exist` for a label that the issue does not carry, as GitHub documents it, which was not observed |
 //! | `GET /repos/{o}/{r}/pulls` | | the pull requests of the head `owner:branch` that `head` names, in the `state` that `state` names (`open` where it names none), the newest first, as GitHub documents it, which was not observed |
 //! | `GET /repos/{o}/{r}/pulls/{n}` | | the pull request with its `node_id`, its `draft`, its `state` and `merged`, and the head that it had when it was closed or merged, as GitHub documents it, which was not observed; `404 Not Found` for a number that is none |
-//! | `GET /repos/{o}/{r}/pulls/{n}/reviews` | | the reviews that a test submitted, the oldest first, each with its `state` and `commit_id`, as GitHub documents it, which was not observed |
+//! | `GET /repos/{o}/{r}/pulls/{n}/reviews` | | the reviews that a test submitted, the oldest first, each with its `state`, its `body`, its `user` with `type`, and its `commit_id`, as GitHub documents it, which was not observed |
+//! | `GET /repos/{o}/{r}/pulls/{n}/reviews/{id}/comments` | | the line comments of the review, in the order submitted, each with its `user`, `path`, `line` (`null` for one on no line of the current diff) and `body`, as GitHub documents it, which was not observed; `404 Not Found` for a review that is none |
 //! | `GET /repos/{o}/{r}/pulls/{n}/requested_reviewers` | | the accounts that a review is requested from as `users`, and no `teams`; a review that an account submits takes it off, as GitHub documents it, which was not observed |
 //! | `POST /repos/{o}/{r}/pulls/{n}/requested_reviewers` | `pull_requests: write` | `201` with the pull request, each login of `reviewers` requested once; a `422` where a login has no role on the repository, as GitHub documents it for one that is no collaborator, which was not observed |
 //! | `POST /repos/{o}/{r}/pulls` | `pull_requests: write` | `201` with the pull request, a draft where `draft` says so, opened by the App's bot under the next number of the repository's issues, whose labels are its own; a `422 Validation Failed` where the head or the base is no branch, or an open pull request has the head already, as GitHub documents it, which was not observed |
@@ -94,7 +95,7 @@ use crate::app_key::MadeUpKey;
 pub use self::checks::{CheckRun, JobStep, StoredCheckRun};
 pub use self::git::{DEFAULT_BRANCH, Entry};
 use self::graphql::{Failed, Node, Query};
-pub use self::pulls::{PullChange, PullRequest, PullState};
+pub use self::pulls::{LineComment, PullChange, PullRequest, PullState, Submitted};
 pub use self::repository::{Actor, Change, LabelChange};
 use self::repository::{Issue, Repository};
 
@@ -495,14 +496,44 @@ impl FakeGitHub {
     /// [`PullChange::Merge`]).
     pub fn change_pull_request(&self, repository: &str, number: u64, change: PullChange<'_>) {
         let mut state = lock(&self.state);
-        if let PullChange::Review(actor, _) = change {
-            state.know(actor);
+        let mut comment_ids = Vec::new();
+        match change {
+            PullChange::Review(actor, _) => state.know(actor),
+            PullChange::Submit(submitted) => {
+                state.know(submitted.user);
+                for comment in submitted.comments {
+                    state.know(comment.user);
+                    comment_ids.push(state.id());
+                }
+            }
+            _ => {}
         }
         let id = state.id();
-        let closed = pulls::change(state.repository(repository), number, change, id);
+        let closed = pulls::change(
+            state.repository(repository),
+            number,
+            change,
+            (id, &comment_ids),
+        );
         for issue in closed {
             change_issue(&mut state, repository, issue, None, Change::Close);
         }
+    }
+
+    /// Edits the review `review` of the pull request `number` of
+    /// `repository` as its author would: its body where `body` names one,
+    /// and the text of each line comment that `comments` names by its index
+    /// in the order submitted.
+    pub fn edit_review(
+        &self,
+        repository: &str,
+        number: u64,
+        review: u64,
+        body: Option<&str>,
+        comments: &[(usize, &str)],
+    ) {
+        let mut state = lock(&self.state);
+        pulls::edit_review(state.repository(repository), number, review, body, comments);
     }
 
     /// Makes `run` on the commit `sha` of `repository`, as its App would,
@@ -1315,6 +1346,9 @@ fn read(
         ["pulls"] => (StatusCode::OK, pulls::list(repository, name, query)),
         ["pulls", number] => pulls::get(repository, name, number),
         ["pulls", number, "reviews"] => pulls::reviews(repository, number),
+        ["pulls", number, "reviews", review, "comments"] => {
+            pulls::review_comments(repository, number, review)
+        }
         ["pulls", number, "requested_reviewers"] => {
             pulls::requested(repository, &state.accounts, number)
         }

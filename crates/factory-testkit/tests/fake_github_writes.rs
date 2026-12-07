@@ -18,7 +18,8 @@ use factory_github::gateway::{Auth, Backoff, Gateway, Request, Response};
 use factory_github::key::AppKey;
 use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_github::{
-    Actor, Change, Entry, FakeGitHub, LabelChange, PullChange, PullState, Refusal,
+    Actor, Change, Entry, FakeGitHub, LabelChange, LineComment, PullChange, PullState, Refusal,
+    Submitted,
 };
 use factory_testkit::timer::FakeTimer;
 use http::StatusCode;
@@ -706,6 +707,118 @@ async fn draft(world: &World, text: &str) -> u64 {
         ))
         .await;
     body(&made)["number"].as_u64().unwrap()
+}
+
+/// PR-1: a review is listed with its body and the type of its author, and
+/// its line comments by its id; a review that is none gets a 404.
+#[tokio::test]
+async fn a_review_is_listed_with_its_body_and_its_line_comments() {
+    let world = world().await;
+    let number = draft(&world, "The body.").await;
+    let reader = world.token(&[("pull_requests", "read")]).await;
+    let reviewer = Actor::user("sapientpants", 305_936);
+    world.fake.set_role(SCRATCH, &reviewer, "write");
+    let writer = world.token(&[("pull_requests", "write")]).await;
+    let asked = world
+        .send(Request::post(
+            format!("/repos/{SCRATCH}/pulls/{number}/requested_reviewers"),
+            writer,
+            json!({ "reviewers": ["sapientpants"] }),
+        ))
+        .await;
+    assert_eq!(asked.status, StatusCode::CREATED);
+    let bot = Actor::bot("other-app", 99);
+    let comments = [
+        LineComment {
+            user: &reviewer,
+            path: "src/lib.rs",
+            line: Some(3),
+            body: "Rename it.",
+        },
+        LineComment {
+            user: &bot,
+            path: "src/lib.rs",
+            line: None,
+            body: "Noise.",
+        },
+    ];
+    world.fake.change_pull_request(
+        SCRATCH,
+        number,
+        PullChange::Submit(Submitted {
+            user: &reviewer,
+            state: "CHANGES_REQUESTED",
+            body: "See the comments.",
+            comments: &comments,
+        }),
+    );
+    let path = format!("/repos/{SCRATCH}/pulls/{number}/reviews");
+    let listed = body(&world.send(Request::get(path.clone(), reader.clone())).await);
+    assert_eq!(listed[0]["body"], "See the comments.");
+    // The review took its author off the requested reviewers.
+    assert!(
+        world.fake.pull_requests(SCRATCH)[0].requested.is_empty(),
+        "{:?}",
+        world.fake.pull_requests(SCRATCH)
+    );
+    assert_eq!(listed[0]["user"]["type"], "User");
+    let id = listed[0]["id"].as_u64().unwrap();
+    let read = body(
+        &world
+            .send(Request::get(
+                format!("{path}/{id}/comments"),
+                reader.clone(),
+            ))
+            .await,
+    );
+    let read = read.as_array().unwrap();
+    assert_eq!(read.len(), 2, "{read:?}");
+    assert_eq!(read[0]["path"], "src/lib.rs");
+    assert_eq!(read[0]["line"], 3);
+    assert_eq!(read[0]["body"], "Rename it.");
+    assert_eq!(read[0]["pull_request_review_id"], id);
+    assert_eq!(read[1]["line"], Value::Null);
+    assert_eq!(read[1]["user"]["type"], "Bot");
+    // Its author edits the body and the second line comment; another id
+    // edits nothing.
+    world
+        .fake
+        .edit_review(SCRATCH, number, id + 1_000, Some("Other."), &[]);
+    world
+        .fake
+        .edit_review(SCRATCH, number, id, Some("Edited."), &[(1, "Also edited.")]);
+    let listed = body(&world.send(Request::get(path.clone(), reader.clone())).await);
+    assert_eq!(listed[0]["body"], "Edited.");
+    let read = body(
+        &world
+            .send(Request::get(
+                format!("{path}/{id}/comments"),
+                reader.clone(),
+            ))
+            .await,
+    );
+    assert_eq!(read[0]["body"], "Rename it.");
+    assert_eq!(read[1]["body"], "Also edited.");
+    let none = world
+        .send(Request::get(format!("{path}/1/comments"), reader.clone()))
+        .await;
+    assert_eq!(none.status, StatusCode::NOT_FOUND);
+    // An account that reviews is known to the permission endpoint, which
+    // answers `read` for one without a role, and so is the author of a line
+    // comment (SEC-1).
+    let passer = Actor::user("passer-by", 7);
+    world
+        .fake
+        .change_pull_request(SCRATCH, number, PullChange::Review(&passer, "COMMENTED"));
+    for login in ["passer-by", "other-app[bot]"] {
+        let permission = world
+            .send(Request::get(
+                format!("/repos/{SCRATCH}/collaborators/{login}/permission"),
+                reader.clone(),
+            ))
+            .await;
+        assert_eq!(permission.status, StatusCode::OK, "{login}");
+    }
 }
 
 #[tokio::test]

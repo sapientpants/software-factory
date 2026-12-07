@@ -137,6 +137,7 @@ use factory_github::app::{App, Repository};
 use factory_github::commit::PolicyFault;
 use factory_github::gateway::{Backoff, Failure, Gateway};
 use factory_github::key::AppKey;
+use factory_github::pulls::Review;
 use factory_github::reads::{BranchRule, work_branch};
 use factory_github::timer::{SystemTimer, Timer};
 use factory_store::{
@@ -349,6 +350,17 @@ pub enum Outcome {
         run: RunId,
         published: Published,
         conflict: Conflict,
+    },
+    /// The review that would start a round holds the value of the
+    /// literal-token scan, and the run stops in `human_review` (SEC-13,
+    /// ORCH-11). No session and no text for GitHub is given the review.
+    Withheld {
+        run: RunId,
+        published: Published,
+        /// The id of the review.
+        review: u64,
+        /// Where the review holds the value, never the value.
+        places: Vec<String>,
     },
     /// The issue was closed, or carries `state:triage`, and the run is
     /// cancelled: its pull request is closed and the state label that it
@@ -871,6 +883,24 @@ impl Report {
                 "text": CONFLICT_HEADLINE,
                 "way_on": CONFLICT_WAY_ON,
             }),
+            Outcome::Withheld {
+                run,
+                published,
+                review,
+                places,
+            } => json!({
+                "outcome": "stopped",
+                "reason": "review_hit",
+                "run": run_id_text(*run),
+                "stage": Stage::HumanReview.name(),
+                "branch": published.branch,
+                "pull_request": published.pull_request,
+                "url": published.url,
+                "review": review,
+                "places": places,
+                "text": WITHHELD_HEADLINE,
+                "way_on": WITHHELD_WAY_ON,
+            }),
             Outcome::Cancelled {
                 run,
                 stage,
@@ -1260,6 +1290,26 @@ pub(crate) fn outcome_text(target: &str, outcome: &Outcome) -> String {
             }
             let _ = writeln!(text, "{CONFLICT_WAY_ON}");
         }
+        Outcome::Withheld {
+            run,
+            published,
+            review,
+            places,
+        } => {
+            let _ = writeln!(
+                text,
+                "sf run: run {} of {target} stops at the stage `human_review`: {} The run \
+                 keeps its stage, and no round starts (ORCH-11).",
+                run_id_text(*run),
+                WITHHELD_HEADLINE,
+            );
+            let _ = writeln!(text, "  pull request: {}", published.url);
+            let _ = writeln!(text, "  review: {review}");
+            for place in places {
+                let _ = writeln!(text, "  - {}", place.escape_debug());
+            }
+            let _ = writeln!(text, "{WITHHELD_WAY_ON}");
+        }
         Outcome::Cancelled {
             run,
             stage,
@@ -1440,6 +1490,14 @@ pub(crate) fn outcome_text(target: &str, outcome: &Outcome) -> String {
 const CONFLICT_HEADLINE: &str = "the test-merge of the head into the head of the default \
      branch conflicts, or its tree fails a test of WS-12 or WS-13 (12.3).";
 
+/// What stopped a run whose review holds the value of the scan (SEC-13).
+const WITHHELD_HEADLINE: &str = "the review that requests changes holds the value of the \
+     literal-token scan, so it is given to no session and written nowhere (SEC-13).";
+
+/// The way on after a review that holds the value of the scan (ORCH-11).
+const WITHHELD_WAY_ON: &str = "Edit the value out of the review on GitHub, then run `sf run` \
+     again, which starts the round. Keep the token: GitHub holds the value already (SEC-13).";
+
 /// The way on after a test-merge that conflicts (ORCH-11).
 const CONFLICT_WAY_ON: &str = "Cancel the run and approve the issue again: the new run \
      starts from the default branch (ORCH-11). A base update arrives with M2 (12.4).";
@@ -1609,6 +1667,7 @@ fn return_name(cause: Return) -> &'static str {
         Return::IntegrityFailed => "integrity_failed",
         Return::VerifyFailed => "verify_failed",
         Return::ChecksRed => "checks_red",
+        Return::ChangesRequested => "changes_requested",
     }
 }
 
@@ -1630,6 +1689,7 @@ fn return_text(cause: Return) -> &'static str {
         Return::IntegrityFailed => "the integrity check failed (11.3)",
         Return::VerifyFailed => "verify failed (11.2)",
         Return::ChecksRed => "a required check is red (VAL-8)",
+        Return::ChangesRequested => "a review by an authorised actor requests changes (PR-1)",
     }
 }
 
@@ -2320,6 +2380,8 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
     // ORCH-9: whether the read found the title or the body changed after
     // the pull request was ready.
     let mut edited = false;
+    // ORCH-12: the reviews that the read found, for a run in `human_review`.
+    let mut reviews = Vec::new();
     // No activity is live during the claim or the read of ORCH-9, so a
     // shutdown drops either as a kill would: the next `sf run` completes the
     // claim, or reads again (ORCH-7, ORCH-8).
@@ -2348,8 +2410,12 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
                     };
                     match settling.settle(run).await {
                         Ok(observe::Settled::Ended(ended)) => Ok(*ended),
-                        Ok(observe::Settled::GoesOn { edited: noted }) => {
+                        Ok(observe::Settled::GoesOn {
+                            edited: noted,
+                            reviews: read,
+                        }) => {
                             edited = noted;
+                            reviews = read;
                             outcome
                         }
                         Err(error) => Err(error),
@@ -2403,7 +2469,7 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
                 timer: waits.as_ref(),
                 started,
             };
-            go_on(&context, run, edited).await
+            go_on(&context, run, edited, &reviews).await
         }
         (outcome, _) => outcome,
     }
@@ -2564,6 +2630,7 @@ async fn claim(
         hit: None,
         enforcement_mode: Some(read.enforcement.mode),
         size_strikes: 0,
+        review: None,
         spend: Usage::default(),
     };
     let event = NewEvent {
@@ -2609,6 +2676,7 @@ async fn go_on(
     context: &implement::Context<'_>,
     run: RunId,
     edited: bool,
+    reviews: &[Review],
 ) -> Result<Outcome, String> {
     let store = context.store;
     let mut implemented = None;
@@ -2679,10 +2747,15 @@ async fn go_on(
             Effect::StartActivity { id, stage } => Some((*id, *stage)),
             _ => None,
         });
-        // ORCH-12: the pull request is ready, and `sf run` makes the
+        // ORCH-12: the pull request is ready. A review that requests
+        // changes and has started no round returns the run to `implement`,
+        // and this `sf run` goes on there (ORCH-10); otherwise it makes the
         // test-merge once and waits for no review.
         if rest == Some(Rest::InReview) {
-            return review::rest(context, row, state, edited).await;
+            match review::rest(context, row, state, edited, reviews).await? {
+                review::Rested::Round => continue,
+                review::Rested::Ended(outcome) => return Ok(*outcome),
+            }
         }
         // ORCH-12: a `sf run` that starts on a run at `ci` waits once more.
         if row.stage == Stage::Ci {
@@ -2875,7 +2948,7 @@ fn engine_run(row: &RunRow, next_seq: u64) -> engine::Run {
         status_comment: row.status_comment.is_some(),
         returned_from: None,
         approval: None,
-        reviews: std::collections::BTreeSet::new(),
+        reviews: row.review.into_iter().collect(),
         edited: false,
         next_seq,
     }

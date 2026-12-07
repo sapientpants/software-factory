@@ -459,6 +459,7 @@ fn other_row(id: u128, issue: IssueKey, stage: Stage) -> RunRow {
         hit: None,
         enforcement_mode: None,
         size_strikes: 0,
+        review: None,
         spend: Usage::default(),
     }
 }

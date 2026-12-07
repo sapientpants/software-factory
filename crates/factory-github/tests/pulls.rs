@@ -15,13 +15,16 @@ use std::sync::Arc;
 
 use factory_core::engine::Sha;
 use factory_core::literal_scan::Scan;
+use factory_core::readiness::{Account, AccountKind};
 use factory_github::app::{App, Repository};
 use factory_github::gateway::{Backoff, Error, Gateway};
 use factory_github::key::AppKey;
 use factory_github::permissions::TABLE;
 use factory_github::text::{Surface, Text};
 use factory_testkit::app_key::MadeUpKey;
-use factory_testkit::fake_github::{Actor, Change, Entry, FakeGitHub, PullChange};
+use factory_testkit::fake_github::{
+    Actor, Change, Entry, FakeGitHub, LineComment, PullChange, Submitted,
+};
 use factory_testkit::timer::FakeTimer;
 use http::StatusCode;
 
@@ -301,6 +304,77 @@ async fn a_pull_request_is_read_by_its_number_with_its_reviews() {
     let read = w.app.pull_request(&scratch(), number).await.unwrap();
     assert!(!read.open && read.merged, "{read:?}");
     assert_eq!(read.head, Some(Sha(head)));
+}
+
+/// PR-1: a review is read with its body and its author's kind and id, and
+/// its line comments with their authors, paths and lines, by the review's
+/// id.
+#[tokio::test]
+async fn a_review_is_read_with_its_body_and_its_line_comments() {
+    let w = world();
+    let number = draft(&w, 1).await;
+    let operator = Actor::user("sapientpants", 305_936);
+    let bot = Actor::bot("other-app", 99);
+    let comments = [
+        LineComment {
+            user: &operator,
+            path: "README.md",
+            line: Some(1),
+            body: "Say more.",
+        },
+        LineComment {
+            user: &bot,
+            path: "README.md",
+            line: None,
+            body: "A bot's note.",
+        },
+    ];
+    w.fake.change_pull_request(
+        SCRATCH,
+        number,
+        PullChange::Submit(Submitted {
+            user: &operator,
+            state: "CHANGES_REQUESTED",
+            body: "Please rename it.",
+            comments: &comments,
+        }),
+    );
+    w.fake
+        .change_pull_request(SCRATCH, number, PullChange::Review(&bot, "COMMENTED"));
+
+    let reviews = w.app.reviews(&scratch(), number).await.unwrap();
+    assert_eq!(reviews.len(), 2, "{reviews:?}");
+    assert_eq!(reviews[0].state, "CHANGES_REQUESTED");
+    assert_eq!(reviews[0].body, "Please rename it.");
+    assert_eq!(
+        reviews[0].author(),
+        Some(Account {
+            kind: AccountKind::User,
+            login: "sapientpants".to_owned(),
+            id: Some(305_936),
+        })
+    );
+    assert_eq!(reviews[1].author().unwrap().kind, AccountKind::Bot);
+
+    let read = w
+        .app
+        .review_comments(&scratch(), number, reviews[0].id)
+        .await
+        .unwrap();
+    assert_eq!(read.len(), 2, "{read:?}");
+    assert_eq!(read[0].path, "README.md");
+    assert_eq!(read[0].line, Some(1));
+    assert_eq!(read[0].body, "Say more.");
+    assert_eq!(read[0].author.as_ref().unwrap().id, Some(305_936));
+    assert_eq!(read[1].line, None);
+    assert_eq!(read[1].author.as_ref().unwrap().kind, AccountKind::Bot);
+    assert_eq!(
+        w.app
+            .review_comments(&scratch(), number, reviews[1].id)
+            .await
+            .unwrap(),
+        []
+    );
 }
 
 #[tokio::test]

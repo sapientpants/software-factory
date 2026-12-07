@@ -8,7 +8,8 @@
 //! last 100 lines of the output *(tunable)* (10.4). The outcomes of a
 //! session that returned no result say what ended it (BUD-7, ORCH-10), and
 //! those of capture what it rejected or that nothing changed (9.4), and
-//! those of the integrity check the rules that failed (VAL-4).
+//! those of the integrity check the rules that failed (VAL-4). A review that
+//! requests changes gives its body and its line comments (PR-1).
 
 use crate::outbound::longest_backtick_run;
 
@@ -219,6 +220,86 @@ impl CheckFeedback {
     }
 }
 
+/// The feedback of a review by an authorised actor that requests changes
+/// (PR-1, ORCH-10): its body and its line comments, those of authorised
+/// actors alone, which the host chose before it made this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewFeedback {
+    review: u64,
+    reviewer: String,
+    head: String,
+    body: String,
+    comments: Vec<LineComment>,
+}
+
+/// A line comment of a review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineComment {
+    /// The login of its author.
+    pub author: String,
+    /// The path that it is on.
+    pub path: String,
+    /// Its line in the current diff, where GitHub gives one: a comment on a
+    /// line that a later push changed has none.
+    pub line: Option<u64>,
+    /// Its text, as the author wrote it.
+    pub body: String,
+}
+
+impl ReviewFeedback {
+    /// The feedback of the review `review` of `reviewer`, submitted on
+    /// `head`, with `body` and `comments`.
+    #[must_use]
+    pub fn new(
+        (review, reviewer, head): (u64, &str, &str),
+        body: &str,
+        comments: Vec<LineComment>,
+    ) -> Self {
+        Self {
+            review,
+            reviewer: reviewer.to_owned(),
+            head: head.to_owned(),
+            body: body.to_owned(),
+            comments,
+        }
+    }
+
+    fn render(&self) -> String {
+        let mut text = format!(
+            "A review requested changes on the head that was published, `{}`: the review {} \
+             of `{}`. The pull request stays open, and the next candidate is published to the \
+             same branch, on top of that head. Make the changes that the review asks for.\n\n",
+            self.head, self.review, self.reviewer
+        );
+        if self.body.is_empty() {
+            text.push_str("The review has no body.\n");
+        } else {
+            text.push_str("The body of the review:\n\n");
+            text.push_str(&fenced(&self.body));
+        }
+        if self.comments.is_empty() {
+            text.push_str("\nThe review has no line comments.\n");
+            return text;
+        }
+        text.push_str(&format!(
+            "\nThe review has {} line comments.\n",
+            self.comments.len()
+        ));
+        for comment in &self.comments {
+            let line = comment.line.map_or_else(
+                || "on no line of the current diff".to_owned(),
+                |line| format!("line {line}"),
+            );
+            text.push_str(&format!(
+                "\n`{}`, {line}, by `{}`:\n\n",
+                comment.path, comment.author
+            ));
+            text.push_str(&fenced(&comment.body));
+        }
+        text
+    }
+}
+
 /// A limit of the session that stopped it (BUD-7 to BUD-9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Limit {
@@ -245,6 +326,8 @@ pub enum Feedback {
     Gate(GateFeedback),
     /// A required check is red on the published head (VAL-9).
     Check(CheckFeedback),
+    /// A review by an authorised actor requests changes (PR-1).
+    Review(ReviewFeedback),
     /// The session ended with status `failed`, with no result, or with a
     /// result that the schema rejects (8.6).
     AgentFailure { summary: String },
@@ -290,6 +373,7 @@ impl Feedback {
         match self {
             Self::Gate(gate) => gate.render(),
             Self::Check(check) => check.render(),
+            Self::Review(review) => review.render(),
             Self::AgentFailure { summary } => {
                 format!("The last session failed: {summary}.\n\n{CUT_SHORT}")
             }

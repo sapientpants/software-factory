@@ -39,8 +39,8 @@ use factory_core::config::OperatorConfig;
 use factory_core::ecosystem::{AdvisoryDatabase, Ecosystem as _, HostTriple, Rust};
 use factory_core::enforcement::Mode;
 use factory_core::engine::{
-    ActivityId, ActivityOutcome, CiConclusion, Clock, IdGen, IssueKey, Return, RunId, Sha, Stage,
-    Timestamp,
+    ActivityId, ActivityOutcome, CiConclusion, Clock, IdGen, IssueKey, Return, ReviewId, RunId,
+    Sha, Stage, Timestamp,
 };
 use factory_core::labels::{IN_PROGRESS, IN_REVIEW, LABELS};
 use factory_core::status::Marker;
@@ -57,8 +57,8 @@ use factory_store::{ActivityState, SpendKind, SqliteStore, Store as _};
 use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_agent;
 use factory_testkit::fake_github::{
-    Actor, Change, CheckRun, Entry, FakeGitHub, JobStep, PullChange, PullState, Refusal,
-    StoredCheckRun,
+    Actor, Change, CheckRun, Entry, FakeGitHub, JobStep, LineComment, PullChange, PullState,
+    Refusal, StoredCheckRun, Submitted,
 };
 use factory_testkit::passthrough::Passthrough;
 use factory_testkit::timer::FakeTimer;
@@ -3786,6 +3786,7 @@ fn left_live(world: &World, run: RunId, seq: u64, tmp: &Path) -> IssueKey {
         hit: None,
         enforcement_mode: None,
         size_strikes: 0,
+        review: None,
         spend: Usage::default(),
     };
     let event = |kind: &str| NewEvent {
@@ -6077,6 +6078,347 @@ fn a_test_merge_that_conflicts_stops_the_run_in_human_review() {
     }
 }
 
+/// A run at rest in `human_review` whose sessions each append a line, so
+/// that a round has a tree of its own: the world, the issue, the pull
+/// request and the head that the factory pushed.
+async fn in_review(tag: &str) -> (World, u64, u64, Sha) {
+    let world = World::new(tag, &[APPEND_LINE]);
+    let number = world.approved();
+    world.script(&[echo(), result(&implemented("success", &[]))]);
+    let report = world.run(&world.config(""), number).await;
+    let Outcome::Published { published, .. } = &report.outcome else {
+        panic!("{:?}\n{}", report.outcome, report.text());
+    };
+    assert_eq!(run_row(&world).stage, Stage::HumanReview);
+    let head = run_row(&world).pushed_head.unwrap();
+    (world, number, published.pull_request, head)
+}
+
+/// The text of a review that requests changes, and of its line comment.
+const REVIEW_BODY: &str = "Please rename the function.";
+const LINE_COMMENT: &str = "Name it `make`.";
+
+/// Submits a review of the operator that requests changes on `pull`, with
+/// [`REVIEW_BODY`] or `body`, a line comment of the operator's,
+/// [`LINE_COMMENT`] or `comment`, and one of a bot's, which is no
+/// authorised actor.
+fn request_changes(world: &World, pull: u64, body: Option<&str>) {
+    request_changes_with(world, pull, body, None);
+}
+
+fn request_changes_with(world: &World, pull: u64, body: Option<&str>, comment: Option<&str>) {
+    let bot = Actor::bot("other-app", 4_242);
+    let comments = [
+        LineComment {
+            user: &world.operator,
+            path: "src/new.rs",
+            line: Some(1),
+            body: comment.unwrap_or(LINE_COMMENT),
+        },
+        LineComment {
+            user: &bot,
+            path: "src/new.rs",
+            line: Some(1),
+            body: "A note of a bot.",
+        },
+    ];
+    world.fake.change_pull_request(
+        SCRATCH,
+        pull,
+        PullChange::Submit(Submitted {
+            user: &world.operator,
+            state: "CHANGES_REQUESTED",
+            body: body.unwrap_or(REVIEW_BODY),
+            comments: &comments,
+        }),
+    );
+}
+
+/// ORCH-10, ORCH-12, PR-1, 7.2, 7.6: the `sf run` that finds a review of
+/// the operator's that requests changes returns the run to `implement` with
+/// the review as feedback, its line comments of authorised actors alone,
+/// and the human counter one higher, the review's id on the row; and starts
+/// the session itself. The round publishes to the same branch and pull
+/// request. Run again, the review whose id the row holds starts no second
+/// round, and a later one does.
+fn a_review_that_requests_changes_starts_a_round_that_publishes_to_the_same_pull_request() {
+    within(async {
+        let (world, number, pull, head) = in_review("review-round").await;
+        // A bot's review that requests changes starts nothing (PR-2).
+        let bot = Actor::bot("other-app", 4_242);
+        world.fake.change_pull_request(
+            SCRATCH,
+            pull,
+            PullChange::Review(&bot, "CHANGES_REQUESTED"),
+        );
+        request_changes(&world, pull, None);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.sync_clocks();
+
+        let report = world.run(&world.config(""), number).await;
+
+        let Outcome::Published { published, .. } = &report.outcome else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(published.pull_request, pull);
+        assert_eq!(report.exit_code(), ExitCode::SUCCESS);
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::HumanReview);
+        assert_eq!(row.rounds.human, 1);
+        assert_eq!(row.rounds.ci, 0);
+        let round = events_of(&world, "review_round");
+        assert_eq!(round.len(), 1, "{round:?}");
+        assert_eq!(round[0]["rest"], "returned");
+        let review = ReviewId(round[0]["review"].as_u64().unwrap());
+        assert_eq!(row.review, Some(review));
+        // ORCH-10, step 1: the feedback, named by the next number.
+        let dirs = world.run_dir();
+        assert_eq!(round[0]["feedback"], "3-human_review.md");
+        let text = std::fs::read_to_string(dirs.feedback().join("3-human_review.md")).unwrap();
+        for part in [
+            &format!("published, `{}`: the review {}", head.0, review.0),
+            REVIEW_BODY,
+            LINE_COMMENT,
+            "`src/new.rs`, line 1, by",
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+        assert!(!text.contains("A note of a bot."), "{text}");
+        // The session that this `sf run` started had it in its handoff.
+        let given = prompts(&dirs);
+        assert_eq!(given.len(), 2, "{given:?}");
+        assert!(
+            given[1].contains("<<<BEGIN feedback handoff/feedback/3-human_review.md"),
+            "{given:?}"
+        );
+        // ORCH-10, step 2: the label of 7.2, which `ready` set again.
+        assert_eq!(round[0]["label"]["removed"], json!([IN_REVIEW]));
+        assert_eq!(changes_of(&world, number, IN_REVIEW), [true, false, true]);
+        // 7.6: on top of the published head, to the same branch and pull
+        // request.
+        let second = row.pushed_head.clone().unwrap();
+        assert_ne!(second, head);
+        let parent = git(&dirs.host_git(), &["rev-parse", &format!("{}^", second.0)]);
+        assert_eq!(parent.trim(), head.0);
+        assert_eq!(
+            world.fake.branch(SCRATCH, &work_branch(number)),
+            Some(second.0.clone())
+        );
+        assert_eq!(world.fake.pull_requests(SCRATCH).len(), 1);
+        assert_eq!(requests_to(&world, "POST", "/pulls"), 1);
+        let (_, marker) = status_comment(&world, number);
+        assert_eq!(marker.stage, "human_review");
+        assert_eq!(marker.rounds.human, 1);
+
+        // Run again: the same review starts no second round.
+        let again = world.run(&world.config(""), number).await;
+        assert!(
+            matches!(again.outcome, Outcome::Waiting { .. }),
+            "{:?}\n{}",
+            again.outcome,
+            again.text()
+        );
+        assert_eq!(run_row(&world).rounds.human, 1);
+        assert_eq!(prompts(&dirs).len(), 2);
+
+        // A later review that requests changes starts the next round.
+        request_changes(&world, pull, Some("One more thing."));
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.sync_clocks();
+        world.run(&world.config(""), number).await;
+        let row = run_row(&world);
+        assert_eq!(row.rounds.human, 2);
+        assert_ne!(row.review, Some(review));
+        assert_eq!(prompts(&dirs).len(), 3);
+    });
+}
+
+/// PR-1, PR-2: a review that requests changes by a bot or by an account
+/// without the permission to write, and one of the operator's that only
+/// comments, start no round: the run waits.
+fn a_review_that_starts_no_round_leaves_the_run_waiting() {
+    for case in ["bot", "reader", "commented"] {
+        within(async {
+            let (world, number, pull, _) = in_review(&format!("review-no-{case}")).await;
+            match case {
+                "bot" => {
+                    let bot = Actor::bot("other-app", 4_242);
+                    world.fake.change_pull_request(
+                        SCRATCH,
+                        pull,
+                        PullChange::Review(&bot, "CHANGES_REQUESTED"),
+                    );
+                }
+                "reader" => {
+                    let reader = Actor::user("a-reader", 4_343);
+                    world.fake.change_pull_request(
+                        SCRATCH,
+                        pull,
+                        PullChange::Review(&reader, "CHANGES_REQUESTED"),
+                    );
+                }
+                _ => {
+                    world.fake.change_pull_request(
+                        SCRATCH,
+                        pull,
+                        PullChange::Review(&world.operator, "COMMENTED"),
+                    );
+                }
+            }
+
+            let report = world.run(&world.config(""), number).await;
+
+            assert!(
+                matches!(report.outcome, Outcome::Waiting { .. }),
+                "{case}: {:?}\n{}",
+                report.outcome,
+                report.text()
+            );
+            let row = run_row(&world);
+            assert_eq!(row.rounds.human, 0, "{case}");
+            assert_eq!(row.review, None, "{case}");
+            assert_eq!(prompts(&world.run_dir()).len(), 1, "{case}");
+            assert!(events_of(&world, "review_round").is_empty(), "{case}");
+        });
+    }
+}
+
+/// SEC-13, ORCH-11: a review whose body or line comment holds the value of
+/// the scan reaches no session and no text for GitHub: the run stops in
+/// `human_review`, the report names the place and never the value, and no
+/// round starts. The next `sf run` stops again until the value is gone.
+fn a_review_that_holds_the_value_of_the_scan_stops_the_run() {
+    within(async {
+        let (world, number, pull, _) = in_review("review-hit").await;
+        let body = format!("Use {TOKEN} here.");
+        request_changes(&world, pull, Some(&body));
+
+        let report = world.run(&world.config(""), number).await;
+
+        let Outcome::Withheld { places, .. } = &report.outcome else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(places, &["the body of the review"]);
+        assert_ne!(report.exit_code(), ExitCode::SUCCESS);
+        assert_eq!(json(&report)["reason"], "review_hit");
+        let text = report.text();
+        assert!(!text.contains(TOKEN), "{text}");
+        assert!(text.contains("Edit the value out of the review"), "{text}");
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::HumanReview);
+        assert_eq!(row.rounds.human, 0);
+        assert_eq!(row.review, None);
+        assert_eq!(row.hit, None);
+        assert!(
+            !world
+                .run_dir()
+                .feedback()
+                .join("3-human_review.md")
+                .exists()
+        );
+        assert_eq!(prompts(&world.run_dir()).len(), 1);
+        let (comment, marker) = status_comment(&world, number);
+        assert_eq!(marker.stage, "human_review");
+        assert!(comment.contains("Last error"), "{comment}");
+        assert!(comment.contains("the body of the review"), "{comment}");
+        assert!(!comment.contains(TOKEN), "{comment}");
+        assert_eq!(events_of(&world, "review_round")[0]["rest"], "withheld");
+
+        // ORCH-11: run again, it stops again.
+        let again = world.run(&world.config(""), number).await;
+        assert!(
+            matches!(again.outcome, Outcome::Withheld { .. }),
+            "{:?}",
+            again.outcome
+        );
+    });
+}
+
+/// SEC-13, ORCH-11: a line comment that holds the value is named by its
+/// path; once the operator edits the value out of the review, the next `sf
+/// run` starts the round, since the stop recorded no hit.
+fn a_review_whose_value_is_edited_out_starts_the_round() {
+    within(async {
+        let (world, number, pull, _) = in_review("review-edit").await;
+        let comment = format!("Set it to {TOKEN}.");
+        request_changes_with(&world, pull, None, Some(&comment));
+
+        let report = world.run(&world.config(""), number).await;
+
+        let Outcome::Withheld { places, review, .. } = &report.outcome else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(places, &["a line comment of the review on `src/new.rs`"]);
+        let review = *review;
+
+        world
+            .fake
+            .edit_review(SCRATCH, pull, review, None, &[(0, LINE_COMMENT)]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.sync_clocks();
+        let again = world.run(&world.config(""), number).await;
+
+        assert!(
+            matches!(again.outcome, Outcome::Published { .. }),
+            "{:?}\n{}",
+            again.outcome,
+            again.text()
+        );
+        let row = run_row(&world);
+        assert_eq!(row.rounds.human, 1);
+        assert_eq!(row.review, Some(ReviewId(review)));
+        let text =
+            std::fs::read_to_string(world.run_dir().feedback().join("3-human_review.md")).unwrap();
+        assert!(text.contains(LINE_COMMENT), "{text}");
+    });
+}
+
+/// ORCH-10, 19.4: `sf run` killed after the feedback of a review, and again
+/// after its label, comes to the return again, and the counter moves once.
+fn killed_between_the_steps_of_a_review_return_moves_the_counter_once() {
+    within(async {
+        let (world, number, pull, _) = in_review("review-kret").await;
+        request_changes(&world, pull, None);
+        world.for_sf_run(number);
+
+        world.sf_run_process(Some("review-return-feedback")).await;
+
+        let dirs = world.run_dir();
+        assert!(dirs.feedback().join("3-human_review.md").exists());
+        {
+            let row = run_row(&world);
+            assert_eq!(row.stage, Stage::HumanReview);
+            assert_eq!((row.rounds.human, row.review), (0, None));
+        }
+
+        world.sf_run_process(Some("review-return-label")).await;
+
+        {
+            let row = run_row(&world);
+            assert_eq!(row.stage, Stage::HumanReview);
+            assert_eq!((row.rounds.human, row.review), (0, None));
+            let labels = world.fake.issue_labels(SCRATCH, number);
+            assert!(!labels.iter().any(|label| label == IN_REVIEW), "{labels:?}");
+        }
+
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.sync_clocks();
+        let report = world.run(&world.config(""), number).await;
+
+        assert!(
+            matches!(report.outcome, Outcome::Published { .. }),
+            "{:?}\n{}",
+            report.outcome,
+            report.text()
+        );
+        let row = run_row(&world);
+        assert_eq!(row.rounds.human, 1);
+        assert!(row.review.is_some());
+        // The label changed once, by the run that was killed after it.
+        assert_eq!(requests_to(&world, "DELETE", "in-review"), 1);
+    });
+}
+
 /// ORCH-9: a title or a body changed after the pull request is ready is
 /// noted in the status comment, and the run goes on to its test-merge.
 fn a_changed_body_after_ready_is_noted_and_the_run_waits() {
@@ -6927,6 +7269,26 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_run_in_human_review_waits_after_a_clean_test_merge",
         a_run_in_human_review_waits_after_a_clean_test_merge,
+    ),
+    (
+        "a_review_that_requests_changes_starts_a_round_that_publishes_to_the_same_pull_request",
+        a_review_that_requests_changes_starts_a_round_that_publishes_to_the_same_pull_request,
+    ),
+    (
+        "a_review_that_starts_no_round_leaves_the_run_waiting",
+        a_review_that_starts_no_round_leaves_the_run_waiting,
+    ),
+    (
+        "a_review_that_holds_the_value_of_the_scan_stops_the_run",
+        a_review_that_holds_the_value_of_the_scan_stops_the_run,
+    ),
+    (
+        "a_review_whose_value_is_edited_out_starts_the_round",
+        a_review_whose_value_is_edited_out_starts_the_round,
+    ),
+    (
+        "killed_between_the_steps_of_a_review_return_moves_the_counter_once",
+        killed_between_the_steps_of_a_review_return_moves_the_counter_once,
     ),
     (
         "a_test_merge_that_conflicts_stops_the_run_in_human_review",

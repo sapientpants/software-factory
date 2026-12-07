@@ -5,10 +5,10 @@
 //! of the status comment (5.4, GH-4).
 
 use factory_core::engine::{
-    ActivityId, ActivityOutcome, CancelCause, CiConclusion, Effect, EffectId, EngineConfig, Event,
-    FactoryCheck, Feedback, IssueKey, MergeStrategy, Mode, Observation, PublicState, RepoId, Rest,
-    Return, RoundCaps, Run, RunId, RunStatus, Sha, Stage, State, Stop, Timestamp, Write,
-    WriteOutcome, step,
+    ActivityId, ActivityOutcome, Actor, ActorKind, CancelCause, CiConclusion, Effect, EffectId,
+    EngineConfig, Event, FactoryCheck, Feedback, IssueKey, MergeStrategy, Mode, Observation,
+    PublicState, RepoId, Rest, Return, ReviewId, ReviewVerdict, RoundCaps, Run, RunId, RunStatus,
+    Sha, Stage, State, Stop, Timestamp, Write, WriteOutcome, step,
 };
 
 const RUN: RunId = RunId(7);
@@ -637,6 +637,165 @@ fn a_conflict_outside_human_review_is_ignored() {
     h.settle(Event::MergeConflicted { run: RUN });
     // A run already stopped is not stopped again.
     h.ignored(Event::MergeConflicted { run: RUN });
+}
+
+fn operator() -> Actor {
+    Actor {
+        login: "operator".to_owned(),
+        kind: ActorKind::User,
+        write_permission: true,
+    }
+}
+
+fn review(id: u64, reviewer: Actor, commit: &str, verdict: ReviewVerdict) -> Event {
+    Event::ReviewSubmitted {
+        run: RUN,
+        review: ReviewId(id),
+        reviewer,
+        commit: sha(commit),
+        verdict,
+    }
+}
+
+/// ORCH-10, ORCH-12, PR-1, 7.2, 7.6: the `sf run` that finds a review by an
+/// authorised actor that requests changes returns the run to `implement`
+/// with a human round. The label of 7.2 comes first, then the report in the
+/// status comment; the review's id is held, and the next resume starts the
+/// session, whose round publishes to the same pull request.
+#[test]
+fn a_review_that_requests_changes_returns_to_implement_with_a_human_round() {
+    let mut h = in_review();
+    h.resume(&[]);
+    let seq = h.run().next_seq;
+    assert_eq!(
+        writes(h.send(review(9, operator(), "c1", ReviewVerdict::ChangesRequested))),
+        [Write::LeaveReview]
+    );
+    let run = h.run();
+    assert_eq!(run.stage, Stage::Implement);
+    assert_eq!(run.rest, Some(Rest::Returned));
+    assert_eq!(run.rounds.human, 1);
+    assert_eq!(run.rounds.ci, 0);
+    assert_eq!(run.candidate, None);
+    assert!(run.reviews.contains(&ReviewId(9)));
+    assert_eq!(
+        run.feedback,
+        Some(Feedback {
+            activity: ActivityId { run: RUN, seq },
+            cause: Return::ChangesRequested,
+        })
+    );
+    assert_eq!(
+        writes(h.complete(WriteOutcome::Succeeded)),
+        [Write::UpdateStatusComment]
+    );
+    assert!(h.complete(WriteOutcome::Succeeded).is_empty());
+    assert_eq!(h.run().returned_from, None);
+
+    // `sf run` goes on: the session starts, and the round publishes on top
+    // of the head to the same pull request (7.6).
+    assert_eq!(started(&h.resume(&[])), [Stage::Implement]);
+    h.reach(Stage::Publish);
+    let asked = h.complete_writes();
+    assert!(asked.contains(&Write::Push {
+        candidate: sha("c1")
+    }));
+    assert!(asked.contains(&Write::UpsertPullRequest));
+    assert_eq!(h.run().stage, Stage::Ci);
+    // A review whose id the run holds starts no second round.
+    h.send(checks(CiConclusion::Green, "c1"));
+    h.complete_writes();
+    h.resume(&[]);
+    h.ignored(review(9, operator(), "c1", ReviewVerdict::ChangesRequested));
+    // A later one does.
+    h.send(review(
+        10,
+        operator(),
+        "c1",
+        ReviewVerdict::ChangesRequested,
+    ));
+    assert_eq!(h.run().rounds.human, 2);
+}
+
+/// PR-1, PR-2: a review starts a round only where it requests changes, is
+/// an authorised actor's, and finds the run at rest in `human_review` with
+/// its status comment written.
+#[test]
+fn a_review_that_starts_no_round_is_ignored() {
+    let bot = Actor {
+        kind: ActorKind::Bot,
+        ..operator()
+    };
+    let reader = Actor {
+        write_permission: false,
+        ..operator()
+    };
+    for event in [
+        review(1, bot, "c1", ReviewVerdict::ChangesRequested),
+        review(2, reader, "c1", ReviewVerdict::ChangesRequested),
+        review(3, operator(), "c1", ReviewVerdict::Approved),
+        review(4, operator(), "c1", ReviewVerdict::Commented),
+    ] {
+        let mut h = in_review();
+        h.resume(&[]);
+        h.ignored(event);
+    }
+    let changes = || review(5, operator(), "c1", ReviewVerdict::ChangesRequested);
+    // At `ci`.
+    let mut h = Harness::published();
+    h.ignored(changes());
+    // While the status comment of the stage has no result.
+    let mut h = in_review();
+    h.send(Event::Resume {
+        run: RUN,
+        observed: Vec::new(),
+    });
+    assert!(h.run().awaiting.is_some());
+    h.ignored(changes());
+    // A run that a conflict stopped.
+    let mut h = in_review();
+    h.resume(&[]);
+    h.settle(Event::MergeConflicted { run: RUN });
+    h.ignored(changes());
+}
+
+/// SEC-13, ORCH-11: a review whose text holds a value of the scan stops the
+/// run in `human_review`, with the report in the status comment, and starts
+/// no round; the stop is no hit, so the next `sf run` rests there again.
+#[test]
+fn a_review_that_holds_a_value_of_the_scan_stops_the_run() {
+    let mut h = in_review();
+    h.resume(&[]);
+    let effects = h.settle(Event::ReviewWithheld { run: RUN });
+    assert_eq!(writes(&effects), [Write::UpdateStatusComment]);
+    h.assert_stopped(Stop::ReviewHit, Stage::HumanReview);
+    assert!(!h.run().hit);
+    assert_eq!(h.run().rounds.human, 0);
+    assert_eq!(writes(&h.resume(&[])), [Write::UpdateStatusComment]);
+    assert_eq!(h.run().rest, Some(Rest::InReview));
+    let mut h = Harness::published();
+    h.ignored(Event::ReviewWithheld { run: RUN });
+}
+
+/// ORCH-10: a return whose label or report fails is undone: the run stops
+/// in `human_review` with its counter, and holds no id of the review, so
+/// that the next `sf run` comes to the return again.
+#[test]
+fn a_review_return_whose_writes_fail_keeps_human_review() {
+    for failed_at in 0..2 {
+        let mut h = in_review();
+        h.resume(&[]);
+        h.send(review(9, operator(), "c1", ReviewVerdict::ChangesRequested));
+        if failed_at == 1 {
+            h.complete(WriteOutcome::Succeeded);
+        }
+        h.complete(WriteOutcome::Failed);
+        assert_eq!(h.run().stage, Stage::HumanReview);
+        assert_eq!(h.run().rounds.human, 0);
+        assert_eq!(h.run().candidate, Some(sha("c1")));
+        assert!(h.run().reviews.is_empty());
+        assert_eq!(h.run().rest, Some(Rest::Stopped(Stop::WriteFailed)));
+    }
 }
 
 /// ORCH-9: a title or a body changed after the pull request is ready is

@@ -1065,7 +1065,7 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
         };
         // 11.3: `src/new.rs` draws no rule; verify passes, and the run
         // stands at `publish` (11.2).
-        assert_eq!(stage, Stage::Ready);
+        assert_eq!(stage, Stage::HumanReview);
         assert_eq!(*flags, Some(Vec::new()));
         assert_eq!(*seq, 1);
         assert_eq!(summary, "Did the thing.");
@@ -1212,7 +1212,7 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
         assert_eq!(spend[0].activity, activity(0));
         assert_eq!(spend[0].usage.input_tokens, 100);
         let run = store.run(RUN).unwrap().unwrap();
-        assert_eq!(run.stage, Stage::Ready);
+        assert_eq!(run.stage, Stage::HumanReview);
         assert_eq!(run.hit, None);
         assert_eq!(run.spend.input_tokens, 100);
         assert_eq!(run.feedback, None);
@@ -1276,7 +1276,9 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
             "(stage execution 1)".to_owned(),
             "passed".to_owned(),
             "Every required check is satisfied".to_owned(),
-            "`ready`".to_owned(),
+            "the pull request is ready for review".to_owned(),
+            "review is requested from sapientpants".to_owned(),
+            "`human_review`".to_owned(),
             "the draft pull request #2 is created".to_owned(),
             format!("pull request: https://github.com/{SCRATCH}/pull/2"),
             format!("tree: {}", tree.0),
@@ -1297,7 +1299,7 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
         let json = json(&report);
         assert_eq!(json["ok"], true);
         assert_eq!(json["outcome"], "published");
-        assert_eq!(json["stage"], "ready");
+        assert_eq!(json["stage"], "human_review");
         assert_eq!(json["checks"]["conclusion"], "satisfied");
         assert_eq!(json["checks"]["required"][0]["name"], "test");
         assert_eq!(json["checks"]["required"][0]["state"], "satisfied");
@@ -1345,23 +1347,25 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
         assert_eq!(ended["outcome"], "succeeded");
         assert_eq!(ended["stage"], "capture");
         // 5.4, GH-4: one status comment, edited in place at the start of
-        // each stage, `ci` and `ready` among them, whose marker holds the
-        // pull request and the head from the transition to `ci` on.
+        // each stage, `ci`, `ready` and `human_review` among them, whose
+        // marker holds the pull request and the head from the transition to
+        // `ci` on.
         let (body, marker) = status_comment(&world, number);
-        assert_eq!(marker.stage, "ready");
+        assert_eq!(marker.stage, "human_review");
         assert_eq!(marker.pr, Some(2));
         assert_eq!(marker.head_sha.as_deref(), Some(candidate.0.as_str()));
         assert_eq!(marker.run_id, run::run_id_text(RUN));
         assert_eq!(marker.rounds.verify, 0);
-        assert!(body.contains("| Stage | `ready` |"), "{body}");
+        assert!(body.contains("| Stage | `human_review` |"), "{body}");
         assert!(body.contains("pull/2/checks"), "{body}");
         assert!(
             body.contains("| Enforcement mode | factory-enforced |"),
             "{body}"
         );
         assert!(!body.contains("Last error"), "{body}");
-        // implement, capture, integrity, verify, publish, ci and ready.
-        assert_eq!(status_edits(&world), 7);
+        // implement, capture, integrity, verify, publish, ci, ready and
+        // human_review.
+        assert_eq!(status_edits(&world), 8);
         assert_eq!(
             store.run(RUN).unwrap().unwrap().status_comment,
             Some(world.fake.comments(SCRATCH, number)[0].id)
@@ -2404,7 +2408,7 @@ fn killed_during_capture_the_next_run_reaps_it_and_captures_again() {
         ));
         assert_eq!(
             writes(&world),
-            [written.clone(), published_writes(2)].concat()
+            [written.clone(), published_writes(2), ready_writes(1, 2)].concat()
         );
     });
 }
@@ -2941,7 +2945,7 @@ fn a_flag_goes_into_the_journal_with_its_listing_and_the_run_goes_on() {
         else {
             panic!("{:?}\n{}", report.outcome, report.text());
         };
-        assert_eq!(stage, Stage::Ready);
+        assert_eq!(stage, Stage::HumanReview);
         assert_eq!(flags.len(), 2, "{flags:?}");
         assert_eq!(flags[0].rule, "protected path");
         // VAL-5f: the link with its target, and nothing left out.
@@ -2982,7 +2986,7 @@ fn a_flag_goes_into_the_journal_with_its_listing_and_the_run_goes_on() {
         assert_eq!(findings[51], "clippy.toml (clippy.toml)");
         assert_eq!(rule["listing"]["left_out"], 1);
         let row = run_row(&world);
-        assert_eq!(row.stage, Stage::Ready);
+        assert_eq!(row.stage, Stage::HumanReview);
         assert!(row.candidate.is_some());
         assert_eq!(row.rounds.verify, 0);
         // VAL-3, VAL-14a: the pull request carries the label of a flag and
@@ -3096,7 +3100,7 @@ fn a_new_dependency_and_a_named_build_script_are_flagged_with_their_reasons() {
         else {
             panic!("{:?}\n{}", report.outcome, report.text());
         };
-        assert_eq!(stage, Stage::Ready);
+        assert_eq!(stage, Stage::HumanReview);
         let rules: Vec<&str> = flags.iter().map(|flag| flag.rule).collect();
         assert_eq!(
             rules,
@@ -3385,7 +3389,7 @@ fn killed_during_verify_the_next_run_reaps_it_and_verifies_on_a_new_export() {
         assert_eq!(report.reaped.len(), 1, "{}", report.text());
         assert_eq!(report.reaped[0].activity, activity(2));
         let (run::Verified { seq, export, .. }, stage) = verified(&report);
-        assert_eq!(stage, Stage::Ready);
+        assert_eq!(stage, Stage::HumanReview);
         assert_eq!(*seq, 3);
         assert_eq!(*export, dirs.exec().join("3/export"));
         assert!(export.join("src/new.rs").exists());
@@ -3396,7 +3400,7 @@ fn killed_during_verify_the_next_run_reaps_it_and_verifies_on_a_new_export() {
         assert_eq!(run_row(&world).rounds.verify, 0);
         assert_eq!(
             writes(&world),
-            [written.clone(), published_writes(2)].concat()
+            [written.clone(), published_writes(2), ready_writes(1, 2)].concat()
         );
     });
 }
@@ -3655,11 +3659,21 @@ fn writes(world: &World) -> Vec<String> {
         .fake
         .requests()
         .into_iter()
-        .filter(|request| request.method != "GET" && request.path != "/graphql")
+        .filter(|request| request.method != "GET" && !is_query(request))
         .filter(|request| !request.path.ends_with("/access_tokens"))
         .filter(|request| !is_status_edit(request))
         .map(|request| format!("{} {}", request.method, request.path))
         .collect()
+}
+
+/// Whether `request` is a GraphQL query, which reads, and no mutation.
+fn is_query(request: &factory_testkit::fake_github::Recorded) -> bool {
+    request.path == "/graphql"
+        && !request.body.as_ref().is_some_and(|body| {
+            body["query"]
+                .as_str()
+                .is_some_and(|query| query.trim_start().starts_with("mutation"))
+        })
 }
 
 /// Whether `request` edits a comment in place: through M1b only the status
@@ -3696,6 +3710,19 @@ fn status_comment(world: &World, number: u64) -> (String, Marker) {
 /// The REST writes of a publish that creates the pull request `pull`, after
 /// the push, which goes to the bare repository (19.4): the create, the
 /// label of 5.6, and the create of the three factory checks (5.5).
+/// The writes of `ready` for the issue `issue` and its pull request
+/// `pull`, in the order of 7.3: the manifest, the mark of ready, the label
+/// of 7.2 and the review request (4.2).
+fn ready_writes(issue: u64, pull: u64) -> Vec<String> {
+    vec![
+        format!("PATCH /repos/{SCRATCH}/pulls/{pull}"),
+        "POST /graphql".to_owned(),
+        format!("POST /repos/{SCRATCH}/issues/{issue}/labels"),
+        format!("DELETE /repos/{SCRATCH}/issues/{issue}/labels/state%3Ain-progress"),
+        format!("POST /repos/{SCRATCH}/pulls/{pull}/requested_reviewers"),
+    ]
+}
+
 fn published_writes(pull: u64) -> Vec<String> {
     vec![
         format!("POST /repos/{SCRATCH}/pulls"),
@@ -4372,7 +4399,7 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
         else {
             panic!("{:?}\n{}", report.outcome, report.text());
         };
-        assert_eq!(*stage, Stage::Ready);
+        assert_eq!(*stage, Stage::HumanReview);
         assert_eq!(report.exit_code(), ExitCode::SUCCESS);
         let candidate = &verified.candidate;
         let branch = work_branch(number);
@@ -4386,7 +4413,8 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
         assert_eq!(pulls.len(), 1, "{pulls:?}");
         let pull = &pulls[0];
         assert_eq!(pull.number, published.pull_request);
-        assert!(pull.draft, "{pull:?}");
+        // A draft at the publish, and ready once every gate passed (VAL-14).
+        assert!(!pull.draft, "{pull:?}");
         assert_eq!(pull.head, branch);
         assert_eq!(pull.base, "main");
         assert_eq!(pull.title, "Do the thing");
@@ -4433,7 +4461,7 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
         assert!(!body.contains("may collapse"), "{body}");
         // ORCH-6: the row holds the head pushed and the pull request.
         let row = run_row(&world);
-        assert_eq!(row.stage, Stage::Ready);
+        assert_eq!(row.stage, Stage::HumanReview);
         assert_eq!(row.pull_request, Some(pull.number));
         assert_eq!(row.pushed_head.as_ref(), Some(candidate));
         // ORCH-7: each write has its result event, in the order asked.
@@ -4443,14 +4471,17 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
             .map(|(_, detail)| detail)
             .filter(|detail| detail["write"] == "push" || detail["write"] == "upsert_pull_request")
             .collect();
-        assert_eq!(completed.len(), 2, "{completed:?}");
+        // The third is the manifest of `ready` (7.3).
+        assert_eq!(completed.len(), 3, "{completed:?}");
+        assert_eq!(completed[2]["write"], "upsert_pull_request");
+        assert_eq!(completed[2]["head"], candidate.0.as_str());
         assert_eq!(completed[0]["write"], "push");
         assert_eq!(completed[0]["outcome"], "succeeded");
         assert_eq!(completed[0]["from"], world.head.as_str());
         assert_eq!(completed[1]["created"], true);
         assert_eq!(completed[1]["labels"], json!(["factory:origin"]));
         // 9.4, ORCH-7: the three checks after the pull request, each with
-        // its result event.
+        // its result event; then the writes of `ready`, in the order of 7.3.
         let order: Vec<Value> = events(&world)
             .into_iter()
             .filter(|(kind, detail)| kind == "write_completed" && detail["effect"].is_u64())
@@ -4465,7 +4496,11 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
                 "upsert_pull_request",
                 "report_check",
                 "report_check",
-                "report_check"
+                "report_check",
+                "upsert_pull_request",
+                "mark_ready",
+                "set_state",
+                "request_review"
             ])
             .as_array()
             .unwrap()
@@ -4553,8 +4588,9 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
         assert!(!published.now);
         assert_eq!(published.pull_request, pull.number);
         assert_eq!(again.exit_code(), ExitCode::SUCCESS);
+        // ORCH-12: it waits for no review.
         assert!(
-            again.text().contains("is published already"),
+            again.text().contains("is ready for review"),
             "{}",
             again.text()
         );
@@ -4688,7 +4724,7 @@ fn the_ci_wait_ends_at_its_timeout_with_a_check_missing_and_again_from_the_start
         world.sync_clocks();
         let last = world.run(&config, number).await;
         let (stage, wait) = wait_of(&last);
-        assert_eq!(stage, Stage::Ready);
+        assert_eq!(stage, Stage::HumanReview);
         assert_eq!(wait.ended, CiConclusion::Green);
         assert_eq!(wait.polls, 1);
         assert_eq!(
@@ -4697,12 +4733,13 @@ fn the_ci_wait_ends_at_its_timeout_with_a_check_missing_and_again_from_the_start
         );
         assert_eq!(last.exit_code(), ExitCode::SUCCESS);
         assert_eq!(json(&last)["outcome"], "published");
-        assert_eq!(run_row(&world).stage, Stage::Ready);
-        // GH-4: at `ci`, and at `ready`. Nothing else is written.
-        assert_eq!(status_edits(&world), edits + 2);
-        assert_eq!(writes(&world), written);
+        assert_eq!(run_row(&world).stage, Stage::HumanReview);
+        // GH-4: at `ci`, at `ready` and at `human_review`, and the writes
+        // of `ready` (7.3).
+        assert_eq!(status_edits(&world), edits + 3);
+        assert_eq!(writes(&world), [written, ready_writes(number, 2)].concat());
         let (body, marker) = status_comment(&world, number);
-        assert_eq!(marker.stage, "ready");
+        assert_eq!(marker.stage, "human_review");
         assert!(!body.contains("Last error"), "{body}");
     });
 }
@@ -4880,7 +4917,7 @@ fn a_red_check_returns_to_implement_and_the_next_round_publishes_to_the_same_pul
         let next = world.run(&config, number).await;
 
         let (stage, wait) = wait_of(&next);
-        assert_eq!(stage, Stage::Ready, "{}", next.text());
+        assert_eq!(stage, Stage::HumanReview, "{}", next.text());
         assert_eq!(wait.ended, CiConclusion::Green);
         let second = wait.head.clone();
         assert_ne!(second, head);
@@ -4913,7 +4950,7 @@ fn a_red_check_returns_to_implement_and_the_next_round_publishes_to_the_same_pul
             .collect();
         assert_eq!(checks.len(), 3, "{checks:?}");
         let row = run_row(&world);
-        assert_eq!(row.stage, Stage::Ready);
+        assert_eq!(row.stage, Stage::HumanReview);
         assert_eq!(row.rounds.ci, 1);
         assert_eq!(row.pushed_head.as_ref(), Some(&second));
     });
@@ -5184,7 +5221,7 @@ fn interrupted_during_the_wait_the_next_run_waits_once_more() {
         world.sync_clocks();
         let last = world.run(&config, number).await;
         let (stage, wait) = wait_of(&last);
-        assert_eq!(stage, Stage::Ready);
+        assert_eq!(stage, Stage::HumanReview);
         assert_eq!(wait.polls, 1);
     });
 }
@@ -5236,7 +5273,7 @@ fn killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request() {
             );
             assert_eq!(published.created, !made_before, "{failpoint}");
             let row = run_row(&world);
-            assert_eq!(row.stage, Stage::Ready, "{failpoint}");
+            assert_eq!(row.stage, Stage::HumanReview, "{failpoint}");
             let candidate = row.candidate.unwrap().sha;
             assert_eq!(
                 world.fake.branch(SCRATCH, &work_branch(number)),
@@ -5262,9 +5299,10 @@ fn killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request() {
                 1,
                 "{failpoint}"
             );
+            // The body is written again at a replay, and once at `ready`.
             assert_eq!(
                 requests_to(&world, "PATCH", &format!("/pulls/{}", pulls[0].number)),
-                usize::from(made_before),
+                usize::from(made_before) + 1,
                 "{failpoint}"
             );
             // 8.5, ORCH-7: one check of each name on the head; a check that
@@ -5420,6 +5458,279 @@ fn a_foreign_commit_on_the_work_branch_stops_the_push() {
 
 /// A run of the issue of a new world `tag` that published, with the number
 /// of the issue and that of its pull request.
+/// How many GraphQL mutations `markPullRequestReadyForReview` reached
+/// `fake-github`.
+fn marks_of_ready(world: &World) -> usize {
+    world
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            request.path == "/graphql"
+                && request.body.as_ref().is_some_and(|body| {
+                    body["query"]
+                        .as_str()
+                        .is_some_and(|query| query.contains("markPullRequestReadyForReview"))
+                })
+        })
+        .count()
+}
+
+/// The changes of the label `label` of the issue `number`.
+fn changes_of(world: &World, number: u64, label: &str) -> Vec<bool> {
+    world
+        .fake
+        .label_changes(SCRATCH, number)
+        .into_iter()
+        .filter(|change| change.label == label)
+        .map(|change| change.added)
+        .collect()
+}
+
+/// What a run that `ready` left in `human_review` shows on GitHub: a pull
+/// request that is no draft, whose body is the manifest of the head with CI
+/// among its gates, whose review is requested once from the approver; an
+/// issue with `state:in-review` added once and `state:in-progress` removed
+/// once; one mark of ready (VAL-14, 7.2, 4.2, 11.6, ORCH-7).
+fn assert_ready(world: &World, number: u64, what: &str) {
+    let pulls = world.fake.pull_requests(SCRATCH);
+    assert_eq!(pulls.len(), 1, "{what}: {pulls:?}");
+    let pull = &pulls[0];
+    assert!(!pull.draft, "{what}: {pull:?}");
+    assert_eq!(pull.requested, ["sapientpants"], "{what}");
+    assert!(
+        pull.body.starts_with("## Outcome\n"),
+        "{what}: {}",
+        pull.body
+    );
+    assert!(
+        pull.body
+            .contains("| CI | passed, every required check satisfied on the head |\n"),
+        "{what}: {}",
+        pull.body
+    );
+    assert!(pull.body.contains(&format!("Closes #{number}\n")), "{what}");
+    let labels = world.fake.issue_labels(SCRATCH, number);
+    assert!(
+        labels.contains(&"state:in-review".to_owned()),
+        "{what}: {labels:?}"
+    );
+    assert!(
+        !labels.contains(&"state:in-progress".to_owned()),
+        "{what}: {labels:?}"
+    );
+    assert_eq!(
+        changes_of(world, number, "state:in-review"),
+        [true],
+        "{what}"
+    );
+    // Added at the claim, and removed once at `ready`.
+    assert_eq!(
+        changes_of(world, number, "state:in-progress"),
+        [true, false],
+        "{what}"
+    );
+    assert_eq!(marks_of_ready(world), 1, "{what}");
+    assert_eq!(
+        requests_to(
+            world,
+            "POST",
+            &format!("/pulls/{}/requested_reviewers", pull.number)
+        ),
+        1,
+        "{what}"
+    );
+    let row = run_row(world);
+    assert_eq!(row.stage, Stage::HumanReview, "{what}");
+    assert_eq!(
+        status_comment(world, number).1.stage,
+        "human_review",
+        "{what}"
+    );
+}
+
+/// 7.3, VAL-14, 4.2, ORCH-12: once every required check is satisfied on
+/// the head, `sf run` writes the manifest, marks the pull request ready,
+/// moves the issue to `state:in-review` and requests the review from the
+/// approver; the run enters `human_review`, and `sf run` reports that the
+/// pull request is ready for review and exits with 0.
+fn satisfied_checks_make_the_pull_request_ready_for_review() {
+    within(async {
+        let world = World::new("ready", &[ADD_FILE]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+
+        let report = world.run(&world.config(""), number).await;
+
+        let Outcome::Published {
+            stage, published, ..
+        } = &report.outcome
+        else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(*stage, Stage::HumanReview);
+        assert_eq!(published.reviewer.as_deref(), Some("sapientpants"));
+        assert_eq!(report.exit_code(), ExitCode::SUCCESS);
+        let text = report.text();
+        assert!(text.contains("is ready for review"), "{text}");
+        assert!(
+            text.contains("review is requested from sapientpants"),
+            "{text}"
+        );
+        assert!(text.contains("`sf run` waits for no review"), "{text}");
+        let json = json(&report);
+        assert_eq!(json["stage"], "human_review");
+        assert_eq!(json["reviewer"], "sapientpants");
+        assert_ready(&world, number, "ready");
+        // ORCH-7: the event of the conclusion with the row at `ready`, then
+        // the result of each write of `ready`.
+        let after: Vec<String> = events(&world)
+            .into_iter()
+            .skip_while(|(kind, _)| kind != "checks_concluded")
+            .map(|(kind, detail)| match kind.as_str() {
+                "write_completed" => detail["write"].as_str().unwrap().to_owned(),
+                _ => kind,
+            })
+            .collect();
+        assert_eq!(
+            after,
+            [
+                "checks_concluded",
+                "update_status_comment",
+                "upsert_pull_request",
+                "mark_ready",
+                "set_state",
+                "request_review",
+                "update_status_comment",
+            ]
+        );
+    });
+}
+
+/// ORCH-7, 8.5, 19.4: killed with SIGKILL after each write of `ready`, the
+/// run keeps `ready`, and the next `sf run` makes the stage again: GitHub
+/// holds no second mark of ready, review request or label change. Killed
+/// after the row reached `human_review` and before its status comment, the
+/// next `sf run` writes that comment.
+fn killed_after_each_write_of_ready_the_next_run_requests_and_labels_once() {
+    for (tag, failpoint) in [
+        ("kr-0", "checks-concluded"),
+        ("kr-1", "ready-manifest"),
+        ("kr-2", "ready-mark"),
+        ("kr-3", "ready-add-label"),
+        ("kr-4", "ready-remove-label"),
+        ("kr-5", "ready-request-review"),
+        ("kr-6", "committed-request_review"),
+    ] {
+        within(async {
+            let world = World::new(tag, &[ADD_FILE]);
+            let number = world.approved();
+            world.script(&[echo(), result(&implemented("success", &[]))]);
+            world.for_sf_run(number);
+
+            let status = world.sf_run_process(Some(failpoint)).await;
+
+            assert_eq!(
+                std::os::unix::process::ExitStatusExt::signal(&status),
+                Some(9),
+                "{failpoint}: {status:?}"
+            );
+            // ORCH-7: the row leaves `ready` once every write has its result;
+            // the status comment of `human_review` comes after.
+            let left = if failpoint == "committed-request_review" {
+                Stage::HumanReview
+            } else {
+                Stage::Ready
+            };
+            assert_eq!(run_row(&world).stage, left, "{failpoint}");
+            let reads = requests_to(&world, "GET", "/check-runs");
+
+            let report = world.run(&world.config(""), number).await;
+
+            let Outcome::Published { stage, .. } = &report.outcome else {
+                panic!("{failpoint}: {:?}\n{}", report.outcome, report.text());
+            };
+            assert_eq!(*stage, Stage::HumanReview, "{failpoint}");
+            // At `ready` the check runs are read once, for VAL-14, and no
+            // wait follows; at `human_review` they are not read (ORCH-12).
+            assert_eq!(
+                requests_to(&world, "GET", "/check-runs") - reads,
+                usize::from(left == Stage::Ready),
+                "{failpoint}"
+            );
+            assert_eq!(report.exit_code(), ExitCode::SUCCESS, "{failpoint}");
+            assert_ready(&world, number, failpoint);
+        });
+    }
+}
+
+/// VAL-14: a factory check that is not satisfied on the head, though the
+/// required CI checks are, or a criterion that is not `manual` and did not
+/// pass, keeps the pull request a draft: `sf run` ends with the reason,
+/// nothing of `ready` but the manifest is written to GitHub, and the run
+/// keeps `ready`.
+fn a_head_that_val14_does_not_admit_keeps_the_pull_request_a_draft() {
+    for criterion in [false, true] {
+        within(async {
+            let world = World::new(&format!("val14-{criterion}"), &[ADD_FILE]);
+            let number = world.approved();
+            world.script(&[echo(), result(&implemented("success", &[]))]);
+            world.for_sf_run(number);
+            let status = world.sf_run_process(Some("checks-concluded")).await;
+            assert_eq!(
+                std::os::unix::process::ExitStatusExt::signal(&status),
+                Some(9),
+                "{status:?}"
+            );
+            let reason = if criterion {
+                // The result of the session, as if a criterion were not met.
+                let file = world.run_dir().root.join("stages/0-implement.json");
+                let mut result: Value =
+                    serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+                result["criteria"][0]["state"] = json!("not_met");
+                std::fs::write(&file, result.to_string()).unwrap();
+                "a criterion that is not `manual` did not pass"
+            } else {
+                // A newer run of `factory/verify` of the factory's App, red.
+                let head = run_row(&world).pushed_head.unwrap();
+                world.fake.add_check_run(
+                    SCRATCH,
+                    &head.0,
+                    CheckRun {
+                        name: "factory/verify",
+                        app_id: APP,
+                        status: "completed",
+                        conclusion: Some("failure"),
+                    },
+                );
+                "`factory/verify` is red, `failure`"
+            };
+            let written = writes(&world);
+
+            let report = world.run(&world.config(""), number).await;
+
+            let Outcome::Failed(why) = &report.outcome else {
+                panic!("{:?}\n{}", report.outcome, report.text());
+            };
+            assert!(why.contains("is not marked ready"), "{why}");
+            assert!(why.contains(reason), "{why}");
+            assert!(why.contains("VAL-14"), "{why}");
+            assert_ne!(report.exit_code(), ExitCode::SUCCESS);
+            let pulls = world.fake.pull_requests(SCRATCH);
+            assert!(pulls[0].draft, "{pulls:?}");
+            assert!(pulls[0].requested.is_empty(), "{pulls:?}");
+            assert_eq!(marks_of_ready(&world), 0);
+            assert!(changes_of(&world, number, "state:in-review").is_empty());
+            // The manifest alone was written again before the mark.
+            assert_eq!(
+                writes(&world),
+                [written, vec![format!("PATCH /repos/{SCRATCH}/pulls/2")]].concat()
+            );
+            assert_eq!(run_row(&world).stage, Stage::Ready);
+        });
+    }
+}
+
 async fn published(tag: &str) -> (World, u64, u64) {
     let world = World::new(tag, &[ADD_FILE]);
     let number = world.approved();
@@ -5514,7 +5825,8 @@ fn a_merged_pull_request_finishes_the_run_with_its_final_status_comment() {
 }
 
 /// 7.7, ORCH-9: a closed issue cancels a published run. The cancel closes
-/// the pull request and takes `state:in-progress` from the issue, each once
+/// the pull request and takes from the issue the state label that the run
+/// had set, `state:in-review` for a run in `human_review`, each once
 /// also where `sf run` was killed after either and run again (ORCH-7).
 fn a_cancel_closes_the_pull_request_and_takes_the_state_label() {
     for failpoint in [None, Some("close-pull-request"), Some("remove-state-label")] {
@@ -5560,11 +5872,12 @@ fn a_cancel_closes_the_pull_request_and_takes_the_state_label() {
                 "{failpoint:?}"
             );
             if failpoint != Some("remove-state-label") {
-                assert_eq!(removed, &["state:in-progress".to_owned()]);
+                assert_eq!(removed, &["state:in-review".to_owned()]);
             }
+            // The manifest of `ready`, and the close.
             assert_eq!(
                 requests_to(&world, "PATCH", &format!("/pulls/{pull}")),
-                1,
+                2,
                 "{failpoint:?}"
             );
             assert_eq!(
@@ -5574,7 +5887,7 @@ fn a_cancel_closes_the_pull_request_and_takes_the_state_label() {
             );
             let row = run_row(&world);
             assert_eq!(row.status, factory_core::engine::RunStatus::Cancelled);
-            assert_eq!(row.stage, Stage::Ready);
+            assert_eq!(row.stage, Stage::HumanReview);
             let text = report.text();
             assert!(
                 text.contains(&format!("closed: pull request #{pull}")),
@@ -5613,11 +5926,11 @@ fn a_pull_request_closed_without_a_merge_stops_the_run() {
         let Outcome::Found { stage, found, .. } = &report.outcome else {
             panic!("{:?}\n{}", report.outcome, report.text());
         };
-        assert_eq!(*stage, Stage::Ready);
+        assert_eq!(*stage, Stage::HumanReview);
         assert_eq!(found, &run::Found::PullRequestClosed { number: pull });
         assert_eq!(report.exit_code(), ExitCode::FAILURE);
         assert_eq!(writes(&world), written);
-        assert_eq!(run_row(&world).stage, Stage::Ready);
+        assert_eq!(run_row(&world).stage, Stage::HumanReview);
     });
 }
 
@@ -6048,7 +6361,7 @@ fn killed_during_implement_leaves_no_worker_and_the_next_run_reaps_it() {
         // `fake-github` holds nothing new (19.4).
         assert_eq!(
             writes(&world),
-            [written.clone(), published_writes(2)].concat()
+            [written.clone(), published_writes(2), ready_writes(1, 2)].concat()
         );
     });
 }
@@ -6189,7 +6502,7 @@ mod linux {
             else {
                 panic!("{:?}\n{}", report.outcome, report.text());
             };
-            assert_eq!(stage, Stage::Ready);
+            assert_eq!(stage, Stage::HumanReview);
             assert_eq!(session.denied, 0);
             let dirs = world.run_dir();
             assert_eq!(git(&dirs.workspace(), &["rev-parse", "HEAD"]), world.head);
@@ -6300,6 +6613,18 @@ const TESTS: &[(&str, fn())] = &[
     (
         "killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request",
         killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request,
+    ),
+    (
+        "satisfied_checks_make_the_pull_request_ready_for_review",
+        satisfied_checks_make_the_pull_request_ready_for_review,
+    ),
+    (
+        "killed_after_each_write_of_ready_the_next_run_requests_and_labels_once",
+        killed_after_each_write_of_ready_the_next_run_requests_and_labels_once,
+    ),
+    (
+        "a_head_that_val14_does_not_admit_keeps_the_pull_request_a_draft",
+        a_head_that_val14_does_not_admit_keeps_the_pull_request_a_draft,
     ),
     (
         "a_value_in_a_verify_command_stops_the_write_of_its_check",

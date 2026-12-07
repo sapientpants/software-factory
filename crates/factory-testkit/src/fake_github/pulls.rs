@@ -1,9 +1,16 @@
 //! The pull requests of `fake-github`, as GitHub documents the calls of
-//! publish (9.4) and of the read and the cancel of ORCH-9: `GET
-//! /repos/{o}/{r}/pulls` with `head` and `state`, `POST
-//! /repos/{o}/{r}/pulls`, `GET` and `PATCH /repos/{o}/{r}/pulls/{n}`, and
-//! `GET /repos/{o}/{r}/pulls/{n}/reviews`. No probe wrote or read a pull
-//! request, so none of the answers was observed.
+//! publish (9.4), of the read and the cancel of ORCH-9 and of `ready`
+//! (7.3): `GET /repos/{o}/{r}/pulls` with `head` and `state`, `POST
+//! /repos/{o}/{r}/pulls`, `GET` and `PATCH /repos/{o}/{r}/pulls/{n}`, `GET
+//! /repos/{o}/{r}/pulls/{n}/reviews`, `GET` and `POST
+//! /repos/{o}/{r}/pulls/{n}/requested_reviewers`, and the GraphQL mutation
+//! `markPullRequestReadyForReview` by the node id of a pull request. No
+//! probe wrote or read a pull request, so none of the answers was observed.
+//!
+//! A review is requested from an account with a role on the repository
+//! alone, the collaborators that GitHub documents; any other gets a `422`.
+//! A review that an account submits takes it off the requested reviewers,
+//! as GitHub documents.
 //!
 //! A pull request is an issue too, with the number of that issue: its
 //! labels are read and changed with the calls of an issue's labels. A
@@ -49,7 +56,12 @@ pub(super) struct Pull {
     /// branch is gone.
     last_head: Option<String>,
     reviews: Vec<Review>,
+    /// The logins that a review is requested from.
+    requested: Vec<String>,
 }
+
+/// The prefix of the node id of a pull request; the number follows it.
+pub(super) const PULL_NODE: &str = "PR_kwDOfake";
 
 impl Pull {
     /// The head that GitHub gives: the branch's while it is open.
@@ -83,6 +95,8 @@ pub struct PullRequest {
     /// The labels of its issue.
     pub labels: Vec<String>,
     pub state: PullState,
+    /// The logins that a review is requested from.
+    pub requested: Vec<String>,
 }
 
 /// Every pull request of `repository`, by its number.
@@ -103,6 +117,7 @@ pub(super) fn listed(repository: &Repository) -> Vec<PullRequest> {
                 .map(|issue| issue.labels().to_vec())
                 .unwrap_or_default(),
             state: pull.state,
+            requested: pull.requested.clone(),
         })
         .collect()
 }
@@ -117,6 +132,7 @@ fn json(name: &str, number: u64, pull: &Pull, head_sha: Option<&str>) -> Value {
     };
     json!({
         "number": number,
+        "node_id": format!("{PULL_NODE}{number}"),
         "html_url": format!("https://github.com/{name}/pull/{number}"),
         "state": state,
         "merged": pull.state == PullState::Merged,
@@ -249,6 +265,7 @@ pub(super) fn change(
             Vec::new()
         }
         PullChange::Review(user, state) => {
+            pull.requested.retain(|login| *login != user.rest_login());
             pull.reviews.push(Review {
                 id,
                 user: user.clone(),
@@ -325,6 +342,7 @@ pub(super) fn create(
         state: PullState::Open,
         last_head: None,
         reviews: Vec::new(),
+        requested: Vec::new(),
     };
     let answer = json(name, number, &pull, repository.git.head(head).as_deref());
     repository.pulls.insert(number, pull);
@@ -376,4 +394,110 @@ pub(super) fn update(
             (StatusCode::OK, json(name, number, pull, sha.as_deref()))
         },
     )
+}
+
+/// `GET /repos/{o}/{r}/pulls/{n}/requested_reviewers`: the accounts that a
+/// review is requested from, and no team, as GitHub documents it.
+pub(super) fn requested(
+    repository: &Repository,
+    accounts: &std::collections::BTreeMap<String, Actor>,
+    number: &str,
+) -> (StatusCode, Value) {
+    let Some(pull) = number
+        .parse::<u64>()
+        .ok()
+        .and_then(|number| repository.pulls.get(&number))
+    else {
+        return error(StatusCode::NOT_FOUND, "Not Found");
+    };
+    let users: Vec<Value> = pull
+        .requested
+        .iter()
+        .map(|login| {
+            accounts
+                .get(login)
+                .map_or_else(|| json!({ "login": login }), Actor::rest)
+        })
+        .collect();
+    (StatusCode::OK, json!({ "users": users, "teams": [] }))
+}
+
+/// `POST /repos/{o}/{r}/pulls/{n}/requested_reviewers`: each login of
+/// `reviewers` is requested where it is not already, and the pull request
+/// is the answer, with `201`. A login with no role on the repository gets
+/// the `422` that GitHub documents, and nothing is requested.
+pub(super) fn request(
+    state: &mut State,
+    name: &str,
+    number: &str,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let Ok(number) = number.parse::<u64>() else {
+        return error(StatusCode::NOT_FOUND, "Not Found");
+    };
+    let logins: Vec<String> = body
+        .and_then(|body| body.get("reviewers"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let repository = state.repository(name);
+    if !repository.pulls.contains_key(&number) {
+        return error(StatusCode::NOT_FOUND, "Not Found");
+    }
+    if logins.is_empty()
+        || logins
+            .iter()
+            .any(|login| !repository.roles.contains_key(login))
+    {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Reviews may only be requested from collaborators. One or more of the users or \
+             teams you specified is not a collaborator of the repository.",
+        );
+    }
+    let sha = repository
+        .pulls
+        .get(&number)
+        .and_then(|pull| pull.head_sha(repository));
+    let Some(pull) = repository.pulls.get_mut(&number) else {
+        return error(StatusCode::NOT_FOUND, "Not Found");
+    };
+    for login in logins {
+        if !pull.requested.contains(&login) {
+            pull.requested.push(login);
+        }
+    }
+    (
+        StatusCode::CREATED,
+        json(name, number, pull, sha.as_deref()),
+    )
+}
+
+/// The mutation `markPullRequestReadyForReview` on the pull request whose
+/// node id is `id` in a repository of `names`: it is a draft no longer. The
+/// number of the pull request and whether it is still a draft, where there
+/// is one; the repository must be one that `writes` lets the caller write
+/// pull requests to.
+pub(super) fn mark_ready(
+    state: &mut State,
+    names: &[String],
+    id: &str,
+    writes: impl Fn(&State, &str) -> bool,
+) -> Option<Result<(u64, bool), ()>> {
+    let number = id.strip_prefix(PULL_NODE)?.parse::<u64>().ok()?;
+    let name = names.iter().find(|name| {
+        state
+            .repositories
+            .get(*name)
+            .is_some_and(|repository| repository.pulls.contains_key(&number))
+    })?;
+    if !writes(state, name) {
+        return Some(Err(()));
+    }
+    let pull = state.repository(name).pulls.get_mut(&number)?;
+    pull.draft = false;
+    Some(Ok((number, pull.draft)))
 }

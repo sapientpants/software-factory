@@ -936,3 +936,126 @@ async fn a_refusal_after_a_count_lets_that_many_requests_pass_first() {
         ]
     );
 }
+
+/// The requested reviewers of a pull request, as the table says: listed as
+/// `users` with no `teams`; a request adds each login once, needs the
+/// permission to write, and is refused for a login with no role, for none,
+/// and for a pull request that is not there; a review takes its author off
+/// the list and leaves the others.
+#[tokio::test]
+async fn a_review_is_requested_once_from_a_collaborator_and_a_review_takes_it_off() {
+    let world = world().await;
+    let operator = Actor::user("sapientpants", 305_936);
+    let other = Actor::user("someone", 42);
+    world.fake.set_role(SCRATCH, &operator, "admin");
+    world.fake.set_role(SCRATCH, &other, "write");
+    let number = draft(&world, "The body.").await;
+    let reader = world.token(&[("pull_requests", "read")]).await;
+    let writer = world.token(&[("pull_requests", "write")]).await;
+    let path = format!("/repos/{SCRATCH}/pulls/{number}/requested_reviewers");
+    let listed = |world: &World| world.fake.pull_requests(SCRATCH)[0].requested.clone();
+    let request = |logins: Value| json!({ "reviewers": logins });
+
+    let none = body(&world.send(Request::get(path.clone(), reader.clone())).await);
+    assert_eq!(none, json!({ "users": [], "teams": [] }));
+
+    let refused_read = world
+        .send(Request::post(
+            path.clone(),
+            reader.clone(),
+            request(json!(["sapientpants"])),
+        ))
+        .await;
+    assert_eq!(refused_read.status, StatusCode::FORBIDDEN);
+    for logins in [
+        json!([]),
+        json!(["stranger"]),
+        json!(["sapientpants", "stranger"]),
+    ] {
+        let refused = world
+            .send(Request::post(
+                path.clone(),
+                writer.clone(),
+                request(logins.clone()),
+            ))
+            .await;
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{logins}");
+    }
+    assert!(listed(&world).is_empty());
+    let gone = format!("/repos/{SCRATCH}/pulls/999/requested_reviewers");
+    let missing = world
+        .send(Request::post(
+            gone,
+            writer.clone(),
+            request(json!(["sapientpants"])),
+        ))
+        .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+
+    for _ in 0..2 {
+        let made = world
+            .send(Request::post(
+                path.clone(),
+                writer.clone(),
+                request(json!(["sapientpants", "someone"])),
+            ))
+            .await;
+        assert_eq!(made.status, StatusCode::CREATED);
+        assert_eq!(body(&made)["number"], number);
+    }
+    assert_eq!(listed(&world), ["sapientpants", "someone"]);
+    let read = body(&world.send(Request::get(path.clone(), reader.clone())).await);
+    assert_eq!(read["users"][0]["login"], "sapientpants");
+    assert_eq!(read["users"][0]["id"], 305_936);
+    assert_eq!(read["users"][1]["login"], "someone");
+
+    world
+        .fake
+        .change_pull_request(SCRATCH, number, PullChange::Review(&operator, "COMMENTED"));
+    assert_eq!(listed(&world), ["someone"]);
+}
+
+/// The mutation `markPullRequestReadyForReview`: a token that may write
+/// pull requests takes the draft of the node id out of draft, and the
+/// answer holds what the mutation selects; a token that may only read is
+/// refused, and a node id that names no pull request is not found.
+#[tokio::test]
+async fn a_draft_is_marked_ready_by_its_node_id() {
+    let world = world().await;
+    let number = draft(&world, "The body.").await;
+    let reader = world.token(&[("pull_requests", "read")]).await;
+    let writer = world.token(&[("pull_requests", "write")]).await;
+    let read = body(
+        &world
+            .send(Request::get(
+                format!("/repos/{SCRATCH}/pulls/{number}"),
+                reader.clone(),
+            ))
+            .await,
+    );
+    assert_eq!(read["draft"], true);
+    let node = read["node_id"].as_str().unwrap().to_owned();
+    let document = "mutation($input: MarkPullRequestReadyForReviewInput!) {
+      markPullRequestReadyForReview(input: $input) { pullRequest { number isDraft } }
+    }";
+    let mark = |id: &str, auth: Auth| {
+        Request::mutation(document, json!({ "input": { "pullRequestId": id } }), auth)
+    };
+
+    let refused = body(&world.send(mark(&node, reader)).await);
+    assert_eq!(refused["errors"][0]["type"], "FORBIDDEN");
+    assert!(world.fake.pull_requests(SCRATCH)[0].draft);
+    let unknown = body(&world.send(mark("PR_kwDOfake999", writer.clone())).await);
+    assert_eq!(unknown["errors"][0]["type"], "NOT_FOUND");
+    let elsewhere = body(&world.send(mark("IC_kwDOfake1", writer.clone())).await);
+    assert_eq!(elsewhere["errors"][0]["type"], "NOT_FOUND");
+
+    let marked = body(&world.send(mark(&node, writer)).await);
+    assert_eq!(
+        marked,
+        json!({ "data": { "markPullRequestReadyForReview": {
+            "pullRequest": { "number": number, "isDraft": false }
+        } } })
+    );
+    assert!(!world.fake.pull_requests(SCRATCH)[0].draft);
+}

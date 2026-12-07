@@ -374,3 +374,140 @@ async fn an_issue_is_read_with_its_state_title_body_and_labels_and_none_of_its_l
     assert!(!read.open);
     assert_eq!(read.body, "");
 }
+
+/// The calls of a request: each `(method, path)` that `w.fake` received.
+fn calls(w: &World) -> Vec<(String, String)> {
+    w.fake
+        .requests()
+        .into_iter()
+        .map(|request| (request.method.to_string(), request.path))
+        .collect()
+}
+
+/// VAL-14, 8.5: a draft is marked ready with the mutation of GraphQL, after
+/// a read that finds it a draft; one that is ready already is not marked
+/// again.
+#[tokio::test]
+async fn a_draft_is_marked_ready_once() {
+    let w = world();
+    let number = draft(&w, 1).await;
+    assert!(w.fake.pull_requests(SCRATCH)[0].draft);
+
+    assert!(w.app.mark_ready(&scratch(), number).await.unwrap());
+    assert!(!w.fake.pull_requests(SCRATCH)[0].draft);
+    assert!(!w.app.mark_ready(&scratch(), number).await.unwrap());
+
+    let mutations = w
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            request.path == "/graphql"
+                && request.body.as_ref().is_some_and(|body| {
+                    body["query"]
+                        .as_str()
+                        .is_some_and(|query| query.contains("markPullRequestReadyForReview"))
+                })
+        })
+        .count();
+    assert_eq!(mutations, 1);
+}
+
+#[tokio::test]
+async fn a_mark_of_ready_of_a_pull_request_that_is_not_there_is_an_error() {
+    let w = world();
+    let marked = w.app.mark_ready(&scratch(), 99).await;
+    assert!(
+        matches!(marked, Err(Error::Status { status, .. }) if status == StatusCode::NOT_FOUND),
+        "{marked:?}"
+    );
+}
+
+/// 4.2, 8.5: a review is requested from the approver after a read of the
+/// requested reviewers and of the reviews, so that a replay requests none a
+/// second time, nor one from an approver who has reviewed the head since.
+#[tokio::test]
+async fn a_review_is_requested_once_from_the_approver() {
+    let w = world();
+    let operator = Actor::user("sapientpants", 305_936);
+    w.fake.set_role(SCRATCH, &operator, "admin");
+    let number = draft(&w, 1).await;
+
+    assert!(
+        w.app
+            .request_review(&scratch(), number, "sapientpants")
+            .await
+            .unwrap()
+    );
+    assert_eq!(w.fake.pull_requests(SCRATCH)[0].requested, ["sapientpants"]);
+    assert!(
+        !w.app
+            .request_review(&scratch(), number, "sapientpants")
+            .await
+            .unwrap()
+    );
+    // GitHub takes a reviewer off the list once they review.
+    w.fake
+        .change_pull_request(SCRATCH, number, PullChange::Review(&operator, "COMMENTED"));
+    assert!(w.fake.pull_requests(SCRATCH)[0].requested.is_empty());
+    assert!(
+        !w.app
+            .request_review(&scratch(), number, "sapientpants")
+            .await
+            .unwrap()
+    );
+    let posts = calls(&w)
+        .into_iter()
+        .filter(|(method, path)| method == "POST" && path.ends_with("/requested_reviewers"))
+        .count();
+    assert_eq!(posts, 1);
+}
+
+/// GitHub refuses a request of an account that is no collaborator with a
+/// `422`, as it documents.
+#[tokio::test]
+async fn a_review_of_an_account_that_is_no_collaborator_is_refused() {
+    let w = world();
+    let number = draft(&w, 1).await;
+    let requested = w.app.request_review(&scratch(), number, "stranger").await;
+    assert!(
+        matches!(requested, Err(Error::Status { status, .. })
+            if status == StatusCode::UNPROCESSABLE_ENTITY),
+        "{requested:?}"
+    );
+    assert!(w.fake.pull_requests(SCRATCH)[0].requested.is_empty());
+}
+
+/// 4.2: a review by another account, or the approver's review of an older
+/// head, is no reason to request none: the approver has not reviewed the
+/// head that the request is for.
+#[tokio::test]
+async fn a_review_of_another_account_or_of_an_older_head_requests_one() {
+    for older in [false, true] {
+        let w = world();
+        let operator = Actor::user("sapientpants", 305_936);
+        let other = Actor::user("someone", 42);
+        w.fake.set_role(SCRATCH, &operator, "admin");
+        let number = draft(&w, 1).await;
+        if older {
+            w.fake
+                .change_pull_request(SCRATCH, number, PullChange::Review(&operator, "APPROVED"));
+            let next = w
+                .fake
+                .commit(SCRATCH, &[("README.md", Entry::File(b"y\n"))]);
+            w.fake.set_branch(SCRATCH, BRANCH, &next);
+        } else {
+            w.fake
+                .change_pull_request(SCRATCH, number, PullChange::Review(&other, "APPROVED"));
+        }
+
+        assert!(
+            w.app
+                .request_review(&scratch(), number, "sapientpants")
+                .await
+                .unwrap(),
+            "{older}"
+        );
+        assert_eq!(w.fake.pull_requests(SCRATCH)[0].requested, ["sapientpants"]);
+    }
+}

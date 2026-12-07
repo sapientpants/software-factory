@@ -2,7 +2,7 @@
 
 use factory_core::implementer::{CriterionResult, CriterionState};
 use factory_core::issue::criteria;
-use factory_core::manifest::{Evaluation, evaluate};
+use factory_core::manifest::{Evaluation, evaluate, passes};
 
 fn result(id: &str, state: CriterionState, evidence: &str) -> CriterionResult {
     CriterionResult {
@@ -55,4 +55,23 @@ fn each_result_has_words_of_the_hosts() {
     assert_eq!(Evaluation::NotMet.words(), "not met");
     assert_eq!(Evaluation::NoResult.words(), "no result");
     assert_eq!(Evaluation::Manual.words(), "manual, for the human reviewer");
+}
+
+/// VAL-14: the criteria let a pull request be marked ready only where every
+/// criterion that is not `manual` passed; a `manual` one, whatever its
+/// state, does not hold it back.
+#[test]
+fn the_criteria_pass_only_where_every_one_that_is_not_manual_passed() {
+    let section = "- AC-1 (test): a\n- AC-2 (manual): b\n";
+    let criteria = criteria(section).unwrap();
+    let met = result("AC-1", CriterionState::Met, "tests/a.rs:3");
+    let manual = result("AC-2", CriterionState::NotMet, "a person looks");
+
+    assert!(passes(&evaluate(&criteria, &[met.clone(), manual.clone()])));
+    assert!(passes(&evaluate(&criteria, std::slice::from_ref(&met))));
+    assert!(!passes(&evaluate(&criteria, std::slice::from_ref(&manual))));
+    assert!(!passes(&evaluate(
+        &criteria,
+        &[result("AC-1", CriterionState::NotMet, "no"), manual]
+    )));
 }

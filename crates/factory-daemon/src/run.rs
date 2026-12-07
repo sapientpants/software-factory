@@ -72,9 +72,12 @@
 //! leaves the run at `ci`, and `sf run` waits there, as it does on a run of
 //! the store at `ci`: it polls the check runs of the head and reads GitHub as ORCH-9 says, as its
 //! module `ci` says (ORCH-12). Every required check satisfied leaves the run
-//! at `ready`, whose writes this build does not make: `sf run` reports the
-//! pull request and exits with 0, and so it does on a run of the store at
-//! `ready`. A check still missing at the end of the wait stops the run at
+//! at `ready`, and `sf run` goes on there, as it does on a run of the store
+//! at `ready`: the manifest, the mark of ready, `state:in-review` and the
+//! review request, as its module `ready` says (7.3). The run then enters
+//! `human_review`, and `sf run` reports that the pull request is ready for
+//! review and exits with 0, as it does on a run of the store at
+//! `human_review` (ORCH-12). A check still missing at the end of the wait stops the run at
 //! `ci` (ORCH-11). A session that returns no result to capture, a capture
 //! that rejects, one that finds nothing changed, an integrity `fail`, a
 //! failed verify and a red required check return the run to `implement`
@@ -152,6 +155,7 @@ mod integrity;
 mod manifest;
 mod observe;
 mod publish;
+mod ready;
 pub mod reap;
 mod status;
 mod verify;
@@ -263,10 +267,11 @@ pub enum Outcome {
         session: SessionReport,
     },
     /// The candidate is pushed and the draft pull request written, and the
-    /// run waited at `ci` (ORCH-12): every required check satisfied, the run
-    /// stands at `ready`, whose writes this build does not make, and `sf
-    /// run` exits with 0. A check still missing at the end of the wait
-    /// (ORCH-11) leaves the run at `ci`, and `sf run` exits with a failure.
+    /// run waited at `ci` (ORCH-12): every required check satisfied, the
+    /// writes of `ready` made the pull request ready for review, the run
+    /// stands at `human_review`, and `sf run` exits with 0. A check still
+    /// missing at the end of the wait (ORCH-11) leaves the run at `ci`, and
+    /// `sf run` exits with a failure.
     /// A red check is a [`Outcome::Returned`].
     Published {
         run: RunId,
@@ -401,6 +406,9 @@ pub struct Published {
     pub now: bool,
     /// Whether this `sf run` created the pull request, and found none open.
     pub created: bool,
+    /// The approver from whom review is requested, once the pull request
+    /// is ready for review and the run stands at `human_review` (4.2).
+    pub reviewer: Option<String>,
 }
 
 /// A rule of 11.3 that flagged the candidate, with the listing that the
@@ -545,8 +553,9 @@ impl Report {
     }
 
     /// Whether `sf run` exits with 0: a run whose required checks are
-    /// satisfied, which stands at `ready`, where this build ends its
-    /// pipeline (ORCH-12), and one that is finished or cancelled (ORCH-9).
+    /// satisfied, which stands at `human_review` once the writes of `ready`
+    /// have their results, where `sf run` ends (ORCH-12), and one that is
+    /// finished or cancelled (ORCH-9).
     /// Every other outcome of this build is a failure (CLI-3, ORCH-10,
     /// ORCH-11).
     #[must_use]
@@ -728,7 +737,8 @@ impl Report {
                         "timeout_secs": wait.timeout_secs,
                         "polls": wait.polls,
                     })),
-                    "text": wait_text(wait.as_ref()),
+                    "reviewer": published.reviewer,
+                    "text": wait_text(wait.as_ref(), published.reviewer.as_deref()),
                 })
             }
             Outcome::Returned {
@@ -967,6 +977,13 @@ pub(crate) fn outcome_text(target: &str, outcome: &Outcome) -> String {
                      `{}`, and the draft pull request #{number} is {made} (9.4).",
                     published.branch,
                 );
+            } else if published.reviewer.is_some() {
+                let _ = writeln!(
+                    text,
+                    "sf run: run {run} of {target} is ready for review: the pull request \
+                     #{number} of `{}`.",
+                    published.branch,
+                );
             } else {
                 let _ = writeln!(
                     text,
@@ -1001,7 +1018,7 @@ pub(crate) fn outcome_text(target: &str, outcome: &Outcome) -> String {
             let _ = writeln!(
                 text,
                 "{} The run stands at the stage `{}`.",
-                wait_text(wait.as_ref()),
+                wait_text(wait.as_ref(), published.reviewer.as_deref()),
                 stage.name(),
             );
             match wait.as_ref().map(|wait| wait.ended) {
@@ -1265,18 +1282,26 @@ pub(crate) fn outcome_text(target: &str, outcome: &Outcome) -> String {
     text
 }
 
-/// What the report says of how the `ci` wait ended, or of a run found at
-/// `ready`.
-fn wait_text(wait: Option<&Wait>) -> String {
+/// What the report says of how the `ci` wait ended, or of a run found
+/// after it, with `reviewer`, the approver from whom review is requested
+/// once the pull request is ready (4.2).
+fn wait_text(wait: Option<&Wait>, reviewer: Option<&str>) -> String {
+    let ready = |checks: &str| match reviewer {
+        Some(reviewer) => format!(
+            "{checks}, the pull request is ready for review, its issue carries \
+             `state:in-review`, and review is requested from {reviewer} (VAL-14, 7.2, 4.2). \
+             `sf run` waits for no review: run it again once the pull request is reviewed or \
+             merged (ORCH-12)."
+        ),
+        None => format!(
+            "{checks}, and the writes of `ready` have not all had their results: run `sf run` \
+             again, which makes them (ORCH-7)."
+        ),
+    };
     match wait {
-        None => "The required checks were satisfied, and the writes of `ready` are not built, \
-                 so this build ends its pipeline there (ORCH-12)."
-            .to_owned(),
+        None => ready("The required checks were satisfied (VAL-8)"),
         Some(wait) => match wait.ended {
-            CiConclusion::Green => "Every required check is satisfied (VAL-8), and the writes \
-                                    of `ready` are not built, so this build ends its pipeline \
-                                    there (ORCH-12)."
-                .to_owned(),
+            CiConclusion::Green => ready("Every required check is satisfied (VAL-8)"),
             CiConclusion::Red => "A required check is red (VAL-8), and the run returns to \
                                   `implement` (ORCH-10)."
                 .to_owned(),
@@ -2185,7 +2210,8 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
                         | Stage::Verify
                         | Stage::Publish
                         | Stage::Ci
-                        | Stage::Ready,
+                        | Stage::Ready
+                        | Stage::HumanReview,
                 },
             ),
             Some(sessions),
@@ -2479,8 +2505,9 @@ async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, 
             Effect::StartActivity { id, stage } => Some((*id, *stage)),
             _ => None,
         });
-        // The writes of `ready` are not built: the run rests there.
-        if rest == Some(Rest::Ready) {
+        // ORCH-12: the pull request is ready, and `sf run` waits for no
+        // review.
+        if rest == Some(Rest::InReview) {
             return publish::published(context, &row, false, false);
         }
         // ORCH-12: a `sf run` that starts on a run at `ci` waits once more.
@@ -2489,11 +2516,17 @@ async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, 
             return ci::wait(context, run, None, published).await;
         }
         match started {
-            // `publish` starts no activity: its writes are the effects.
+            // `publish` and `ready` start no activity: their writes are the
+            // effects (7.3).
             None => {
                 let mut outcome = publish::run(context, row, state, effects).await?;
                 match &mut outcome {
-                    Outcome::Published { verified: slot, .. } => *slot = verified,
+                    // The head is pushed at the end of `publish`.
+                    Outcome::Published {
+                        stage: Stage::Ci,
+                        verified: slot,
+                        ..
+                    } => *slot = verified,
                     _ => {
                         let captured = verified.and_then(|verified| verified.captured);
                         with_session(&mut outcome, captured);

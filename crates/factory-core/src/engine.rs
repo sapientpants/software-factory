@@ -17,13 +17,16 @@
 //!
 //! **[`Mode::Foreground`]** is the engine that `sf run` drives through M1
 //! (8.8). The pipeline is `claim → implement → capture → integrity → verify →
-//! publish → ci → ready`. The run waits at `ci` for [`Event::ChecksConcluded`],
-//! which `sf run` sends from its polls (ORCH-12): every required check
-//! satisfied moves it to `ready`, where it rests, since the writes of `ready`
-//! are not built yet; a check still missing at the end of the wait stops it
-//! (ORCH-11); a red check returns it to `implement` (ORCH-10). The engine
-//! starts no round, restarts no stage and escalates nothing. A failure that the full pipeline
-//! answers with a round or a restart of `implement` returns the run to
+//! publish → ci → ready → human_review`. The run waits at `ci` for
+//! [`Event::ChecksConcluded`], which `sf run` sends from its polls (ORCH-12):
+//! every required check satisfied moves it to `ready`, whose writes are the
+//! manifest, the mark of ready, `state:in-review` and the review request
+//! (7.3); once each has its result the run enters `human_review` and rests
+//! there, since `sf run` does not wait for a review (ORCH-12). A check still
+//! missing at the end of the wait stops it (ORCH-11); a red check returns it
+//! to `implement` (ORCH-10). The engine starts no round, restarts no stage
+//! and escalates nothing. A failure that the full pipeline answers with a
+//! round or a restart of `implement` returns the run to
 //! `implement` and leaves it at rest (ORCH-10). One that the full pipeline
 //! answers in any other way stops the run in its stage (ORCH-11). The run goes
 //! on only at [`Event::Resume`], the start of the next `sf run`, which carries
@@ -33,8 +36,8 @@
 //! The status comment (5.4) is the claim's last write. From then on the
 //! foreground engine asks for an edit of it, awaited as every write of a
 //! stage is, at the start of each stage, before the stage execution starts,
-//! at `ci`, at each return and stop, and as the last write of `done` and of
-//! a cancel (GH-4). A return waits for its edit before the stage of the
+//! at `ci` and at `human_review`, at each return and stop, and as the last
+//! write of `done` and of a cancel (GH-4). A return waits for its edit before the stage of the
 //! failed gate is left, and an edit that fails undoes the return (ORCH-10).
 //! A return from a stage after `publish` first asks for the label of 7.2,
 //! `state:in-progress` where the issue carries `state:in-review`, and a
@@ -143,10 +146,11 @@ pub enum Stage {
     Ci,
     /// `review` (11.5). Not entered in [`Mode::Foreground`].
     Review,
-    /// `ready`. In [`Mode::Foreground`] the run rests here, since its
-    /// writes are not built yet.
+    /// `ready`: the manifest, the mark of ready, `state:in-review` and the
+    /// review request (7.3, 4.2).
     Ready,
-    /// `human_review` (12.2). Not entered in [`Mode::Foreground`].
+    /// `human_review` (12.2). In [`Mode::Foreground`] the run rests here,
+    /// since `sf run` does not wait for a review (ORCH-12).
     HumanReview,
     /// `merge` (12.3). Not entered in [`Mode::Foreground`].
     Merge,
@@ -703,8 +707,10 @@ pub enum Write {
     },
     /// Create the draft pull request, or update it.
     UpsertPullRequest,
-    /// Mark the pull request ready and request a review (4.2).
+    /// Mark the pull request ready for review (VAL-14).
     MarkReady,
+    /// Request a review of the pull request from the approver (4.2).
+    RequestReview,
     /// Merge the pull request at this head (12.3).
     Merge {
         /// The head SHA the approval was given on.
@@ -734,6 +740,7 @@ impl Write {
             Self::ReportCheck { .. } => "report_check",
             Self::UpsertPullRequest => "upsert_pull_request",
             Self::MarkReady => "mark_ready",
+            Self::RequestReview => "request_review",
             Self::Merge { .. } => "merge",
             Self::ClosePullRequest => "close_pull_request",
             Self::LeaveReview => "leave_review",
@@ -903,9 +910,9 @@ pub enum Rest {
     Returned,
     /// The run stopped in its stage (ORCH-11).
     Stopped(Stop),
-    /// Every required check is satisfied, and the run rests at `ready`,
-    /// whose writes are not built yet (ORCH-12).
-    Ready,
+    /// The pull request is ready for review, and the run rests at
+    /// `human_review`, for which `sf run` does not wait (ORCH-12).
+    InReview,
 }
 
 /// What a return to `implement` left, in [`Mode::Foreground`], until its
@@ -1294,13 +1301,20 @@ impl Step<'_> {
             Stage::Ci => {
                 self.status_update();
             }
-            Stage::Ready if self.foreground() => {
-                self.run.rest = Some(Rest::Ready);
-                self.status_update();
-            }
+            // 7.3: the status comment shows the stage (GH-4), then the
+            // manifest of the head, the mark of ready, the label and the
+            // review request, each awaited (ORCH-7).
             Stage::Ready => {
+                self.status_update();
+                self.await_write(Write::UpsertPullRequest);
                 self.await_write(Write::MarkReady);
                 self.await_write(Write::SetState(PublicState::InReview));
+                self.await_write(Write::RequestReview);
+            }
+            // ORCH-12: `sf run` waits for no review.
+            Stage::HumanReview if self.foreground() => {
+                self.run.rest = Some(Rest::InReview);
+                self.status_update();
             }
             Stage::Merge => {
                 if let Some(head) = self.run.head.clone() {
@@ -1337,7 +1351,7 @@ impl Step<'_> {
     /// Leaves a stage whose writes all have their results.
     fn stage_written(&mut self) {
         // A run at rest wrote what its rest shows: a return, a stop, or the
-        // run at `ready`. A cancel that a failed write stopped stays
+        // run at `human_review`. A cancel that a failed write stopped stays
         // under way, for the next start.
         if self.run.rest.is_some() {
             self.run.returned_from = None;

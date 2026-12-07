@@ -73,3 +73,12 @@ pub fn evaluate<'a>(
         })
         .collect()
 }
+
+/// Whether the criteria let the pull request be marked ready (VAL-14):
+/// every criterion that is not `manual` passed.
+#[must_use]
+pub fn passes(evaluated: &[Evaluated<'_>]) -> bool {
+    evaluated
+        .iter()
+        .all(|one| matches!(one.evaluation, Evaluation::Passed | Evaluation::Manual))
+}

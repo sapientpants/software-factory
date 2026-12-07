@@ -1,5 +1,6 @@
-//! The part of GraphQL that `fake-github` reads: one query with its
-//! variables, fields with arguments, inline fragments and named ones. It has
+//! The part of GraphQL that `fake-github` reads: one query or one mutation
+//! with its variables, fields with arguments, inline fragments and named
+//! ones. It has
 //! no alias and no directive, and refuses a document that holds one.
 //!
 //! An answer holds the fields that the query selects and no other, so that a
@@ -73,6 +74,8 @@ enum Selection {
 
 /// A query that was read, with its variables put in.
 pub(super) struct Query {
+    /// Whether the document is a mutation.
+    pub mutation: bool,
     selections: Vec<Selection>,
     fragments: BTreeMap<String, Selection>,
 }
@@ -85,12 +88,14 @@ impl Query {
             variables,
         };
         let mut query = Self {
+            mutation: false,
             selections: Vec::new(),
             fragments: BTreeMap::new(),
         };
         while let Some(token) = reader.next() {
             match token.as_str() {
-                "query" => {
+                "query" | "mutation" => {
+                    query.mutation = token == "mutation";
                     // The declarations of the variables are passed over.
                     while reader.peek() != Some("{") {
                         reader.next().ok_or_else(|| Failed::syntax(None))?;

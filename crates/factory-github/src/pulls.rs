@@ -10,10 +10,19 @@
 //! its reviews, and the cancel of ORCH-9 closes it, after a read: a pull
 //! request that is closed already is not closed again (8.5).
 //!
+//! The stage `ready` marks the pull request ready for review (VAL-14) and
+//! requests a review from the approver (4.2), each after a read, so that a
+//! replay makes neither a second time (8.5): a pull request that is no
+//! draft is not marked again, and no review is requested from an approver
+//! whom it lists as requested already or who has reviewed its head. REST
+//! has no call that ends a draft, so the mark is the GraphQL mutation
+//! `markPullRequestReadyForReview`, by the node id of the pull request.
+//!
 //! The calls are `GET /repos/{o}/{r}/pulls` with `head` and `state`, `POST
-//! /repos/{o}/{r}/pulls`, `GET` and `PATCH /repos/{o}/{r}/pulls/{n}`, and
-//! `GET /repos/{o}/{r}/pulls/{n}/reviews`, as GitHub documents them. No
-//! probe wrote or read a pull request.
+//! /repos/{o}/{r}/pulls`, `GET` and `PATCH /repos/{o}/{r}/pulls/{n}`, `GET
+//! /repos/{o}/{r}/pulls/{n}/reviews`, `GET` and `POST
+//! /repos/{o}/{r}/pulls/{n}/requested_reviewers` and the mutation, as
+//! GitHub documents them. No probe wrote or read a pull request.
 
 use std::fmt::Write as _;
 
@@ -68,11 +77,26 @@ pub struct Review {
 #[derive(Deserialize)]
 struct Pull {
     number: u64,
+    node_id: String,
     state: String,
     #[serde(default)]
     merged: bool,
+    #[serde(default)]
+    draft: bool,
     head: Head,
 }
+
+/// The answer of `GET /repos/{o}/{r}/pulls/{n}/requested_reviewers`.
+#[derive(Deserialize)]
+struct Requested {
+    users: Vec<User>,
+}
+
+/// The mark of ready (VAL-14).
+const MARK_READY: &str = "mutation($input: MarkPullRequestReadyForReviewInput!) {
+  markPullRequestReadyForReview(input: $input) { pullRequest { isDraft } }
+}
+";
 
 #[derive(Deserialize)]
 struct Head {
@@ -106,14 +130,86 @@ impl App {
         repository: &Repository,
         number: u64,
     ) -> Result<PullRequestRead, Error> {
-        let path = format!("{}/pulls/{number}", repository.path());
-        let pull: Pull = self.get(repository, path).await?.json()?;
+        let pull = self.pull(repository, number).await?;
         Ok(PullRequestRead {
             number: pull.number,
             open: pull.state == "open",
             merged: pull.merged,
             head: pull.head.sha.map(Sha),
         })
+    }
+
+    /// The pull request `number` as REST gives it.
+    async fn pull(&self, repository: &Repository, number: u64) -> Result<Pull, Error> {
+        let path = format!("{}/pulls/{number}", repository.path());
+        self.get(repository, path).await?.json()
+    }
+
+    /// Marks the pull request `number` ready for review under its key of
+    /// 8.5, and says whether it did: it is read first, and one that is no
+    /// draft is not marked again.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::pull_request`], and [`Error::Query`] where GitHub refuses
+    /// the mutation.
+    pub async fn mark_ready(&self, repository: &Repository, number: u64) -> Result<bool, Error> {
+        #[derive(Deserialize)]
+        struct Data {
+            #[serde(rename = "markPullRequestReadyForReview")]
+            marked: Option<serde_json::Value>,
+        }
+        let pull = self.pull(repository, number).await?;
+        if !pull.draft {
+            return Ok(false);
+        }
+        let auth = self.token(repository).await?.auth();
+        let variables = json!({ "input": { "pullRequestId": pull.node_id } });
+        let request = Request::mutation(MARK_READY, variables, auth);
+        let data: Data = self.gateway().send(&request).await?.data()?;
+        data.marked.map(|_| true).ok_or_else(|| {
+            Error::Query(format!(
+                "pull request {number} of {repository} was not marked ready"
+            ))
+        })
+    }
+
+    /// Requests a review of the pull request `number` from `login` under
+    /// its key of 8.5 (4.2), and says whether it did: the requested
+    /// reviewers and the reviews are read first, and no review is requested
+    /// from an account that is requested already, or that has reviewed the
+    /// head of the pull request, which GitHub takes off the list.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::token`], and [`Error::Status`] where GitHub refuses the
+    /// request: a `422` for an account that is no collaborator.
+    pub async fn request_review(
+        &self,
+        repository: &Repository,
+        number: u64,
+        login: &str,
+    ) -> Result<bool, Error> {
+        let path = format!("{}/pulls/{number}/requested_reviewers", repository.path());
+        let requested: Requested = self.get(repository, path.clone()).await?.json()?;
+        if requested.users.iter().any(|user| user.login == login) {
+            return Ok(false);
+        }
+        let head = self.pull(repository, number).await?.head.sha.map(Sha);
+        let reviews = self.reviews(repository, number).await?;
+        let reviewed = reviews
+            .iter()
+            .any(|review| review.login.as_deref() == Some(login) && review.commit == head);
+        if reviewed {
+            return Ok(false);
+        }
+        let auth = self.token(repository).await?.auth();
+        let request = Request::post(path, auth, json!({ "reviewers": [login] }));
+        self.gateway()
+            .send(&request)
+            .await?
+            .json::<serde_json::Value>()?;
+        Ok(true)
     }
 
     /// Every review of the pull request `number`, the oldest first.

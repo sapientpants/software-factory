@@ -12,7 +12,7 @@ use std::path::PathBuf;
 
 use common::{Forge, Scratch, cli, git, git_dir};
 use factory_core::ecosystem::Rust;
-use factory_core::integrity::{Blob, Contents, Entry, Lists, Matched, Outcome, check};
+use factory_core::integrity::{Blob, Contents, Entry, Lists, Matched, Outcome, State, check};
 use factory_core::policy::Policy;
 use factory_git::{Git as _, Mode, Oid};
 
@@ -312,7 +312,7 @@ const LINK_CASES: &[LinkCase] = &[
 fn kind(blob: Option<&Blob>) -> char {
     match blob {
         None => '-',
-        Some(Blob::File) => 'f',
+        Some(Blob::File { .. }) => 'f',
         Some(Blob::Link { .. }) => 'l',
     }
 }
@@ -416,5 +416,210 @@ fn the_message_of_a_candidate_is_read_whole_and_without_its_header() {
             .await
             .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(read, message.as_bytes());
+    });
+}
+
+/// The attribute rule of 11.3 reads the attributes that each tree of the
+/// diff gives a path, in bare `host.git` and never from a work tree
+/// (VAL-5a): a macro of the root file resolved, a pattern of a file below
+/// the root, a path that the tree does not hold, and the state of each side
+/// apart, so that an attribute which the diff added fails the rule.
+#[test]
+fn the_attributes_of_a_path_are_read_from_each_tree_of_the_diff() {
+    common::within(async {
+        let host = Host::new("attributes").await;
+        let (base, candidate) = host
+            .commits(
+                &[
+                    (
+                        "100644",
+                        ".gitattributes",
+                        b"[attr]hide -diff\n*.png binary\n",
+                    ),
+                    ("100644", "a.png", b"\x89PNG\0a"),
+                    ("100644", "src/a.h", b"a\n"),
+                    ("100644", "old.png", b"\x89PNG\0o"),
+                ],
+                &[
+                    (
+                        "100644",
+                        ".gitattributes",
+                        b"[attr]hide -diff\n*.png binary\n*.h hide\n",
+                    ),
+                    ("100644", "a.png", b"\x89PNG\0b"),
+                    ("100644", "src/a.h", b"b\n"),
+                    ("100644", "data/.gitattributes", b"*.bin filter=lfs\n"),
+                    ("100644", "data/x.bin", b"x\n"),
+                    ("100644", "plain.txt", b"plain\n"),
+                ],
+            )
+            .await;
+
+        let entries = cli()
+            .integrity_entries(&host.host, &base, &candidate)
+            .await
+            .unwrap();
+        let entry = |path: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.path == path.as_bytes())
+                .unwrap_or_else(|| panic!("{path}"))
+        };
+        let states = |pairs: &[(&str, State)]| {
+            pairs
+                .iter()
+                .map(|(name, state)| ((*name).to_owned(), state.clone()))
+                .collect::<factory_core::integrity::Attributes>()
+        };
+        let png = states(&[
+            ("binary", State::Set),
+            ("diff", State::Unset),
+            ("merge", State::Unset),
+        ]);
+        assert_eq!(entry("a.png").base_attributes, png);
+        assert_eq!(entry("a.png").candidate_attributes, png);
+        // A path that the candidate removed keeps the attributes that each
+        // tree gives its name.
+        assert_eq!(entry("old.png").candidate_attributes, png);
+        assert_eq!(entry("src/a.h").base_attributes, states(&[]));
+        assert_eq!(
+            entry("src/a.h").candidate_attributes,
+            states(&[("diff", State::Unset)])
+        );
+        assert_eq!(
+            entry("data/x.bin").candidate_attributes,
+            states(&[("filter", State::Value(b"lfs".to_vec()))])
+        );
+        assert_eq!(entry("plain.txt").candidate_attributes, states(&[]));
+
+        let report = rules(&entries);
+        assert_eq!(report.attribute.outcome, Outcome::Fail);
+        let drawn: Vec<(String, bool)> = report
+            .attribute
+            .findings
+            .iter()
+            .map(|finding| {
+                let Matched::Attribute { changed, .. } = &finding.matched else {
+                    panic!("{finding:?}");
+                };
+                (
+                    String::from_utf8_lossy(&finding.path).into_owned(),
+                    *changed,
+                )
+            })
+            .collect();
+        assert_eq!(
+            drawn,
+            [
+                ("a.png".to_owned(), false),
+                ("data/x.bin".to_owned(), true),
+                ("old.png".to_owned(), false),
+                ("src/a.h".to_owned(), true),
+            ]
+        );
+    });
+}
+
+/// The binary rule reads git's content detection alone (VAL-5a, VAL-5i): a
+/// NUL in the first 8,000 bytes of a blob, whatever its name or its
+/// attributes say, as `git diff-tree --numstat` takes it; and a change of
+/// mode keeps the blob, which the rule does not flag.
+#[test]
+fn a_blob_is_binary_by_its_content_alone() {
+    common::within(async {
+        let host = Host::new("binary").await;
+        let mut late = vec![b'a'; 8_000];
+        late.push(0);
+        let mut early = vec![b'a'; 7_999];
+        early.push(0);
+        let (base, candidate) = host
+            .commits(
+                &[
+                    (
+                        "100644",
+                        ".gitattributes",
+                        b"*.txt binary\n*.png -binary diff\n",
+                    ),
+                    ("100644", "mode.bin", b"\0mode"),
+                    ("100644", "was.bin", b"\0was"),
+                ],
+                &[
+                    (
+                        "100644",
+                        ".gitattributes",
+                        b"*.txt binary\n*.png -binary diff\n",
+                    ),
+                    ("100755", "mode.bin", b"\0mode"),
+                    ("100644", "was.bin", b"now text\n"),
+                    ("100644", "named.txt", b"text\n"),
+                    ("100644", "image.png", b"\x89PNG\0"),
+                    ("100644", "late", &late),
+                    ("100644", "early", &early),
+                ],
+            )
+            .await;
+
+        let entries = cli()
+            .integrity_entries(&host.host, &base, &candidate)
+            .await
+            .unwrap();
+        let binary: Vec<(String, Option<bool>, Option<bool>)> = entries
+            .iter()
+            .filter(|entry| entry.path != b".gitattributes")
+            .map(|entry| {
+                let side = |blob: Option<&Blob>| match blob {
+                    Some(Blob::File { binary, .. }) => Some(*binary),
+                    _ => None,
+                };
+                (
+                    String::from_utf8_lossy(&entry.path).into_owned(),
+                    side(entry.base.as_ref()),
+                    side(entry.candidate.as_ref()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            binary,
+            [
+                ("early".to_owned(), None, Some(true)),
+                ("image.png".to_owned(), None, Some(true)),
+                ("late".to_owned(), None, Some(false)),
+                ("mode.bin".to_owned(), Some(true), Some(true)),
+                ("named.txt".to_owned(), None, Some(false)),
+                ("was.bin".to_owned(), Some(true), Some(false)),
+            ]
+        );
+        // Git's own diff, with no attribute, says the same of each path.
+        let numstat = git(&[
+            git_dir(&host.host).as_os_str(),
+            "--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904".as_ref(),
+            "diff-tree".as_ref(),
+            "-r".as_ref(),
+            "--no-renames".as_ref(),
+            "--numstat".as_ref(),
+            base.as_str().as_ref(),
+            candidate.as_str().as_ref(),
+        ])
+        .await;
+        for (path, base_side, candidate_side) in &binary {
+            if base_side == candidate_side && path == "mode.bin" {
+                continue;
+            }
+            let line = numstat
+                .iter()
+                .find(|line| line.ends_with(&format!("\t{path}")))
+                .unwrap_or_else(|| panic!("{path}: {numstat:?}"));
+            let by_git = line.starts_with("-\t-\t");
+            let ours = base_side == &Some(true) || candidate_side == &Some(true);
+            assert_eq!(ours, by_git, "{path}");
+        }
+
+        let flagged: Vec<String> = rules(&entries)
+            .binary
+            .findings
+            .iter()
+            .map(|finding| String::from_utf8_lossy(&finding.path).into_owned())
+            .collect();
+        assert_eq!(flagged, ["early", "image.png", "was.bin"]);
     });
 }

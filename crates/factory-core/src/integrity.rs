@@ -9,8 +9,9 @@
 //! that applies the outcomes is the engine's. The rules are the workflow
 //! rule, the build script by its name and by the manifest that names it, the
 //! dependency rule (VAL-5e, VAL-5g), the protected paths, the link rule
-//! (VAL-5f) and the deny list. The attribute rule, the binary rule and the
-//! size budget join them in M1b, and the locked paths in M3 (22).
+//! (VAL-5f), the attribute rule, the binary rule (VAL-5i) and the deny
+//! list. The size budget joins them in M1b, and the locked paths in M3
+//! (22).
 //!
 //! Every pattern is matched as VAL-5b to VAL-5d say ([`PathPattern`]), and
 //! a file of the instruction set as an exact path, which equals a path of
@@ -66,13 +67,67 @@ pub const INSTRUCTION_SET: &str = "[instruction-set]";
 /// pattern of the protected-path rule *(tunable)* (VAL-3, VAL-3b).
 pub const LISTING_CAP: usize = 50;
 
+/// The attributes of 11.3 that hide or alter the diff of a path, in the
+/// order of its table: the names that the host asks git for. `binary` is
+/// the macro that sets `-diff`, `-merge` and `-text`; git resolves every
+/// macro into the attributes asked for.
+pub const ATTRIBUTES: [&str; 7] = [
+    "binary",
+    "diff",
+    "merge",
+    "filter",
+    "working-tree-encoding",
+    "linguist-generated",
+    "linguist-vendored",
+];
+
+/// The state of an attribute that a tree's `.gitattributes` gives a path,
+/// as `git check-attr` reports it. An attribute that the tree leaves
+/// unspecified has no state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum State {
+    /// `name`.
+    Set,
+    /// `-name`.
+    Unset,
+    /// `name=value`, the value as the tree holds it.
+    Value(Vec<u8>),
+}
+
+/// The attributes of [`ATTRIBUTES`] that one tree gives a path, by name,
+/// each that the tree specifies (VAL-5a): read in bare `host.git` from the
+/// tree, never from a work tree.
+pub type Attributes = BTreeMap<String, State>;
+
+/// Whether the attribute `name` in `state` hides or alters the diff of a
+/// path, as the table of 11.3 writes each: `-diff` and `diff=`, and every
+/// other name set or given a value. `diff` set asks for a text diff, and an
+/// attribute unset asks for nothing that hides one: `-binary`, `-filter`,
+/// `-linguist-generated`. `linguist-generated=false` and
+/// `linguist-vendored=false` say what the unset form says.
+fn hides(name: &str, state: &State) -> bool {
+    match (name, state) {
+        ("diff", State::Set) => false,
+        ("diff", _) => true,
+        ("linguist-generated" | "linguist-vendored", State::Value(value)) => value != b"false",
+        (_, State::Unset) => false,
+        (name, _) => ATTRIBUTES.contains(&name),
+    }
+}
+
 /// What a path is on one side of the diff: a file, regular or executable,
 /// or a symbolic link with its target, mode `120000` (VAL-5f). Capture
 /// admits nothing else (9.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Blob {
     /// A regular file.
-    File,
+    File {
+        /// The name of its blob, which a change of mode alone keeps.
+        object: String,
+        /// Whether git's content detection takes the blob for binary: a
+        /// NUL in its first 8,000 bytes (VAL-5a).
+        binary: bool,
+    },
     /// A symbolic link, whose blob is its target.
     Link {
         /// The target, as the blob holds it.
@@ -81,8 +136,9 @@ pub enum Blob {
 }
 
 /// One path of `base_sha..candidate`, with what it is on each side, `None`
-/// where that tree does not hold it (VAL-5a).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// where that tree does not hold it, and the attributes that each tree
+/// gives it, which a tree gives a path that it does not hold too (VAL-5a).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Entry {
     /// The path relative to the repository root, as the tree spells it.
     pub path: Vec<u8>,
@@ -90,6 +146,10 @@ pub struct Entry {
     pub base: Option<Blob>,
     /// What the candidate's tree holds at the path.
     pub candidate: Option<Blob>,
+    /// The attributes that the base tree gives the path.
+    pub base_attributes: Attributes,
+    /// The attributes that the candidate's tree gives the path.
+    pub candidate_attributes: Attributes,
 }
 
 /// The bytes of the files that the build script rule and the dependency
@@ -175,19 +235,29 @@ pub enum Rule {
     ProtectedPath,
     /// A symbolic link on either side: `flag` (VAL-5f).
     SymbolicLink,
+    /// A changed path that carries an attribute that hides or alters its
+    /// diff: `flag`, and `fail` where the diff added or changed it (11.3).
+    Attribute,
+    /// A path whose blob is binary on either side: `flag` (VAL-5i).
+    Binary,
     /// An added path that the built-in deny list matches: `fail` (11.3).
     DenyList,
 }
 
 impl Rule {
-    /// The outcome of the rule where a path draws it.
+    /// The outcome of the rule where a path draws it. The attribute rule
+    /// draws `flag` here; its report fails where a path that drew it gained
+    /// its attribute in the diff ([`Matched::Attribute`]).
     #[must_use]
     pub const fn outcome(self) -> Outcome {
         match self {
             Self::Workflow | Self::DenyList => Outcome::Fail,
-            Self::BuildScript | Self::Dependency | Self::ProtectedPath | Self::SymbolicLink => {
-                Outcome::Flag
-            }
+            Self::BuildScript
+            | Self::Dependency
+            | Self::ProtectedPath
+            | Self::SymbolicLink
+            | Self::Attribute
+            | Self::Binary => Outcome::Flag,
         }
     }
 
@@ -202,6 +272,8 @@ impl Rule {
             Self::Dependency => "dependency",
             Self::ProtectedPath => "protected path",
             Self::SymbolicLink => "symbolic link",
+            Self::Attribute => "attribute",
+            Self::Binary => "binary",
             Self::DenyList => "deny list",
         }
     }
@@ -238,6 +310,18 @@ pub enum Matched {
     /// A manifest in which the key that names a build script was added,
     /// removed or given another value (VAL-5e).
     BuildKey,
+    /// The attributes of [`ATTRIBUTES`] that hide or alter the diff of the
+    /// path in the candidate's tree (11.3).
+    Attribute {
+        /// Their names, in the order of [`ATTRIBUTES`].
+        names: Vec<String>,
+        /// Whether the base tree gave one of them another state or none:
+        /// the diff added or changed it, and the rule fails.
+        changed: bool,
+    },
+    /// A blob that git's content detection takes for binary, at the base or
+    /// in the candidate (VAL-5i).
+    Binary,
     /// A reason of the dependency rule (VAL-5g).
     Reason {
         /// The reason.
@@ -273,6 +357,10 @@ pub struct Report {
     pub protected_path: RuleReport,
     /// The link rule.
     pub symbolic_link: RuleReport,
+    /// The attribute rule.
+    pub attribute: RuleReport,
+    /// The binary rule.
+    pub binary: RuleReport,
     /// The deny list.
     pub deny_list: RuleReport,
 }
@@ -280,13 +368,15 @@ pub struct Report {
 impl Report {
     /// The report of each rule, in the order of the table of 11.3.
     #[must_use]
-    pub fn rules(&self) -> [&RuleReport; 6] {
+    pub fn rules(&self) -> [&RuleReport; 8] {
         [
             &self.workflow,
             &self.protected_path,
             &self.build_script,
             &self.dependency,
             &self.symbolic_link,
+            &self.attribute,
+            &self.binary,
             &self.deny_list,
         ]
     }
@@ -294,13 +384,15 @@ impl Report {
     /// [`Report::rules`], each to change: the host writes a value that the
     /// literal-token scan found as its marker in every path and target
     /// (SEC-13).
-    pub fn rules_mut(&mut self) -> [&mut RuleReport; 6] {
+    pub fn rules_mut(&mut self) -> [&mut RuleReport; 8] {
         [
             &mut self.workflow,
             &mut self.protected_path,
             &mut self.build_script,
             &mut self.dependency,
             &mut self.symbolic_link,
+            &mut self.attribute,
+            &mut self.binary,
             &mut self.deny_list,
         ]
     }
@@ -331,6 +423,16 @@ pub struct Listing {
 }
 
 impl RuleReport {
+    /// The findings that a `fail` of the rule returns to `implement` as its
+    /// offending paths (VAL-4): of the attribute rule, each path whose
+    /// attribute the diff added or changed, which is what failed it; of
+    /// every other rule, each finding.
+    pub fn offending(&self) -> impl Iterator<Item = &Finding> {
+        self.findings
+            .iter()
+            .filter(|finding| !matches!(finding.matched, Matched::Attribute { changed: false, .. }))
+    }
+
     /// The listing of the rule (VAL-3). For the protected-path rule it is
     /// that of VAL-3b: the patterns by rising count, and those of one count
     /// in the byte order of the patterns as they are written, in both
@@ -356,6 +458,8 @@ impl RuleReport {
                             Matched::Pattern(_)
                             | Matched::NamedBy { .. }
                             | Matched::BuildKey
+                            | Matched::Attribute { .. }
+                            | Matched::Binary
                             | Matched::Reason { .. } => None,
                         };
                         listing_line(&finding.path, target, None)
@@ -507,6 +611,18 @@ pub fn check(entries: &[Entry], lists: &Lists<'_>, contents: &Contents) -> Repor
             })
         })
         .collect();
+    let attribute: Vec<Finding> = entries
+        .iter()
+        .filter_map(|entry| attribute_of(entry))
+        .collect();
+    let binary = entries
+        .iter()
+        .filter(|entry| draws_binary(entry))
+        .map(|entry| Finding {
+            path: entry.path.clone(),
+            matched: Matched::Binary,
+        })
+        .collect();
     let mut protected_path = Vec::new();
     for entry in &entries {
         let mut matched: Vec<String> = protected
@@ -531,8 +647,77 @@ pub fn check(entries: &[Entry], lists: &Lists<'_>, contents: &Contents) -> Repor
         dependency: report(Rule::Dependency, dependency),
         protected_path: report(Rule::ProtectedPath, protected_path),
         symbolic_link: report(Rule::SymbolicLink, symbolic_link),
+        attribute: attribute_report(attribute),
+        binary: report(Rule::Binary, binary),
         deny_list: report(Rule::DenyList, deny_list),
     }
+}
+
+/// The attribute rule (11.3): the attributes of the path in the candidate's
+/// tree that hide or alter its diff, and whether the base tree gave one of
+/// them another state. An attribute that the diff removed hides nothing in
+/// the candidate, and the change to `.gitattributes` that removed it is the
+/// protected-path rule's.
+fn attribute_of(entry: &Entry) -> Option<Finding> {
+    let carried: Vec<&str> = ATTRIBUTES
+        .into_iter()
+        .filter(|name| {
+            entry
+                .candidate_attributes
+                .get(*name)
+                .is_some_and(|state| hides(name, state))
+        })
+        .collect();
+    if carried.is_empty() {
+        return None;
+    }
+    let changed = carried
+        .iter()
+        .any(|name| entry.base_attributes.get(*name) != entry.candidate_attributes.get(*name));
+    Some(Finding {
+        path: entry.path.clone(),
+        matched: Matched::Attribute {
+            names: carried.into_iter().map(str::to_owned).collect(),
+            changed,
+        },
+    })
+}
+
+/// The report of the attribute rule: `fail` where a path gained its
+/// attribute in the diff, and otherwise `flag` where a path drew it.
+fn attribute_report(findings: Vec<Finding>) -> RuleReport {
+    let changed = findings
+        .iter()
+        .any(|finding| matches!(finding.matched, Matched::Attribute { changed: true, .. }));
+    let mut report = report(Rule::Attribute, findings);
+    if changed {
+        report.outcome = Outcome::Fail;
+    }
+    report
+}
+
+/// Whether the binary rule draws `entry` (VAL-5i): the candidate holds the
+/// path, the base tree holds another blob there or none, and a side that is
+/// a file is binary. The blob of a link is its target, which this rule does
+/// not read (VAL-5f).
+fn draws_binary(entry: &Entry) -> bool {
+    let Some(candidate) = &entry.candidate else {
+        return false;
+    };
+    if let (
+        Some(Blob::File { object: base, .. }),
+        Blob::File {
+            object: candidate, ..
+        },
+    ) = (&entry.base, candidate)
+        && base == candidate
+    {
+        return false;
+    }
+    [entry.base.as_ref(), Some(candidate)]
+        .into_iter()
+        .flatten()
+        .any(|blob| matches!(blob, Blob::File { binary: true, .. }))
 }
 
 /// The build script rule (VAL-5e): a path that the candidate holds and that
@@ -674,7 +859,7 @@ fn content<'a>(
     match blob {
         None => Content::Absent,
         Some(Blob::Link { .. }) => Content::Unreadable,
-        Some(Blob::File) => files
+        Some(Blob::File { .. }) => files
             .get(path)
             .map_or(Content::Unreadable, |bytes| Content::Bytes(bytes)),
     }

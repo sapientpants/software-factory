@@ -477,10 +477,7 @@ impl Driver {
                     }
                 }
                 Effect::Write { write, .. } => prop_assert!(
-                    !matches!(
-                        write,
-                        Write::PostEscalation(_) | Write::MarkReady | Write::Merge { .. }
-                    ),
+                    !matches!(write, Write::PostEscalation(_) | Write::Merge { .. }),
                     "{:?} is no write of M1",
                     write
                 ),
@@ -668,7 +665,7 @@ fn generated_sequences_reach_a_merge() {
     );
 }
 
-/// The generated foreground sequences reach `ci` and `ready`, return to
+/// The generated foreground sequences reach `ci` and `human_review`, return to
 /// `implement`, stop and record a hit: without them the properties of 8.8 would hold for
 /// want of a case.
 #[test]
@@ -692,7 +689,7 @@ fn generated_foreground_sequences_reach_each_rest() {
                 match run.rest {
                     Some(Rest::Returned) => returned += 1,
                     Some(Rest::Stopped(_)) => stopped += 1,
-                    Some(Rest::Ready) => ready += 1,
+                    Some(Rest::InReview) => ready += 1,
                     _ => {}
                 }
             }

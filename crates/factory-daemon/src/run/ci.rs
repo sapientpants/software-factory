@@ -18,12 +18,13 @@
 //!   pushed was pushed before this one started, and no time of a push is
 //!   kept on the row. A poll is made at the end too.
 //! - **The answer.** Every required check satisfied: [`engine::step`] moves
-//!   the run to `ready`, whose status comment is written before the
-//!   transaction that commits the row, and the run rests there, since the
-//!   writes of `ready` are not built yet. A check still missing at the end:
-//!   the run stops at `ci`, with the report in the status comment as its last
-//!   error (ORCH-11), and the next `sf run` waits again. A red check
-//!   returns the run to `implement` (ORCH-10), below.
+//!   the run to `ready`, and one transaction commits the event with the row
+//!   at `ready` before any write of the stage is made. `sf run` then makes
+//!   the writes of `ready`, as its module `ready` says, and the run enters
+//!   `human_review`, where `sf run` ends (ORCH-12). A check still missing
+//!   at the end: the run stops at `ci`, with the report in the status
+//!   comment as its last error (ORCH-11), and the next `sf run` waits
+//!   again. A red check returns the run to `implement` (ORCH-10), below.
 //! - **The return on a red check** (VAL-9, ORCH-10). Of the red checks the
 //!   first in the order of the list is read: the job of GitHub Actions whose
 //!   check run it is, and the job's log, before anything is written. The
@@ -62,7 +63,8 @@ use serde_json::{Value, json};
 
 use super::implement::{Context, LOGS, RunDir};
 use super::{
-    Outcome, Wait, Written, at_commit, deterministic, engine_config, engine_run, status, stored_run,
+    Outcome, Wait, Written, at_commit, deterministic, engine_config, engine_run, publish, status,
+    stored_run,
 };
 use crate::failpoint;
 
@@ -161,7 +163,7 @@ async fn polls(
 /// The required checks of the run of `row`, and the seconds of its wait: the
 /// operator's list of the repository with the policy's, and the policy's
 /// `[ci] timeout_secs`, of the policy at `policy_sha` (VAL-8, 8.2).
-async fn required(
+pub(super) async fn required(
     context: &Context<'_>,
     row: &RunRow,
 ) -> Result<(Vec<RequiredCheck>, u64), String> {
@@ -211,31 +213,32 @@ async fn concluded(
         "timeout_secs": wait.timeout_secs,
         "polls": wait.polls,
     });
-    let outcome = with_wait(published, row.stage, wait);
-    let (outcome, written, state) = match outcome {
-        // GH-4: the status comment shows `ready`.
-        Outcome::Published { .. } if row.stage == Stage::Ready => {
-            let shown = status::show(context, &mut row, state, effects).await?;
-            let stopped = shown.stop.clone();
-            let outcome = match stopped {
-                Some(stop) => Outcome::Stopped {
+    // 7.3: the row is at `ready` before any write of the stage is made,
+    // and `sf run` goes on to make them (ORCH-7).
+    if row.stage == Stage::Ready {
+        let mut detail = detail;
+        detail["rest"] = json!("ready");
+        context
+            .store
+            .commit(
+                Transition::event(NewEvent {
                     run,
-                    stage: row.stage,
-                    status: row.status,
-                    stop,
-                },
-                None => outcome,
-            };
-            (outcome, Value::from(shown.detail), shown.state)
-        }
-        // ORCH-11: a check missing at the end, with the report of the stop
-        // as the last error.
-        outcome => {
-            let (shown, outcome) =
-                status::report(context, &mut row, state, effects, outcome).await?;
-            (outcome, Value::from(shown.detail), shown.state)
-        }
-    };
+                    at: context.clock.now(),
+                    kind: "checks_concluded".to_owned(),
+                    detail: detail.to_string(),
+                })
+                .with_run(RunWrite::Update(row.clone())),
+            )
+            .map_err(|error| error.to_string())?;
+        failpoint::hit("checks-concluded");
+        let outcome = publish::run(context, row, state, effects).await?;
+        return Ok(with_wait(after_publish(published, outcome), wait));
+    }
+    let outcome = with_wait(published, wait);
+    // ORCH-11: a check missing at the end, with the report of the stop as
+    // the last error.
+    let (shown, outcome) = status::report(context, &mut row, state, effects, outcome).await?;
+    let (written, state) = (Value::from(shown.detail), shown.state);
     let now = state
         .runs
         .get(&run)
@@ -245,7 +248,6 @@ async fn concluded(
     let mut detail = detail;
     detail["writes"] = written;
     detail["rest"] = json!(match now.rest {
-        Some(Rest::Ready) => "ready",
         Some(Rest::Stopped(Stop::ChecksMissing)) => "checks_missing",
         Some(Rest::Stopped(_)) => "stopped",
         _ => "waiting",
@@ -495,11 +497,12 @@ async fn leave_review(context: &Context<'_>, row: &RunRow) -> Result<Written, St
     ))
 }
 
-/// `published` with the wait that ended at `stage`.
-fn with_wait(published: Outcome, stage: Stage, wait: Wait) -> Outcome {
-    match published {
+/// `outcome` with the wait that ended, where it is published.
+fn with_wait(outcome: Outcome, wait: Wait) -> Outcome {
+    match outcome {
         Outcome::Published {
             run,
+            stage,
             published,
             verified,
             ..
@@ -511,6 +514,38 @@ fn with_wait(published: Outcome, stage: Stage, wait: Wait) -> Outcome {
             wait: Some(wait),
         },
         other => other,
+    }
+}
+
+/// `outcome`, of the writes of `ready`, with what `earlier` says of the
+/// publish that this `sf run` made before its wait, where both are
+/// published.
+fn after_publish(earlier: Outcome, outcome: Outcome) -> Outcome {
+    match (earlier, outcome) {
+        (
+            Outcome::Published {
+                published: before,
+                verified,
+                ..
+            },
+            Outcome::Published {
+                run,
+                stage,
+                published,
+                wait,
+                ..
+            },
+        ) => Outcome::Published {
+            run,
+            stage,
+            published: super::Published {
+                reviewer: published.reviewer,
+                ..before
+            },
+            verified,
+            wait,
+        },
+        (_, outcome) => outcome,
     }
 }
 

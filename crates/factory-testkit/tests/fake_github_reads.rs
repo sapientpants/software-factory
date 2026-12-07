@@ -354,7 +354,7 @@ async fn a_fragment_selects_for_its_type_and_for_an_actor() {
 async fn a_document_that_the_fake_cannot_read_is_an_error() {
     let world = world().await;
     for (document, message) in [
-        ("mutation { x }", "Unexpected \"mutation\""),
+        ("subscription { x }", "Unexpected \"subscription\""),
         ("query", "Unexpected end of document"),
         ("query { x", "Unexpected end of document"),
         ("query { x(a 1) }", "Unexpected \"1\""),
@@ -365,6 +365,12 @@ async fn a_document_that_the_fake_cannot_read_is_an_error() {
         let answer = world.ask(document, json!({})).await;
         assert_eq!(error(&answer), ("SYNTAX", message), "{document}");
     }
+    // A mutation is read, and one that the fake does not make is refused.
+    let answer = world.ask("mutation { x }", json!({})).await;
+    assert_eq!(
+        error(&answer),
+        ("NOT_BUILT", "a mutation that the fake does not make")
+    );
 }
 
 #[tokio::test]

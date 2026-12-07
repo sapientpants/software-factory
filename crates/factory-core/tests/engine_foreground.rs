@@ -467,25 +467,109 @@ fn checks(conclusion: CiConclusion, head: &str) -> Event {
     }
 }
 
+/// The writes of `ready`, in the order of 7.3, after the status comment
+/// that shows the stage (GH-4).
+const READY_WRITES: [Write; 5] = [
+    Write::UpdateStatusComment,
+    Write::UpsertPullRequest,
+    Write::MarkReady,
+    Write::SetState(PublicState::InReview),
+    Write::RequestReview,
+];
+
+/// 7.3, ORCH-7, ORCH-12: satisfied checks move the run to `ready`, whose
+/// writes are asked for one at a time; once each has its result the run
+/// enters `human_review`, whose status comment is written, and rests there.
 #[test]
-fn satisfied_checks_move_the_run_to_ready_where_it_rests() {
+fn satisfied_checks_make_the_writes_of_ready_and_rest_at_human_review() {
     let mut h = Harness::published();
-    // GH-4: the status comment shows the stage `ready`.
     assert_eq!(
         writes(h.send(checks(CiConclusion::Green, "c1"))),
         [Write::UpdateStatusComment]
     );
     assert_eq!(h.run().stage, Stage::Ready);
+    let mut asked = vec![Write::UpdateStatusComment];
+    for expected in &READY_WRITES[1..] {
+        // The stage is left only once every write has its result.
+        assert_eq!(h.run().stage, Stage::Ready);
+        let next = writes(h.complete(WriteOutcome::Succeeded));
+        assert_eq!(next, std::slice::from_ref(expected));
+        asked.extend(next);
+    }
+    assert_eq!(asked, READY_WRITES);
+    // GH-4: the status comment shows `human_review`.
+    assert_eq!(
+        writes(h.complete(WriteOutcome::Succeeded)),
+        [Write::UpdateStatusComment]
+    );
+    assert_eq!(h.run().stage, Stage::HumanReview);
+    assert_eq!(h.run().rest, Some(Rest::InReview));
     assert!(h.complete(WriteOutcome::Succeeded).is_empty());
-    // The writes of `ready` are not built: the run rests there.
-    assert_eq!(h.run().stage, Stage::Ready);
-    assert_eq!(h.run().rest, Some(Rest::Ready));
+    assert_eq!(h.run().stage, Stage::HumanReview);
+    assert_eq!(h.run().rest, Some(Rest::InReview));
     assert_eq!(h.run().awaiting, None);
-    // Run again, it rests there again, and starts nothing.
+    assert!(started(&h.last).is_empty());
+}
+
+/// ORCH-7: a `sf run` that ended before every write of `ready` had its
+/// result leaves the run at `ready`, and the next one asks for each again,
+/// whose key of 8.5 finds what is there already.
+#[test]
+fn a_run_cut_off_at_ready_asks_for_every_write_of_ready_again() {
+    let mut h = Harness::published();
+    h.send(checks(CiConclusion::Green, "c1"));
+    h.complete(WriteOutcome::Succeeded);
+    h.complete(WriteOutcome::Succeeded);
+    assert_eq!(h.run().awaited, Some(Write::MarkReady));
+    h.send(Event::Resume {
+        run: RUN,
+        observed: Vec::new(),
+    });
+    // Then the status comment of `human_review` (GH-4).
+    let mut expected = READY_WRITES.to_vec();
+    expected.push(Write::UpdateStatusComment);
+    assert_eq!(h.complete_writes(), expected);
+    assert_eq!(h.run().stage, Stage::HumanReview);
+    assert_eq!(h.run().rest, Some(Rest::InReview));
+}
+
+/// ORCH-11: a write of `ready` that fails stops the run at `ready`, with
+/// the report in the status comment, and the next `sf run` starts the
+/// stage over.
+#[test]
+fn a_write_of_ready_that_fails_stops_the_run_at_ready() {
+    let mut h = Harness::published();
+    h.send(checks(CiConclusion::Green, "c1"));
+    h.complete(WriteOutcome::Succeeded);
+    h.complete(WriteOutcome::Succeeded);
+    assert_eq!(h.run().awaited, Some(Write::MarkReady));
+    assert_eq!(
+        writes(&h.complete_settled(WriteOutcome::Failed)),
+        [Write::UpdateStatusComment]
+    );
+    h.assert_stopped(Stop::WriteFailed, Stage::Ready);
+    h.send(Event::Resume {
+        run: RUN,
+        observed: Vec::new(),
+    });
+    // Then the status comment of `human_review` (GH-4).
+    let mut expected = READY_WRITES.to_vec();
+    expected.push(Write::UpdateStatusComment);
+    assert_eq!(h.complete_writes(), expected);
+    assert_eq!(h.run().stage, Stage::HumanReview);
+}
+
+/// ORCH-12: run again on a run in `human_review`, `sf run` rests there
+/// again and makes no write of `ready` a second time.
+#[test]
+fn a_run_in_human_review_rests_there_again() {
+    let mut h = Harness::published();
+    h.send(checks(CiConclusion::Green, "c1"));
+    h.complete_writes();
     assert_eq!(writes(&h.resume(&[])), [Write::UpdateStatusComment]);
     assert!(started(&h.last).is_empty());
-    assert_eq!(h.run().stage, Stage::Ready);
-    assert_eq!(h.run().rest, Some(Rest::Ready));
+    assert_eq!(h.run().stage, Stage::HumanReview);
+    assert_eq!(h.run().rest, Some(Rest::InReview));
 }
 
 #[test]

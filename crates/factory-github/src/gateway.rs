@@ -9,7 +9,8 @@
 //! sends the `Authorization` header of each request.
 //!
 //! - **The queue (GH-13).** Every request that is not a `GET`, a `HEAD` or a
-//!   GraphQL query ([`Request::query`]) is a mutation. Mutations are sent one at a time, in the order they came,
+//!   GraphQL query ([`Request::query`]) is a mutation, a GraphQL mutation
+//!   ([`Request::mutation`]) among them. Mutations are sent one at a time, in the order they came,
 //!   with at least [`MUTATION_SPACING`] between two sends, a retry included.
 //!   Nothing in the queue is dropped. A mutation waits for the one before it
 //!   to end, its retries included.
@@ -216,8 +217,11 @@ pub struct Request {
     pub auth: Auth,
     /// The JSON body, where there is one.
     pub body: Option<serde_json::Value>,
-    /// Whether it is a GraphQL query: a read, though it is a `POST`.
+    /// Whether it is GraphQL: a query, or a mutation where [`Self::write`]
+    /// says so. Its answer holds an error with a 200 (GH-14).
     query: bool,
+    /// Whether it is a GraphQL mutation, which goes through the queue.
+    write: bool,
 }
 
 impl Request {
@@ -230,6 +234,7 @@ impl Request {
             auth,
             body: None,
             query: false,
+            write: false,
         }
     }
 
@@ -242,6 +247,7 @@ impl Request {
             auth,
             body: Some(body),
             query: false,
+            write: false,
         }
     }
 
@@ -274,10 +280,20 @@ impl Request {
         }
     }
 
+    /// The GraphQL mutation `document` with `variables`, which goes through
+    /// the serial queue as every write does (GH-13).
+    #[must_use]
+    pub fn mutation(document: &str, variables: serde_json::Value, auth: Auth) -> Self {
+        Self {
+            write: true,
+            ..Self::query(document, variables, auth)
+        }
+    }
+
     /// Whether the request goes through the serial queue (GH-13).
     #[must_use]
     pub fn is_mutation(&self) -> bool {
-        !self.query && self.method != Method::GET && self.method != Method::HEAD
+        self.write || (!self.query && self.method != Method::GET && self.method != Method::HEAD)
     }
 }
 

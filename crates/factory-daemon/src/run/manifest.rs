@@ -13,8 +13,10 @@
 //!    and the implementer's evidence, each in a fenced block of its own.
 //! 4. The results of integrity and verify, with the counts of the verify
 //!    and the CI rounds. CI has not run on the head that `publish` pushes,
-//!    so the body says nothing of its result. The `review` stage arrives
-//!    in M2.
+//!    so the body that `publish` writes says nothing of its result; the
+//!    body that `ready` writes says that every required check is satisfied
+//!    on the head, which is how the run came to `ready` (ORCH-12). The
+//!    `review` stage arrives in M2.
 //! 5. The three groups of VAL-14c: the paths of the attribute rule and of
 //!    the binary rule, and the large files. Where to look first is not
 //!    written yet.
@@ -33,9 +35,10 @@ use factory_core::integrity::{
     LARGE_DIFF_BYTES, LARGE_DIFF_LINES, LARGE_FILE_BYTES, LARGE_FILE_LINES,
     LISTING_CAP as GROUP_PATHS,
 };
-use factory_core::issue::{SectionName, criteria, parse};
-use factory_core::manifest::evaluate;
+use factory_core::issue::{Criterion, SectionName, criteria, parse};
+use factory_core::manifest::{evaluate, passes};
 use factory_core::outbound::fence;
+use factory_core::snapshot::Snapshot;
 use factory_core::status::dollars;
 use factory_github::text::Text;
 use factory_store::{ActivityRow, ActivityState, RunRow};
@@ -213,6 +216,16 @@ impl Manifest {
         })
     }
 
+    /// Whether every criterion of the snapshot of `row` that is not
+    /// `manual` passes in the evaluation of 11.6 (VAL-14).
+    pub(super) fn criteria_pass(&self, row: &RunRow) -> Result<bool, String> {
+        let acceptance = section(&decode(&row.snapshot)?, SectionName::AcceptanceCriteria);
+        Ok(passes(&evaluate(
+            &criteria_of(&acceptance)?,
+            &self.criteria,
+        )))
+    }
+
     /// The body of the pull request for the run of `row`, from the
     /// template of 11.6.
     pub(super) fn text(&self, row: &RunRow) -> Result<Text, String> {
@@ -220,16 +233,8 @@ impl Manifest {
         let classes: Value = serde_json::from_slice(&row.snapshot.bytes)
             .map(|value: Value| value["classes"].clone())
             .map_err(|error| format!("the snapshot of the run row cannot be read: {error}"))?;
-        let sections = parse(&snapshot.body.text).ok();
-        let section = |name| {
-            sections
-                .as_ref()
-                .and_then(|sections| sections.get(name))
-                .map(|section| section.text.to_owned())
-                .unwrap_or_default()
-        };
-        let outcome = section(SectionName::Outcome);
-        let acceptance = section(SectionName::AcceptanceCriteria);
+        let outcome = section(&snapshot, SectionName::Outcome);
+        let acceptance = section(&snapshot, SectionName::AcceptanceCriteria);
 
         // VAL-3: the flagged rules stand at the top of the body, each with
         // its listing; the host's text starts it (GH-5a).
@@ -273,11 +278,18 @@ impl Manifest {
         // Item 3.
         text = self.criteria_text(text, &acceptance)?;
 
-        // Item 4.
+        // Item 4. A run at `ready` or after it came there with every
+        // required check satisfied on the head (ORCH-12).
+        let ci = if matches!(row.stage, Stage::Ready | Stage::HumanReview) {
+            "| CI | passed, every required check satisfied on the head |\n"
+        } else {
+            ""
+        };
         text = text.host(format!(
             "\n## Gates\n\n| | |\n|---|---|\n\
              | Integrity | {}, stage execution {} |\n\
              | Verify | {}, stage execution {} |\n\
+             {ci}\
              | Verify rounds | {} |\n\
              | CI rounds | {} |\n",
             result_word(&self.integrity_outcome),
@@ -320,13 +332,7 @@ impl Manifest {
     /// criterion has its id for a heading, and its statement and its
     /// evidence each in a fenced block under a caption of the host's.
     fn criteria_text(&self, text: Text, acceptance: &str) -> Result<Text, String> {
-        let criteria = criteria(acceptance).map_err(|failed| {
-            format!(
-                "the Acceptance criteria section of the snapshot fails WI-3 at {} lines, and \
-                 the claim admitted it",
-                failed.lines.len()
-            )
-        })?;
+        let criteria = criteria_of(acceptance)?;
         let evaluated = evaluate(&criteria, &self.criteria);
         let mut table = String::from(
             "\n## Acceptance criteria\n\n| Criterion | Result | Method |\n|---|---|---|\n",
@@ -380,6 +386,27 @@ impl Manifest {
         }
         text
     }
+}
+
+/// The text of the section `name` of the body of `snapshot`, empty where
+/// the body has none.
+fn section(snapshot: &Snapshot, name: SectionName) -> String {
+    parse(&snapshot.body.text)
+        .ok()
+        .and_then(|sections| sections.get(name).map(|section| section.text.to_owned()))
+        .unwrap_or_default()
+}
+
+/// The criteria of `acceptance`, the Acceptance criteria section of a
+/// snapshot that the claim admitted (WI-3).
+fn criteria_of(acceptance: &str) -> Result<Vec<Criterion<'_>>, String> {
+    criteria(acceptance).map_err(|failed| {
+        format!(
+            "the Acceptance criteria section of the snapshot fails WI-3 at {} lines, and the \
+             claim admitted it",
+            failed.lines.len()
+        )
+    })
 }
 
 /// The word of the body for the outcome of a stage execution, as its

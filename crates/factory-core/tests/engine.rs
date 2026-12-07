@@ -439,8 +439,16 @@ fn the_pipeline_runs_to_human_review_and_the_human_merges() {
     assert!(h.run().pull_request);
     assert_eq!(started(h.checks(CiConclusion::Green)), [Stage::Review]);
     let ready = h.end(ActivityOutcome::Succeeded).to_vec();
-    assert_eq!(writes(&ready), [Write::MarkReady]);
-    assert_eq!(h.run().queued, [Write::SetState(PublicState::InReview)]);
+    // 7.3: the manifest, the mark of ready, the label and the request.
+    assert_eq!(writes(&ready), [Write::UpsertPullRequest]);
+    assert_eq!(
+        h.run().queued,
+        [
+            Write::MarkReady,
+            Write::SetState(PublicState::InReview),
+            Write::RequestReview
+        ]
+    );
     assert_eq!(h.run().stage, Stage::Ready);
     assert!(h.complete_writes().is_empty());
     assert_eq!(h.run().stage, Stage::HumanReview);
@@ -1165,6 +1173,7 @@ fn each_write_and_each_outcome_of_a_write_has_the_name_the_journal_records() {
         ),
         (Write::UpsertPullRequest, "upsert_pull_request"),
         (Write::MarkReady, "mark_ready"),
+        (Write::RequestReview, "request_review"),
         (Write::Merge { head: sha }, "merge"),
         (Write::ClosePullRequest, "close_pull_request"),
     ];

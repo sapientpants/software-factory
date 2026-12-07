@@ -611,3 +611,14 @@ async fn a_patch_and_a_delete_are_mutations_with_their_methods() {
     );
     assert!(received[1].body.is_empty());
 }
+
+/// GH-13: a GraphQL query is a read, though it is a `POST`, and a GraphQL
+/// mutation goes through the queue as every other write does.
+#[test]
+fn a_graphql_mutation_goes_through_the_queue_and_a_query_does_not() {
+    let auth = || Auth::Bearer("t".to_owned());
+    assert!(!Request::query("query { x }", json!({}), auth()).is_mutation());
+    assert!(Request::mutation("mutation { x }", json!({}), auth()).is_mutation());
+    assert!(write("/x").is_mutation());
+    assert!(!read("/x").is_mutation());
+}

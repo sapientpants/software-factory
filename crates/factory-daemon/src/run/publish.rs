@@ -34,12 +34,15 @@
 //!
 //! The run then stands at `ci`, where `sf run` waits for its checks, as its
 //! module `ci` says (ORCH-12).
+//!
+//! The writes of `ready` take the same way, one after another with each
+//! result committed with the row, as its module `ready` says (7.3, ORCH-7).
 
 use std::path::Path;
 
 use factory_core::ecosystem::Reason;
 use factory_core::engine::{
-    self, Effect, Event, Rest, Sha, Stage, State, Stop, Write, WriteOutcome,
+    self, Effect, Event, PublicState, Rest, Sha, Stage, State, Stop, Write, WriteOutcome,
 };
 use factory_core::issue::pull_request_title;
 use factory_core::outbound::fence;
@@ -53,8 +56,8 @@ use serde_json::{Value, json};
 use super::implement::{Context, RunDir};
 use super::manifest::{LISTING_CAP, Manifest, Sources};
 use super::{
-    Halt, Outcome, Published, WriteStop, Written, checks, decode, deterministic, outcome_text,
-    status,
+    Halt, Outcome, Published, WriteStop, Written, approver, checks, decode, deterministic,
+    outcome_text, ready, status,
 };
 use crate::failpoint;
 
@@ -92,11 +95,18 @@ pub(super) async fn run(
             Write::ReportCheck { check, head } => {
                 checks::report(context, &mut row, *check, head).await?
             }
+            // At `ready` the body is the manifest of the head (7.3).
+            Write::UpsertPullRequest if row.stage == Stage::Ready => {
+                ready::write_manifest(context, &mut row).await?
+            }
             Write::UpsertPullRequest => {
                 let (written, made) = pull_request(context, &mut row).await?;
                 created = made;
                 written
             }
+            Write::MarkReady => ready::mark_ready(context, &row).await?,
+            Write::SetState(PublicState::InReview) => ready::in_review(context, &row).await?,
+            Write::RequestReview => ready::request_review(context, &row).await?,
             // The marker of `ci`, with the head and the pull request, or the
             // report of a stop as the last error (5.4, ORCH-11).
             Write::UpdateStatusComment => {
@@ -117,7 +127,8 @@ pub(super) async fn run(
             }
             other => {
                 return Err(format!(
-                    "the engine asked for {other:?} at `publish`, which this build does not make"
+                    "the engine asked for {other:?} at `{}`, which this build does not make",
+                    row.stage.name()
                 ));
             }
         };
@@ -156,6 +167,10 @@ pub(super) async fn run(
                 .with_run(RunWrite::Update(row.clone())),
             )
             .map_err(|error| error.to_string())?;
+        // Each result is committed before the next write: after the last of
+        // `ready`, the row is at `human_review`, and its status comment
+        // follows (GH-4).
+        failpoint::hit(&format!("committed-{}", write.name()));
         // The first stop is the one reported: a write of the status comment
         // that fails after it keeps it (ORCH-11).
         if stop.is_none() {
@@ -181,6 +196,9 @@ fn ended(
     match (run.rest, stop) {
         // The run waits at `ci` (ORCH-12).
         (None, _) => published(context, row, true, created),
+        // The pull request is ready for review, and `sf run` waits for no
+        // review (ORCH-12).
+        (Some(Rest::InReview), _) => published(context, row, false, false),
         (Some(Rest::Stopped(Stop::Hit)), _) => Ok(Outcome::Halted {
             run: row.id,
             stage: run.stage,
@@ -219,6 +237,12 @@ pub(super) fn published(
     let number = row
         .pull_request
         .ok_or("the run is published with no pull request on its row (ORCH-6)")?;
+    // 4.2: the pull request is ready, and review is requested from the
+    // approver.
+    let reviewer = match row.stage {
+        Stage::HumanReview => Some(approver(&row.snapshot)?.login),
+        _ => None,
+    };
     Ok(Outcome::Published {
         run: row.id,
         stage: row.stage,
@@ -229,6 +253,7 @@ pub(super) fn published(
             head: row.pushed_head.clone(),
             now,
             created,
+            reviewer,
         },
         verified: None,
         wait: None,

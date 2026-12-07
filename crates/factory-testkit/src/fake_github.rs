@@ -31,8 +31,10 @@
 //! | `POST /repos/{o}/{r}/issues/{n}/labels` | `issues: write` | adds each label that the issue lacks, as the App's bot, and creates a label that the repository lacks, as in P-25; `200` with the issue's labels |
 //! | `DELETE /repos/{o}/{r}/issues/{n}/labels/{name}` | `issues: write` | removes the label as the App's bot, `200` with the labels left; `404 Label does not exist` for a label that the issue does not carry, as GitHub documents it, which was not observed |
 //! | `GET /repos/{o}/{r}/pulls` | | the pull requests of the head `owner:branch` that `head` names, in the `state` that `state` names (`open` where it names none), the newest first, as GitHub documents it, which was not observed |
-//! | `GET /repos/{o}/{r}/pulls/{n}` | | the pull request with its `state` and `merged`, and the head that it had when it was closed or merged, as GitHub documents it, which was not observed; `404 Not Found` for a number that is none |
+//! | `GET /repos/{o}/{r}/pulls/{n}` | | the pull request with its `node_id`, its `draft`, its `state` and `merged`, and the head that it had when it was closed or merged, as GitHub documents it, which was not observed; `404 Not Found` for a number that is none |
 //! | `GET /repos/{o}/{r}/pulls/{n}/reviews` | | the reviews that a test submitted, the oldest first, each with its `state` and `commit_id`, as GitHub documents it, which was not observed |
+//! | `GET /repos/{o}/{r}/pulls/{n}/requested_reviewers` | | the accounts that a review is requested from as `users`, and no `teams`; a review that an account submits takes it off, as GitHub documents it, which was not observed |
+//! | `POST /repos/{o}/{r}/pulls/{n}/requested_reviewers` | `pull_requests: write` | `201` with the pull request, each login of `reviewers` requested once; a `422` where a login has no role on the repository, as GitHub documents it for one that is no collaborator, which was not observed |
 //! | `POST /repos/{o}/{r}/pulls` | `pull_requests: write` | `201` with the pull request, a draft where `draft` says so, opened by the App's bot under the next number of the repository's issues, whose labels are its own; a `422 Validation Failed` where the head or the base is no branch, or an open pull request has the head already, as GitHub documents it, which was not observed |
 //! | `GET /repos/{o}/{r}/commits/{sha}/check-runs` | an installation token of the repository | `{ total_count, check_runs }` with the check runs on the commit, those that a test made ([`FakeGitHub::add_check_run`]) and those that an App created, the newest first, in pages, each with its `external_id` and its `output`; with `filter=latest`, the default, the newest of each name from each App, and with `filter=all` every one; with `check_name` and `app_id`, those of that name and of that App, as GitHub documents it, which was not observed |
 //! | `POST /repos/{o}/{r}/check-runs` | `checks: write` | `201` with the check run of the token's App on `head_sha`, with the `name`, the `external_id`, the `status`, the `conclusion` and the `output` that the request names, a `conclusion` making it `completed`; `422` for a request without `name` or `head_sha`, as GitHub documents it, which was not observed |
@@ -41,7 +43,7 @@
 //! | `GET /repos/{o}/{r}/actions/jobs/{id}/logs` | | `302` with a `Location` of the fake, `/_job-logs/{o}/{r}/{id}`, whose `GET` needs no credential and answers the job's log as plain text, as GitHub documents the download URL; `404 Not Found` for a check run without a job. Not observed |
 //! | `PATCH /repos/{o}/{r}/pulls/{n}` | `pull_requests: write` | the pull request with the `title`, the `body` and the `state` that the request names: `closed` closes it, as GitHub documents it, which was not observed |
 //! | `GET`, `POST /{o}/{r}.git/{info/refs, git-upload-pack, git-receive-pack}` | none for a fetch; for a push an installation token of the repository that holds `contents: write`, as the password of HTTP Basic | git's smart HTTP protocol, served by `git http-backend` over the bare repository of [`FakeGitHub::attach_git`]. A push without a credential gets `401` with `WWW-Authenticate: Basic`, which makes git ask its credential helper. A push that [`FakeGitHub::refuse_push`] refuses meets a `pre-receive` hook that prints the lines of the test, as a rule's refusal names its rule (P-45) |
-//! | `POST /graphql` | | a query of one issue, with the fields that it selects of its state, title, body, labels, edit history, events and comments, each list in pages as in P-8: the claim's, and the read of ORCH-9, which selects no list but the labels. An issue that is not there is null, with an error of type `NOT_FOUND`, as GitHub answered the adapter's query on 2026-12-01, sent with the operator's token. And a query of the `node` of a comment, with its `bodyHTML` rendered after what P-15 saw (`render.rs`); a node that is not there is null, with an error of type `NOT_FOUND` |
+//! | `POST /graphql` | | a query of one issue, with the fields that it selects of its state, title, body, labels, edit history, events and comments, each list in pages as in P-8: the claim's, and the read of ORCH-9, which selects no list but the labels. An issue that is not there is null, with an error of type `NOT_FOUND`, as GitHub answered the adapter's query on 2026-12-01, sent with the operator's token. And a query of the `node` of a comment, with its `bodyHTML` rendered after what P-15 saw (`render.rs`); a node that is not there is null, with an error of type `NOT_FOUND`. And the mutation `markPullRequestReadyForReview` of a pull request by its node id, which it takes out of draft for a token with `pull_requests: write`, as GitHub documents it, which was not observed |
 //!
 //! A list of the REST API comes in pages of 30, or of `per_page` up to 100,
 //! with a `Link` header that names the next page and the last one, as P-8 saw
@@ -1174,6 +1176,13 @@ fn route(
                 Err(refused) => refused,
             }
         }
+        (&Method::POST, ["repos", owner, repo, "pulls", number, "requested_reviewers"]) => {
+            let name = format!("{owner}/{repo}");
+            match writer(state, token.as_ref(), bearer, &name, "pull_requests") {
+                Ok(_) => pulls::request(state, &name, number, body),
+                Err(refused) => refused,
+            }
+        }
         (&Method::PATCH, ["repos", owner, repo, "pulls", number]) => {
             let name = format!("{owner}/{repo}");
             match writer(state, token.as_ref(), bearer, &name, "pull_requests") {
@@ -1276,6 +1285,9 @@ fn read(
         ["pulls"] => (StatusCode::OK, pulls::list(repository, name, query)),
         ["pulls", number] => pulls::get(repository, name, number),
         ["pulls", number, "reviews"] => pulls::reviews(repository, number),
+        ["pulls", number, "requested_reviewers"] => {
+            pulls::requested(repository, &state.accounts, number)
+        }
         ["actions", "jobs", id] => found(
             id.parse::<u64>()
                 .ok()
@@ -1754,9 +1766,10 @@ fn edit_comment(
 }
 
 /// The answer to the GraphQL query of `body`: its data, or its error.
-fn graphql(state: &State, token: &Issued, body: &Value) -> Value {
+fn graphql(state: &mut State, token: &Issued, body: &Value) -> Value {
     let document = body.get("query").and_then(Value::as_str).unwrap_or("");
     let answered = match Query::read(document, body.get("variables").unwrap_or(&Value::Null)) {
+        Ok(query) if query.mutation => mutation(state, token, &query),
         Ok(query) if query.arguments(&["node"]).is_some() => node_query(state, token, &query),
         Ok(query) => issue_query(state, token, &query),
         Err(failed) => Err(failed),
@@ -1770,6 +1783,64 @@ fn graphql(state: &State, token: &Issued, body: &Value) -> Value {
         },
         |data| json!({ "data": data }),
     )
+}
+
+/// The data of a mutation: `markPullRequestReadyForReview` alone, on a pull
+/// request of a repository that `token` holds and may write pull requests
+/// to. A node that is none is null with an error of type `NOT_FOUND`, and
+/// a token without the permission gets the error of type `FORBIDDEN`.
+fn mutation(state: &mut State, token: &Issued, query: &Query) -> Result<Value, Failed> {
+    const FIELD: &str = "markPullRequestReadyForReview";
+    let Some(arguments) = query.arguments(&[FIELD]) else {
+        return Err(Failed {
+            kind: "NOT_BUILT",
+            message: "a mutation that the fake does not make".to_owned(),
+            data: Value::Null,
+        });
+    };
+    let id = arguments
+        .get("input")
+        .and_then(|input| input.get("pullRequestId"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let writes = |state: &State, name: &str| {
+        writer(
+            state,
+            Some(token),
+            Some(&token.token),
+            name,
+            "pull_requests",
+        )
+        .is_ok()
+    };
+    match pulls::mark_ready(state, &token.repositories, &id, writes) {
+        None => Err(Failed {
+            kind: "NOT_FOUND",
+            message: format!("Could not resolve to a node with the global id of '{id}'"),
+            data: json!({ FIELD: null }),
+        }),
+        Some(Err(())) => Err(Failed {
+            kind: "FORBIDDEN",
+            message: "Resource not accessible by integration".to_owned(),
+            data: json!({ FIELD: null }),
+        }),
+        Some(Ok((number, draft))) => {
+            let pull = Node::Object(
+                "PullRequest",
+                [
+                    ("number", Node::Leaf(json!(number))),
+                    ("isDraft", Node::Leaf(json!(draft))),
+                ]
+                .into(),
+            );
+            let payload = Node::Object(
+                "MarkPullRequestReadyForReviewPayload",
+                [("pullRequest", pull)].into(),
+            );
+            query.answer(&Node::Object("Mutation", [(FIELD, payload)].into()))
+        }
+    }
 }
 
 /// The data of a query of the node of a comment, in a repository that

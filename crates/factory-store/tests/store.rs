@@ -63,7 +63,7 @@ fn opening_creates_the_four_tables_of_m1a_in_wal_mode() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 }
 
 #[test]
@@ -110,6 +110,7 @@ fn claimed(id: u128) -> RunRow {
         feedback: None,
         hit: None,
         enforcement_mode: None,
+        size_strikes: 0,
         spend: Usage::default(),
     }
 }
@@ -703,18 +704,51 @@ fn the_enforcement_mode_of_a_row_reads_back_and_a_row_without_one_reads_none() {
     );
 }
 
+/// The count of the size budget is on the row (ORCH-6, 11.3): 0 for a new
+/// row, and what an update wrote.
+#[test]
+fn the_size_strikes_of_a_row_read_back() {
+    let scratch = Scratch::new("strikes");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    assert_eq!(store.run(RunId(1)).unwrap().unwrap().size_strikes, 0);
+    let mut row = store.run(RunId(1)).unwrap().unwrap();
+    row.size_strikes = 2;
+    store
+        .commit(Transition::event(event(1, "strike")).with_run(RunWrite::Update(row)))
+        .unwrap();
+    assert_eq!(store.run(RunId(1)).unwrap().unwrap().size_strikes, 2);
+}
+
+/// A store of version 2, the last of M1a's builds and the first of M1b,
+/// gains the column with every row at 0 (18.1).
+#[test]
+fn a_store_of_version_2_gains_the_size_strikes_at_0() {
+    let scratch = Scratch::new("strikes-migrate");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    drop(store);
+    {
+        let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
+        db.execute_batch("ALTER TABLE runs DROP COLUMN size_strikes; PRAGMA user_version = 2;")
+            .unwrap();
+    }
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    assert_eq!(store.run(RunId(1)).unwrap().unwrap().size_strikes, 0);
+}
+
 #[test]
 fn a_store_migrated_by_a_newer_release_is_refused() {
     let scratch = Scratch::new("newer");
     drop(SqliteStore::open(scratch.path()).unwrap());
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
-        db.pragma_update(None, "user_version", 3).unwrap();
+        db.pragma_update(None, "user_version", 4).unwrap();
     }
 
     let error = SqliteStore::open(scratch.path()).unwrap_err();
     assert!(
-        matches!(error, StoreError::NewerSchema { found: 3, known: 2 }),
+        matches!(error, StoreError::NewerSchema { found: 4, known: 3 }),
         "{error:?}"
     );
 }

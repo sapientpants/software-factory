@@ -114,6 +114,33 @@ impl GitCli {
         from: &Oid,
         to: &Oid,
     ) -> Result<Vec<Change>, Error> {
+        let output = self.diff_tree(host_git, from, to, "--raw").await?;
+        parse_raw(&output)
+    }
+
+    /// The changed lines of each path in which `to` differs from `from`:
+    /// its added and its removed lines in the host's diff (VAL-5a), as
+    /// `diff-tree --numstat` counts them. A path whose blob is binary on
+    /// either side by content has none.
+    pub(crate) async fn changed_lines(
+        &self,
+        host_git: &Path,
+        from: &Oid,
+        to: &Oid,
+    ) -> Result<BTreeMap<Vec<u8>, u64>, Error> {
+        let output = self.diff_tree(host_git, from, to, "--numstat").await?;
+        parse_numstat(&output)
+    }
+
+    /// The output of `diff-tree` in `format` for the paths in which `to`
+    /// differs from `from`, made as VAL-5a says.
+    async fn diff_tree(
+        &self,
+        host_git: &Path,
+        from: &Oid,
+        to: &Oid,
+        format: &str,
+    ) -> Result<Vec<u8>, Error> {
         let dir = option("--git-dir=", absolute(host_git)?);
         let attributes = option("--attr-source=", EMPTY_TREE);
         // Detection is turned off by an option on the command, and not left
@@ -126,7 +153,7 @@ impl GitCli {
                     "diff-tree".as_ref(),
                     "-r".as_ref(),
                     "-z".as_ref(),
-                    "--raw".as_ref(),
+                    format.as_ref(),
                     "--no-abbrev".as_ref(),
                     "--no-renames".as_ref(),
                     "--no-ext-diff".as_ref(),
@@ -141,13 +168,14 @@ impl GitCli {
             )
             .await?
             .checked()?;
-        parse_raw(&output.stdout)
+        Ok(output.stdout)
     }
 
-    /// The entries of `base..candidate` as the path rules of 11.3 read them
+    /// The entries of `base..candidate` as the rules of 11.3 read them
     /// (VAL-5f, VAL-5i): for each path of [`GitCli::diff`], whether each side
-    /// is a file, binary or text, or a link with its target, and the
-    /// attributes that each of the two trees gives the path.
+    /// is a file, binary or text, or a link with its target, the attributes
+    /// that each of the two trees gives the path, and its changed lines,
+    /// which the size budget counts.
     pub(crate) async fn integrity_entries(
         &self,
         host_git: &Path,
@@ -161,6 +189,7 @@ impl GitCli {
             .collect();
         let mut base_attributes = self.attributes(host_git, base, &paths).await?;
         let mut candidate_attributes = self.attributes(host_git, candidate, &paths).await?;
+        let mut lines = self.changed_lines(host_git, base, candidate).await?;
         let mut entries = Vec::with_capacity(changes.len());
         for change in changes {
             let path = change.path.as_bytes().to_vec();
@@ -169,6 +198,7 @@ impl GitCli {
                 candidate: self.blob(host_git, change.new.as_ref()).await?,
                 base_attributes: base_attributes.remove(&path).unwrap_or_default(),
                 candidate_attributes: candidate_attributes.remove(&path).unwrap_or_default(),
+                lines: lines.remove(&path).unwrap_or_default(),
                 path,
             });
         }
@@ -273,6 +303,46 @@ impl GitCli {
     }
 }
 
+/// The output of `diff-tree -z --numstat` without renames: the added
+/// lines, the removed lines and the path of each entry, `-` for both counts
+/// where a side is binary, which counts no line.
+pub(crate) fn parse_numstat(bytes: &[u8]) -> Result<BTreeMap<Vec<u8>, u64>, Error> {
+    let unread = || Error::Output {
+        command: "git diff-tree --numstat".to_owned(),
+        reason: "a record that is no count of lines".to_owned(),
+    };
+    let body = bytes.strip_suffix(b"\0").unwrap_or(bytes);
+    let mut lines = BTreeMap::new();
+    if body.is_empty() {
+        return Ok(lines);
+    }
+    for record in body.split(|byte| *byte == 0) {
+        let mut fields = record.splitn(3, |byte| *byte == b'\t');
+        let (Some(added), Some(removed), Some(path)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            return Err(unread());
+        };
+        let count = |field: &[u8]| -> Result<Option<u64>, Error> {
+            if field == b"-" {
+                return Ok(None);
+            }
+            std::str::from_utf8(field)
+                .ok()
+                .and_then(|text| text.parse().ok())
+                .map(Some)
+                .ok_or_else(unread)
+        };
+        let changed = match (count(added)?, count(removed)?) {
+            (Some(added), Some(removed)) => added.saturating_add(removed),
+            (None, None) => 0,
+            _ => return Err(unread()),
+        };
+        lines.insert(path.to_vec(), changed);
+    }
+    Ok(lines)
+}
+
 /// How many bytes of a blob git's content detection reads (VAL-5a).
 const FIRST_FEW_BYTES: usize = 8_000;
 
@@ -317,7 +387,7 @@ pub(crate) fn parse_attributes(bytes: &[u8]) -> Result<Vec<Reported>, Error> {
 mod tests {
     use factory_core::integrity::State;
 
-    use super::{Mode, parse_attributes, parse_raw};
+    use super::{Mode, parse_attributes, parse_numstat, parse_raw};
 
     #[test]
     fn the_attributes_of_check_attr_are_read_with_their_states() {
@@ -375,6 +445,23 @@ mod tests {
             format!(":100644 100644 {a} ABC M\0path\0"),
         ] {
             assert!(parse_raw(output.as_bytes()).is_err(), "{output:?}");
+        }
+    }
+
+    #[test]
+    fn a_numstat_is_read_with_the_lines_of_each_path() {
+        let lines = parse_numstat(b"3\t1\ta b\x00-\t-\tx.bin\x000\t0\tm\x00").unwrap();
+        assert_eq!(
+            lines.into_iter().collect::<Vec<_>>(),
+            [
+                (b"a b".to_vec(), 4),
+                (b"m".to_vec(), 0),
+                (b"x.bin".to_vec(), 0)
+            ]
+        );
+        assert!(parse_numstat(b"").unwrap().is_empty());
+        for output in [&b"1\t2\0"[..], b"a\t1\tp\0", b"-\t1\tp\0"] {
+            assert!(parse_numstat(output).is_err(), "{output:?}");
         }
     }
 }

@@ -510,6 +510,7 @@ mod tests {
             feedback: None,
             hit: None,
             enforcement_mode: None,
+            size_strikes: 0,
             spend: Usage::default(),
         }
     }

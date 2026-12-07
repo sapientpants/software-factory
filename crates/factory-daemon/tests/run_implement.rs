@@ -2657,6 +2657,74 @@ fn an_integrity_fail_returns_to_implement_with_the_rules_that_failed() {
     });
 }
 
+/// 11.3, ORCH-10: the first time the candidate holds more changed lines
+/// than the size budget, the run returns to `implement` with a request to
+/// split, and `size_strikes` moves on the row with the verify counter; the
+/// marker of the status comment shows it. The second time the rule flags,
+/// and the run goes on.
+fn the_size_budget_fails_the_first_time_and_flags_the_second() {
+    within(async {
+        // Each session appends 700 lines, so the second candidate differs
+        // from the first (ORCH-6).
+        let world = World::new("int-size", &["seq 1 700 >> big.txt"]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+
+        let report = world.run(&world.config(""), number).await;
+
+        let (cause, feedback) = returned(&report);
+        assert_eq!(cause, Return::IntegrityFailed);
+        let text = std::fs::read_to_string(&feedback).unwrap();
+        for part in [
+            "The rule `size budget`",
+            "big.txt (700)",
+            "700 changed lines",
+            "size budget of 600",
+            "split",
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::Implement);
+        assert_eq!((row.rounds.verify, row.size_strikes), (1, 1));
+        let marker = status_comment(&world, number).1;
+        assert_eq!((marker.rounds.verify, marker.size_strikes), (1, 1));
+        let checked = event(&world, "integrity_checked");
+        let size = checked["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["rule"] == "size budget")
+            .unwrap()
+            .clone();
+        assert_eq!(size["outcome"], "fail");
+        assert_eq!(size["findings"], json!(["big.txt (700)"]));
+        assert_eq!(
+            checked["size"],
+            json!({ "changed_lines": 700, "max_changed_lines": 600, "size_strikes": 1 })
+        );
+
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let report = world.run(&world.config(""), number).await;
+
+        let (
+            run::Verified {
+                flags: Some(flags), ..
+            },
+            _,
+        ) = verified(&report)
+        else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(flags.len(), 1, "{flags:?}");
+        assert_eq!(flags[0].rule, "size budget");
+        assert_eq!(flags[0].listing.paths, ["big.txt (1400)"]);
+        let row = run_row(&world);
+        assert_eq!((row.rounds.verify, row.size_strikes), (1, 1));
+        assert_eq!(status_comment(&world, number).1.size_strikes, 1);
+    });
+}
+
 /// 11.3, VAL-5i: an attribute that the candidate adds fails the attribute
 /// rule, whose feedback names the path that gained it; the journal holds
 /// the attribute beside the rule; and a binary file draws the binary rule.
@@ -3582,6 +3650,7 @@ fn left_live(world: &World, run: RunId, seq: u64, tmp: &Path) -> IssueKey {
         feedback: None,
         hit: None,
         enforcement_mode: None,
+        size_strikes: 0,
         spend: Usage::default(),
     };
     let event = |kind: &str| NewEvent {
@@ -5858,6 +5927,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "an_integrity_fail_returns_to_implement_with_the_rules_that_failed",
         an_integrity_fail_returns_to_implement_with_the_rules_that_failed,
+    ),
+    (
+        "the_size_budget_fails_the_first_time_and_flags_the_second",
+        the_size_budget_fails_the_first_time_and_flags_the_second,
     ),
     (
         "an_attribute_added_in_the_candidate_fails_and_a_binary_file_is_flagged",

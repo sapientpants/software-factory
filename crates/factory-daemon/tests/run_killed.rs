@@ -466,6 +466,7 @@ fn killed_after_the_force_update_of_a_cancelled_runs_ref() {
         feedback: None,
         hit: None,
         enforcement_mode: None,
+        size_strikes: 0,
         spend: Usage::default(),
     };
     let event = NewEvent {

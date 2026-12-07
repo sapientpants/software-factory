@@ -2285,6 +2285,7 @@ async fn claim(
         feedback: None,
         hit: None,
         enforcement_mode: Some(read.enforcement.mode),
+        size_strikes: 0,
         spend: Usage::default(),
     };
     let event = NewEvent {

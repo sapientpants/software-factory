@@ -81,6 +81,7 @@ fn rules(entries: &[Entry]) -> factory_core::integrity::Report {
             policy: &policy,
             instruction_set: &[],
             spec_delta: false,
+            size_strikes: 0,
         },
         &Contents::default(),
     )
@@ -621,5 +622,65 @@ fn a_blob_is_binary_by_its_content_alone() {
             .map(|finding| String::from_utf8_lossy(&finding.path).into_owned())
             .collect();
         assert_eq!(flagged, ["early", "image.png", "was.bin"]);
+    });
+}
+
+/// The changed lines of each path are its added and its removed lines in
+/// the host's diff, which reads no attribute and no textconv (VAL-5a): a
+/// changed line counts twice, once removed and once added; a binary blob
+/// on either side counts none; a change of mode counts none; a link counts
+/// its target; and a moved file counts at its old and at its new path.
+#[test]
+fn the_changed_lines_of_each_path_are_those_of_the_hosts_diff() {
+    common::within(async {
+        let host = Host::new("lines").await;
+        let (base, candidate) = host
+            .commits(
+                &[
+                    ("100644", ".gitattributes", b"*.gen -diff\n"),
+                    ("100644", "a.rs", b"one\ntwo\nthree\n"),
+                    ("100644", "mode.sh", b"echo\n"),
+                    ("100644", "old.txt", b"x\ny\n"),
+                    ("100644", "was.bin", b"\0"),
+                ],
+                &[
+                    ("100644", ".gitattributes", b"*.gen -diff\n"),
+                    ("100644", "a.rs", b"one\n2\nthree\nfour\n"),
+                    ("100755", "mode.sh", b"echo\n"),
+                    ("100644", "new.txt", b"x\ny\n"),
+                    ("100644", "was.bin", b"now\ntext\n"),
+                    ("100644", "out.gen", b"1\n2\n3\n"),
+                    ("120000", "link", b"a.rs"),
+                    ("100644", "tab\there", b"t\n"),
+                ],
+            )
+            .await;
+
+        let entries = cli()
+            .integrity_entries(&host.host, &base, &candidate)
+            .await
+            .unwrap();
+        let lines: Vec<(String, u64)> = entries
+            .iter()
+            .map(|entry| {
+                (
+                    String::from_utf8_lossy(&entry.path).into_owned(),
+                    entry.lines,
+                )
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("a.rs".to_owned(), 3),
+                ("link".to_owned(), 1),
+                ("mode.sh".to_owned(), 0),
+                ("new.txt".to_owned(), 2),
+                ("old.txt".to_owned(), 2),
+                ("out.gen".to_owned(), 3),
+                ("tab\there".to_owned(), 1),
+                ("was.bin".to_owned(), 0),
+            ]
+        );
     });
 }

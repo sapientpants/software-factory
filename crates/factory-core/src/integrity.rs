@@ -10,7 +10,7 @@
 //! rule, the build script by its name and by the manifest that names it, the
 //! dependency rule (VAL-5e, VAL-5g), the protected paths, the link rule
 //! (VAL-5f), the attribute rule, the binary rule (VAL-5i) and the deny
-//! list. The size budget joins them in M1b, and the locked paths in M3
+//! list, and the size budget (VAL-5). The locked paths join them in M3
 //! (22).
 //!
 //! Every pattern is matched as VAL-5b to VAL-5d say ([`PathPattern`]), and
@@ -150,6 +150,10 @@ pub struct Entry {
     pub base_attributes: Attributes,
     /// The attributes that the candidate's tree gives the path.
     pub candidate_attributes: Attributes,
+    /// The changed lines of the path, its added and its removed lines in
+    /// the host's diff (VAL-5a), which the size budget counts. A binary
+    /// file has none: the host's diff counts no line of it (VAL-5i).
+    pub lines: u64,
 }
 
 /// The bytes of the files that the build script rule and the dependency
@@ -195,6 +199,10 @@ pub struct Lists<'a> {
     /// Whether the issue is a `type:spec-delta` issue, in which
     /// [`SPECIFICATIONS`] is not protected (11.3).
     pub spec_delta: bool,
+    /// How many times the size budget has failed the run, `size_strikes`
+    /// of its `runs` row: the budget fails at none and flags after
+    /// (11.3, ORCH-10).
+    pub size_strikes: u32,
 }
 
 /// The outcome of one rule (11.3).
@@ -240,6 +248,9 @@ pub enum Rule {
     Attribute,
     /// A path whose blob is binary on either side: `flag` (VAL-5i).
     Binary,
+    /// More changed lines than the size budget, lockfiles and generated
+    /// files excluded: `fail` the first time, and `flag` after (11.3).
+    SizeBudget,
     /// An added path that the built-in deny list matches: `fail` (11.3).
     DenyList,
 }
@@ -247,11 +258,13 @@ pub enum Rule {
 impl Rule {
     /// The outcome of the rule where a path draws it. The attribute rule
     /// draws `flag` here; its report fails where a path that drew it gained
-    /// its attribute in the diff ([`Matched::Attribute`]).
+    /// its attribute in the diff ([`Matched::Attribute`]). The size budget
+    /// draws `fail` here; its report flags once it has failed the run
+    /// ([`Lists::size_strikes`]).
     #[must_use]
     pub const fn outcome(self) -> Outcome {
         match self {
-            Self::Workflow | Self::DenyList => Outcome::Fail,
+            Self::Workflow | Self::SizeBudget | Self::DenyList => Outcome::Fail,
             Self::BuildScript
             | Self::Dependency
             | Self::ProtectedPath
@@ -274,6 +287,7 @@ impl Rule {
             Self::SymbolicLink => "symbolic link",
             Self::Attribute => "attribute",
             Self::Binary => "binary",
+            Self::SizeBudget => "size budget",
             Self::DenyList => "deny list",
         }
     }
@@ -322,6 +336,8 @@ pub enum Matched {
     /// A blob that git's content detection takes for binary, at the base or
     /// in the candidate (VAL-5i).
     Binary,
+    /// The changed lines of a path that the size budget counts (11.3).
+    Lines(u64),
     /// A reason of the dependency rule (VAL-5g).
     Reason {
         /// The reason.
@@ -361,14 +377,22 @@ pub struct Report {
     pub attribute: RuleReport,
     /// The binary rule.
     pub binary: RuleReport,
+    /// The size budget.
+    pub size_budget: RuleReport,
     /// The deny list.
     pub deny_list: RuleReport,
+    /// The changed lines that the size budget counted, lockfiles and
+    /// generated files excluded (VAL-5).
+    pub changed_lines: u64,
+    /// The size budget that they were counted against, `max_changed_lines`
+    /// of the policy (16.2).
+    pub max_changed_lines: u64,
 }
 
 impl Report {
     /// The report of each rule, in the order of the table of 11.3.
     #[must_use]
-    pub fn rules(&self) -> [&RuleReport; 8] {
+    pub fn rules(&self) -> [&RuleReport; 9] {
         [
             &self.workflow,
             &self.protected_path,
@@ -377,6 +401,7 @@ impl Report {
             &self.symbolic_link,
             &self.attribute,
             &self.binary,
+            &self.size_budget,
             &self.deny_list,
         ]
     }
@@ -384,7 +409,7 @@ impl Report {
     /// [`Report::rules`], each to change: the host writes a value that the
     /// literal-token scan found as its marker in every path and target
     /// (SEC-13).
-    pub fn rules_mut(&mut self) -> [&mut RuleReport; 8] {
+    pub fn rules_mut(&mut self) -> [&mut RuleReport; 9] {
         [
             &mut self.workflow,
             &mut self.protected_path,
@@ -393,6 +418,7 @@ impl Report {
             &mut self.symbolic_link,
             &mut self.attribute,
             &mut self.binary,
+            &mut self.size_budget,
             &mut self.deny_list,
         ]
     }
@@ -452,17 +478,20 @@ impl RuleReport {
                     .findings
                     .iter()
                     .take(LISTING_CAP)
-                    .map(|finding| {
-                        let target = match &finding.matched {
-                            Matched::Link { target } => Some(target.as_slice()),
-                            Matched::Pattern(_)
-                            | Matched::NamedBy { .. }
-                            | Matched::BuildKey
-                            | Matched::Attribute { .. }
-                            | Matched::Binary
-                            | Matched::Reason { .. } => None,
-                        };
-                        listing_line(&finding.path, target, None)
+                    .map(|finding| match &finding.matched {
+                        Matched::Link { target } => listing_line(&finding.path, Some(target), None),
+                        // GH-5c: what the file counted, after it.
+                        Matched::Lines(lines) => listing_line(
+                            &finding.path,
+                            None,
+                            Some(Note::Count(usize::try_from(*lines).unwrap_or(usize::MAX))),
+                        ),
+                        Matched::Pattern(_)
+                        | Matched::NamedBy { .. }
+                        | Matched::BuildKey
+                        | Matched::Attribute { .. }
+                        | Matched::Binary
+                        | Matched::Reason { .. } => listing_line(&finding.path, None, None),
                     })
                     .collect(),
                 left_out: self.findings.len().saturating_sub(LISTING_CAP),
@@ -641,6 +670,20 @@ pub fn check(entries: &[Entry], lists: &Lists<'_>, contents: &Contents) -> Repor
         }));
     }
 
+    let (size_budget, changed_lines) = size_budget_of(&entries, lists.policy);
+    let max_changed_lines = lists.policy.limits.max_changed_lines.get();
+    let mut size_budget = report(
+        Rule::SizeBudget,
+        if changed_lines > max_changed_lines {
+            size_budget
+        } else {
+            Vec::new()
+        },
+    );
+    if size_budget.outcome == Outcome::Fail && lists.size_strikes > 0 {
+        size_budget.outcome = Outcome::Flag;
+    }
+
     Report {
         workflow: report(Rule::Workflow, workflow),
         build_script: report(Rule::BuildScript, build_script),
@@ -649,8 +692,44 @@ pub fn check(entries: &[Entry], lists: &Lists<'_>, contents: &Contents) -> Repor
         symbolic_link: report(Rule::SymbolicLink, symbolic_link),
         attribute: attribute_report(attribute),
         binary: report(Rule::Binary, binary),
+        size_budget,
         deny_list: report(Rule::DenyList, deny_list),
+        changed_lines,
+        max_changed_lines,
     }
+}
+
+/// The paths that the size budget counts, each with its changed lines, and
+/// their sum (11.3): every path of the diff with a changed line that no
+/// pattern of `generated` or `lockfiles` of the policy at the default
+/// branch matches. Those patterns alone say what is generated or a
+/// lockfile, never an attribute (VAL-5), and a link is matched by its own
+/// path (VAL-5f).
+fn size_budget_of(entries: &[&Entry], policy: &Policy) -> (Vec<Finding>, u64) {
+    let exempt = |path: &[u8]| {
+        policy
+            .paths
+            .generated
+            .iter()
+            .chain(&policy.paths.lockfiles)
+            .any(|pattern| pattern.matches_bytes(path))
+    };
+    let counted: Vec<&&Entry> = entries
+        .iter()
+        .filter(|entry| entry.lines > 0 && !exempt(&entry.path))
+        .collect();
+    let lines = counted
+        .iter()
+        .map(|entry| entry.lines)
+        .fold(0, u64::saturating_add);
+    let findings = counted
+        .into_iter()
+        .map(|entry| Finding {
+            path: entry.path.clone(),
+            matched: Matched::Lines(entry.lines),
+        })
+        .collect();
+    (findings, lines)
 }
 
 /// The attribute rule (11.3): the attributes of the path in the candidate's

@@ -212,6 +212,37 @@ impl GitCli {
         raw(command, describe(args), stdin, cap).await
     }
 
+    /// The command of `git` with `args`, run as [`GitCli::raw`] runs it, with
+    /// each chunk of its stdout given to `sink` as it is read and none kept.
+    ///
+    /// # Errors
+    ///
+    /// Where the process cannot be started or read, or it fails.
+    pub(crate) async fn streamed(
+        &self,
+        args: &[&OsStr],
+        sink: impl FnMut(&[u8]),
+    ) -> Result<(), Error> {
+        let mut command = Command::new(&self.program);
+        for setting in SETTINGS {
+            command.arg("-c").arg(setting);
+        }
+        command.args(args).current_dir("/");
+        for (key, value) in ENVIRONMENT {
+            command.env(key, value);
+        }
+        let (status, stderr) = streamed(command, None, sink).await?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(Error::Failed {
+                command: describe(args),
+                status,
+                stderr,
+            })
+        }
+    }
+
     /// The command of `git` with `args`, as [`GitCli::raw`] runs it on the
     /// host, for a sandbox instance to run: the program, the common settings
     /// and `args`, the environment of every command, and `/` as its
@@ -247,11 +278,40 @@ impl GitCli {
 /// stdin and its stdout read as bytes, at most `cap` of them. It fails only
 /// where the process cannot be started or read: the caller reads the status.
 async fn raw(
-    mut command: Command,
+    command: Command,
     name: String,
     stdin: Option<&[u8]>,
     cap: usize,
 ) -> Result<Output, Error> {
+    let mut stdout = Vec::new();
+    let mut overflow = false;
+    // The first `cap` bytes are kept, and the rest read and discarded.
+    let (status, stderr) = streamed(command, stdin, |chunk| {
+        let room = cap.saturating_sub(stdout.len());
+        if chunk.len() > room {
+            overflow = true;
+        }
+        stdout.extend_from_slice(chunk.get(..room).unwrap_or(chunk));
+    })
+    .await?;
+    Ok(Output {
+        command: name,
+        status,
+        stdout,
+        overflow,
+        stderr,
+    })
+}
+
+/// Runs `command` with `stdin` written to its stdin, and gives each chunk
+/// of its stdout to `sink` as it is read, so that no output is held whole.
+/// It fails only where the process cannot be started or read: the caller
+/// reads the status, which it returns with the start of stderr.
+async fn streamed(
+    mut command: Command,
+    stdin: Option<&[u8]>,
+    mut sink: impl FnMut(&[u8]),
+) -> Result<(ExitStatus, String), Error> {
     command.raw_stdout();
     if stdin.is_some() {
         command.stdin_piped();
@@ -268,34 +328,18 @@ async fn raw(
             }
         };
         let read = async {
-            let mut stdout = Vec::new();
-            let mut overflow = false;
             while let Some(line) = process.next_line().await? {
                 if let Line::Bytes(chunk) = line {
-                    // The first `cap` bytes are kept, and the rest read
-                    // and discarded.
-                    let room = cap.saturating_sub(stdout.len());
-                    if chunk.len() > room {
-                        overflow = true;
-                    }
-                    stdout.extend_from_slice(chunk.get(..room).unwrap_or(&chunk));
+                    sink(&chunk);
                 }
             }
-            let status = process.wait().await?;
-            Ok::<_, Error>((stdout, overflow, status))
+            process.wait().await.map_err(Error::from)
         };
         let ((), read) = tokio::join!(feed, read);
         read
     };
-    let (output, stderr) = tokio::join!(output, capture(reader));
-    let (stdout, overflow, status) = output?;
-    Ok(Output {
-        command: name,
-        status,
-        stdout,
-        overflow,
-        stderr,
-    })
+    let (status, stderr) = tokio::join!(output, capture(reader));
+    Ok((status?, stderr))
 }
 
 impl Git for GitCli {

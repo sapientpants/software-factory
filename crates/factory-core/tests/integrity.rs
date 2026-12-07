@@ -5,8 +5,9 @@
 
 use factory_core::ecosystem::{Ecosystem, Rust};
 use factory_core::integrity::{
-    ATTRIBUTES, Attributes, Blob, Contents, DENIED, Entry, INSTRUCTION_SET, LISTING_CAP, Lists,
-    Matched, Outcome, PROTECTED, Report, Rule, SPECIFICATIONS, State, WORKFLOWS, check,
+    ATTRIBUTES, Attributes, Blob, Contents, DENIED, Entry, INSTRUCTION_SET, LARGE_DIFF_BYTES,
+    LARGE_DIFF_LINES, LARGE_FILE_BYTES, LARGE_FILE_LINES, LISTING_CAP, Lists, Matched, Outcome,
+    PROTECTED, Report, Rule, SPECIFICATIONS, State, WORKFLOWS, check,
 };
 use factory_core::path_pattern::PathPattern;
 use factory_core::policy::Policy;
@@ -1229,6 +1230,7 @@ fn the_attribute_rule() {
         base_attributes: attributes(&[("binary", State::Set)]),
         candidate_attributes: attributes(&[("binary", State::Set)]),
         lines: 0,
+        bytes: 0,
     };
     assert_eq!(checked(&[removed_with]).attribute.outcome, Outcome::Flag);
     let added_with = Entry {
@@ -1495,4 +1497,82 @@ fn a_path_without_changed_lines_is_not_named_by_the_size_budget() {
         .map(|finding| finding.path.as_slice())
         .collect();
     assert_eq!(named, [b"a.rs".as_slice()]);
+}
+
+// The large files of item 5 of 11.6 (VAL-14c), the groups of the row
+// "Binary and large files" of 19.4.
+
+/// A changed file whose own diff holds `lines` changed lines of `bytes`.
+fn of_size(path: &str, lines: u64, bytes: u64) -> Entry {
+    Entry {
+        lines,
+        bytes,
+        ..changed(path)
+    }
+}
+
+/// A file is large at each of the two limits, and not one below either.
+#[test]
+fn a_file_is_large_at_each_limit_and_not_one_below() {
+    let entries = [
+        of_size("at-lines", LARGE_FILE_LINES, 10),
+        of_size("below-lines", LARGE_FILE_LINES - 1, 10),
+        of_size("at-bytes", 1, LARGE_FILE_BYTES),
+        of_size("below-bytes", 1, LARGE_FILE_BYTES - 1),
+        of_size("both-below", LARGE_FILE_LINES - 1, LARGE_FILE_BYTES - 1),
+    ];
+    // A budget that the diff keeps, so that no rule draws.
+    let report = check_strikes(
+        &entries,
+        &policy("[limits]\nmax_changed_lines = 10000\n"),
+        0,
+    );
+    let paths: Vec<&[u8]> = report.large.paths.iter().map(Vec::as_slice).collect();
+    assert_eq!(paths, [b"at-bytes".as_slice(), b"at-lines"]);
+    // Information, and no flag (VAL-14c).
+    assert!(
+        report
+            .rules()
+            .iter()
+            .all(|rule| rule.outcome == Outcome::Pass),
+        "{:?}",
+        outcomes(&report)
+    );
+}
+
+/// The whole diff may be collapsed at each of the two totals, and not one
+/// below either; the totals count every file.
+#[test]
+fn the_whole_diff_is_named_at_each_total_and_not_one_below() {
+    let collapses = |lines: u64, bytes: u64| {
+        // Two files share each total, so that the sum is what counts.
+        let entries = [
+            of_size("a", lines / 2, bytes / 2),
+            of_size("b", lines - lines / 2, bytes - bytes / 2),
+        ];
+        let report = checked(&entries);
+        assert_eq!((report.large.lines, report.large.bytes), (lines, bytes));
+        report.large.collapses()
+    };
+    assert!(collapses(LARGE_DIFF_LINES, 0));
+    assert!(!collapses(LARGE_DIFF_LINES - 1, 0));
+    assert!(collapses(0, LARGE_DIFF_BYTES));
+    assert!(!collapses(0, LARGE_DIFF_BYTES - 1));
+    assert!(!collapses(LARGE_DIFF_LINES - 1, LARGE_DIFF_BYTES - 1));
+}
+
+/// A file that the size budget exempts is large like any other, and counts
+/// toward the whole diff (VAL-14c).
+#[test]
+fn a_file_that_the_size_budget_exempts_is_large_like_any_other() {
+    let policy = policy("[paths]\nlockfiles = [\"/Cargo.lock\"]\n");
+    let entries = [
+        of_size("Cargo.lock", LARGE_FILE_LINES, 20_000),
+        of_size("src/lib.rs", 3, 60),
+    ];
+    let report = check_strikes(&entries, &policy, 0);
+    assert_eq!(report.changed_lines, 3);
+    assert_eq!(report.large.paths, [b"Cargo.lock".to_vec()]);
+    assert_eq!(report.large.lines, LARGE_FILE_LINES + 3);
+    assert_eq!(report.large.bytes, 20_060);
 }

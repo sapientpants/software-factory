@@ -154,6 +154,62 @@ pub struct Entry {
     /// the host's diff (VAL-5a), which the size budget counts. A binary
     /// file has none: the host's diff counts no line of it (VAL-5i).
     pub lines: u64,
+    /// The bytes of those lines, each with the character that marks it and
+    /// with its line end (VAL-14c).
+    pub bytes: u64,
+}
+
+/// The changed lines of its own diff from which a file is large (VAL-14c)
+/// *(tunable)*.
+pub const LARGE_FILE_LINES: u64 = 400;
+/// The bytes of its own diff from which a file is large (VAL-14c)
+/// *(tunable)*.
+pub const LARGE_FILE_BYTES: u64 = 16_000;
+/// The changed lines of the whole diff from which the page may collapse
+/// the files after that point (VAL-14c) *(tunable)*.
+pub const LARGE_DIFF_LINES: u64 = 5_700;
+/// The bytes of the whole diff from which the page may collapse the files
+/// after that point (VAL-14c) *(tunable)*.
+pub const LARGE_DIFF_BYTES: u64 = 200_000;
+
+/// The large files of a diff (VAL-14c): information for the pull request,
+/// and no flag.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Large {
+    /// Each path whose own diff holds at least [`LARGE_FILE_LINES`] or
+    /// [`LARGE_FILE_BYTES`], in the byte order of the paths. A file that
+    /// the size budget exempts is one like any other.
+    pub paths: Vec<Vec<u8>>,
+    /// The changed lines of the whole diff.
+    pub lines: u64,
+    /// Their bytes.
+    pub bytes: u64,
+}
+
+impl Large {
+    /// Whether the whole diff holds at least [`LARGE_DIFF_LINES`] or
+    /// [`LARGE_DIFF_BYTES`], from which the page may collapse the files
+    /// after that point.
+    #[must_use]
+    pub const fn collapses(&self) -> bool {
+        self.lines >= LARGE_DIFF_LINES || self.bytes >= LARGE_DIFF_BYTES
+    }
+}
+
+/// The large files of `entries` and the size of the whole diff (VAL-14c).
+#[must_use]
+pub fn large<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Large {
+    let mut large = Large::default();
+    for entry in entries {
+        if entry.lines >= LARGE_FILE_LINES || entry.bytes >= LARGE_FILE_BYTES {
+            large.paths.push(entry.path.clone());
+        }
+        large.lines = large.lines.saturating_add(entry.lines);
+        large.bytes = large.bytes.saturating_add(entry.bytes);
+    }
+    large.paths.sort();
+    large.paths.dedup();
+    large
 }
 
 /// The bytes of the files that the build script rule and the dependency
@@ -387,6 +443,8 @@ pub struct Report {
     /// The size budget that they were counted against, `max_changed_lines`
     /// of the policy (16.2).
     pub max_changed_lines: u64,
+    /// The large files of the diff, which no rule reads (VAL-14c).
+    pub large: Large,
 }
 
 impl Report {
@@ -696,6 +754,7 @@ pub fn check(entries: &[Entry], lists: &Lists<'_>, contents: &Contents) -> Repor
         deny_list: report(Rule::DenyList, deny_list),
         changed_lines,
         max_changed_lines,
+        large: large(entries.iter().copied()),
     }
 }
 

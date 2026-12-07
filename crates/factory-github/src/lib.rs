@@ -10,12 +10,14 @@
 //! steps 3 to 5), and those of the pull request at publish (8.5, 9.4), with
 //! the status comment that the claim creates and later writes edit (5.4),
 //! the read of the check runs of a head that the `ci` wait makes (VAL-8),
-//! and the factory's own checks that `publish` reports (5.5).
+//! and the factory's own checks that `publish` reports (5.5). The writes of
+//! `done` close the issue and delete the work branch (12.3).
 
 pub mod app;
 pub mod checks;
 pub mod comment;
 pub mod commit;
+pub mod done;
 pub mod gateway;
 pub mod issue;
 pub mod key;

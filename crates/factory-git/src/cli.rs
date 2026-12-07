@@ -633,6 +633,15 @@ impl Git for GitCli {
         GitCli::export(self, host_git, candidate, export).await
     }
 
+    async fn test_merge(
+        &self,
+        host_git: &Path,
+        head: &Oid,
+        onto: &Oid,
+    ) -> Result<crate::TestMerge, Error> {
+        GitCli::test_merge(self, host_git, head, onto).await
+    }
+
     async fn remote_head(
         &self,
         remote: &Remote,

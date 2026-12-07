@@ -107,6 +107,9 @@ pub enum Change<'a> {
     DeleteOldestComment,
     /// The issue is closed.
     Close,
+    /// The issue is closed with this `state_reason`, as the REST API closes
+    /// one.
+    CloseAs(&'a str),
 }
 
 struct Edit {
@@ -138,6 +141,8 @@ pub(super) struct Comment {
 /// An issue.
 pub(super) struct Issue {
     open: bool,
+    /// The `state_reason` of a close that named one.
+    state_reason: Option<String>,
     created: SystemTime,
     author: Option<Actor>,
     title: String,
@@ -154,6 +159,7 @@ impl Issue {
     pub(super) fn new(created: SystemTime, author: Option<Actor>, title: &str, body: &str) -> Self {
         Self {
             open: true,
+            state_reason: None,
             created,
             author,
             title: title.to_owned(),
@@ -222,6 +228,11 @@ impl Issue {
                 self.open = false;
                 None
             }
+            Change::CloseAs(reason) => {
+                self.open = false;
+                self.state_reason = Some(reason.to_owned());
+                None
+            }
             Change::Body(_) | Change::Title(_) | Change::Label(_) | Change::Unlabel(_) => None,
         };
         if let Some((kind, label)) = event {
@@ -258,6 +269,16 @@ impl Issue {
     /// Whether it is open.
     pub(super) fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// The `state_reason` of the close that named one.
+    pub(super) fn state_reason(&self) -> Option<&str> {
+        self.state_reason.as_deref()
+    }
+
+    /// The title.
+    pub(super) fn title(&self) -> &str {
+        &self.title
     }
 
     /// The labels that the issue carries, in the order they were added.

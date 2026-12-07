@@ -19,10 +19,12 @@
 //! - On a run that exists, the claim of which is complete, GitHub is read
 //!   before any stage starts, and the rows of 7.7 that the read finds are
 //!   answered as ORCH-9 says, as its module `observe` says: a merged pull
-//!   request finishes the run, a closed issue or `state:triage` cancels it,
-//!   and each of the other rows but `state:ready` stops it (ORCH-11). A run
-//!   that is finished or cancelled is reported, and `sf run` exits with 0
-//!   and claims nothing in the same invocation.
+//!   request finishes the run with the writes of step 4 of 12.3, a closed
+//!   issue or `state:triage` cancels it, a title or a body changed after
+//!   the pull request is ready is noted in the status comment, and each of
+//!   the other rows but `state:ready` stops it (ORCH-11). A run that is
+//!   finished or cancelled is reported, and `sf run` exits with 0 and
+//!   claims nothing in the same invocation.
 //! - Otherwise step 1 of 8.2 is made in its order: the rules on the name of
 //!   the work branch (GH-22); the issue as GH-21 reads it, held to rules 1,
 //!   2, 6 and 7 of 5.3 under SEC-1; the snapshot, with the tier, the risk
@@ -76,8 +78,11 @@
 //! at `ready`: the manifest, the mark of ready, `state:in-review` and the
 //! review request, as its module `ready` says (7.3). The run then enters
 //! `human_review`, and `sf run` reports that the pull request is ready for
-//! review and exits with 0, as it does on a run of the store at
-//! `human_review` (ORCH-12). A check still missing at the end of the wait stops the run at
+//! review and exits with 0 (ORCH-12). On a run of the store at
+//! `human_review` it makes the test-merge of 12.3 once, as its module
+//! `review` says: a clean one leaves the run waiting for the human's merge,
+//! and `sf run` reports that and exits with 0; one that conflicts stops the
+//! run (ORCH-11). A check still missing at the end of the wait stops the run at
 //! `ci` (ORCH-11). A session that returns no result to capture, a capture
 //! that rejects, one that finds nothing changed, an integrity `fail`, a
 //! failed verify and a red required check return the run to `implement`
@@ -157,6 +162,7 @@ mod observe;
 mod publish;
 mod ready;
 pub mod reap;
+mod review;
 mod status;
 mod verify;
 
@@ -305,9 +311,10 @@ pub enum Outcome {
         stage: Stage,
         halt: Halt,
     },
-    /// The run's pull request is merged, and the run entered `done` with the
-    /// writes that M1a has built, which are none (7.7, ORCH-9). `sf run`
-    /// exits with 0.
+    /// The run's pull request is merged, and the run entered `done` with
+    /// the writes of step 4 of 12.3: the issue closed where it was open, the
+    /// work branch deleted and the final status comment (7.7, ORCH-9). `sf
+    /// run` exits with 0.
     Finished {
         run: RunId,
         pull_request: u64,
@@ -315,6 +322,33 @@ pub enum Outcome {
         head: Option<Sha>,
         /// Whether that head is not the one that the factory last pushed.
         foreign_merge: bool,
+        /// Whether this `sf run` closed the issue, which the merge had not.
+        issue_closed: bool,
+        /// The work branch, where this `sf run` deleted it, which GitHub had
+        /// not.
+        branch_deleted: Option<String>,
+    },
+    /// The run rests in `human_review`: the read of ORCH-9 ended nothing,
+    /// and the test-merge of 12.3 is clean. The human merges, so `sf run`
+    /// reports that the run waits and exits with 0 (ORCH-12).
+    Waiting {
+        run: RunId,
+        /// The pull request that is ready for review.
+        published: Published,
+        /// The head of the default branch that the head was merged into.
+        onto: Sha,
+        /// The tree of the test-merge.
+        tree: Sha,
+        /// Whether the title or the body changed after the pull request
+        /// was ready, which the status comment notes (ORCH-9).
+        edited: bool,
+    },
+    /// The test-merge of 12.3 conflicts, or its tree fails a test of WS-12
+    /// or WS-13, and the run stops in `human_review` (ORCH-11).
+    Conflicted {
+        run: RunId,
+        published: Published,
+        conflict: Conflict,
     },
     /// The issue was closed, or carries `state:triage`, and the run is
     /// cancelled: its pull request is closed and the state label that it
@@ -371,6 +405,19 @@ pub enum Found {
     /// The head of the work branch is none that the factory created or
     /// pushed, or the branch is gone: the head, where there is one.
     ForeignCommit { branch: String, sha: Option<Sha> },
+}
+
+/// A test-merge that counts as a conflict (12.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflict {
+    /// The head of the pull request, which the factory last pushed.
+    pub head: Sha,
+    /// The head of the default branch that it was merged into.
+    pub onto: Sha,
+    /// The paths that conflict, of a merge that conflicts.
+    pub paths: Vec<String>,
+    /// What WS-12 and WS-13 rejected in the tree of a clean merge.
+    pub rejections: Vec<String>,
 }
 
 /// A verify that passed on the export of the candidate (11.2), with what
@@ -564,7 +611,7 @@ impl Report {
             Outcome::Published { wait, .. } => wait
                 .as_ref()
                 .is_none_or(|wait| wait.ended == CiConclusion::Green),
-            Outcome::Finished { .. } | Outcome::Cancelled { .. } => true,
+            Outcome::Finished { .. } | Outcome::Cancelled { .. } | Outcome::Waiting { .. } => true,
             _ => false,
         }
     }
@@ -768,6 +815,8 @@ impl Report {
                 pull_request,
                 head,
                 foreign_merge,
+                issue_closed,
+                branch_deleted,
             } => json!({
                 "outcome": "done",
                 "run": run_id_text(*run),
@@ -775,7 +824,52 @@ impl Report {
                 "pull_request": pull_request,
                 "head": head.as_ref().map(|head| &head.0),
                 "foreign_merge": foreign_merge,
+                "issue_closed": issue_closed,
+                "branch_deleted": branch_deleted.is_some(),
+                "branch": branch_deleted,
                 "text": "the pull request is merged, and the run is done (7.7, ORCH-9)",
+            }),
+            Outcome::Waiting {
+                run,
+                published,
+                onto,
+                tree,
+                edited,
+            } => json!({
+                "outcome": "waiting",
+                "run": run_id_text(*run),
+                "stage": Stage::HumanReview.name(),
+                "branch": published.branch,
+                "pull_request": published.pull_request,
+                "url": published.url,
+                "head": published.head.as_ref().map(|head| &head.0),
+                "reviewer": published.reviewer,
+                "test_merge": { "onto": onto.0, "tree": tree.0, "conflict": false },
+                "edited": edited,
+                "text": "the run waits in `human_review` for the human to merge its pull \
+                         request (ORCH-12, 12.3)",
+            }),
+            Outcome::Conflicted {
+                run,
+                published,
+                conflict,
+            } => json!({
+                "outcome": "stopped",
+                "reason": "merge_conflict",
+                "run": run_id_text(*run),
+                "stage": Stage::HumanReview.name(),
+                "branch": published.branch,
+                "pull_request": published.pull_request,
+                "url": published.url,
+                "test_merge": {
+                    "head": conflict.head.0,
+                    "onto": conflict.onto.0,
+                    "conflict": true,
+                    "paths": conflict.paths,
+                    "rejections": conflict.rejections,
+                },
+                "text": CONFLICT_HEADLINE,
+                "way_on": CONFLICT_WAY_ON,
             }),
             Outcome::Cancelled {
                 run,
@@ -1089,6 +1183,8 @@ pub(crate) fn outcome_text(target: &str, outcome: &Outcome) -> String {
             pull_request,
             head,
             foreign_merge,
+            issue_closed,
+            branch_deleted,
         } => {
             let _ = writeln!(
                 text,
@@ -1105,6 +1201,64 @@ pub(crate) fn outcome_text(target: &str, outcome: &Outcome) -> String {
                     "  The merged head is not the one that the factory pushed (foreign-merge)."
                 );
             }
+            if *issue_closed {
+                let _ = writeln!(text, "  closed: the issue, as completed (12.3)");
+            }
+            if let Some(branch) = branch_deleted {
+                let _ = writeln!(text, "  deleted: the branch `{branch}` (12.3, 18.2)");
+            }
+        }
+        Outcome::Waiting {
+            run,
+            published,
+            onto,
+            edited,
+            ..
+        } => {
+            let _ = writeln!(
+                text,
+                "sf run: run {} of {target} waits in `human_review`: the pull request #{} is \
+                 ready for review and not merged, and its test-merge into {} is clean (12.3). \
+                 The human merges it; run `sf run` again once it is merged, which finishes \
+                 the run (ORCH-12).",
+                run_id_text(*run),
+                published.pull_request,
+                onto.0,
+            );
+            let _ = writeln!(text, "  pull request: {}", published.url);
+            if let Some(head) = &published.head {
+                let _ = writeln!(text, "  head: {}", head.0);
+            }
+            if *edited {
+                let _ = writeln!(
+                    text,
+                    "  The title or the body of the issue changed after the pull request was \
+                     ready; the status comment notes it, and the run goes on (ORCH-9)."
+                );
+            }
+        }
+        Outcome::Conflicted {
+            run,
+            published,
+            conflict,
+        } => {
+            let _ = writeln!(
+                text,
+                "sf run: run {} of {target} stops at the stage `human_review`: {} The run \
+                 keeps its stage (ORCH-11).",
+                run_id_text(*run),
+                CONFLICT_HEADLINE,
+            );
+            let _ = writeln!(text, "  pull request: {}", published.url);
+            let _ = writeln!(text, "  head: {}", conflict.head.0);
+            let _ = writeln!(text, "  default-branch head: {}", conflict.onto.0);
+            for path in &conflict.paths {
+                let _ = writeln!(text, "  - conflicts: {}", path.escape_debug());
+            }
+            for rejection in &conflict.rejections {
+                let _ = writeln!(text, "  - {}", rejection.escape_debug());
+            }
+            let _ = writeln!(text, "{CONFLICT_WAY_ON}");
         }
         Outcome::Cancelled {
             run,
@@ -1281,6 +1435,14 @@ pub(crate) fn outcome_text(target: &str, outcome: &Outcome) -> String {
     }
     text
 }
+
+/// What the report says of a test-merge that counts as a conflict.
+const CONFLICT_HEADLINE: &str = "the test-merge of the head into the head of the default \
+     branch conflicts, or its tree fails a test of WS-12 or WS-13 (12.3).";
+
+/// The way on after a test-merge that conflicts (ORCH-11).
+const CONFLICT_WAY_ON: &str = "Cancel the run and approve the issue again: the new run \
+     starts from the default branch (ORCH-11). A base update arrives with M2 (12.4).";
 
 /// What the report says of how the `ci` wait ended, or of a run found
 /// after it, with `reviewer`, the approver from whom review is requested
@@ -2155,6 +2317,9 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
     };
     let mut others = Vec::new();
     let mut existed = false;
+    // ORCH-9: whether the read found the title or the body changed after
+    // the pull request was ready.
+    let mut edited = false;
     // No activity is live during the claim or the read of ORCH-9, so a
     // shutdown drops either as a kill would: the next `sf run` completes the
     // claim, or reads again (ORCH-7, ORCH-8).
@@ -2182,8 +2347,11 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
                         clock,
                     };
                     match settling.settle(run).await {
-                        Ok(Some(ended)) => Ok(ended),
-                        Ok(None) => outcome,
+                        Ok(observe::Settled::Ended(ended)) => Ok(*ended),
+                        Ok(observe::Settled::GoesOn { edited: noted }) => {
+                            edited = noted;
+                            outcome
+                        }
                         Err(error) => Err(error),
                     }
                 }
@@ -2235,7 +2403,7 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
                 timer: waits.as_ref(),
                 started,
             };
-            go_on(&context, run).await
+            go_on(&context, run, edited).await
         }
         (outcome, _) => outcome,
     }
@@ -2437,7 +2605,11 @@ async fn claim(
 /// `sf run` would start it. A run at `ci` waits for its checks, as its
 /// module `ci` says, and one at `ready` is published, which is where this
 /// build ends its pipeline (ORCH-12).
-async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, String> {
+async fn go_on(
+    context: &implement::Context<'_>,
+    run: RunId,
+    edited: bool,
+) -> Result<Outcome, String> {
     let store = context.store;
     let mut implemented = None;
     let mut captured: Option<Capture> = None;
@@ -2446,7 +2618,9 @@ async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, 
     loop {
         let (row, next_seq) = stored_run(store, run)?;
         let mut state = State::new(engine_config());
-        state.runs.insert(row.id, engine_run(&row, next_seq));
+        let mut engine_run = engine_run(&row, next_seq);
+        engine_run.edited = edited;
+        state.runs.insert(row.id, engine_run);
         let (state, effects) = engine::step(
             state,
             Event::Resume {
@@ -2505,10 +2679,10 @@ async fn go_on(context: &implement::Context<'_>, run: RunId) -> Result<Outcome, 
             Effect::StartActivity { id, stage } => Some((*id, *stage)),
             _ => None,
         });
-        // ORCH-12: the pull request is ready, and `sf run` waits for no
-        // review.
+        // ORCH-12: the pull request is ready, and `sf run` makes the
+        // test-merge once and waits for no review.
         if rest == Some(Rest::InReview) {
-            return publish::published(context, &row, false, false);
+            return review::rest(context, row, state, edited).await;
         }
         // ORCH-12: a `sf run` that starts on a run at `ci` waits once more.
         if row.stage == Stage::Ci {
@@ -2702,6 +2876,7 @@ fn engine_run(row: &RunRow, next_seq: u64) -> engine::Run {
         returned_from: None,
         approval: None,
         reviews: std::collections::BTreeSet::new(),
+        edited: false,
         next_seq,
     }
 }
@@ -2915,7 +3090,7 @@ impl Claiming<'_> {
                     row,
                     run,
                     write,
-                    (None, self.replay),
+                    (None, self.replay, false),
                 )
                 .await
             }

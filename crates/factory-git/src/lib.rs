@@ -12,6 +12,7 @@ mod cli;
 pub mod credential;
 mod diff;
 mod dotgit;
+mod merge;
 mod names;
 mod tree;
 
@@ -28,6 +29,7 @@ pub use credential::Credential;
 pub use diff::{Change, Mode, Side};
 pub use factory_core::integrity::Entry;
 pub use factory_sandbox::SandboxInstance;
+pub use merge::TestMerge;
 pub use names::{Branch, Oid, Remote};
 pub use tree::{Entry as TreeEntry, Tree as Listing};
 
@@ -201,6 +203,18 @@ pub trait Git: Send + Sync {
         candidate: &Oid,
         export: &Path,
     ) -> impl Future<Output = Result<(), Error>> + Send;
+
+    /// Step 2 of 12.3: merges `head` into `onto`, two commits of
+    /// `host_git`, with `git merge-tree --write-tree` and no in-tree
+    /// attribute applied (WS-11), and makes the tests of WS-12 and WS-13 on
+    /// the tree of a clean merge, with the tree of `onto` as the base tree.
+    /// No commit is made and no ref moves.
+    fn test_merge(
+        &self,
+        host_git: &Path,
+        head: &Oid,
+        onto: &Oid,
+    ) -> impl Future<Output = Result<TestMerge, Error>> + Send;
 
     /// Fetches the head of `remote` one commit deep into `clone`, a
     /// repository with a work tree, and checks it out: the host's clone of

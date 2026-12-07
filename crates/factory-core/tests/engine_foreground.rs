@@ -423,12 +423,17 @@ fn a_run_with_no_status_comment_asks_for_none() {
     h.end(ActivityOutcome::Failed);
     assert_eq!(writes(&h.last), [] as [Write; 0]);
     assert_eq!(h.run().rest, Some(Rest::Stopped(Stop::CouldNotRun)));
-    // Such a run that is merged is done at once, with no write.
+    // Such a run that is merged is done with the other writes of `done`,
+    // and no comment.
     let mut h = Harness::published();
     let mut run = h.run().clone();
     run.status_comment = false;
     h.state.runs.insert(RUN, run);
-    assert!(h.resume(&[Observation::Merged]).is_empty());
+    h.resume(&[Observation::Merged]);
+    assert_eq!(
+        h.complete_writes(),
+        [Write::CloseIssue, Write::DeleteBranch]
+    );
     assert_eq!(h.run().status, RunStatus::Done);
     assert_eq!(h.run().awaiting, None);
 }
@@ -440,10 +445,36 @@ fn a_merged_run_is_done_once_its_final_status_comment_has_its_result() {
         run: RUN,
         observed: vec![Observation::Merged],
     });
-    assert_eq!(writes(effects), [Write::UpdateStatusComment]);
+    // 12.3, step 4: the issue, the branch, and the final status comment as
+    // the last write (GH-4), each awaited (ORCH-7).
+    assert_eq!(writes(effects), [Write::CloseIssue]);
     assert_eq!(h.run().stage, Stage::Done);
     assert_eq!(h.run().status, RunStatus::Active);
+    assert_eq!(
+        writes(h.complete(WriteOutcome::Succeeded)),
+        [Write::DeleteBranch]
+    );
+    assert_eq!(
+        writes(h.complete(WriteOutcome::Succeeded)),
+        [Write::UpdateStatusComment]
+    );
+    assert_eq!(h.run().status, RunStatus::Active);
     h.complete(WriteOutcome::Succeeded);
+    assert_eq!(h.run().status, RunStatus::Done);
+}
+
+#[test]
+fn a_write_of_done_that_fails_stops_the_run_at_done_and_the_next_start_makes_them_again() {
+    let mut h = Harness::published();
+    h.resume(&[Observation::Merged]);
+    h.complete(WriteOutcome::Succeeded);
+    h.complete(WriteOutcome::Failed);
+    assert_eq!(h.run().stage, Stage::Done);
+    assert_eq!(h.run().status, RunStatus::Active);
+    // The merged pull request is read again, and `done` starts over.
+    let effects = h.resume(&[Observation::Merged]);
+    assert_eq!(writes(&effects), [Write::CloseIssue]);
+    h.complete_writes();
     assert_eq!(h.run().status, RunStatus::Done);
 }
 
@@ -570,6 +601,67 @@ fn a_run_in_human_review_rests_there_again() {
     assert!(started(&h.last).is_empty());
     assert_eq!(h.run().stage, Stage::HumanReview);
     assert_eq!(h.run().rest, Some(Rest::InReview));
+}
+
+/// A harness whose run rests at `human_review`, after the writes of
+/// `ready`.
+fn in_review() -> Harness {
+    let mut h = Harness::published();
+    h.send(checks(CiConclusion::Green, "c1"));
+    h.complete_writes();
+    assert_eq!(h.run().rest, Some(Rest::InReview));
+    h
+}
+
+/// 12.3, ORCH-11, ORCH-12: a test-merge that conflicts stops the run in
+/// `human_review`, with the report in the status comment, and the next
+/// `sf run` rests there again.
+#[test]
+fn a_test_merge_that_conflicts_stops_the_run_in_human_review() {
+    let mut h = in_review();
+    h.resume(&[]);
+    let effects = h.settle(Event::MergeConflicted { run: RUN });
+    assert_eq!(writes(&effects), [Write::UpdateStatusComment]);
+    h.assert_stopped(Stop::MergeConflict, Stage::HumanReview);
+    assert_eq!(writes(&h.resume(&[])), [Write::UpdateStatusComment]);
+    assert_eq!(h.run().rest, Some(Rest::InReview));
+}
+
+/// The test-merge is made on a run at rest in `human_review` alone.
+#[test]
+fn a_conflict_outside_human_review_is_ignored() {
+    let mut h = Harness::published();
+    h.ignored(Event::MergeConflicted { run: RUN });
+    let mut h = in_review();
+    h.resume(&[]);
+    h.settle(Event::MergeConflicted { run: RUN });
+    // A run already stopped is not stopped again.
+    h.ignored(Event::MergeConflicted { run: RUN });
+}
+
+/// ORCH-9: a title or a body changed after the pull request is ready is
+/// noted, and the run goes on; before `ready` it stops the run.
+#[test]
+fn a_changed_title_or_body_is_noted_after_ready_and_stops_before() {
+    let mut h = in_review();
+    assert!(!h.run().edited);
+    assert_eq!(
+        writes(&h.resume(&[Observation::TitleOrBodyChanged])),
+        [Write::UpdateStatusComment]
+    );
+    assert!(h.run().edited);
+    assert_eq!(h.run().rest, Some(Rest::InReview));
+    // The other rows are still evaluated after it.
+    h.resume(&[Observation::TitleOrBodyChanged, Observation::HoldApplied]);
+    h.assert_stopped(Stop::Hold, Stage::HumanReview);
+    // A merged pull request finishes the run whose edit is noted.
+    h.resume(&[Observation::Merged, Observation::TitleOrBodyChanged]);
+    assert_eq!(h.run().stage, Stage::Done);
+    assert!(h.run().edited);
+    let mut h = Harness::published();
+    h.resume(&[Observation::TitleOrBodyChanged]);
+    h.assert_stopped(Stop::SpecChanged, Stage::Ci);
+    assert!(!h.run().edited);
 }
 
 #[test]
@@ -1054,13 +1146,17 @@ fn the_rows_are_read_in_the_order_of_7_7_and_end_at_the_first_that_stops() {
         Observation::HoldApplied,
         Observation::Merged,
     ]);
-    assert_eq!(h.run().status, RunStatus::Done);
     assert_eq!(h.run().stage, Stage::Done);
     assert_eq!(
-        writes(&h.last),
-        [Write::UpdateStatusComment],
-        "the final one"
+        h.complete_writes(),
+        [
+            Write::CloseIssue,
+            Write::DeleteBranch,
+            Write::UpdateStatusComment
+        ],
+        "the writes of `done`, the final status comment last"
     );
+    assert_eq!(h.run().status, RunStatus::Done);
 
     // `state:ready` before a stop is removed; nothing after the stop is read.
     let mut h = Harness::implementing();
@@ -1188,6 +1284,7 @@ fn a_resume_is_ignored_while_an_activity_is_live_or_after_the_end() {
     });
     let mut h = Harness::published();
     h.resume(&[Observation::Merged]);
+    h.complete_writes();
     h.ignored(Event::Resume {
         run: RUN,
         observed: vec![Observation::IssueClosed],

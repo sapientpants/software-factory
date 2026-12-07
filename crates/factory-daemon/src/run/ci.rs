@@ -125,8 +125,8 @@ async fn polls(
     let mut polls = 0;
     loop {
         // ORCH-9 on each poll.
-        if let Some(ended) = settling.settle(run).await? {
-            return Ok(ended);
+        if let super::observe::Settled::Ended(ended) = settling.settle(run).await? {
+            return Ok(*ended);
         }
         polls += 1;
         let seen = context

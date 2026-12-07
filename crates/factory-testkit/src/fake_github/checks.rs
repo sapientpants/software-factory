@@ -20,6 +20,14 @@
 //! it. An update changes what the request names, and only the App that
 //! created the run may make it: another gets `403 Resource not accessible
 //! by integration`, a guess at GitHub's answer.
+//!
+//! A test gives a check run of GitHub Actions its job, with the job's steps
+//! and its log ([`super::FakeGitHub::add_job`]), under the id of the check
+//! run, which GitHub documents a job to share. `GET
+//! /repos/{o}/{r}/actions/jobs/{id}` gives the job with its steps, and `GET
+//! /repos/{o}/{r}/actions/jobs/{id}/logs` a `302` whose `Location` is a URL
+//! of the fake that serves the log as plain text to a request without a
+//! credential, as GitHub documents a download URL. Neither was observed.
 
 use serde_json::{Value, json};
 
@@ -36,6 +44,62 @@ pub struct CheckRun<'a> {
     pub status: &'a str,
     /// The conclusion, of a run that completed.
     pub conclusion: Option<&'a str>,
+}
+
+/// A step of a job of GitHub Actions, as a test makes one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobStep<'a> {
+    /// Its name.
+    pub name: &'a str,
+    /// Its conclusion, of a step that completed.
+    pub conclusion: Option<&'a str>,
+    /// When it started, `YYYY-MM-DDTHH:MM:SSZ`.
+    pub started_at: &'a str,
+    /// When it completed.
+    pub completed_at: &'a str,
+}
+
+/// A job that the fake holds: its steps as GitHub documents their JSON, and
+/// its log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct StoredJob {
+    pub steps: Vec<Value>,
+    pub log: String,
+}
+
+impl StoredJob {
+    pub(super) fn new(steps: &[JobStep<'_>], log: &str) -> Self {
+        let steps = steps
+            .iter()
+            .enumerate()
+            .map(|(at, step)| {
+                json!({
+                    "name": step.name,
+                    "status": "completed",
+                    "conclusion": step.conclusion,
+                    "number": at + 1,
+                    "started_at": step.started_at,
+                    "completed_at": step.completed_at,
+                })
+            })
+            .collect();
+        Self {
+            steps,
+            log: log.to_owned(),
+        }
+    }
+
+    /// The job `id` as GitHub documents its JSON.
+    pub(super) fn json(&self, name: &str, id: u64) -> Value {
+        json!({
+            "id": id,
+            "run_id": id,
+            "status": "completed",
+            "html_url": format!("https://github.com/{name}/actions/runs/{id}/job/{id}"),
+            "check_run_url": format!("https://api.github.com/repos/{name}/check-runs/{id}"),
+            "steps": self.steps,
+        })
+    }
 }
 
 /// A check run that the fake holds, as a test reads it.

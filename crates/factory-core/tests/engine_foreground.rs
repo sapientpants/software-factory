@@ -522,12 +522,105 @@ fn a_check_missing_at_the_end_of_the_wait_stops_the_run_at_ci() {
     assert_eq!(h.run().stage, Stage::Ci);
 }
 
+/// ORCH-10, 7.2, 7.6: a red check returns the run to `implement` with a CI
+/// round. The label of 7.2 is asked for first, then the report in the
+/// status comment, and `ci` is left once both have their results. The next
+/// round publishes to the same pull request, and the wait follows it.
 #[test]
-fn a_red_check_is_not_answered_in_the_foreground_yet() {
-    // The return of ORCH-10 on a red check is not built: `sf run` reports
-    // it, and the run keeps `ci`.
+fn a_red_check_returns_to_implement_with_the_label_the_report_and_a_ci_round() {
     let mut h = Harness::published();
+    let seq = h.run().next_seq;
+    assert_eq!(
+        writes(h.send(checks(CiConclusion::Red, "c1"))),
+        [Write::LeaveReview]
+    );
+    let run = h.run();
+    assert_eq!(run.stage, Stage::Implement);
+    assert_eq!(run.rest, Some(Rest::Returned));
+    assert_eq!(run.rounds.ci, 1);
+    assert_eq!(run.rounds.verify, 0);
+    assert_eq!(run.candidate, None);
+    // The wait is no stage execution: the return takes the next sequence
+    // number, which names its feedback.
+    assert_eq!(
+        run.feedback,
+        Some(Feedback {
+            activity: ActivityId { run: RUN, seq },
+            cause: Return::ChecksRed,
+        })
+    );
+    assert!(run.returned_from.is_some());
+    assert_eq!(
+        writes(h.complete(WriteOutcome::Succeeded)),
+        [Write::UpdateStatusComment]
+    );
+    assert!(h.complete(WriteOutcome::Succeeded).is_empty());
+    assert_eq!(h.run().returned_from, None);
+    assert_eq!(h.run().awaiting, None);
+    // The head and the pull request stay.
+    assert_eq!(h.run().head, Some(sha("c1")));
+    assert!(h.run().pull_request);
+
+    // Run again: a fresh session, and the next round publishes on top of
+    // the head to the same pull request (7.6), and waits at `ci` again.
+    assert_eq!(started(&h.resume(&[])), [Stage::Implement]);
+    h.end(ActivityOutcome::Succeeded);
+    h.end(ActivityOutcome::Captured(sha("c2")));
+    h.end(ActivityOutcome::Succeeded);
+    h.end(ActivityOutcome::Succeeded);
+    assert_eq!(h.run().stage, Stage::Publish);
+    let asked = h.complete_writes();
+    assert!(asked.contains(&Write::Push {
+        candidate: sha("c2")
+    }));
+    assert!(asked.contains(&Write::UpsertPullRequest));
+    assert!(asked.contains(&Write::ReportCheck {
+        check: FactoryCheck::Verify,
+        head: sha("c2")
+    }));
+    assert_eq!(h.run().stage, Stage::Ci);
+    assert_eq!(h.run().head, Some(sha("c2")));
+    // The checks of the earlier head count for nothing now.
     h.ignored(checks(CiConclusion::Red, "c1"));
+    h.settle(checks(CiConclusion::Red, "c2"));
+    assert_eq!(h.run().rounds.ci, 2);
+    assert_eq!(h.run().rest, Some(Rest::Returned));
+}
+
+/// ORCH-10: a write of the return that fails undoes it. The run stops at
+/// `ci` with its counter and its candidate, and run again it waits again
+/// and comes to the return again, whose counter then moves once.
+#[test]
+fn a_red_check_whose_label_or_report_fails_keeps_ci() {
+    for failed_at in 0..2 {
+        let mut h = Harness::published();
+        let before = h.run().clone();
+        h.send(checks(CiConclusion::Red, "c1"));
+        if failed_at == 1 {
+            assert_eq!(
+                writes(h.complete(WriteOutcome::Succeeded)),
+                [Write::UpdateStatusComment]
+            );
+            assert!(h.complete(WriteOutcome::Failed).is_empty());
+        } else {
+            // The report of the stop goes into the status comment.
+            assert_eq!(
+                writes(&h.complete_settled(WriteOutcome::Failed)),
+                [Write::UpdateStatusComment]
+            );
+        }
+        h.assert_stopped(Stop::WriteFailed, Stage::Ci);
+        assert_eq!(h.run().rounds, before.rounds, "{failed_at}");
+        assert_eq!(h.run().candidate, before.candidate, "{failed_at}");
+        assert_eq!(h.run().feedback, before.feedback, "{failed_at}");
+        assert_eq!(writes(&h.resume(&[])), [Write::UpdateStatusComment]);
+        assert_eq!(h.run().stage, Stage::Ci);
+        assert_eq!(h.run().rest, None);
+        h.send(checks(CiConclusion::Red, "c1"));
+        h.complete_writes();
+        assert_eq!(h.run().rest, Some(Rest::Returned));
+        assert_eq!(h.run().rounds.ci, 1, "{failed_at}");
+    }
 }
 
 /// Each outcome of the table of ORCH-10 that M1a has, from the stage it

@@ -75,11 +75,12 @@
 //! at `ready`, whose writes this build does not make: `sf run` reports the
 //! pull request and exits with 0, and so it does on a run of the store at
 //! `ready`. A check still missing at the end of the wait stops the run at
-//! `ci` (ORCH-11), and a red check, whose return to `implement` this build
-//! does not make, ends `sf run` with the run at `ci`. A session that
-//! returns no result to capture, a capture that rejects, one that finds
-//! nothing changed, an integrity `fail` and a failed verify return the run
-//! to `implement` (ORCH-10); a failed setup command, a result with the
+//! `ci` (ORCH-11). A session that returns no result to capture, a capture
+//! that rejects, one that finds nothing changed, an integrity `fail`, a
+//! failed verify and a red required check return the run to `implement`
+//! (ORCH-10), the last with the tail of the failing step of its job (VAL-9),
+//! and the next round publishes to the same pull request (7.6); a failed
+//! setup command, a result with the
 //! status `needs_human`, a capture that runs into its timeout, a capture or
 //! a verify that cannot run, a hit of the scan and a workflow change in a
 //! `type:ci` issue stop it (ORCH-11), as do a foreign commit on the work
@@ -263,9 +264,9 @@ pub enum Outcome {
     /// The candidate is pushed and the draft pull request written, and the
     /// run waited at `ci` (ORCH-12): every required check satisfied, the run
     /// stands at `ready`, whose writes this build does not make, and `sf
-    /// run` exits with 0. A red check, which this build does not return to
-    /// `implement` on yet, or a check still missing at the end of the wait
+    /// run` exits with 0. A check still missing at the end of the wait
     /// (ORCH-11) leaves the run at `ci`, and `sf run` exits with a failure.
+    /// A red check is a [`Outcome::Returned`].
     Published {
         run: RunId,
         stage: Stage,
@@ -277,9 +278,9 @@ pub enum Outcome {
         /// a run that it found at `ready`.
         wait: Option<Wait>,
     },
-    /// The session returned no result to capture, or capture rejected or
-    /// found nothing changed, and the run returned to `implement` with its
-    /// feedback (ORCH-10).
+    /// The session returned no result to capture, capture rejected or
+    /// found nothing changed, a gate failed, or a required check is red, and
+    /// the run returned to `implement` with its feedback (ORCH-10).
     Returned {
         run: RunId,
         cause: Return,
@@ -288,6 +289,8 @@ pub enum Outcome {
         /// The session that returned, or whose work capture returned, where
         /// this `sf run` ran it.
         session: Option<SessionReport>,
+        /// The `ci` wait that found the red check, of a return from `ci`.
+        wait: Option<Box<Wait>>,
     },
     /// The stage execution of `implement` stopped the run in its stage
     /// (ORCH-11).
@@ -732,6 +735,7 @@ impl Report {
                 cause,
                 feedback,
                 session,
+                wait,
             } => json!({
                 "outcome": "returned",
                 "run": run_id_text(*run),
@@ -740,6 +744,13 @@ impl Report {
                 "text": return_text(*cause),
                 "feedback": feedback,
                 "session": session.as_ref().map(session_json),
+                "checks": wait.as_ref().map(|wait| json!({
+                    "head": wait.head.0,
+                    "conclusion": ci::conclusion_name(wait.ended),
+                    "required": ci::checks_json(&wait.checks),
+                    "timeout_secs": wait.timeout_secs,
+                    "polls": wait.polls,
+                })),
             }),
             Outcome::Finished {
                 run,
@@ -1004,6 +1015,7 @@ pub(crate) fn outcome_text(target: &str, outcome: &Outcome) -> String {
             cause,
             feedback,
             session,
+            wait,
         } => {
             let _ = write!(
                 text,
@@ -1013,10 +1025,37 @@ pub(crate) fn outcome_text(target: &str, outcome: &Outcome) -> String {
             );
             if matches!(cause, Return::IntegrityFailed | Return::VerifyFailed) {
                 let _ = write!(text, " The candidate is not published.");
+            } else if *cause == Return::ChecksRed {
+                let _ = write!(
+                    text,
+                    " The pull request stays open, and the next round publishes to it (7.6)."
+                );
             } else if session.is_some() {
                 let _ = write!(text, " Nothing of the session is captured.");
             }
             let _ = writeln!(text);
+            if let Some(wait) = wait {
+                let _ = writeln!(text, "  head: {}", wait.head.0);
+                let log = feedback
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|handoff| handoff.with_file_name("logs"))
+                    .zip(feedback.file_stem())
+                    .map(|(logs, stem)| logs.join(stem).with_extension("log"))
+                    .filter(|log| log.exists());
+                if let Some(log) = log {
+                    let _ = writeln!(text, "  log of the job: {}", log.display());
+                }
+                for (check, state) in &wait.checks {
+                    let _ = writeln!(
+                        text,
+                        "  - `{}` of the App {}: {}",
+                        check.name,
+                        check.app_id,
+                        ci::state_text(state)
+                    );
+                }
+            }
             let _ = writeln!(text, "  feedback: {}", feedback.display());
             if let Some(session) = session {
                 session_lines(&mut text, session);
@@ -1237,8 +1276,8 @@ fn wait_text(wait: Option<&Wait>) -> String {
                                     of `ready` are not built, so this build ends its pipeline \
                                     there (ORCH-12)."
                 .to_owned(),
-            CiConclusion::Red => "A required check is red (VAL-8). The return to `implement` \
-                                  of ORCH-10 is not built, so nothing is written to GitHub."
+            CiConclusion::Red => "A required check is red (VAL-8), and the run returns to \
+                                  `implement` (ORCH-10)."
                 .to_owned(),
             CiConclusion::Missing => format!(
                 "A required check is still missing at the end of the wait of {} s from the \
@@ -1381,6 +1420,7 @@ fn return_name(cause: Return) -> &'static str {
         Return::Unchanged => "unchanged",
         Return::IntegrityFailed => "integrity_failed",
         Return::VerifyFailed => "verify_failed",
+        Return::ChecksRed => "checks_red",
     }
 }
 
@@ -1401,6 +1441,7 @@ fn return_text(cause: Return) -> &'static str {
         Return::Unchanged => "the session changed nothing (ORCH-6)",
         Return::IntegrityFailed => "the integrity check failed (11.3)",
         Return::VerifyFailed => "verify failed (11.2)",
+        Return::ChecksRed => "a required check is red (VAL-8)",
     }
 }
 

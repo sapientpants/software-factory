@@ -21,8 +21,8 @@
 //! which `sf run` sends from its polls (ORCH-12): every required check
 //! satisfied moves it to `ready`, where it rests, since the writes of `ready`
 //! are not built yet; a check still missing at the end of the wait stops it
-//! (ORCH-11); a red check is not answered yet. The engine starts no round,
-//! restarts no stage and escalates nothing. A failure that the full pipeline
+//! (ORCH-11); a red check returns it to `implement` (ORCH-10). The engine
+//! starts no round, restarts no stage and escalates nothing. A failure that the full pipeline
 //! answers with a round or a restart of `implement` returns the run to
 //! `implement` and leaves it at rest (ORCH-10). One that the full pipeline
 //! answers in any other way stops the run in its stage (ORCH-11). The run goes
@@ -36,6 +36,9 @@
 //! at `ci`, at each return and stop, and as the last write of `done` and of
 //! a cancel (GH-4). A return waits for its edit before the stage of the
 //! failed gate is left, and an edit that fails undoes the return (ORCH-10).
+//! A return from a stage after `publish` first asks for the label of 7.2,
+//! `state:in-progress` where the issue carries `state:in-review`, and a
+//! failure of that write undoes the return too.
 //! A run whose comment does not exist, one that a build of M1a claimed, asks
 //! for none.
 //!
@@ -709,6 +712,10 @@ pub enum Write {
     },
     /// Close the pull request.
     ClosePullRequest,
+    /// Where the issue carries `state:in-review`, set `state:in-progress`
+    /// in its place, and otherwise change no label: the label of a return
+    /// to `implement` after a publish (7.2, ORCH-10).
+    LeaveReview,
 }
 
 impl Write {
@@ -729,6 +736,7 @@ impl Write {
             Self::MarkReady => "mark_ready",
             Self::Merge { .. } => "merge",
             Self::ClosePullRequest => "close_pull_request",
+            Self::LeaveReview => "leave_review",
         }
     }
 }
@@ -785,7 +793,7 @@ pub enum Effect {
 }
 
 /// What returned a run to `implement`: a row of the table of ORCH-10 that
-/// M1a has.
+/// is built.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Return {
     /// Capture rejected a path or the subject (9.4). The verify counter
@@ -807,6 +815,8 @@ pub enum Return {
     /// A session limit, usage credits in use, or the plan's limit (BUD-7 to
     /// BUD-9). No counter moves.
     LimitReached,
+    /// A required check is red (VAL-8, VAL-9). The CI counter moves.
+    ChecksRed,
 }
 
 impl Return {
@@ -817,6 +827,7 @@ impl Return {
             Self::CaptureRejected | Self::IntegrityFailed | Self::VerifyFailed => {
                 Some(Gate::Verify)
             }
+            Self::ChecksRed => Some(Gate::Ci),
             Self::Unchanged
             | Self::AgentFailed
             | Self::Stalled
@@ -1411,6 +1422,11 @@ impl Step<'_> {
     /// execution `activity`.
     fn return_to_implement(&mut self, activity: ActivityId, cause: Return) {
         if self.foreground() {
+            // 7.2: a return after a publish leaves `state:in-review`.
+            let published = matches!(
+                self.run.stage,
+                Stage::Ci | Stage::Review | Stage::Ready | Stage::HumanReview | Stage::Merge
+            );
             let returned = Returned {
                 stage: self.run.stage,
                 rounds: self.run.rounds,
@@ -1424,9 +1440,13 @@ impl Step<'_> {
             self.run.restarts = 0;
             self.run.abandoned = 0;
             self.run.rest = Some(Rest::Returned);
-            // ORCH-10, step 2: the report goes into the status comment, and
-            // the stage of the failed gate is left once it has its result.
-            if self.status_update() {
+            // ORCH-10, step 2: the label where the public state changes and
+            // the report in the status comment, and the stage of the failed
+            // gate is left once both have their results.
+            if published {
+                self.await_write(Write::LeaveReview);
+            }
+            if self.status_update() || published {
                 self.run.returned_from = Some(Box::new(returned));
             }
             return;
@@ -1481,6 +1501,12 @@ impl Step<'_> {
             self.status_failed(outcome);
             return;
         }
+        // ORCH-10: the stage of the failed gate is left only once the writes
+        // of the return have their results, so a return whose label fails is
+        // undone, and the run stops in that stage.
+        if outcome != WriteOutcome::Succeeded {
+            self.undo_return();
+        }
         if write == Some(Write::CreateStatusComment) {
             self.run.status_comment = true;
         }
@@ -1522,18 +1548,27 @@ impl Step<'_> {
         }
         let hit = outcome == WriteOutcome::Hit;
         self.run.hit |= hit;
-        if let Some(returned) = self.run.returned_from.take() {
-            self.run.stage = returned.stage;
-            self.run.rounds = returned.rounds;
-            self.run.candidate = returned.candidate;
-            self.run.feedback = returned.feedback;
-        } else if let Some(Rest::Stopped(stop)) = self.run.rest
+        if !self.undo_return()
+            && let Some(Rest::Stopped(stop)) = self.run.rest
             && !hit
         {
             self.stop_quietly(stop);
             return;
         }
         self.stop_quietly(if hit { Stop::Hit } else { Stop::WriteFailed });
+    }
+
+    /// Undoes a return to `implement` whose writes have not all had their
+    /// results, where there is one, and says whether there was (ORCH-10).
+    fn undo_return(&mut self) -> bool {
+        let Some(returned) = self.run.returned_from.take() else {
+            return false;
+        };
+        self.run.stage = returned.stage;
+        self.run.rounds = returned.rounds;
+        self.run.candidate = returned.candidate;
+        self.run.feedback = returned.feedback;
+        true
     }
 
     fn activity_ended(&mut self, activity: ActivityId, outcome: ActivityOutcome) {
@@ -1728,8 +1763,10 @@ impl Step<'_> {
     /// The conclusion of the required checks on the head (VAL-8). In
     /// [`Mode::Foreground`] it is taken while the run waits at `ci`: once the
     /// status comment of the stage has its result, and with no rest. M1 has
-    /// no `review` stage (22), so satisfied checks lead to `ready`; the
-    /// return of ORCH-10 on a red check is not built yet.
+    /// no `review` stage (22), so satisfied checks lead to `ready`. A red
+    /// check returns the run to `implement` (ORCH-10): the wait is no stage
+    /// execution, so the return takes the next sequence number of the run,
+    /// which names its feedback as an activity's would.
     fn checks_concluded(&mut self, head: &Sha, conclusion: CiConclusion) {
         if !self.in_pipeline()
             || self.run.stage != Stage::Ci
@@ -1744,7 +1781,13 @@ impl Step<'_> {
             match conclusion {
                 CiConclusion::Green => self.enter(Stage::Ready),
                 CiConclusion::Missing => self.stop(Stop::ChecksMissing),
-                CiConclusion::Red => {}
+                CiConclusion::Red => {
+                    let activity = ActivityId {
+                        run: self.run.id,
+                        seq: self.next_seq(),
+                    };
+                    self.return_to_implement(activity, Return::ChecksRed);
+                }
             }
             return;
         }

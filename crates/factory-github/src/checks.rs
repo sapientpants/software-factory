@@ -16,17 +16,30 @@
 //!   through the search of the literal-token scan and the encoder before
 //!   anything is sent (SEC-13, GH-5a).
 //!
-//! No probe read or wrote a check run.
+//! - **The log of a red check** (VAL-9): the job of GitHub Actions whose
+//!   check run it is, `GET /repos/{o}/{r}/actions/jobs/{id}`, with its
+//!   steps, and its log, `GET /repos/{o}/{r}/actions/jobs/{id}/logs`. GitHub
+//!   documents that a check run of Actions and its job share the id, and
+//!   that the log is a `302` whose `Location` is a download URL that needs
+//!   no credential. The gateway follows no redirect, so the log is read with
+//!   a second `GET` of that URL, sent with no credential, and only where it
+//!   is `https`, or of the host of the API itself, which is the fake's in a
+//!   test. A check of another App has no job: its `404` is no failure, and
+//!   neither is a `404` or a `410` of the log, whose retention may have
+//!   passed.
+//!
+//! No probe read or wrote a check run. Whether a job and its log are read
+//! as GitHub documents them is probe P-51, which is not answered.
 
 use http::header::LINK;
 use serde::Deserialize;
 use serde_json::json;
 
-use factory_core::ci::Seen;
+use factory_core::ci::{JobStep, Seen};
 use factory_core::engine::{FactoryCheck, Sha};
 
 use crate::app::{App, Repository};
-use crate::gateway::{Error, Request};
+use crate::gateway::{Auth, Error, Request};
 use crate::pulls::query_value;
 use crate::text::{Surface, Text};
 
@@ -54,6 +67,22 @@ struct RestCheckRun {
 #[derive(Deserialize)]
 struct RestApp {
     id: u64,
+}
+
+/// A job of GitHub Actions as REST gives it.
+#[derive(Deserialize)]
+struct RestJob {
+    #[serde(default)]
+    steps: Vec<RestStep>,
+}
+
+/// A step of a job as REST gives it.
+#[derive(Deserialize)]
+struct RestStep {
+    name: String,
+    conclusion: Option<String>,
+    started_at: Option<String>,
+    completed_at: Option<String>,
 }
 
 /// A factory check as `publish` reports it (5.5).
@@ -178,6 +207,129 @@ impl App {
             id: written.id,
             created,
         })
+    }
+
+    /// The steps of the job of GitHub Actions whose check run is `id`, or
+    /// `None` where there is no such job: the check is of another App.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::token`], and [`Error::Status`] for a status that is no
+    /// success and no `404`.
+    pub async fn job_steps(
+        &self,
+        repository: &Repository,
+        id: u64,
+    ) -> Result<Option<Vec<JobStep>>, Error> {
+        let path = format!("{}/actions/jobs/{id}", repository.path());
+        let response = self.get(repository, path).await?;
+        if response.status == http::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let job: RestJob = response.json()?;
+        Ok(Some(
+            job.steps
+                .into_iter()
+                .map(|step| JobStep {
+                    name: step.name,
+                    conclusion: step.conclusion,
+                    started_at: step.started_at,
+                    completed_at: step.completed_at,
+                })
+                .collect(),
+        ))
+    }
+
+    /// The log of the job of GitHub Actions whose check run is `id`, or
+    /// `None` where GitHub has none: no such job, or a log whose retention
+    /// passed.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::token`]; [`Error::Status`] for a status that is no success,
+    /// no redirect, no `404` and no `410`; and [`Error::Invalid`] for a
+    /// redirect without a `Location`, or to a URL that is neither `https`
+    /// nor of the host of the API, which is not sent.
+    pub async fn job_log(
+        &self,
+        repository: &Repository,
+        id: u64,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let path = format!("{}/actions/jobs/{id}/logs", repository.path());
+        let response = self.get(repository, path).await?;
+        let gone = |status: http::StatusCode| {
+            status == http::StatusCode::NOT_FOUND || status == http::StatusCode::GONE
+        };
+        if gone(response.status) {
+            return Ok(None);
+        }
+        if !response.status.is_redirection() {
+            if response.status.is_success() {
+                return Ok(Some(response.body));
+            }
+            return Err(Error::Status {
+                method: response.method,
+                path: response.path,
+                status: response.status,
+                message: String::from_utf8_lossy(&response.body).into_owned(),
+            });
+        }
+        let location = response
+            .headers
+            .get(http::header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "{} answered {} with no Location",
+                    response.path, response.status
+                ))
+            })?;
+        let base = self.gateway().base();
+        let own = location
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('/'));
+        if !location.starts_with("https://") && !own {
+            return Err(Error::Invalid(format!(
+                "{} redirected to a URL that is neither `https` nor of the API",
+                response.path
+            )));
+        }
+        // The download URL is signed: it is sent no credential, and no
+        // error names it.
+        let named = "the download URL of the job log".to_owned();
+        let log = self
+            .gateway()
+            .send(&Request::get(location, Auth::None))
+            .await
+            .map_err(|error| match error {
+                Error::Exhausted {
+                    method,
+                    attempts,
+                    last,
+                    failure,
+                    ..
+                } => Error::Exhausted {
+                    method,
+                    path: named.clone(),
+                    attempts,
+                    last: last.replace(location, &named),
+                    failure,
+                },
+                Error::Invalid(_) => Error::Invalid(format!("{named} cannot be sent")),
+                other => other,
+            })?;
+        if gone(log.status) {
+            return Ok(None);
+        }
+        if !log.status.is_success() {
+            return Err(Error::Status {
+                method: log.method,
+                path: named,
+                status: log.status,
+                message: String::from_utf8_lossy(&log.body).into_owned(),
+            });
+        }
+        Ok(Some(log.body))
     }
 
     /// The check runs on `head` with `filter=all` and the parameters

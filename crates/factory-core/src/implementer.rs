@@ -11,7 +11,9 @@ mod feedback;
 mod prompt;
 mod result;
 
-pub use feedback::{Deadline, Exit, Feedback, GateFeedback, Limit, Split, TAIL_LINES};
+pub use feedback::{
+    CheckFeedback, Deadline, Exit, Feedback, GateFeedback, Limit, Split, TAIL_LINES,
+};
 pub use prompt::{
     BUILT_IN_ROLE_PROMPT, FeedbackFile, Handoff, PROMPT_PATH, prompt, role_prompt, system_prompt,
 };

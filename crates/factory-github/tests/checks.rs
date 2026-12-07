@@ -1,6 +1,6 @@
 //! The check runs of a head against `fake-github` (D-46): the read of the
-//! `ci` wait (VAL-8, ORCH-12), and the factory's own checks under their key
-//! of 8.5 (5.5, SEC-13, GH-5a).
+//! `ci` wait (VAL-8, ORCH-12), the factory's own checks under their key of
+//! 8.5 (5.5, SEC-13, GH-5a), and the job and the log of a red check (VAL-9).
 
 #![expect(
     clippy::unwrap_used,
@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use factory_core::ci::JobStep;
 use factory_core::engine::{FactoryCheck, Sha};
 use factory_core::literal_scan::Scan;
 use factory_github::app::{App, Repository};
@@ -18,7 +19,9 @@ use factory_github::key::AppKey;
 use factory_github::permissions::TABLE;
 use factory_github::text::{Surface, Text};
 use factory_testkit::app_key::MadeUpKey;
-use factory_testkit::fake_github::{CheckRun, FakeGitHub};
+use factory_testkit::fake_github::{
+    CheckRun, Credential, FakeGitHub, JobStep as FakeStep, Refusal,
+};
 use factory_testkit::timer::FakeTimer;
 
 const APP: u64 = 5_926_866;
@@ -275,4 +278,110 @@ async fn the_output_passes_through_the_scan_and_the_encoder() {
     }
     assert_eq!(fake.requests().len(), before);
     assert_eq!(fake.check_runs(SCRATCH).len(), 1);
+}
+
+const STEPS: [FakeStep<'static>; 2] = [
+    FakeStep {
+        name: "Set up job",
+        conclusion: Some("success"),
+        started_at: "2026-12-07T10:00:01Z",
+        completed_at: "2026-12-07T10:00:02Z",
+    },
+    FakeStep {
+        name: "Test",
+        conclusion: Some("failure"),
+        started_at: "2026-12-07T10:00:03Z",
+        completed_at: "2026-12-07T10:00:09Z",
+    },
+];
+
+/// VAL-9: the job of a red check is read with its steps, and its log through
+/// the redirect, whose download is sent no credential.
+#[tokio::test]
+async fn the_job_of_a_check_is_read_with_its_steps_and_its_log_without_a_credential() {
+    let (fake, app) = world();
+    let repository = Repository::parse(SCRATCH).unwrap();
+    let id = fake.add_check_run(SCRATCH, HEAD, run("test", "completed", Some("failure")));
+    let log = "2026-12-07T10:00:04.0000000Z boom\n";
+    fake.add_job(SCRATCH, id, &STEPS, log);
+    let steps = app.job_steps(&repository, id).await.unwrap().unwrap();
+    assert_eq!(
+        steps[1],
+        JobStep {
+            name: "Test".to_owned(),
+            conclusion: Some("failure".to_owned()),
+            started_at: Some("2026-12-07T10:00:03Z".to_owned()),
+            completed_at: Some("2026-12-07T10:00:09Z".to_owned()),
+        }
+    );
+    assert_eq!(steps.len(), 2);
+    let read = app.job_log(&repository, id).await.unwrap().unwrap();
+    assert_eq!(read, log.as_bytes());
+    let requests = fake.requests();
+    let download = requests
+        .iter()
+        .find(|request| request.path.starts_with("/_job-logs/"))
+        .unwrap();
+    assert_eq!(download.path, format!("/_job-logs/{SCRATCH}/{id}"));
+    assert_eq!(download.credential, Credential::None);
+    let redirect = requests
+        .iter()
+        .find(|request| request.path.ends_with("/logs"))
+        .unwrap();
+    assert_eq!(redirect.credential, Credential::Token);
+}
+
+/// A check of another App has no job: neither its steps nor its log are a
+/// failure.
+#[tokio::test]
+async fn a_check_without_a_job_has_no_steps_and_no_log() {
+    let (fake, app) = world();
+    let repository = Repository::parse(SCRATCH).unwrap();
+    let id = fake.add_check_run(SCRATCH, HEAD, run("test", "completed", Some("failure")));
+    assert_eq!(app.job_steps(&repository, id).await.unwrap(), None);
+    assert_eq!(app.job_log(&repository, id).await.unwrap(), None);
+    // A log whose retention passed.
+    fake.add_job(SCRATCH, id, &STEPS, "x");
+    fake.refuse_once(
+        "GET",
+        &format!("/repos/{SCRATCH}/actions/jobs/{id}/logs"),
+        &Refusal::new(410, &[], "Gone"),
+    );
+    assert_eq!(app.job_log(&repository, id).await.unwrap(), None);
+}
+
+/// A redirect to a URL that is neither `https` nor of the API is not
+/// followed, and no error names the URL; another status is a failure.
+#[tokio::test]
+async fn a_redirect_elsewhere_is_not_followed_and_a_failure_is_reported() {
+    let (fake, app) = world();
+    let repository = Repository::parse(SCRATCH).unwrap();
+    let id = fake.add_check_run(SCRATCH, HEAD, run("test", "completed", Some("failure")));
+    fake.add_job(SCRATCH, id, &STEPS, "x");
+    let path = format!("/repos/{SCRATCH}/actions/jobs/{id}/logs");
+    let elsewhere = "http://example.invalid/log?sig=secret";
+    fake.refuse_once(
+        "GET",
+        &path,
+        &Refusal::new(302, &[("location", elsewhere)], ""),
+    );
+    let error = app.job_log(&repository, id).await.unwrap_err();
+    assert!(matches!(error, Error::Invalid(_)), "{error}");
+    assert!(!error.to_string().contains("secret"), "{error}");
+    assert!(
+        !fake
+            .requests()
+            .iter()
+            .any(|request| request.path.contains("example.invalid"))
+    );
+    fake.refuse_once("GET", &path, &Refusal::new(302, &[], ""));
+    assert!(matches!(
+        app.job_log(&repository, id).await.unwrap_err(),
+        Error::Invalid(_)
+    ));
+    fake.refuse_once("GET", &path, &Refusal::new(403, &[], "Forbidden"));
+    assert!(matches!(
+        app.job_log(&repository, id).await.unwrap_err(),
+        Error::Status { .. }
+    ));
 }

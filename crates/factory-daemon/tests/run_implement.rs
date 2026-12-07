@@ -42,7 +42,7 @@ use factory_core::engine::{
     ActivityId, ActivityOutcome, CiConclusion, Clock, IdGen, IssueKey, Return, RunId, Sha, Stage,
     Timestamp,
 };
-use factory_core::labels::LABELS;
+use factory_core::labels::{IN_PROGRESS, IN_REVIEW, LABELS};
 use factory_core::status::Marker;
 use factory_daemon::run::implement::{Agent, RunDir, Sessions};
 use factory_daemon::run::{self, Halt, Inputs, Outcome, Report, SessionReport, Target};
@@ -57,7 +57,8 @@ use factory_store::{ActivityState, SpendKind, SqliteStore, Store as _};
 use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_agent;
 use factory_testkit::fake_github::{
-    Actor, Change, CheckRun, Entry, FakeGitHub, PullChange, PullState, Refusal, StoredCheckRun,
+    Actor, Change, CheckRun, Entry, FakeGitHub, JobStep, PullChange, PullState, Refusal,
+    StoredCheckRun,
 };
 use factory_testkit::passthrough::Passthrough;
 use factory_testkit::timer::FakeTimer;
@@ -4568,47 +4569,290 @@ fn report_pull(report: &Report) -> u64 {
     published.pull_request
 }
 
-/// VAL-8, ORCH-12: a red required check ends the wait at once. The return of
-/// ORCH-10 is not built, so `sf run` reports the check, writes nothing to
-/// GitHub, and the run keeps `ci`.
-fn a_red_check_ends_the_wait_and_the_run_keeps_ci() {
+/// The steps of the job of a red `wait` check, and its log, as GitHub
+/// Actions writes one (VAL-9).
+const RED_STEPS: [JobStep<'static>; 2] = [
+    JobStep {
+        name: "Set up job",
+        conclusion: Some("success"),
+        started_at: "2026-12-07T10:00:01Z",
+        completed_at: "2026-12-07T10:00:02Z",
+    },
+    JobStep {
+        name: "Run the tests",
+        conclusion: Some("failure"),
+        started_at: "2026-12-07T10:00:03Z",
+        completed_at: "2026-12-07T10:00:05Z",
+    },
+];
+
+const RED_LOG: &str = "\
+2026-12-07T10:00:01.0000000Z Current runner version: '2.330.0'
+2026-12-07T10:00:03.0000000Z ##[group]Run make test
+2026-12-07T10:00:04.0000000Z test tests::adds ... FAILED
+2026-12-07T10:00:05.0000000Z ##[error]Process completed with exit code 101.
+2026-12-07T10:00:05.5000000Z Post job cleanup.
+";
+
+/// Each session appends a line, so that each round has a tree of its own
+/// (ORCH-6).
+const APPEND_LINE: &str = "printf 'pub fn new() {}\\n' >> src/new.rs";
+
+/// VAL-9, ORCH-10, 7.2, 7.6: a red required check returns the run to
+/// `implement`. The failing job's log is read through the API and the tail
+/// of its failing step is the feedback; `state:in-review` becomes
+/// `state:in-progress`; the status comment holds the report; and the CI
+/// counter moves once. Run again, the next round has the published head as
+/// its parent, goes to the same branch and the same pull request, gets the
+/// factory checks, and the `ci` wait follows it.
+fn a_red_check_returns_to_implement_and_the_next_round_publishes_to_the_same_pull_request() {
     within(async {
-        let world = World::new("cir", &[ADD_FILE]);
+        let world = World::new("cir", &[APPEND_LINE]);
         let number = world.approved();
         world.script(&[echo(), result(&implemented("success", &[]))]);
         let config = world.config(REQUIRED);
         let report = world.run(&config, number).await;
         let (_, wait) = wait_of(&report);
         let head = wait.head.clone();
+        let pull = report_pull(&report);
 
-        world.fake.add_check_run(
+        let red = world.fake.add_check_run(
             SCRATCH,
             &head.0,
             test_check(ACTIONS, "completed", Some("failure")),
         );
-        let edits = status_edits(&world);
-        let written = writes(&world);
+        world.fake.add_job(SCRATCH, red, &RED_STEPS, RED_LOG);
+        // As though the run had been in review (7.2).
+        world.fake.change_issue(
+            SCRATCH,
+            number,
+            Some(&world.operator),
+            Change::Label(IN_REVIEW),
+        );
+        world.fake.change_issue(
+            SCRATCH,
+            number,
+            Some(&world.operator),
+            Change::Unlabel(IN_PROGRESS),
+        );
         world.sync_clocks();
         let again = world.run(&config, number).await;
-        let (stage, wait) = wait_of(&again);
-        assert_eq!(stage, Stage::Ci);
-        assert_eq!(wait.ended, CiConclusion::Red);
-        assert_eq!(wait.polls, 1);
-        assert_eq!(wait.checks[0].1, CheckState::Red("failure".to_owned()));
+
+        let (cause, feedback) = returned(&again);
+        assert_eq!(cause, Return::ChecksRed);
+        let dirs = world.run_dir();
+        // The wait is no stage execution: the return takes the next number,
+        // after the three activities of the round (integrity has none).
+        assert_eq!(feedback, dirs.feedback().join("3-ci.md"));
         assert_eq!(again.exit_code(), ExitCode::FAILURE);
-        let value = json(&again);
-        assert_eq!(value["outcome"], "red_check");
-        assert_eq!(value["checks"]["required"][0]["detail"], "failure");
-        assert!(
-            again
-                .text()
-                .contains("`wait` of the App 15368: red, `failure`")
+        // VAL-9: the job and its log, through the redirect.
+        assert_eq!(
+            requests_to(&world, "GET", &format!("/actions/jobs/{red}")),
+            1
         );
-        assert_eq!(run_row(&world).stage, Stage::Ci);
-        // The edit at `ci` alone.
-        assert_eq!(status_edits(&world), edits + 1);
-        assert_eq!(writes(&world), written);
-        assert_eq!(run_row(&world).rounds.ci, 0);
+        assert_eq!(
+            requests_to(&world, "GET", &format!("/actions/jobs/{red}/logs")),
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(dirs.logs().join("3-ci.log")).unwrap(),
+            RED_LOG
+        );
+        let text = std::fs::read_to_string(&feedback).unwrap();
+        for part in [
+            &format!("`{}`: `wait` concluded with `failure`", head.0),
+            "Its failing step is `Run the tests`, which exited with code 101.",
+            "test tests::adds ... FAILED\n##[error]Process completed with exit code 101.\n",
+            "The full log of the job is `/logs/3-ci.log`.",
+        ] {
+            assert!(text.contains(part), "{part}\n{text}");
+        }
+        assert!(!text.contains("Current runner version"), "{text}");
+        assert!(!text.contains("Post job cleanup"), "{text}");
+        let value = json(&again);
+        assert_eq!(value["outcome"], "returned");
+        assert_eq!(value["reason"], "checks_red");
+        assert_eq!(value["checks"]["required"][0]["state"], "red");
+        let report_text = again.text();
+        assert!(
+            report_text.contains("a required check is red (VAL-8)"),
+            "{report_text}"
+        );
+        assert!(
+            report_text.contains("`wait` of the App 15368: red, `failure`"),
+            "{report_text}"
+        );
+        assert!(
+            report_text.contains("The pull request stays open"),
+            "{report_text}"
+        );
+        // ORCH-10, step 4: where the full log lies.
+        assert!(
+            report_text.contains(&format!(
+                "log of the job: {}",
+                dirs.logs().join("3-ci.log").display()
+            )),
+            "{report_text}"
+        );
+        // ORCH-10, step 3: the row at `implement`, with no candidate.
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::Implement);
+        assert_eq!(row.rounds.ci, 1);
+        assert_eq!(row.rounds.verify, 0);
+        assert_eq!(row.candidate, None);
+        assert_eq!(row.feedback.as_deref(), Some("3-ci.md"));
+        assert_eq!(row.pushed_head.as_ref(), Some(&head));
+        let concluded = events(&world)
+            .into_iter()
+            .rev()
+            .find(|(kind, _)| kind == "checks_concluded")
+            .unwrap()
+            .1;
+        assert_eq!(concluded["rest"], "returned");
+        assert_eq!(concluded["red"]["check_run"], red);
+        assert_eq!(concluded["step"], "Run the tests");
+        // ORCH-10, step 2: the label of 7.2, and the report.
+        let labels = world.fake.issue_labels(SCRATCH, number);
+        assert!(
+            labels.iter().any(|label| label == IN_PROGRESS),
+            "{labels:?}"
+        );
+        assert!(!labels.iter().any(|label| label == IN_REVIEW), "{labels:?}");
+        let (body, marker) = status_comment(&world, number);
+        assert_eq!(marker.stage, "implement");
+        assert_eq!(marker.rounds.ci, 1);
+        assert!(body.contains("Last error"), "{body}");
+        assert!(body.contains("a required check is red"), "{body}");
+
+        // The next round: a fresh session with the feedback in its handoff.
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.fake.add_check_run_on_every_commit(
+            SCRATCH,
+            test_check(ACTIONS, "completed", Some("success")),
+        );
+        world.sync_clocks();
+        let next = world.run(&config, number).await;
+
+        let (stage, wait) = wait_of(&next);
+        assert_eq!(stage, Stage::Ready, "{}", next.text());
+        assert_eq!(wait.ended, CiConclusion::Green);
+        let second = wait.head.clone();
+        assert_ne!(second, head);
+        let prompts = prompts(&dirs);
+        assert!(
+            prompts
+                .last()
+                .unwrap()
+                .contains("<<<BEGIN feedback handoff/feedback/3-ci.md"),
+            "{prompts:?}"
+        );
+        // 7.6: on top of the published head, to the same branch and the
+        // same pull request.
+        let parent = git(&dirs.host_git(), &["rev-parse", &format!("{}^", second.0)]);
+        assert_eq!(parent.trim(), head.0);
+        assert_eq!(
+            world.fake.branch(SCRATCH, &work_branch(number)),
+            Some(second.0.clone())
+        );
+        let pulls = world.fake.pull_requests(SCRATCH);
+        assert_eq!(pulls.len(), 1, "{pulls:?}");
+        assert_eq!(pulls[0].number, pull);
+        assert_eq!(report_pull(&next), pull);
+        assert_eq!(requests_to(&world, "POST", "/pulls"), 1);
+        let checks: Vec<_> = world
+            .fake
+            .check_runs(SCRATCH)
+            .into_iter()
+            .filter(|check| check.app_id == APP && check.head_sha.as_ref() == Some(&second.0))
+            .collect();
+        assert_eq!(checks.len(), 3, "{checks:?}");
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::Ready);
+        assert_eq!(row.rounds.ci, 1);
+        assert_eq!(row.pushed_head.as_ref(), Some(&second));
+    });
+}
+
+/// VAL-9: a red check of another App has no job, and the feedback says that
+/// its log could not be read; the run returns all the same.
+fn a_red_check_without_a_job_returns_with_the_reason_that_there_is_no_log() {
+    within(async {
+        let world = World::new("cij", &[ADD_FILE]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.fake.add_check_run_on_every_commit(
+            SCRATCH,
+            test_check(ACTIONS, "completed", Some("timed_out")),
+        );
+        let config = world.config(REQUIRED);
+        let report = world.run(&config, number).await;
+        let (cause, feedback) = returned(&report);
+        assert_eq!(cause, Return::ChecksRed);
+        let text = std::fs::read_to_string(&feedback).unwrap();
+        assert!(text.contains("concluded with `timed_out`"), "{text}");
+        assert!(text.contains("no job of GitHub Actions"), "{text}");
+        assert_eq!(requests_to(&world, "GET", "/logs"), 0);
+        // The issue carried `state:in-progress` alone: no label changes.
+        assert_eq!(requests_to(&world, "DELETE", "in-review"), 0);
+        assert_eq!(run_row(&world).rounds.ci, 1);
+    });
+}
+
+/// ORCH-10, 19.4: `sf run` killed after the feedback of a red check, and
+/// again after its label, comes to the return again, and the counter moves
+/// once.
+fn killed_between_the_steps_of_a_ci_return_moves_the_counter_once() {
+    within(async {
+        let world = World::new("ci-kret", &[ADD_FILE]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let red = world.fake.add_check_run_on_every_commit(
+            SCRATCH,
+            test_check(ACTIONS, "completed", Some("failure")),
+        );
+        world.fake.add_job(SCRATCH, red, &RED_STEPS, RED_LOG);
+        world.for_sf_run_with(number, REQUIRED);
+
+        world.sf_run_process(Some("ci-return-feedback")).await;
+
+        let dirs = world.run_dir();
+        assert!(dirs.feedback().join("3-ci.md").exists());
+        {
+            let row = run_row(&world);
+            assert_eq!(row.stage, Stage::Ci);
+            assert_eq!(row.rounds.ci, 0);
+            assert!(row.candidate.is_some());
+        }
+
+        world.fake.change_issue(
+            SCRATCH,
+            number,
+            Some(&world.operator),
+            Change::Label(IN_REVIEW),
+        );
+        world.sf_run_process(Some("ci-return-label")).await;
+
+        {
+            let row = run_row(&world);
+            assert_eq!(row.stage, Stage::Ci);
+            assert_eq!(row.rounds.ci, 0);
+            let labels = world.fake.issue_labels(SCRATCH, number);
+            assert!(!labels.iter().any(|label| label == IN_REVIEW), "{labels:?}");
+        }
+
+        world.sync_clocks();
+        let report = world.run(&world.config(REQUIRED), number).await;
+
+        let (cause, feedback) = returned(&report);
+        assert_eq!(cause, Return::ChecksRed);
+        assert_eq!(feedback, dirs.feedback().join("3-ci.md"));
+        let row = run_row(&world);
+        assert_eq!(row.rounds.ci, 1);
+        assert_eq!(row.stage, Stage::Implement);
+        assert_eq!(row.feedback.as_deref(), Some("3-ci.md"));
+        // The label changed once, by the run that was killed after it.
+        assert_eq!(requests_to(&world, "DELETE", "in-review"), 1);
+        assert_eq!(status_comment(&world, number).1.rounds.ci, 1);
     });
 }
 
@@ -5419,7 +5663,12 @@ const SF_RUN: &str = "SF_TEST_RUN_IMPLEMENT_SF_RUN";
 impl World {
     /// Writes what [`be_sf_run`] reads for the issue `number`.
     fn for_sf_run(&self, number: u64) {
-        std::fs::write(self.dir.join("config.toml"), self.config_text("")).unwrap();
+        self.for_sf_run_with(number, "");
+    }
+
+    /// As [`World::for_sf_run`], with `extra` in the operator configuration.
+    fn for_sf_run_with(&self, number: u64, extra: &str) {
+        std::fs::write(self.dir.join("config.toml"), self.config_text(extra)).unwrap();
         std::fs::write(self.dir.join("target"), format!("{SCRATCH}#{number}")).unwrap();
         std::fs::write(self.dir.join("api"), self.fake.url()).unwrap();
         std::fs::write(self.dir.join("upstream"), self.upstream.to_str().unwrap()).unwrap();
@@ -5839,8 +6088,16 @@ const TESTS: &[(&str, fn())] = &[
         the_ci_wait_ends_at_its_timeout_with_a_check_missing_and_again_from_the_start,
     ),
     (
-        "a_red_check_ends_the_wait_and_the_run_keeps_ci",
-        a_red_check_ends_the_wait_and_the_run_keeps_ci,
+        "a_red_check_returns_to_implement_and_the_next_round_publishes_to_the_same_pull_request",
+        a_red_check_returns_to_implement_and_the_next_round_publishes_to_the_same_pull_request,
+    ),
+    (
+        "a_red_check_without_a_job_returns_with_the_reason_that_there_is_no_log",
+        a_red_check_without_a_job_returns_with_the_reason_that_there_is_no_log,
+    ),
+    (
+        "killed_between_the_steps_of_a_ci_return_moves_the_counter_once",
+        killed_between_the_steps_of_a_ci_return_moves_the_counter_once,
     ),
     (
         "interrupted_during_the_wait_the_next_run_waits_once_more",

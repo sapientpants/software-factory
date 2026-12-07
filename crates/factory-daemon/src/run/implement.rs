@@ -1304,6 +1304,7 @@ async fn end(
                 cause,
                 feedback: feedback_file.ok_or("a return without its feedback")?,
                 session: Some(report),
+                wait: None,
             })
         }
         (Some(Rest::Stopped(Stop::NeedsHuman)), _) => Ok(Outcome::Halted {

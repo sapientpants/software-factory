@@ -462,6 +462,7 @@ async fn end(
             cause: Return::IntegrityFailed,
             feedback: feedback_file.ok_or("a return without its feedback")?,
             session: None,
+            wait: None,
         })),
         Some(Rest::Stopped(Stop::Hit)) => Ok(stopped(Outcome::Halted {
             run: row.id,

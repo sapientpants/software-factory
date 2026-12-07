@@ -492,12 +492,19 @@ impl Driver {
             prop_assert_eq!(run.restarts, 0);
             prop_assert_eq!(run.abandoned, 0, "Poison through M1");
             // A run at rest has nothing live but the write of the status
-            // comment that shows its rest, and a run that returned is at
-            // `implement` without a candidate, with its feedback named.
+            // comment that shows its rest, and for a return from `ci` the
+            // label of 7.2 before it; a run that returned is at `implement`
+            // without a candidate, with its feedback named.
             if run.rest.is_some() {
                 prop_assert_eq!(run.activity, None);
                 if run.awaiting.is_some() {
-                    prop_assert_eq!(run.awaited.as_ref(), Some(&Write::UpdateStatusComment));
+                    let label = run.rest == Some(Rest::Returned)
+                        && run.awaited.as_ref() == Some(&Write::LeaveReview);
+                    prop_assert!(
+                        label || run.awaited.as_ref() == Some(&Write::UpdateStatusComment),
+                        "{:?} awaited at rest",
+                        run.awaited
+                    );
                 }
             }
             if run.rest == Some(Rest::Returned) {
@@ -510,13 +517,19 @@ impl Driver {
             if run.hit && !run.is_terminal() && !run.cancelling && run.stage != Stage::Done {
                 prop_assert_eq!(run.rest, Some(Rest::Stopped(Stop::Hit)));
             }
-            // A return moves the counter of its gate once.
-            let earlier = before.runs.get(id).map_or(0, |run| run.rounds.verify);
-            prop_assert!(run.rounds.verify <= earlier + 1);
-            prop_assert_eq!(
-                (run.rounds.ci, run.rounds.review, run.rounds.human),
-                (0, 0, 0)
+            // A return moves the counter of its gate once, and no other.
+            let earlier = before
+                .runs
+                .get(id)
+                .map(|run| run.rounds)
+                .unwrap_or_default();
+            prop_assert!(run.rounds.verify <= earlier.verify + 1);
+            prop_assert!(run.rounds.ci <= earlier.ci + 1);
+            prop_assert!(
+                run.rounds.verify + run.rounds.ci <= earlier.verify + earlier.ci + 1,
+                "two counters moved"
             );
+            prop_assert_eq!((run.rounds.review, run.rounds.human), (0, 0));
         }
         Ok(())
     }

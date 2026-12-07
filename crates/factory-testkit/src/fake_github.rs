@@ -37,6 +37,8 @@
 //! | `GET /repos/{o}/{r}/commits/{sha}/check-runs` | an installation token of the repository | `{ total_count, check_runs }` with the check runs on the commit, those that a test made ([`FakeGitHub::add_check_run`]) and those that an App created, the newest first, in pages, each with its `external_id` and its `output`; with `filter=latest`, the default, the newest of each name from each App, and with `filter=all` every one; with `check_name` and `app_id`, those of that name and of that App, as GitHub documents it, which was not observed |
 //! | `POST /repos/{o}/{r}/check-runs` | `checks: write` | `201` with the check run of the token's App on `head_sha`, with the `name`, the `external_id`, the `status`, the `conclusion` and the `output` that the request names, a `conclusion` making it `completed`; `422` for a request without `name` or `head_sha`, as GitHub documents it, which was not observed |
 //! | `PATCH /repos/{o}/{r}/check-runs/{id}` | `checks: write` | `200` with the check run, changed as the request names; `404 Not Found` for an id that is none, and `403 Resource not accessible by integration` for a run of another App, which is a guess. None of it was observed |
+//! | `GET /repos/{o}/{r}/actions/jobs/{id}` | an installation token of the repository | the job of GitHub Actions that a test gave the check run `id` ([`FakeGitHub::add_job`]), with its `steps`, each with its `name`, `conclusion`, `started_at` and `completed_at`, as GitHub documents it; `404 Not Found` for a check run without a job. Not observed |
+//! | `GET /repos/{o}/{r}/actions/jobs/{id}/logs` | | `302` with a `Location` of the fake, `/_job-logs/{o}/{r}/{id}`, whose `GET` needs no credential and answers the job's log as plain text, as GitHub documents the download URL; `404 Not Found` for a check run without a job. Not observed |
 //! | `PATCH /repos/{o}/{r}/pulls/{n}` | `pull_requests: write` | the pull request with the `title`, the `body` and the `state` that the request names: `closed` closes it, as GitHub documents it, which was not observed |
 //! | `GET`, `POST /{o}/{r}.git/{info/refs, git-upload-pack, git-receive-pack}` | none for a fetch; for a push an installation token of the repository that holds `contents: write`, as the password of HTTP Basic | git's smart HTTP protocol, served by `git http-backend` over the bare repository of [`FakeGitHub::attach_git`]. A push without a credential gets `401` with `WWW-Authenticate: Basic`, which makes git ask its credential helper. A push that [`FakeGitHub::refuse_push`] refuses meets a `pre-receive` hook that prints the lines of the test, as a rule's refusal names its rule (P-45) |
 //! | `POST /graphql` | | a query of one issue, with the fields that it selects of its state, title, body, labels, edit history, events and comments, each list in pages as in P-8: the claim's, and the read of ORCH-9, which selects no list but the labels. An issue that is not there is null, with an error of type `NOT_FOUND`, as GitHub answered the adapter's query on 2026-12-01, sent with the operator's token. And a query of the `node` of a comment, with its `bodyHTML` rendered after what P-15 saw (`render.rs`); a node that is not there is null, with an error of type `NOT_FOUND` |
@@ -85,7 +87,7 @@ use tokio::task::JoinSet;
 
 use crate::app_key::MadeUpKey;
 
-pub use self::checks::{CheckRun, StoredCheckRun};
+pub use self::checks::{CheckRun, JobStep, StoredCheckRun};
 pub use self::git::{DEFAULT_BRANCH, Entry};
 use self::graphql::{Failed, Node, Query};
 pub use self::pulls::{PullChange, PullRequest, PullState};
@@ -197,6 +199,8 @@ struct State {
     /// The `git` that serves the Git transport, once a test attached a bare
     /// repository.
     git: Option<std::path::PathBuf>,
+    /// The base URI of the fake, where a redirect points.
+    url: String,
 }
 
 /// An answer that a request gets in place of its own: a status, its
@@ -240,6 +244,7 @@ impl Default for State {
             targeted: Vec::new(),
             repositories: BTreeMap::new(),
             accounts: BTreeMap::new(),
+            url: String::new(),
         }
     }
 }
@@ -314,6 +319,7 @@ impl FakeGitHub {
             .as_secs();
         let state = Arc::new(Mutex::new(State {
             now: UNIX_EPOCH + Duration::from_secs(started),
+            url: url.clone(),
             ..State::default()
         }));
         let (stop, stopped) = watch::channel(false);
@@ -518,6 +524,16 @@ impl FakeGitHub {
             .checks
             .push(checks::StoredCheckRun::new(id, None, run));
         id
+    }
+
+    /// Gives the check run `id` of `repository` a job of GitHub Actions with
+    /// `steps` and `log` (VAL-9).
+    pub fn add_job(&self, repository: &str, id: u64, steps: &[JobStep<'_>], log: &str) {
+        let mut state = lock(&self.state);
+        state
+            .repository(repository)
+            .jobs
+            .insert(id, checks::StoredJob::new(steps, log));
     }
 
     /// Every check run of `repository`, the oldest first: those that a test
@@ -776,6 +792,9 @@ async fn answer(request: Request<Incoming>, state: &Mutex<State>) -> Answer {
     if let Some(route) = transport::Route::of(&path) {
         return git_transport(state, &parts, &path, &route, body).await;
     }
+    if let Some(rest) = path.strip_prefix(JOB_LOGS) {
+        return job_log(state, &parts, &path, rest);
+    }
     let body: Option<Value> = serde_json::from_slice(&body).ok();
     let version = parts
         .headers
@@ -838,9 +857,27 @@ async fn answer(request: Request<Incoming>, state: &Mutex<State>) -> Answer {
         Value::Array(items) => page(items, &path),
         value => (value, None),
     };
-    let mut response = Response::new(Full::new(Bytes::from(value.to_string())));
+    // A redirect has no body, and its `Location` is the value's.
+    let location = (status == StatusCode::FOUND)
+        .then(|| {
+            value
+                .get("location")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .flatten();
+    let body = match location {
+        Some(_) => Bytes::new(),
+        None => Bytes::from(value.to_string()),
+    };
+    let mut response = Response::new(Full::new(body));
     *response.status_mut() = status;
     let headers = response.headers_mut();
+    if let Some(location) =
+        location.and_then(|location| hyper::header::HeaderValue::from_str(&location).ok())
+    {
+        headers.insert(hyper::header::LOCATION, location);
+    }
     for (name, value) in refusal.iter().flat_map(|refusal| &refusal.headers) {
         if let (Ok(name), Ok(value)) = (
             hyper::header::HeaderName::from_bytes(name.as_bytes()),
@@ -928,6 +965,48 @@ async fn git_transport(
         body,
     })
     .await
+}
+
+/// The path below which the fake serves the log of a job, as GitHub's
+/// download URL does.
+const JOB_LOGS: &str = "/_job-logs/";
+
+/// A `GET` of the log of a job, `{o}/{r}/{id}` in `rest`: recorded as any
+/// other request, and answered with the log as plain text whatever the
+/// credential, as a signed URL is.
+fn job_log(
+    state: &Mutex<State>,
+    parts: &hyper::http::request::Parts,
+    path: &str,
+    rest: &str,
+) -> Answer {
+    let mut state = lock(state);
+    let bearer = parts
+        .headers
+        .get(hyper::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    let credential = credential(&state, bearer);
+    state.requests.push(Recorded {
+        method: parts.method.clone(),
+        path: path.to_owned(),
+        api_version: None,
+        credential,
+        body: None,
+    });
+    let log = rest.rsplit_once('/').and_then(|(name, id)| {
+        let id = id.parse::<u64>().ok()?;
+        Some(state.repositories.get(name)?.jobs.get(&id)?.log.clone())
+    });
+    let Some(log) = log.filter(|_| parts.method == Method::GET) else {
+        return json_answer(not_found());
+    };
+    let mut response = Response::new(Full::new(Bytes::from(log)));
+    response.headers_mut().insert(
+        hyper::header::CONTENT_TYPE,
+        hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
 }
 
 /// The answer of `status` with the JSON `value`.
@@ -1197,6 +1276,18 @@ fn read(
         ["pulls"] => (StatusCode::OK, pulls::list(repository, name, query)),
         ["pulls", number] => pulls::get(repository, name, number),
         ["pulls", number, "reviews"] => pulls::reviews(repository, number),
+        ["actions", "jobs", id] => found(
+            id.parse::<u64>()
+                .ok()
+                .and_then(|id| Some(repository.jobs.get(&id)?.json(name, id))),
+        ),
+        ["actions", "jobs", id, "logs"] => match id.parse::<u64>() {
+            Ok(id) if repository.jobs.contains_key(&id) => (
+                StatusCode::FOUND,
+                json!({ "location": format!("{}{JOB_LOGS}{name}/{id}", state.url) }),
+            ),
+            _ => not_found(),
+        },
         ["commits", sha, "check-runs"] => {
             let slug = |id: u64| {
                 state

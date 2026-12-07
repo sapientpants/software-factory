@@ -525,6 +525,7 @@ async fn end(
             cause: Return::VerifyFailed,
             feedback: feedback_file.ok_or("a return without its feedback")?,
             session: None,
+            wait: None,
         })),
         (Some(Rest::Stopped(engine::Stop::Interrupted)), _) => Ok(stopped(Outcome::Interrupted {
             run: Some(row.id),

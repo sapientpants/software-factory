@@ -1,7 +1,9 @@
 //! The feedback that the host writes into `handoff/feedback/` for the next
-//! implementer session (SPEC 10.4, AG-10, ORCH-10, BUD-7).
+//! implementer session (SPEC 10.4, AG-10, ORCH-10, BUD-7, VAL-9).
 
-use factory_core::implementer::{Deadline, Exit, Feedback, GateFeedback, Limit, Split};
+use factory_core::implementer::{
+    CheckFeedback, Deadline, Exit, Feedback, GateFeedback, Limit, Split,
+};
 
 fn output(lines: usize) -> String {
     (1..=lines).map(|n| format!("line {n}\n")).collect()
@@ -44,6 +46,72 @@ fn the_tail_counts_lines_by_line_feed_and_keeps_their_endings() {
     assert_eq!(gate.tail(), output(100));
     let gate = GateFeedback::new("x", Exit::Code(1), &output(101), None, "log");
     assert!(gate.tail().starts_with("line 2\n"));
+}
+
+/// VAL-9: a red check gives the check, the head, the failing step with its
+/// exit code, the tail of its lines and the path of the job's log.
+#[test]
+fn check_feedback_gives_the_check_the_step_the_tail_and_the_log() {
+    let named = ("test", "failure", "c0ffee");
+    let check = CheckFeedback::new(
+        named,
+        Some("Test"),
+        Some(101),
+        &output(150),
+        "/logs/4-ci.log",
+    );
+    assert!(
+        check
+            .tail()
+            .is_some_and(|tail| tail.starts_with("line 51\n"))
+    );
+    let text = Feedback::Check(check).render();
+    assert!(
+        text.contains("published, `c0ffee`: `test` concluded with `failure`"),
+        "{text}"
+    );
+    assert!(text.contains("same branch"), "{text}");
+    assert!(
+        text.contains("Its failing step is `Test`, which exited with code 101."),
+        "{text}"
+    );
+    assert!(
+        text.contains("150 lines, and the last 100 are below"),
+        "{text}"
+    );
+    assert!(
+        text.contains("line 150\n") && !text.contains("line 50\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("The full log of the job is `/logs/4-ci.log`."),
+        "{text}"
+    );
+
+    let whole = CheckFeedback::new(named, None, None, "one\n", "/logs/4-ci.log");
+    let text = Feedback::Check(whole).render();
+    assert!(
+        text.contains("No step of its job is marked as failed"),
+        "{text}"
+    );
+    assert!(text.contains("1 lines, and all are below"), "{text}");
+    assert!(!text.contains("exited"), "{text}");
+
+    // A last line without a line feed counts, and exactly 100 lines are
+    // all given.
+    let text = Feedback::Check(CheckFeedback::new(named, None, None, "a\nb", "log")).render();
+    assert!(text.contains("It has 2 lines"), "{text}");
+    let hundred = CheckFeedback::new(named, Some("Test"), None, &output(100), "log");
+    let text = Feedback::Check(hundred).render();
+    assert!(text.contains("100 lines, and all are below"), "{text}");
+
+    let none = CheckFeedback::without_log(named, "no job");
+    assert_eq!(none.tail(), None);
+    let text = Feedback::Check(none).render();
+    assert!(
+        text.contains("Its log could not be read: no job."),
+        "{text}"
+    );
 }
 
 /// A fence of the output that the output cannot close.

@@ -368,14 +368,17 @@ fn a_file_that_a_tool_reads_beside_its_own_is_known_by_its_path() {
 /// the tests of the matcher of path patterns, whose tables hold examples
 /// of VAL-5b and VAL-5d and pairs of probe P-29 that name Cargo files, and
 /// the tests of the form of a path, whose table holds the examples of GH-5c,
-/// a link at `.cargo` among them, and the tests of the integrity rules,
-/// whose tables hold the examples of VAL-5e, VAL-5f and VAL-3b.
+/// a link at `.cargo` among them, the tests of the integrity rules,
+/// whose tables hold the examples of VAL-5e, VAL-5f and VAL-3b, and the
+/// sandbox test that runs `cargo deny` in an instance that is shown the
+/// host's advisory database (VAL-1a).
 const LEFT_OUT: &[&str] = &[
     "crates/factory-core/src/ecosystem/rust.rs",
     "crates/factory-core/tests/ecosystem_rust.rs",
     "crates/factory-core/tests/integrity.rs",
     "crates/factory-core/tests/path_form.rs",
     "crates/factory-core/tests/path_pattern.rs",
+    "crates/factory-daemon/tests/sandbox_advisory.rs",
 ];
 
 /// The names that are specific to Cargo and rustup, as SPEC 9.5 lists them.

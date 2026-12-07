@@ -35,7 +35,7 @@ use factory_agent::claude::{self, ClaudeDriver, HostFiles};
 use factory_agent::driver::{AgentDriver, Logs, Role, SessionSpec};
 use factory_agent::session::{self, SessionId, Token};
 use factory_core::config::OperatorConfig;
-use factory_core::ecosystem::HostTriple;
+use factory_core::ecosystem::{AdvisoryDatabase, HostTriple};
 use factory_core::engine::{
     self, ActivityId, ActivityOutcome, Clock, Event, Rest, Stage, State, Stop,
 };
@@ -62,6 +62,7 @@ use tokio_util::sync::CancellationToken;
 use super::at_commit::{self, Governing};
 use super::command::{self, SetupEnded};
 use super::{Halt, Outcome, SessionReport, run_id_text};
+use crate::advisory;
 use crate::failpoint;
 use crate::host::{self, Directories};
 use crate::sandbox_exec::{self, AGENT, Given, HOME, Layout, WORK};
@@ -109,6 +110,23 @@ pub struct Sessions<'a> {
     /// The shortest time between two batches of usage (ORCH-4):
     /// [`supervision::BATCH_INTERVAL`], but in a test.
     pub batch_interval: Duration,
+    /// The remote that the advisory database is fetched from (VAL-1a): the
+    /// database's address, or a repository of a test's own. `None` in a test
+    /// that needs no database, which then fetches nothing.
+    pub advisory: Option<&'a AdvisorySource>,
+}
+
+/// Where the remote of an advisory database comes from (VAL-1a):
+/// [`advisory_remote`], or a test's own.
+pub type AdvisorySource = dyn Fn(&AdvisoryDatabase) -> Result<Remote, String> + Sync;
+
+/// The remote of `database`, its address (VAL-1a).
+///
+/// # Errors
+///
+/// Where the address is no remote.
+pub fn advisory_remote(database: &AdvisoryDatabase) -> Result<Remote, String> {
+    Remote::https(database.source).map_err(|error| error.to_string())
 }
 
 /// The remote of `repository` on GitHub, over HTTPS. The fetch carries no
@@ -489,6 +507,13 @@ async fn prepare(
     let configuration = session::create_config_dir(&layout.home)
         .map_err(created("the configuration directory in", &layout.home))?;
     let mut policy_mounts = sandbox_exec::policy(&dirs.workspace(), &layout, &given);
+    // VAL-1a: the check command may run the check tool that reads the
+    // advisory database here (DEV-7).
+    policy_mounts.mounts.extend(advisory::mount(
+        context.config.data_dir.as_path(),
+        &ecosystem.advisory_database(),
+        &layout.home,
+    )?);
     policy_mounts.mounts.push(Mount {
         host: layout.home.join(session::CONFIG_DIR),
         sandbox: Path::new(HOME).join(session::CONFIG_DIR),

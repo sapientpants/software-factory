@@ -52,6 +52,7 @@ use tokio_util::sync::CancellationToken;
 use super::command::{self, Ended as CommandEnded, SetupEnded};
 use super::implement::{self, Context, DeniedLog, LOGS, RunDir, remove};
 use super::{Halt, Outcome, Verified, at_commit, status};
+use crate::advisory;
 use crate::failpoint;
 use crate::sandbox_exec::{self, Layout};
 
@@ -166,9 +167,15 @@ async fn prepare(
     let env = sandbox_exec::environment(ecosystem, &given).map_err(|error| error.to_string())?;
     let list = sandbox_exec::verify_allowlist(ecosystem, context.config)
         .map_err(|error| error.to_string())?;
+    let mut sandbox_policy = sandbox_exec::policy(&export, &layout, &given);
+    sandbox_policy.mounts.extend(advisory::mount(
+        context.config.data_dir.as_path(),
+        &ecosystem.advisory_database(),
+        &layout.home,
+    )?);
     Ok(Prepared {
         candidate,
-        policy: sandbox_exec::policy(&export, &layout, &given),
+        policy: sandbox_policy,
         layout,
         export,
         list,

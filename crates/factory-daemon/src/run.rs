@@ -119,7 +119,7 @@ use factory_core::integrity::Listing;
 use factory_core::issue::{ClaimRule, IdFault, Reason, claim_rules};
 use factory_core::labels::{self, IN_PROGRESS, Missing as MissingLabel};
 use factory_core::literal_scan::Scan;
-use factory_core::policy::SessionStage;
+use factory_core::policy::{EcosystemName, SessionStage};
 use factory_core::readiness::{
     Account, Authority, Classes, Place, Refusal, Risk, Tier, accounts, approval, classes,
 };
@@ -136,6 +136,7 @@ use factory_store::{
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::advisory;
 use crate::failpoint;
 use crate::host::{self, Directories};
 use crate::sandbox_exec;
@@ -523,6 +524,8 @@ pub struct Report {
     pub reaped: Vec<Reaped>,
     /// The other non-terminal runs of the store (ORCH-12).
     pub others: Vec<OtherRun>,
+    /// The fetch of the advisory database, where it failed (VAL-1a).
+    pub advisory: Option<advisory::Failure>,
     pub outcome: Outcome,
 }
 
@@ -532,6 +535,7 @@ impl Report {
             target: target.to_string(),
             reaped: Vec::new(),
             others: Vec::new(),
+            advisory: None,
             outcome: Outcome::Refused(text),
         }
     }
@@ -567,6 +571,9 @@ impl Report {
         let mut text = String::new();
         for reaped in &self.reaped {
             let _ = writeln!(text, "{}", reaped.text());
+        }
+        if let Some(failure) = &self.advisory {
+            let _ = writeln!(text, "{}", failure.text());
         }
         for other in &self.others {
             let _ = writeln!(
@@ -842,6 +849,12 @@ impl Report {
         let reaped: Vec<Value> = self.reaped.iter().map(Reaped::json).collect();
         let mut report = json!({ "ok": self.succeeded(), "reaped": reaped, "others": others });
         report["target"] = json!(self.target);
+        if let Some(failure) = &self.advisory {
+            report["advisory_fetch"] = json!({
+                "error": failure.error,
+                "last_fetch_age_secs": failure.age.map(|age| age.as_secs()),
+            });
+        }
         if let (Value::Object(report), Value::Object(outcome)) = (&mut report, outcome) {
             report.extend(outcome);
         }
@@ -2036,14 +2049,16 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
                 target: target.to_string(),
                 reaped: not.reaped,
                 others: Vec::new(),
+                advisory: None,
                 outcome: Outcome::Failed(not.error),
             };
         }
     };
-    let report = |others, outcome| Report {
+    let report = |others, advisory, outcome| Report {
         target: target.to_string(),
         reaped: reaped.clone(),
         others,
+        advisory,
         outcome,
     };
     let interrupted = Outcome::Interrupted {
@@ -2052,7 +2067,7 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
         seq: None,
     };
     if shutdown.is_cancelled() {
-        return report(Vec::new(), interrupted);
+        return report(Vec::new(), None, interrupted);
     }
     let scan = match &token {
         None => Ok(Scan::default()),
@@ -2069,7 +2084,7 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
     });
     let app = match app {
         Ok(app) => app,
-        Err(text) => return report(Vec::new(), Outcome::Refused(text)),
+        Err(text) => return report(Vec::new(), None, Outcome::Refused(text)),
     };
     let mut others = Vec::new();
     let mut existed = false;
@@ -2114,6 +2129,7 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
     // a complete claim leaves among them; one at `ci` waits again (ORCH-12);
     // one at `ready` is reported as published; one whose row records a hit
     // reports it and starts nothing.
+    let mut advisory_failure = None;
     let outcome = match (outcome, &sessions) {
         (
             Ok(
@@ -2132,6 +2148,12 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
             ),
             Some(sessions),
         ) => {
+            // VAL-1a: before a stage starts an instance that shows it.
+            match fetch_advisory(sessions, data_dir, started, &shutdown).await {
+                advisory::Fetched::Interrupted => return report(others, None, interrupted),
+                advisory::Fetched::Failed(failure) => advisory_failure = Some(failure),
+                advisory::Fetched::Recent | advisory::Fetched::Updated => {}
+            }
             let context = implement::Context {
                 app: &app,
                 store: &store,
@@ -2150,7 +2172,27 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
         (outcome, _) => outcome,
     }
     .unwrap_or_else(Outcome::Failed);
-    report(others, outcome)
+    report(others, advisory_failure, outcome)
+}
+
+/// Fetches the advisory database of the one ecosystem of v1 (9.5) into the
+/// data directory, where its last good fetch is a day old or there is none
+/// (VAL-1a). A test whose `sessions` name no remote fetches nothing.
+async fn fetch_advisory(
+    sessions: &Sessions<'_>,
+    data_dir: &Path,
+    now: SystemTime,
+    shutdown: &CancellationToken,
+) -> advisory::Fetched {
+    let Some(source) = sessions.advisory else {
+        return advisory::Fetched::Recent;
+    };
+    let database = EcosystemName::Rust.ecosystem().advisory_database();
+    let clone = advisory::clone_dir(data_dir, &database);
+    match source(&database) {
+        Ok(remote) => advisory::fetch(sessions.git, &clone, &remote, now, shutdown).await,
+        Err(error) => advisory::Fetched::Failed(advisory::Failure::of(error, &clone, now)),
+    }
 }
 
 /// The App of `[github]`, through a gateway with the retries of GH-14.
@@ -3385,6 +3427,7 @@ pub fn main(target: &str, json: bool) -> ExitCode {
             },
             idle: crate::session::IDLE,
             batch_interval: crate::session::BATCH_INTERVAL,
+            advisory: Some(&implement::advisory_remote),
         }),
         shutdown: shutdown.clone(),
     };

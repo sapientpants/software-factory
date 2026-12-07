@@ -55,6 +55,13 @@ workspace = true
 name = "sandbox"
 harness = false
 
+# The sandbox test of the advisory database that the host shows a worker
+# (VAL-1a), at level `process`, with a harness of its own as `sandbox` has:
+# it runs `cargo deny`, so it is a file of its own (19.1).
+[[test]]
+name = "sandbox_advisory"
+harness = false
+
 # A harness of its own: the binary is also the fake agent that its tests
 # start.
 [[test]]

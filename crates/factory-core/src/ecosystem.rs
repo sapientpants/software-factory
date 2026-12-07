@@ -8,8 +8,9 @@
 //! 19.1). What this build holds of the interface is the toolchain, the
 //! environment for build output, the registry's hosts, the paths of the
 //! integrity check that the ecosystem names (11.3, VAL-5e, VAL-5j), the build
-//! script that a manifest names and what the dependency rule finds in a
-//! manifest and a lockfile (VAL-5e, VAL-5g); the other concerns of 9.5 join
+//! script that a manifest names, what the dependency rule finds in a
+//! manifest and a lockfile (VAL-5e, VAL-5g) and the advisory database with
+//! where a worker is shown it (VAL-1a); the other concerns of 9.5 join
 //! it in the change that builds each.
 
 mod rust;
@@ -46,6 +47,10 @@ pub trait Ecosystem {
     /// The hosts of the package registry, which join the egress allowlist
     /// of every sandbox instance (SEC-11).
     fn registry_hosts(&self) -> &'static [&'static str];
+
+    /// The advisory database that the host fetches and shows a worker
+    /// (VAL-1, VAL-1a).
+    fn advisory_database(&self) -> AdvisoryDatabase;
 
     /// The patterns of the built-in protected-path list that name a file
     /// under which the toolchain or a check tool reads its configuration
@@ -89,6 +94,20 @@ pub trait Ecosystem {
         base: Content<'_>,
         candidate: Content<'_>,
     ) -> Vec<DependencyFinding>;
+}
+
+/// The advisory database of an ecosystem (VAL-1, VAL-1a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdvisoryDatabase {
+    /// The address that the host's `git` fetches it from.
+    pub source: &'static str,
+    /// The name of the directory of the host's clone, below
+    /// `advisory-dbs/` of the data directory (9.1): the name under which the
+    /// check tool looks for it.
+    pub name: &'static str,
+    /// Where a sandbox instance shows the clone read-only, relative to the
+    /// home of the instance. The directory above it is the instance's own.
+    pub shown_at: &'static str,
 }
 
 /// The key of a manifest that names its build script (VAL-5e), compared as

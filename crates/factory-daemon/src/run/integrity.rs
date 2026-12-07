@@ -191,7 +191,8 @@ async fn check(
         hits.push("the commit message".to_owned());
     }
     // SEC-13: nothing that the stage writes, the journal and the feedback
-    // among it, holds the value, in a path or in the target of a link.
+    // among it, holds the value, in a path or in the target of a link, nor
+    // among the large files (VAL-14c).
     for rule in report.rules_mut() {
         for finding in &mut rule.findings {
             finding.path = scan.redact(&finding.path);
@@ -210,6 +211,9 @@ async fn check(
                 | Matched::Lines(_) => {}
             }
         }
+    }
+    for path in &mut report.large.paths {
+        *path = scan.redact(path);
     }
     Ok(Checked { report, hits })
 }
@@ -435,6 +439,19 @@ async fn end(
         row.candidate = None;
         feedback_file = Some(path);
     }
+    // VAL-14c: the large files, each path in the form of GH-5c and every
+    // one of them, and the size of the whole diff, which the body names.
+    detail["large"] = json!({
+        "paths": report
+            .large
+            .paths
+            .iter()
+            .map(|path| listing_line(path, None, None))
+            .collect::<Vec<_>>(),
+        "lines": report.large.lines,
+        "bytes": report.large.bytes,
+        "collapses": report.large.collapses(),
+    });
     // 11.3: what the size budget counted, against which budget, and the
     // count of its `fail`s that the row holds with this check.
     detail["size"] = json!({

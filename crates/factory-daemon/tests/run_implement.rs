@@ -4224,6 +4224,131 @@ fn the_mode_that_the_claim_detects_is_shown_in_the_comment_and_the_body() {
     });
 }
 
+/// The lines of `body` outside its fenced blocks: what the host wrote. A
+/// block opens at a line of three or more backticks with an info string
+/// and closes at a line of the same backticks alone (GH-5a).
+fn outside_fences(body: &str) -> Vec<&str> {
+    let mut outside = Vec::new();
+    let mut fence: Option<&str> = None;
+    for line in body.lines() {
+        match fence {
+            Some(open) if line == open => fence = None,
+            Some(_) => {}
+            None => {
+                let ticks = line.len() - line.trim_start_matches('`').len();
+                if ticks >= 3 {
+                    fence = Some(&line[..ticks]);
+                } else {
+                    outside.push(line);
+                }
+            }
+        }
+    }
+    assert_eq!(fence, None, "a block that is not closed:\n{body}");
+    outside
+}
+
+/// 11.6, VAL-14b, 19.4 "Outbound text": an evidence text with a vertical
+/// bar, a line break, a link and a run of backticks leaves the table and
+/// the headings that the host wrote as they are without it, and stands
+/// whole in a fence longer than its backticks.
+fn evidence_that_reads_as_markdown_leaves_the_table_and_the_headings_as_they_are() {
+    within(async {
+        let evidence = "a | b | c\n## Not a heading\n| AC-9 | passed | test |\n\
+                        [a link](https://example.com/x) and ```` four";
+        let mut tricky = implemented("success", &[]);
+        tricky["criteria"][0]["evidence"] = json!(evidence);
+        let mut plain = None;
+        for (tag, implemented) in [
+            ("ev-plain", implemented("success", &[])),
+            ("ev-mark", tricky),
+        ] {
+            let world = World::new(tag, &[ADD_FILE]);
+            let number = world.approved();
+            world.script(&[echo(), result(&implemented)]);
+
+            let report = world.run(&world.config(""), number).await;
+
+            assert!(
+                matches!(report.outcome, Outcome::Published { .. }),
+                "{tag}: {:?}\n{}",
+                report.outcome,
+                report.text()
+            );
+            let body = world.fake.pull_requests(SCRATCH)[0].body.clone();
+            let host: Vec<String> = outside_fences(&body)
+                .into_iter()
+                .filter(|line| line.starts_with('#') || line.starts_with('|'))
+                .map(str::to_owned)
+                .collect();
+            match &plain {
+                None => plain = Some(host),
+                Some(plain) => {
+                    assert_eq!(&host, plain, "{body}");
+                    // The evidence whole, in a fence of five backticks.
+                    assert!(
+                        body.contains(&format!("`````agent-output\n{evidence}\n`````\n")),
+                        "{body}"
+                    );
+                }
+            }
+        }
+        let plain = plain.unwrap();
+        assert!(plain.contains(&"### AC-1".to_owned()), "{plain:?}");
+        assert!(
+            plain.contains(&"| AC-1 | passed | test |".to_owned()),
+            "{plain:?}"
+        );
+    });
+}
+
+/// 11.6, VAL-14c, 19.4 "Binary and large files": item 5 names a binary
+/// file under its caption, and a file whose own diff reaches the limit in
+/// bytes among the large ones, and not one a byte below it. The binary
+/// file is a flag too, at the top of the body (VAL-3).
+fn the_files_whose_change_the_page_may_not_show_are_named_in_three_groups() {
+    within(async {
+        // One line each, without a line end: the diff counts its mark and
+        // its text, 16,000 bytes and 15,999.
+        let world = World::new(
+            "groups",
+            &[
+                "printf 'PNG\\000x' > img.png",
+                "head -c 15999 /dev/zero | tr '\\000' a > wide.txt",
+                "head -c 15998 /dev/zero | tr '\\000' a > narrow.txt",
+            ],
+        );
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+
+        let report = world.run(&world.config(""), number).await;
+
+        assert!(
+            matches!(report.outcome, Outcome::Published { .. }),
+            "{:?}\n{}",
+            report.outcome,
+            report.text()
+        );
+        let checked = event(&world, "integrity_checked");
+        assert_eq!(checked["large"]["paths"], json!(["wide.txt"]), "{checked}");
+        assert_eq!(checked["large"]["collapses"], false, "{checked}");
+        let body = &world.fake.pull_requests(SCRATCH)[0].body;
+        assert!(body.starts_with("## Integrity flags\n"), "{body}");
+        assert!(body.contains("| Integrity flags | `binary` |\n"), "{body}");
+        assert!(
+            body.contains(
+                "\n## Files whose change the page may not show\n\n\
+                 With an attribute (11.3): none.\n\n\
+                 Binary (VAL-5i):\n\n```agent-output\nimg.png\n```\n\n\
+                 Large, each with a diff of at least 400 lines or 16000 bytes:\n\n\
+                 ```agent-output\nwide.txt\n```\n"
+            ),
+            "{body}"
+        );
+        assert!(!body.contains("narrow.txt"), "{body}");
+    });
+}
+
 /// 9.4, 8.5, VAL-14a, ORCH-12: a candidate that verify passed is pushed to
 /// the work branch, and one draft pull request is opened for it with the
 /// generated title, the cut of the template as its body and `factory:origin`.
@@ -4284,7 +4409,28 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
         ] {
             assert!(body.contains(&part), "{part}\n{body}");
         }
-        assert!(!body.contains("Integrity flags"), "{body}");
+        assert!(!body.contains("## Integrity flags"), "{body}");
+        // 11.6: the items of the template, each in the host's words.
+        for part in [
+            "\n## Classes\n",
+            "| Integrity flags | none |\n",
+            "\n## Acceptance criteria\n\n| Criterion | Result | Method |\n|---|---|---|\n\
+             | AC-1 | passed | test |\n| AC-2 | manual, for the human reviewer | manual |\n",
+            "\n### AC-1\n\nThe statement, from the issue:\n\n```agent-output\n\
+             WHEN x THE SYSTEM SHALL y.\n```\n\nThe evidence, from the implementer:\n\n\
+             ```agent-output\ntests::it\n```\n",
+            "\n### AC-2\n",
+            "\n## Gates\n",
+            "| Verify rounds | 0 |\n",
+            "| CI rounds | 0 |\n",
+            "\n## Files whose change the page may not show\n\n\
+             With an attribute (11.3): none.\n\nBinary (VAL-5i): none.\n\n\
+             Large, each with a diff of at least 400 lines or 16000 bytes: none.\n",
+            "| Models | `claude-opus-5-5` |\n",
+        ] {
+            assert!(body.contains(part), "{part}\n{body}");
+        }
+        assert!(!body.contains("may collapse"), "{body}");
         // ORCH-6: the row holds the head pushed and the pull request.
         let row = run_row(&world);
         assert_eq!(row.stage, Stage::Ready);
@@ -5577,31 +5723,43 @@ fn the_installation_token_reaches_the_push_through_the_credential_helper_alone()
     });
 }
 
-/// SEC-13, 19.4: an issue whose title holds the value, and one whose outcome
-/// does, each stop their run at the write of the pull request, which
+/// SEC-13, 19.4: an issue whose title holds the value, one whose outcome
+/// does, and a result whose evidence does (11.6), each stop their run at
+/// the write of the pull request, which
 /// `fake-github` does not receive. The candidate holds no hit and was pushed
 /// before it. The report names the place and holds the value nowhere, and a
 /// run that the hit stopped starts no stage when `sf run` is run again.
 fn a_value_in_the_title_or_the_outcome_stops_the_write_of_the_pull_request() {
     let in_outcome = BODY.replace("It works.", &format!("It works with {TOKEN}."));
-    for (tag, title, body, place) in [
+    let mut in_evidence = implemented("success", &[]);
+    in_evidence["criteria"][0]["evidence"] = json!(format!("tests::it, run with {TOKEN}"));
+    for (tag, title, body, implemented, place) in [
         (
             "hit-ttl",
             format!("Do the thing {TOKEN}"),
             BODY.to_owned(),
+            implemented("success", &[]),
             "the title of the pull request",
         ),
         (
             "hit-out",
             "Do the thing".to_owned(),
             in_outcome,
+            implemented("success", &[]),
+            "the body of the pull request",
+        ),
+        (
+            "hit-evi",
+            "Do the thing".to_owned(),
+            BODY.to_owned(),
+            in_evidence,
             "the body of the pull request",
         ),
     ] {
         within(async {
             let world = World::new(tag, &[ADD_FILE]);
             let number = world.approved_with(&title, &body);
-            world.script(&[echo(), result(&implemented("success", &[]))]);
+            world.script(&[echo(), result(&implemented)]);
             let config = world.config("");
 
             let report = world.run(&config, number).await;
@@ -6126,6 +6284,14 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_verified_candidate_is_pushed_and_published_as_one_draft",
         a_verified_candidate_is_pushed_and_published_as_one_draft,
+    ),
+    (
+        "evidence_that_reads_as_markdown_leaves_the_table_and_the_headings_as_they_are",
+        evidence_that_reads_as_markdown_leaves_the_table_and_the_headings_as_they_are,
+    ),
+    (
+        "the_files_whose_change_the_page_may_not_show_are_named_in_three_groups",
+        the_files_whose_change_the_page_may_not_show_are_named_in_three_groups,
     ),
     (
         "the_mode_that_the_claim_detects_is_shown_in_the_comment_and_the_body",

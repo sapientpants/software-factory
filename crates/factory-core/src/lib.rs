@@ -15,6 +15,7 @@ pub mod integrity;
 pub mod issue;
 pub mod labels;
 pub mod literal_scan;
+pub mod manifest;
 pub mod outbound;
 pub mod path_form;
 pub mod path_pattern;

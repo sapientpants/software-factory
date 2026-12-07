@@ -18,11 +18,13 @@
 //! - **The pull request.** It is looked up by its head branch before it is
 //!   created (8.5). A new one is a draft into the default branch, with the
 //!   title that 9.4 generates from the issue's; one that is there has its
-//!   body written again. Its body is the cut of VAL-14a, read from the
-//!   results of integrity and verify for the candidate. Both texts take the
-//!   way of `factory-github`, so a value of the literal-token scan in
-//!   either, from the issue's title or its outcome, stops the run with no
-//!   pull request written, after the push (SEC-13). It then carries
+//!   body written again. Its body is the evidence manifest of 11.6, read
+//!   from the results of integrity, verify and the implementer session for
+//!   the candidate, as its module `manifest` says. Both texts take the way
+//!   of `factory-github`, so a value of the literal-token scan in either,
+//!   from the issue's title, its outcome or the implementer's evidence,
+//!   stops the run with no pull request written, after the push (SEC-13).
+//!   It then carries
 //!   `factory:origin` (5.6) and, where the integrity check flagged the
 //!   candidate, `factory:protected-change` (VAL-3, VAL-14a).
 //!
@@ -39,7 +41,7 @@ use factory_core::ecosystem::Reason;
 use factory_core::engine::{
     self, Effect, Event, Rest, Sha, Stage, State, Stop, Write, WriteOutcome,
 };
-use factory_core::issue::{SectionName, parse, pull_request_title};
+use factory_core::issue::pull_request_title;
 use factory_core::outbound::fence;
 use factory_git::{Branch, Credential, Error as GitError, Git as _, Oid};
 use factory_github::gateway::Error as GitHubError;
@@ -49,9 +51,10 @@ use factory_store::{NewEvent, RunRow, RunWrite, Store as _, Transition};
 use serde_json::{Value, json};
 
 use super::implement::{Context, RunDir};
+use super::manifest::{LISTING_CAP, Manifest, Sources};
 use super::{
     Halt, Outcome, Published, WriteStop, Written, checks, decode, deterministic, outcome_text,
-    run_id_text, status,
+    status,
 };
 use crate::failpoint;
 
@@ -62,16 +65,6 @@ const TOKEN_USER: &str = "x-access-token";
 /// one that a flag adds (VAL-3).
 const ORIGIN: &str = "factory:origin";
 const PROTECTED: &str = "factory:protected-change";
-
-/// The cap of the block of the outcome, with its fence: 32 KiB and 64
-/// bytes. The body of an issue is at most 32 KiB after sanitisation
-/// (SEC-4), so its outcome fits.
-const OUTCOME_CAP: usize = 32_832;
-
-/// The cap of the block of the listing of one flagged rule, with its fence
-/// *(tunable)*. GitHub takes a body of 65,536 characters, and the outcome
-/// and three such blocks fit.
-const LISTING_CAP: usize = 8 * 1024;
 
 /// Makes the writes of `publish` that the engine asked for in `effects`,
 /// for the run of `row` whose engine is `state`, and says where the run is.
@@ -337,9 +330,17 @@ async fn pull_request(context: &Context<'_>, row: &mut RunRow) -> Result<(Writte
         .clone()
         .ok_or("the run stands at `publish` with no candidate on its row (ORCH-6)")?;
     let dirs = RunDir::new(context.config.data_dir.as_path(), row.id);
-    let body = Body::read(&dirs.stages(), &candidate.sha)?;
-    let flagged = !body.flags.is_empty();
-    let text = body.text(row)?;
+    let activities = context
+        .store
+        .activities(row.id)
+        .map_err(|error| error.to_string())?;
+    let manifest = Manifest::read(&Sources {
+        stages: &dirs.stages(),
+        candidate: &candidate.sha,
+        activities: &activities,
+    })?;
+    let flagged = !manifest.flags.is_empty();
+    let text = manifest.text(row)?;
     let name = work_branch(row.issue.number);
     let open = match app.open_pull_request(repository, &name).await {
         Ok(open) => open,
@@ -457,6 +458,11 @@ pub(super) struct FlagListing {
 }
 
 impl FlagListing {
+    /// The name of the rule.
+    pub(super) fn rule(&self) -> &str {
+        &self.rule
+    }
+
     /// The listings of the rules that flagged the candidate in `integrity`,
     /// a result of the integrity stage.
     pub(super) fn of(integrity: &Value) -> Vec<Self> {
@@ -562,103 +568,6 @@ fn caption(reason: &str) -> String {
     caption
 }
 
-/// What the body of the pull request reads of the results of the candidate
-/// that it publishes (VAL-14a).
-struct Body {
-    integrity_seq: u64,
-    integrity_outcome: String,
-    flags: Vec<FlagListing>,
-    verify_seq: u64,
-    verify_outcome: String,
-}
-
-impl Body {
-    /// The latest result of integrity and of verify in `stages` for
-    /// `candidate`.
-    fn read(stages: &Path, candidate: &Sha) -> Result<Self, String> {
-        let (integrity_seq, integrity) = latest(stages, "integrity", candidate)?;
-        let (verify_seq, verify) = latest(stages, "verify", candidate)?;
-        let flags = FlagListing::of(&integrity);
-        Ok(Self {
-            integrity_seq,
-            integrity_outcome: integrity["outcome"].as_str().unwrap_or_default().to_owned(),
-            flags,
-            verify_seq,
-            verify_outcome: verify["outcome"].as_str().unwrap_or_default().to_owned(),
-        })
-    }
-
-    /// The cut of the template of 11.6 that VAL-14a gives the draft: the
-    /// outcome and `Closes #n`, the flags with their listings, the risk and
-    /// the tier, the results of integrity and verify, the run id and the
-    /// factory version. The outcome and every listing pass through the
-    /// encoder (GH-5a, GH-5c). The enforcement mode is shown where the run
-    /// holds it (DEP-1): a run claimed by a build that detected none holds
-    /// none.
-    fn text(&self, row: &RunRow) -> Result<Text, String> {
-        let snapshot = decode(&row.snapshot)?;
-        let classes: Value = serde_json::from_slice(&row.snapshot.bytes)
-            .map(|value: Value| value["classes"].clone())
-            .map_err(|error| format!("the snapshot of the run row cannot be read: {error}"))?;
-        let body = &snapshot.body.text;
-        let outcome = parse(body)
-            .ok()
-            .and_then(|sections| {
-                sections
-                    .get(SectionName::Outcome)
-                    .map(|section| section.text.to_owned())
-            })
-            .unwrap_or_default();
-        // VAL-3: the flagged rules stand at the top of the body, each with
-        // its listing; the host's text starts it (GH-5a).
-        let mut text = if self.flags.is_empty() {
-            Text::new("## Outcome\n\n")
-        } else {
-            let text = Text::new(
-                "## Integrity flags\n\nThe integrity check flagged the candidate, and a human \
-                 decides the merge (VAL-3).\n",
-            );
-            FlagListing::listed(text, &self.flags).host("\n## Outcome\n\n")
-        };
-        text = text
-            .fenced(outcome.trim(), OUTCOME_CAP)
-            .host(format!("\nCloses #{}\n", row.issue.number));
-        let tier = classes["tier"]
-            .as_u64()
-            .map_or_else(String::new, |tier| format!("| Tier | {tier} |\n"));
-        let risk = classes["risk"]
-            .as_str()
-            .map_or_else(String::new, |risk| format!("| Risk | {risk} |\n"));
-        let mode = row.enforcement_mode.map_or_else(String::new, |mode| {
-            format!("| Enforcement mode | {mode} |\n")
-        });
-        Ok(text.host(format!(
-            "\n## Run\n\n| | |\n|---|---|\n{risk}{tier}\
-             | Integrity | {}, stage execution {} |\n\
-             | Verify | {}, stage execution {} |\n\
-             {mode}\
-             | Run | `{}` |\n\
-             | Factory version | {} |\n",
-            result_word(&self.integrity_outcome),
-            self.integrity_seq,
-            result_word(&self.verify_outcome),
-            self.verify_seq,
-            run_id_text(row.id),
-            env!("CARGO_PKG_VERSION"),
-        )))
-    }
-}
-
-/// The word of the body for the outcome of a stage execution, as its
-/// result names it: `passed` for one that succeeded.
-fn result_word(outcome: &str) -> &str {
-    if outcome == "succeeded" {
-        "passed"
-    } else {
-        outcome
-    }
-}
-
 /// The result `stages/<seq>-<stage>.json` of the highest `<seq>` that ran on
 /// `candidate`, with its `<seq>`.
 pub(super) fn latest(stages: &Path, stage: &str, candidate: &Sha) -> Result<(u64, Value), String> {
@@ -691,7 +600,7 @@ pub(super) fn latest(stages: &Path, stage: &str, candidate: &Sha) -> Result<(u64
     found.ok_or_else(|| {
         format!(
             "{} holds no result of `{stage}` for the candidate {}, which the body of the pull \
-             request and the check runs read (VAL-14a, 5.5)",
+             request and the check runs read (11.6, 5.5)",
             stages.display(),
             candidate.0
         )

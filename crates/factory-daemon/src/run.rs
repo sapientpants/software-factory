@@ -149,6 +149,7 @@ mod ci;
 mod command;
 pub mod implement;
 mod integrity;
+mod manifest;
 mod observe;
 mod publish;
 pub mod reap;

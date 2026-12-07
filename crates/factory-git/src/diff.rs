@@ -132,6 +132,49 @@ impl GitCli {
         parse_numstat(&output)
     }
 
+    /// The bytes of the changed lines of each of `changes`, the paths in
+    /// which `to` differs from `from` as [`GitCli::diff`] lists them: the
+    /// added and the removed lines of the host's diff (VAL-5a), each with
+    /// the character that marks it and with its line end (VAL-14c). The
+    /// patch is read as git writes it and none of it is kept, so a diff of
+    /// any size is counted.
+    pub(crate) async fn changed_bytes(
+        &self,
+        host_git: &Path,
+        from: &Oid,
+        to: &Oid,
+        changes: &[Change],
+    ) -> Result<BTreeMap<Vec<u8>, u64>, Error> {
+        let dir = option("--git-dir=", absolute(host_git)?);
+        let attributes = option("--attr-source=", EMPTY_TREE);
+        let mut counter = PatchBytes::default();
+        self.streamed(
+            &[
+                dir.as_os_str(),
+                attributes.as_os_str(),
+                "diff-tree".as_ref(),
+                "-r".as_ref(),
+                "-p".as_ref(),
+                "--unified=0".as_ref(),
+                "--no-color".as_ref(),
+                "--no-renames".as_ref(),
+                "--no-ext-diff".as_ref(),
+                "--no-textconv".as_ref(),
+                "--end-of-options".as_ref(),
+                from.as_str().as_ref(),
+                to.as_str().as_ref(),
+            ],
+            |chunk| counter.feed(chunk),
+        )
+        .await?;
+        let unread = |reason| Error::Output {
+            command: "git diff-tree -p".to_owned(),
+            reason,
+        };
+        let blocks = counter.finish().map_err(unread)?;
+        bytes_of_changes(changes, &blocks).map_err(unread)
+    }
+
     /// The output of `diff-tree` in `format` for the paths in which `to`
     /// differs from `from`, made as VAL-5a says.
     async fn diff_tree(
@@ -190,6 +233,9 @@ impl GitCli {
         let mut base_attributes = self.attributes(host_git, base, &paths).await?;
         let mut candidate_attributes = self.attributes(host_git, candidate, &paths).await?;
         let mut lines = self.changed_lines(host_git, base, candidate).await?;
+        let mut bytes = self
+            .changed_bytes(host_git, base, candidate, &changes)
+            .await?;
         let mut entries = Vec::with_capacity(changes.len());
         for change in changes {
             let path = change.path.as_bytes().to_vec();
@@ -199,6 +245,7 @@ impl GitCli {
                 base_attributes: base_attributes.remove(&path).unwrap_or_default(),
                 candidate_attributes: candidate_attributes.remove(&path).unwrap_or_default(),
                 lines: lines.remove(&path).unwrap_or_default(),
+                bytes: bytes.remove(&path).unwrap_or_default(),
                 path,
             });
         }
@@ -343,6 +390,193 @@ pub(crate) fn parse_numstat(bytes: &[u8]) -> Result<BTreeMap<Vec<u8>, u64>, Erro
     Ok(lines)
 }
 
+/// Whether a change from `old` to `new` is one of kind, which git's patch
+/// writes as a removal and an addition, two blocks for one path: a file, a
+/// link and a submodule entry are each a kind, whatever a file's mode.
+fn kind_changes(old: Mode, new: Mode) -> bool {
+    let file = |mode| matches!(mode, Mode::Regular | Mode::Executable);
+    !(old == new || file(old) && file(new))
+}
+
+/// The bytes of each of `changes` from `blocks`, the bytes of each block of
+/// the patch in the order that git wrote them, which is that of the raw
+/// diff: one block for each path, and two for a path whose kind changed.
+pub(crate) fn bytes_of_changes(
+    changes: &[Change],
+    blocks: &[u64],
+) -> Result<BTreeMap<Vec<u8>, u64>, String> {
+    let mut bytes = BTreeMap::new();
+    let mut blocks = blocks.iter();
+    for change in changes {
+        let count = match (&change.old, &change.new) {
+            (Some(old), Some(new)) if kind_changes(old.mode, new.mode) => 2,
+            _ => 1,
+        };
+        let mut sum = 0_u64;
+        for _ in 0..count {
+            let block = blocks
+                .next()
+                .ok_or("the patch holds fewer blocks than the diff holds paths")?;
+            sum = sum.saturating_add(*block);
+        }
+        bytes.insert(change.path.as_bytes().to_vec(), sum);
+    }
+    if blocks.next().is_some() {
+        return Err("the patch holds more blocks than the diff holds paths".to_owned());
+    }
+    Ok(bytes)
+}
+
+/// How many bytes of a line [`PatchBytes`] keeps: enough for a header of a
+/// hunk, whose numbers are each at most 20 digits.
+const LINE_HEAD: usize = 128;
+
+/// Where [`PatchBytes`] stands in the patch.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum InPatch {
+    /// Before the first block, or among the header lines of a block.
+    #[default]
+    Header,
+    /// In a hunk, with the old and the new lines that it has still to name.
+    Hunk { old: u64, new: u64 },
+}
+
+/// A count of the bytes of the changed lines of each block of a patch of
+/// `diff-tree -p` (VAL-14c), read in chunks as git writes it. A block
+/// starts at a line `diff --git `; the lines of a hunk are counted by the
+/// numbers of its header, so that a line of content is never read as a
+/// header. An added or a removed line counts its mark, its text and its
+/// line end, and a line that `\` follows has none.
+#[derive(Debug, Default)]
+pub(crate) struct PatchBytes {
+    blocks: Vec<u64>,
+    state: InPatch,
+    /// The first bytes of the line being read, and its length so far.
+    head: Vec<u8>,
+    length: u64,
+    /// Whether the last line ended was an added or a removed line.
+    counted: bool,
+    error: Option<String>,
+}
+
+impl PatchBytes {
+    /// Reads `chunk`, the next bytes of the patch.
+    pub(crate) fn feed(&mut self, mut chunk: &[u8]) {
+        while !chunk.is_empty() {
+            let (part, ended) = match chunk.iter().position(|byte| *byte == b'\n') {
+                Some(at) => (&chunk[..at], true),
+                None => (chunk, false),
+            };
+            let room = LINE_HEAD.saturating_sub(self.head.len());
+            self.head
+                .extend_from_slice(part.get(..room).unwrap_or(part));
+            self.length = self
+                .length
+                .saturating_add(u64::try_from(part.len()).unwrap_or(u64::MAX));
+            chunk = &chunk[part.len()..];
+            if ended {
+                chunk = &chunk[1..];
+                self.line();
+            }
+        }
+    }
+
+    /// The bytes of each block, in the order of the patch.
+    pub(crate) fn finish(mut self) -> Result<Vec<u64>, String> {
+        // A last line without a line end; its first byte is kept.
+        if !self.head.is_empty() {
+            self.line();
+        }
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        if self.state != InPatch::Header {
+            return Err("the patch ends inside a hunk".to_owned());
+        }
+        Ok(self.blocks)
+    }
+
+    /// Reads the line that just ended.
+    fn line(&mut self) {
+        let head = std::mem::take(&mut self.head);
+        // With its line end.
+        let length = std::mem::take(&mut self.length).saturating_add(1);
+        if self.error.is_some() {
+            return;
+        }
+        let first = head.first().copied();
+        // `\ No newline at end of file`: the line before it has no line end.
+        if first == Some(b'\\') {
+            if self.counted
+                && let Some(block) = self.blocks.last_mut()
+            {
+                *block = block.saturating_sub(1);
+            }
+            self.counted = false;
+            return;
+        }
+        self.counted = false;
+        match self.state {
+            InPatch::Hunk { old, new } => {
+                let (old, new) = match first {
+                    Some(b'-') if old > 0 => (old - 1, new),
+                    Some(b'+') if new > 0 => (old, new - 1),
+                    Some(b' ') if old > 0 && new > 0 => (old - 1, new - 1),
+                    _ => {
+                        self.error =
+                            Some("a line of a hunk that its header does not count".to_owned());
+                        return;
+                    }
+                };
+                if first != Some(b' ')
+                    && let Some(block) = self.blocks.last_mut()
+                {
+                    *block = block.saturating_add(length);
+                    self.counted = true;
+                }
+                self.state = if old == 0 && new == 0 {
+                    InPatch::Header
+                } else {
+                    InPatch::Hunk { old, new }
+                };
+            }
+            InPatch::Header => {
+                if head.starts_with(b"diff --git ") {
+                    self.blocks.push(0);
+                } else if head.starts_with(b"@@ ") {
+                    match hunk_counts(&head) {
+                        Some((0, 0)) => {}
+                        Some((old, new)) if !self.blocks.is_empty() => {
+                            self.state = InPatch::Hunk { old, new };
+                        }
+                        _ => self.error = Some("a header of a hunk that is not read".to_owned()),
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The old and the new count of lines of a header of a hunk,
+/// `@@ -<start>[,<count>] +<start>[,<count>] @@`; a count left out is 1.
+fn hunk_counts(head: &[u8]) -> Option<(u64, u64)> {
+    let text = std::str::from_utf8(head.strip_prefix(b"@@ ")?).ok()?;
+    let mut parts = text.split(' ');
+    let count = |part: Option<&str>, sign: char| -> Option<u64> {
+        let range = part?.strip_prefix(sign)?;
+        match range.split_once(',') {
+            Some((start, count)) => {
+                start.parse::<u64>().ok()?;
+                count.parse().ok()
+            }
+            None => range.parse::<u64>().ok().map(|_| 1),
+        }
+    };
+    let old = count(parts.next(), '-')?;
+    let new = count(parts.next(), '+')?;
+    (parts.next()? == "@@").then_some((old, new))
+}
+
 /// How many bytes of a blob git's content detection reads (VAL-5a).
 const FIRST_FEW_BYTES: usize = 8_000;
 
@@ -387,7 +621,7 @@ pub(crate) fn parse_attributes(bytes: &[u8]) -> Result<Vec<Reported>, Error> {
 mod tests {
     use factory_core::integrity::State;
 
-    use super::{Mode, parse_attributes, parse_numstat, parse_raw};
+    use super::{Mode, PatchBytes, hunk_counts, parse_attributes, parse_numstat, parse_raw};
 
     #[test]
     fn the_attributes_of_check_attr_are_read_with_their_states() {
@@ -463,5 +697,88 @@ mod tests {
         for output in [&b"1\t2\0"[..], b"a\t1\tp\0", b"-\t1\tp\0"] {
             assert!(parse_numstat(output).is_err(), "{output:?}");
         }
+    }
+
+    /// A patch as `diff-tree -p --unified=0` writes it: a change, a block
+    /// with no hunk, and an addition whose last line has no line end.
+    const PATCH: &[u8] = b"diff --git a/a b/a\nindex 1..2 100644\n--- a/a\n+++ b/a\n\
+        @@ -2 +2,2 @@ fn x\n-two\n+2\n+++ not a header\n\
+        diff --git a/m b/m\nold mode 100644\nnew mode 100755\n\
+        diff --git a/t b/t\nnew file mode 100644\n--- /dev/null\n+++ b/t\n\
+        @@ -0,0 +1 @@\n+end\n\\ No newline at end of file\n";
+
+    #[test]
+    fn a_patch_is_counted_by_block_whatever_its_chunks() {
+        let whole = {
+            let mut counter = PatchBytes::default();
+            counter.feed(PATCH);
+            counter.finish().unwrap()
+        };
+        assert_eq!(whole, [5 + 3 + 17, 0, 4]);
+        for size in [1, 2, 7, 64] {
+            let mut counter = PatchBytes::default();
+            for chunk in PATCH.chunks(size) {
+                counter.feed(chunk);
+            }
+            assert_eq!(counter.finish().unwrap(), whole, "{size}");
+        }
+    }
+
+    #[test]
+    fn a_patch_that_its_hunks_do_not_count_is_an_error() {
+        for patch in [
+            &b"diff --git a/a b/a\n@@ -1 +1 @@\n-x\n"[..],
+            b"diff --git a/a b/a\n@@ -x +1 @@\n",
+            b"@@ -1 +1 @@\n-x\n+y\n",
+        ] {
+            let mut counter = PatchBytes::default();
+            counter.feed(patch);
+            assert!(
+                counter.finish().is_err(),
+                "{}",
+                String::from_utf8_lossy(patch)
+            );
+        }
+    }
+
+    /// Context lines count no byte and are counted against both sides; a
+    /// hunk that names no line holds none; a last line without a line end
+    /// is read.
+    #[test]
+    fn a_hunk_is_read_by_its_counts() {
+        let mut counter = PatchBytes::default();
+        counter.feed(
+            b"diff --git a/a b/a\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n\
+              diff --git a/z b/z\n@@ -0,0 +0,0 @@\n\
+              diff --git a/e b/e\n@@ -0,0 +1 @@\n+end",
+        );
+        assert_eq!(counter.finish().unwrap(), [3 + 3, 0, 5]);
+    }
+
+    #[test]
+    fn a_line_beyond_the_counts_of_its_hunk_is_an_error() {
+        for patch in [
+            &b"diff --git a/a b/a\n@@ -1 +2 @@\n-x\n-y\n"[..],
+            b"diff --git a/a b/a\n@@ -2 +1 @@\n+x\n+y\n",
+            b"diff --git a/a b/a\n@@ -0,0 +1 @@\n x\n",
+            b"diff --git a/a b/a\n@@ -1 +0,0 @@\n x\n",
+        ] {
+            let mut counter = PatchBytes::default();
+            counter.feed(patch);
+            assert!(
+                counter.finish().is_err(),
+                "{}",
+                String::from_utf8_lossy(patch)
+            );
+        }
+    }
+
+    #[test]
+    fn the_header_of_a_hunk_gives_its_counts() {
+        assert_eq!(hunk_counts(b"@@ -1,2 +3,4 @@"), Some((2, 4)));
+        assert_eq!(hunk_counts(b"@@ -1 +3 @@ fn x"), Some((1, 1)));
+        assert_eq!(hunk_counts(b"@@ -0,0 +1 @@"), Some((0, 1)));
+        assert_eq!(hunk_counts(b"@@ -1,2 +3,4"), None);
+        assert_eq!(hunk_counts(b"@@ +1 -1 @@"), None);
     }
 }

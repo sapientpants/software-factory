@@ -1,7 +1,7 @@
 //! The feedback that the host writes into `handoff/feedback/` for the next
 //! implementer session (SPEC 10.4, AG-10, ORCH-10, BUD-7).
 
-use factory_core::implementer::{Deadline, Exit, Feedback, GateFeedback, Limit};
+use factory_core::implementer::{Deadline, Exit, Feedback, GateFeedback, Limit, Split};
 
 fn output(lines: usize) -> String {
     (1..=lines).map(|n| format!("line {n}\n")).collect()
@@ -139,6 +139,32 @@ fn a_rejected_capture_lists_each_rejection_in_a_fence() {
     assert!(text.contains("````text\n"), "{text}");
     assert!(text.contains("nothing was committed"), "{text}");
     assert!(!text.contains("cut short"), "{text}");
+    assert!(!text.contains("split"), "{text}");
+}
+
+/// 11.3, ORCH-10: a `fail` of the size budget asks for a smaller change,
+/// with the lines that were counted and the budget, after the paths.
+#[test]
+fn a_size_budget_fail_asks_the_session_to_split_the_change() {
+    let text = Feedback::IntegrityFailed {
+        rules: vec![("size budget".into(), vec!["src/a.rs (601)".into()])],
+        split: Some(Split {
+            changed_lines: 601,
+            max_changed_lines: 600,
+        }),
+    }
+    .render();
+    assert!(text.contains("src/a.rs (601)\n```\n"), "{text}");
+    assert!(
+        text.contains("601 changed lines") && text.contains("size budget of 600"),
+        "{text}"
+    );
+    assert!(text.contains("split"), "{text}");
+    assert!(text.contains("smaller change"), "{text}");
+    assert!(
+        text.find("src/a.rs") < text.find("smaller change"),
+        "{text}"
+    );
 }
 
 /// ORCH-10: a capture that made the tree it started from says that the
@@ -174,6 +200,7 @@ fn an_integrity_fail_names_each_rule_that_failed_with_its_paths() {
                 ],
             ),
         ],
+        split: None,
     }
     .render();
     assert!(text.contains("The integrity check failed"), "{text}");

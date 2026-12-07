@@ -82,7 +82,7 @@ pub(super) fn marker(row: &RunRow, run: &engine::Run) -> Result<Marker, String> 
             merge_conflict: run.rounds.merge_conflict,
             unknown: Map::new(),
         },
-        size_strikes: 0,
+        size_strikes: row.size_strikes,
         last_failure: None,
         children: Vec::new(),
         factory_version: env!("CARGO_PKG_VERSION").to_owned(),

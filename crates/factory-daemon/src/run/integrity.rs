@@ -13,8 +13,13 @@
 //!   message (SEC-13). A hit stops the run and is recorded on the row: no
 //!   feedback is written and nothing is pushed (ORCH-11). The report names
 //!   the place, never the value, with `[credential]` in a path that holds it.
+//! - The size budget counts the changed lines of the host's diff, without
+//!   the lockfiles and generated files that the policy commit names (VAL-5).
+//!   It fails while `size_strikes` of the row is 0, and flags after (11.3).
 //! - A `fail` returns the run to `implement` with the rules that failed and
-//!   their paths, and the verify counter moves (VAL-4, ORCH-10); a workflow
+//!   their paths, and the verify counter moves (VAL-4, ORCH-10); where the
+//!   size budget failed, the feedback asks for a smaller change and
+//!   `size_strikes` moves in the same transaction (ORCH-10); a workflow
 //!   change in a `type:ci` issue stops the run instead (11.3, ORCH-11). A
 //!   `flag` goes into the journal with its listing, and the run goes on to
 //!   `verify` (VAL-3), which `sf run` goes on to.
@@ -35,7 +40,7 @@ use factory_core::ecosystem::Ecosystem;
 use factory_core::engine::{
     self, ActivityId, ActivityOutcome, Event, Rest, Return, Sha, Stage, State, Stop,
 };
-use factory_core::implementer::Feedback;
+use factory_core::implementer::{Feedback, Split};
 use factory_core::integrity::{self, Contents, Finding, Lists, Matched, Outcome as RuleOutcome};
 use factory_core::literal_scan::Scan;
 use factory_core::path_form::{Note, listing_line};
@@ -155,6 +160,7 @@ async fn check(
             policy: &governing.policy,
             instruction_set: &instruction_set,
             spec_delta: issue_type.spec_delta,
+            size_strikes: row.size_strikes,
         },
         &contents,
     );
@@ -200,7 +206,8 @@ async fn check(
                 Matched::Pattern(_)
                 | Matched::BuildKey
                 | Matched::Attribute { .. }
-                | Matched::Binary => {}
+                | Matched::Binary
+                | Matched::Lines(_) => {}
             }
         }
     }
@@ -234,10 +241,10 @@ async fn read_contents(
 
 /// The line of a finding (GH-5c): the path, a link's target, the pattern,
 /// the manifest that names a build script, or the reason of the dependency
-/// rule with the entries or packages that drew it. The journal holds their
-/// names beside the line (VAL-5g), and the attributes that drew the
-/// attribute rule beside its lines (11.3). A binary file is its path alone
-/// (VAL-5i).
+/// rule with the entries or packages that drew it, or the changed lines
+/// that the size budget counted. The journal holds their names beside the
+/// line (VAL-5g), and the attributes that drew the attribute rule beside
+/// its lines (11.3). A binary file is its path alone (VAL-5i).
 fn finding_line(finding: &Finding) -> String {
     match &finding.matched {
         Matched::Pattern(pattern) => {
@@ -249,6 +256,11 @@ fn finding_line(finding: &Finding) -> String {
         }
         Matched::BuildKey => listing_line(&finding.path, None, Some(Note::Pattern(b"[build-key]"))),
         Matched::Attribute { .. } | Matched::Binary => listing_line(&finding.path, None, None),
+        Matched::Lines(lines) => listing_line(
+            &finding.path,
+            None,
+            Some(Note::Count(usize::try_from(*lines).unwrap_or(usize::MAX))),
+        ),
         Matched::Reason { reason, names } => {
             let count = reason.counted().then_some(Note::Count(names.len()));
             format!(
@@ -392,7 +404,17 @@ async fn end(
     // ORCH-10, step 1: the feedback, before the transaction that names it.
     let mut feedback_file = None;
     if run.rest == Some(Rest::Returned) {
+        let split = (report.size_budget.outcome == RuleOutcome::Fail).then_some(Split {
+            changed_lines: report.changed_lines,
+            max_changed_lines: report.max_changed_lines,
+        });
+        // ORCH-10: the count moves with the return, in its transaction, and
+        // the status comment of step 2 shows it.
+        if split.is_some() {
+            row.size_strikes = row.size_strikes.saturating_add(1);
+        }
         let feedback = Feedback::IntegrityFailed {
+            split,
             rules: failed
                 .iter()
                 .map(|rule| {
@@ -413,6 +435,13 @@ async fn end(
         row.candidate = None;
         feedback_file = Some(path);
     }
+    // 11.3: what the size budget counted, against which budget, and the
+    // count of its `fail`s that the row holds with this check.
+    detail["size"] = json!({
+        "changed_lines": report.changed_lines,
+        "max_changed_lines": report.max_changed_lines,
+        "size_strikes": row.size_strikes,
+    });
     // SEC-13, ORCH-6: the hit is on the row, by its places alone.
     if !hits.is_empty() {
         detail["hits"] = json!(hits);

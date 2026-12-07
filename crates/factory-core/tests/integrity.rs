@@ -72,6 +72,7 @@ fn check_set(entries: &[Entry], policy: &Policy, instruction_set: &[Vec<u8>]) ->
             policy,
             instruction_set,
             spec_delta: false,
+            size_strikes: 0,
         },
         &Contents::default(),
     )
@@ -453,6 +454,7 @@ fn a_spec_delta_issue_changes_the_specifications_without_a_flag() {
         policy: &policy,
         instruction_set: &[],
         spec_delta,
+        size_strikes: 0,
     };
     assert_eq!(
         protected(&check(&entries, &lists(false), &Contents::default())),
@@ -653,6 +655,7 @@ fn each_rule_has_a_name_of_its_own() {
         Rule::BuildScript,
         Rule::Dependency,
         Rule::SymbolicLink,
+        Rule::SizeBudget,
         Rule::DenyList,
     ]
     .map(Rule::name);
@@ -664,6 +667,7 @@ fn each_rule_has_a_name_of_its_own() {
             "build script",
             "dependency",
             "symbolic link",
+            "size budget",
             "deny list"
         ]
     );
@@ -708,6 +712,7 @@ fn check_files(entries: &[Entry], base: &[(&str, &str)], candidate: &[(&str, &st
             policy: &policy,
             instruction_set: &[],
             spec_delta: false,
+            size_strikes: 0,
         },
         &Contents {
             base: files(base),
@@ -742,6 +747,7 @@ fn drawn(rule: &factory_core::integrity::RuleReport) -> Vec<(String, String)> {
                 Matched::Reason { reason, names } => format!("{} {}", reason.name(), names.len()),
                 Matched::Attribute { names, .. } => names.join(", "),
                 Matched::Binary => "binary".to_owned(),
+                Matched::Lines(lines) => format!("{lines} lines"),
             };
             (path, what)
         })
@@ -1222,6 +1228,7 @@ fn the_attribute_rule() {
         candidate: None,
         base_attributes: attributes(&[("binary", State::Set)]),
         candidate_attributes: attributes(&[("binary", State::Set)]),
+        lines: 0,
     };
     assert_eq!(checked(&[removed_with]).attribute.outcome, Outcome::Flag);
     let added_with = Entry {
@@ -1362,4 +1369,130 @@ fn the_binary_rule() {
             assert_eq!(report.listing().paths, ["assets/a"], "{case}");
         }
     }
+}
+
+// The size budget (11.3, VAL-5).
+
+/// A text file that the candidate changes with `lines` added and removed
+/// lines in the host's diff.
+fn sized(path: &str, lines: u64) -> Entry {
+    Entry {
+        lines,
+        ..changed(path)
+    }
+}
+
+/// The check of `entries` with `policy`, after `strikes` earlier `fail`s of
+/// the size budget (ORCH-10).
+fn check_strikes(entries: &[Entry], policy: &Policy, strikes: u32) -> Report {
+    check(
+        entries,
+        &Lists {
+            ecosystem: &Rust,
+            policy,
+            instruction_set: &[],
+            spec_delta: false,
+            size_strikes: strikes,
+        },
+        &Contents::default(),
+    )
+}
+
+/// A diff of 600 changed lines is within the default budget, and one of 601
+/// fails the first time, with every counted path and its lines, and flags
+/// the second time and every time after.
+#[test]
+fn the_size_budget_fails_the_first_time_and_flags_after() {
+    let policy = policy("");
+    let within = [sized("src/a.rs", 400), sized("src/b.rs", 200)];
+    let report = check_strikes(&within, &policy, 0);
+    assert_eq!(report.size_budget.outcome, Outcome::Pass);
+    assert!(report.size_budget.findings.is_empty());
+    assert_eq!(report.changed_lines, 600);
+
+    let over = [sized("src/b.rs", 201), sized("src/a.rs", 400)];
+    let report = check_strikes(&over, &policy, 0);
+    assert_eq!(report.changed_lines, 601);
+    assert_eq!(outcomes(&report), [(Rule::SizeBudget, Outcome::Fail)]);
+    let paths: Vec<(String, Matched)> = report
+        .size_budget
+        .offending()
+        .map(|finding| {
+            (
+                String::from_utf8_lossy(&finding.path).into_owned(),
+                finding.matched.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            ("src/a.rs".to_owned(), Matched::Lines(400)),
+            ("src/b.rs".to_owned(), Matched::Lines(201)),
+        ]
+    );
+    for strikes in [1, 2] {
+        let report = check_strikes(&over, &policy, strikes);
+        assert_eq!(outcomes(&report), [(Rule::SizeBudget, Outcome::Flag)]);
+        assert_eq!(
+            report.size_budget.listing().paths,
+            ["src/a.rs (400)", "src/b.rs (201)"]
+        );
+    }
+}
+
+/// The budget of the policy is read, and the lockfiles and generated files
+/// that its patterns name are not counted, a link among them; the built-in
+/// lists exempt nothing (VAL-5, VAL-5f).
+#[test]
+fn the_size_budget_reads_the_policy_and_exempts_its_lockfiles_and_generated_files() {
+    let policy = policy(
+        "[limits]\nmax_changed_lines = 10\n\
+         [paths]\ngenerated = [\"**/*.snap\"]\nlockfiles = [\"/Cargo.lock\"]\n",
+    );
+    let entries = [
+        sized("Cargo.lock", 500),
+        sized("cargo.LOCK", 500),
+        sized("tests/snapshots/a.snap", 300),
+        Entry {
+            lines: 1,
+            ..Entry {
+                path: b"b.snap".to_vec(),
+                candidate: Some(link("a.snap")),
+                ..Entry::default()
+            }
+        },
+        sized("src/lib.rs", 10),
+    ];
+    let report = check_strikes(&entries, &policy, 0);
+    assert_eq!(report.changed_lines, 10);
+    assert_eq!(report.size_budget.outcome, Outcome::Pass);
+
+    let crate_lock = [sized("crates/a/Cargo.lock", 11)];
+    let report = check_strikes(&crate_lock, &policy, 0);
+    assert_eq!(report.size_budget.outcome, Outcome::Fail);
+    let report = check_strikes(&[sized("Cargo.lock", 11)], &self::policy(""), 0);
+    assert_eq!(report.changed_lines, 11);
+}
+
+/// A path that adds no line is not named: a binary file, whose lines the
+/// host's diff does not count, or a change of mode (VAL-5i).
+#[test]
+fn a_path_without_changed_lines_is_not_named_by_the_size_budget() {
+    let policy = policy("[limits]\nmax_changed_lines = 1\n");
+    let entries = [
+        sized("a.rs", 2),
+        Entry {
+            candidate: Some(file("b", true)),
+            ..changed("image.png")
+        },
+    ];
+    let report = check_strikes(&entries, &policy, 0);
+    let named: Vec<&[u8]> = report
+        .size_budget
+        .findings
+        .iter()
+        .map(|finding| finding.path.as_slice())
+        .collect();
+    assert_eq!(named, [b"a.rs".as_slice()]);
 }

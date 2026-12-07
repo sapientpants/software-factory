@@ -128,8 +128,22 @@ pub enum Feedback {
     /// from (ORCH-6), with the feedback that the session had been given.
     Unchanged { given: Option<String> },
     /// The integrity check failed (11.3, VAL-4): each rule that failed, by
-    /// its name, with the lines of the paths that drew it (GH-5c).
-    IntegrityFailed { rules: Vec<(String, Vec<String>)> },
+    /// its name, with the lines of the paths that drew it (GH-5c), and the
+    /// request to split where the size budget was one of them.
+    IntegrityFailed {
+        rules: Vec<(String, Vec<String>)>,
+        split: Option<Split>,
+    },
+}
+
+/// The request to split of a `fail` of the size budget (11.3, ORCH-10):
+/// the changed lines that were counted, and the budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Split {
+    /// The changed lines, lockfiles and generated files excluded (VAL-5).
+    pub changed_lines: u64,
+    /// `max_changed_lines` of the policy (16.2).
+    pub max_changed_lines: u64,
 }
 
 /// What tells the next session that the work of the last was not captured.
@@ -188,7 +202,7 @@ impl Feedback {
                 }
                 text
             }
-            Self::IntegrityFailed { rules } => {
+            Self::IntegrityFailed { rules, split } => {
                 let mut text = String::from(
                     "The integrity check failed on the candidate of the last session, so it is \
                      not published. The workspace is as it left it. Each rule that failed, with \
@@ -199,6 +213,20 @@ impl Feedback {
                     text.push_str(rule);
                     text.push_str("`:\n\n");
                     text.push_str(&fenced(&paths.join("\n")));
+                }
+                if let Some(Split {
+                    changed_lines,
+                    max_changed_lines,
+                }) = split
+                {
+                    text.push_str(&format!(
+                        "\nThe change has {changed_lines} changed lines, lockfiles and generated \
+                         files excluded, which is more than the size budget of \
+                         {max_changed_lines}. Please split the work: make a smaller change that \
+                         does a part of the issue within the budget, and leave the rest for a \
+                         later change. A change over the budget is not failed a second time; it \
+                         is flagged for the reviewer.\n"
+                    ));
                 }
                 text
             }

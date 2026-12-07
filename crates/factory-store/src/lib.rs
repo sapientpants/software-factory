@@ -100,6 +100,9 @@ pub struct RunRow {
     /// The enforcement mode that the claim detected (4.1, DEP-1), or `None`
     /// for a run claimed by a build that detected none.
     pub enforcement_mode: Option<Mode>,
+    /// How many times the size budget has failed the run (11.3, ORCH-10):
+    /// it moves in the transaction of a return that it failed.
+    pub size_strikes: u32,
     /// The sums of the run's `spend` rows (ORCH-6). The store keeps them: a
     /// row that is inserted or updated has its sums left as the store holds
     /// them, and a new row starts at zero.

@@ -1059,3 +1059,69 @@ async fn a_draft_is_marked_ready_by_its_node_id() {
     );
     assert!(!world.fake.pull_requests(SCRATCH)[0].draft);
 }
+
+/// 12.3, step 4: the delete of a branch, `204` with no body and a `422` for
+/// one that is not there; it asks for `contents: write`.
+#[tokio::test]
+async fn a_branch_is_deleted_once_and_then_refused_as_it_is_not_there() {
+    let world = world().await;
+    world.fake.set_branch(SCRATCH, BRANCH, &world.head);
+    let path = format!("/repos/{SCRATCH}/git/refs/heads/{BRANCH}");
+    let reader = world
+        .token(&[("contents", "read"), ("issues", "write")])
+        .await;
+    let forbidden = world.send(Request::delete(path.clone(), reader)).await;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+    assert!(world.fake.branch(SCRATCH, BRANCH).is_some());
+
+    let deleted = world
+        .send(Request::delete(path.clone(), world.writer().await))
+        .await;
+
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    assert_eq!(world.fake.branch(SCRATCH, BRANCH), None);
+    let again = world
+        .send(Request::delete(path, world.writer().await))
+        .await;
+    assert_eq!(refused(&again), unprocessable("Reference does not exist"));
+}
+
+/// 12.3, step 4: the close of an issue with its `state_reason`, as the
+/// App's bot; it asks for `issues: write`.
+#[tokio::test]
+async fn an_issue_is_closed_with_its_state_reason() {
+    let world = world().await;
+    let path = format!("/repos/{SCRATCH}/issues/{}", world.issue);
+    let close = json!({ "state": "closed", "state_reason": "completed" });
+    let reader = world
+        .token(&[("contents", "write"), ("issues", "read")])
+        .await;
+    let forbidden = world
+        .send(Request::patch(path.clone(), reader, close.clone()))
+        .await;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+    assert_eq!(world.fake.issue_open(SCRATCH, world.issue), Some(true));
+
+    let closed = world
+        .send(Request::patch(path, world.writer().await, close))
+        .await;
+
+    assert_eq!(closed.status, StatusCode::OK);
+    let issue = body(&closed);
+    assert_eq!(issue["state"], "closed");
+    assert_eq!(issue["state_reason"], "completed");
+    assert_eq!(issue["title"], "Title");
+    assert_eq!(world.fake.issue_open(SCRATCH, world.issue), Some(false));
+    assert_eq!(
+        world
+            .fake
+            .issue_state_reason(SCRATCH, world.issue)
+            .as_deref(),
+        Some("completed")
+    );
+    let missing = format!("/repos/{SCRATCH}/issues/999");
+    let none = world
+        .send(Request::patch(missing, world.writer().await, json!({})))
+        .await;
+    assert_eq!(none.status, StatusCode::NOT_FOUND);
+}

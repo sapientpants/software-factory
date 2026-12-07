@@ -4577,20 +4577,15 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
             .map(|end| requests_to(&world, "GET", end))
             .collect();
         let again = world.run(&config, number).await;
-        let Outcome::Published {
-            published,
-            verified: None,
-            ..
-        } = &again.outcome
-        else {
+        let Outcome::Waiting { published, .. } = &again.outcome else {
             panic!("{:?}\n{}", again.outcome, again.text());
         };
         assert!(!published.now);
         assert_eq!(published.pull_request, pull.number);
         assert_eq!(again.exit_code(), ExitCode::SUCCESS);
-        // ORCH-12: it waits for no review.
+        // ORCH-12: after its test-merge it waits for no review.
         assert!(
-            again.text().contains("is ready for review"),
+            again.text().contains("is ready for review and not merged"),
             "{}",
             again.text()
         );
@@ -5647,10 +5642,14 @@ fn killed_after_each_write_of_ready_the_next_run_requests_and_labels_once() {
 
             let report = world.run(&world.config(""), number).await;
 
-            let Outcome::Published { stage, .. } = &report.outcome else {
-                panic!("{failpoint}: {:?}\n{}", report.outcome, report.text());
+            // A run found at `human_review` makes its test-merge and waits
+            // (ORCH-12); one found at `ready` enters `human_review` and ends.
+            let stage = match &report.outcome {
+                Outcome::Published { stage, .. } => *stage,
+                Outcome::Waiting { .. } if left == Stage::HumanReview => Stage::HumanReview,
+                _ => panic!("{failpoint}: {:?}\n{}", report.outcome, report.text()),
             };
-            assert_eq!(*stage, Stage::HumanReview, "{failpoint}");
+            assert_eq!(stage, Stage::HumanReview, "{failpoint}");
             // At `ready` the check runs are read once, for VAL-14, and no
             // wait follows; at `human_review` they are not read (ORCH-12).
             assert_eq!(
@@ -5743,11 +5742,12 @@ async fn published(tag: &str) -> (World, u64, u64) {
     (world, number, pull)
 }
 
-/// 7.7, ORCH-9: a merged pull request finishes the run, whoever merged it
-/// and whether or not the issue is closed, with the final status comment as
-/// its one write (GH-4); `sf run` exits with 0. A head that the factory did
-/// not push is reported as a foreign merge. The issue that the merge closed
-/// is not claimed again.
+/// 7.7, ORCH-9, 12.3: a merged pull request finishes the run, whoever
+/// merged it and whether or not the issue is closed: the issue closed as
+/// completed where the merge left it open, the work branch deleted, and the
+/// final status comment as the last write (GH-4); `sf run` exits with 0. A
+/// head that the factory did not push is reported as a foreign merge. The
+/// issue that the merge closed is not claimed again.
 fn a_merged_pull_request_finishes_the_run_with_its_final_status_comment() {
     for foreign in [false, true] {
         within(async {
@@ -5783,6 +5783,8 @@ fn a_merged_pull_request_finishes_the_run_with_its_final_status_comment() {
                 pull_request,
                 head,
                 foreign_merge,
+                issue_closed,
+                branch_deleted,
                 ..
             } = &report.outcome
             else {
@@ -5791,6 +5793,8 @@ fn a_merged_pull_request_finishes_the_run_with_its_final_status_comment() {
             assert_eq!(*pull_request, pull);
             assert_eq!(head.as_ref(), Some(&merged));
             assert_eq!(*foreign_merge, foreign);
+            assert!(!issue_closed, "{foreign}");
+            assert_eq!(branch_deleted.as_deref(), Some(&*work_branch(number)));
             assert_eq!(report.exit_code(), ExitCode::SUCCESS);
             assert_eq!(json(&report)["outcome"], "done");
             assert_eq!(
@@ -5799,9 +5803,23 @@ fn a_merged_pull_request_finishes_the_run_with_its_final_status_comment() {
                 "{}",
                 report.text()
             );
-            assert_eq!(writes(&world), written, "{foreign}");
+            // 12.3, step 4: the branch is deleted; the issue was closed.
+            let branch = work_branch(number);
+            assert_eq!(
+                writes(&world),
+                [
+                    written.clone(),
+                    vec![format!("DELETE /repos/{SCRATCH}/git/refs/heads/{branch}")]
+                ]
+                .concat(),
+                "{foreign}"
+            );
+            assert_eq!(world.fake.branch(SCRATCH, &branch), None);
             assert_eq!(status_edits(&world), edits + 1, "{foreign}");
-            assert_eq!(status_comment(&world, number).1.stage, "done");
+            let (body, marker) = status_comment(&world, number);
+            assert_eq!(marker.stage, "done");
+            // 7.7: a foreign merge is recorded in the final status comment.
+            assert_eq!(body.contains("foreign-merge"), foreign, "{body}");
             let row = run_row(&world);
             assert_eq!(
                 (row.stage, row.status),
@@ -5810,9 +5828,17 @@ fn a_merged_pull_request_finishes_the_run_with_its_final_status_comment() {
             let done = event(&world, "done");
             assert_eq!(done["foreign_merge"], foreign);
             assert_eq!(done["reviews"][0]["state"], "APPROVED");
+            // The final status comment is the last write of `done` (GH-4).
+            let last = events(&world)
+                .into_iter()
+                .rfind(|(kind, _)| kind == "write_completed")
+                .unwrap()
+                .1;
+            assert_eq!(last["write"], "update_status_comment");
 
             // Nothing is claimed in a later invocation either: the issue is
             // closed (rule 1 of 5.3).
+            let written = writes(&world);
             let again = world.run(&world.config(""), number).await;
             assert!(
                 matches!(again.outcome, Outcome::Ended(run::Ended::Issue(_))),
@@ -5822,6 +5848,260 @@ fn a_merged_pull_request_finishes_the_run_with_its_final_status_comment() {
             assert_eq!(writes(&world), written, "{foreign}");
         });
     }
+}
+
+/// 12.3, step 4, ORCH-7: where the repository's auto-close is off, the
+/// merge leaves the issue open, and `done` closes it as completed. Each
+/// write of `done` is made once, also where `sf run` was killed after it and
+/// run again.
+fn a_merge_that_left_the_issue_open_closes_it_as_completed_once() {
+    for failpoint in [
+        None,
+        Some("close-issue"),
+        Some("delete-branch"),
+        Some("update-status-comment"),
+    ] {
+        within(async {
+            // A short tag: the path of the proxy's socket has a cap.
+            let tag = failpoint.map_or("open", |name| &name[..6]);
+            let (world, number, pull) = published(&format!("done-{tag}")).await;
+            world
+                .fake
+                .change_pull_request(SCRATCH, pull, PullChange::MergeWithoutClosing);
+            assert_eq!(world.fake.issue_open(SCRATCH, number), Some(true));
+            if let Some(name) = failpoint {
+                world.for_sf_run(number);
+                let status = world.sf_run_process(Some(name)).await;
+                assert_eq!(
+                    std::os::unix::process::ExitStatusExt::signal(&status),
+                    Some(9),
+                    "{name}: {status:?}"
+                );
+                assert_eq!(
+                    run_row(&world).status,
+                    factory_core::engine::RunStatus::Active,
+                    "{name}"
+                );
+            }
+
+            let report = world.run(&world.config(""), number).await;
+
+            let Outcome::Finished {
+                issue_closed,
+                branch_deleted,
+                ..
+            } = &report.outcome
+            else {
+                panic!("{failpoint:?}: {:?}\n{}", report.outcome, report.text());
+            };
+            if failpoint.is_none() {
+                assert!(*issue_closed && branch_deleted.is_some());
+                assert!(
+                    report.text().contains("closed: the issue"),
+                    "{}",
+                    report.text()
+                );
+            }
+            assert_eq!(world.fake.issue_open(SCRATCH, number), Some(false));
+            assert_eq!(
+                world.fake.issue_state_reason(SCRATCH, number).as_deref(),
+                Some("completed")
+            );
+            assert_eq!(
+                requests_to(&world, "PATCH", &format!("/issues/{number}")),
+                1,
+                "{failpoint:?}"
+            );
+            assert_eq!(
+                requests_to(
+                    &world,
+                    "DELETE",
+                    &format!("/git/refs/heads/{}", work_branch(number))
+                ),
+                1,
+                "{failpoint:?}"
+            );
+            assert_eq!(status_comment(&world, number).1.stage, "done");
+            assert_eq!(
+                run_row(&world).status,
+                factory_core::engine::RunStatus::Done
+            );
+        });
+    }
+}
+
+/// Commits `files` to the default branch of the upstream of `world`, as a
+/// human's merge of other work would move it, and gives the commit.
+fn advance_main(world: &World, files: &[(&str, &[u8])]) -> String {
+    let work = world.dir.join("upstream-work");
+    for (path, bytes) in files {
+        let path = work.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    git(&work, &["add", "-A"]);
+    git(&work, &["commit", "-q", "-m", "other work"]);
+    git(
+        &work,
+        &[
+            "push",
+            "-q",
+            world.upstream.to_str().unwrap(),
+            "main:refs/heads/main",
+        ],
+    );
+    git(&work, &["rev-parse", "HEAD"])
+}
+
+/// The events of `kind`.
+fn events_of(world: &World, kind: &str) -> Vec<Value> {
+    events(world)
+        .into_iter()
+        .filter(|(found, _)| found == kind)
+        .map(|(_, detail)| detail)
+        .collect()
+}
+
+/// ORCH-12, 12.3: run again on a run in `human_review`, `sf run` makes the
+/// read of ORCH-9 and the test-merge, each once, in `host.git`. A clean
+/// test-merge, an approval included, leaves the run waiting: `sf run`
+/// reports it and exits with 0, and nothing is written but the status
+/// comment of the stage (GH-4).
+fn a_run_in_human_review_waits_after_a_clean_test_merge() {
+    within(async {
+        let (world, number, pull) = published("review-clean").await;
+        let onto = advance_main(&world, &[("other.md", b"other work\n")]);
+        world.fake.change_pull_request(
+            SCRATCH,
+            pull,
+            PullChange::Review(&world.operator, "APPROVED"),
+        );
+        let written = writes(&world);
+        let edits = status_edits(&world);
+        let reads = requests_to(&world, "GET", &format!("/pulls/{pull}"));
+
+        let report = world.run(&world.config(""), number).await;
+
+        let Outcome::Waiting {
+            published,
+            onto: merged_onto,
+            edited,
+            ..
+        } = &report.outcome
+        else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!(published.pull_request, pull);
+        assert_eq!(merged_onto.0, onto);
+        assert!(!edited);
+        assert_eq!(report.exit_code(), ExitCode::SUCCESS);
+        assert_eq!(json(&report)["outcome"], "waiting");
+        assert!(
+            report.text().contains("waits in `human_review`"),
+            "{}",
+            report.text()
+        );
+        assert_eq!(writes(&world), written);
+        assert_eq!(status_edits(&world), edits + 1);
+        // One read of ORCH-9 and one test-merge.
+        assert_eq!(
+            requests_to(&world, "GET", &format!("/pulls/{pull}")),
+            reads + 1
+        );
+        let merges = events_of(&world, "test_merge");
+        assert_eq!(merges.len(), 1, "{merges:?}");
+        assert_eq!(merges[0]["outcome"], "clean");
+        assert_eq!(merges[0]["onto"], onto);
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::HumanReview);
+        assert_eq!(row.status, factory_core::engine::RunStatus::Active);
+        let (body, marker) = status_comment(&world, number);
+        assert_eq!(marker.stage, "human_review");
+        assert!(!body.contains("Last error"), "{body}");
+    });
+}
+
+/// 12.3, ORCH-11: a test-merge that conflicts, or whose clean tree holds two
+/// paths of one fold that the default branch gained since the capture
+/// (WS-12), stops the run in `human_review`, with the report in the status
+/// comment as its last error; `sf run` exits with a failure, and the next
+/// one stops again.
+fn a_test_merge_that_conflicts_stops_the_run_in_human_review() {
+    for (tag, file, rejected) in [
+        ("conflict", "src/new.rs", false),
+        ("fold", "src/NEW.rs", true),
+    ] {
+        within(async {
+            let (world, number, _) = published(&format!("review-{tag}")).await;
+            advance_main(&world, &[(file, b"pub fn other() {}\n")]);
+            let written = writes(&world);
+
+            let report = world.run(&world.config(""), number).await;
+
+            let Outcome::Conflicted { conflict, .. } = &report.outcome else {
+                panic!("{tag}: {:?}\n{}", report.outcome, report.text());
+            };
+            if rejected {
+                assert!(conflict.paths.is_empty(), "{conflict:?}");
+                assert_eq!(conflict.rejections.len(), 1, "{conflict:?}");
+                assert!(conflict.rejections[0].contains("one fold"), "{conflict:?}");
+            } else {
+                assert_eq!(conflict.paths, ["src/new.rs"]);
+            }
+            assert_ne!(report.exit_code(), ExitCode::SUCCESS);
+            let value = json(&report);
+            assert_eq!(value["reason"], "merge_conflict");
+            let text = report.text();
+            assert!(
+                text.contains("Cancel the run and approve the issue again"),
+                "{text}"
+            );
+            assert_eq!(writes(&world), written, "{tag}");
+            let (body, marker) = status_comment(&world, number);
+            assert_eq!(marker.stage, "human_review");
+            assert!(body.contains("Last error"), "{body}");
+            assert!(body.contains("test-merge"), "{body}");
+            let row = run_row(&world);
+            assert_eq!(row.stage, Stage::HumanReview);
+            assert_eq!(row.status, factory_core::engine::RunStatus::Active);
+            assert_eq!(events_of(&world, "test_merge")[0]["rest"], "merge_conflict");
+
+            // ORCH-11: run again, it stops again.
+            let again = world.run(&world.config(""), number).await;
+            assert!(
+                matches!(again.outcome, Outcome::Conflicted { .. }),
+                "{:?}",
+                again.outcome
+            );
+        });
+    }
+}
+
+/// ORCH-9: a title or a body changed after the pull request is ready is
+/// noted in the status comment, and the run goes on to its test-merge.
+fn a_changed_body_after_ready_is_noted_and_the_run_waits() {
+    within(async {
+        let (world, number, _) = published("review-edited").await;
+        world.fake.change_issue(
+            SCRATCH,
+            number,
+            Some(&world.operator),
+            Change::Body("A body that the operator changed."),
+        );
+
+        let report = world.run(&world.config(""), number).await;
+
+        let Outcome::Waiting { edited, .. } = &report.outcome else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert!(edited);
+        assert_eq!(report.exit_code(), ExitCode::SUCCESS);
+        let (body, _) = status_comment(&world, number);
+        assert!(
+            body.contains("changed after the pull request was ready"),
+            "{body}"
+        );
+    });
 }
 
 /// 7.7, ORCH-9: a closed issue cancels a published run. The cancel closes
@@ -5888,6 +6168,12 @@ fn a_cancel_closes_the_pull_request_and_takes_the_state_label() {
             let row = run_row(&world);
             assert_eq!(row.status, factory_core::engine::RunStatus::Cancelled);
             assert_eq!(row.stage, Stage::HumanReview);
+            // GH-4: the final status comment, with the terminal marker.
+            assert_eq!(
+                status_comment(&world, number).1.stage,
+                "cancelled",
+                "{failpoint:?}"
+            );
             let text = report.text();
             assert!(
                 text.contains(&format!("closed: pull request #{pull}")),
@@ -6637,6 +6923,22 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_merged_pull_request_finishes_the_run_with_its_final_status_comment",
         a_merged_pull_request_finishes_the_run_with_its_final_status_comment,
+    ),
+    (
+        "a_run_in_human_review_waits_after_a_clean_test_merge",
+        a_run_in_human_review_waits_after_a_clean_test_merge,
+    ),
+    (
+        "a_test_merge_that_conflicts_stops_the_run_in_human_review",
+        a_test_merge_that_conflicts_stops_the_run_in_human_review,
+    ),
+    (
+        "a_changed_body_after_ready_is_noted_and_the_run_waits",
+        a_changed_body_after_ready_is_noted_and_the_run_waits,
+    ),
+    (
+        "a_merge_that_left_the_issue_open_closes_it_as_completed_once",
+        a_merge_that_left_the_issue_open_closes_it_as_completed_once,
     ),
     (
         "a_cancel_closes_the_pull_request_and_takes_the_state_label",

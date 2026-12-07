@@ -225,6 +225,9 @@ pub enum PullChange<'a> {
     /// branch, it closes each issue that its body closes with `Closes #n`,
     /// as GitHub's closing keywords do.
     Merge,
+    /// Merges it as [`PullChange::Merge`] does, and closes no issue, as in
+    /// a repository whose auto-close setting is off (12.3).
+    MergeWithoutClosing,
     /// Closes it without a merge.
     Close,
     /// Submits a review of this actor, in this state as GitHub spells it,
@@ -259,6 +262,10 @@ pub(super) fn change(
                 return Vec::new();
             }
             closed_by(&pull.body)
+        }
+        PullChange::MergeWithoutClosing => {
+            pull.end(head, PullState::Merged);
+            Vec::new()
         }
         PullChange::Close => {
             pull.end(head, PullState::Closed);

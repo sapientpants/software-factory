@@ -543,9 +543,9 @@ pub enum Observation {
     RestartApplied,
     /// `tier:*`, `risk:*` or `type:*` changed after the claim.
     LabelsChanged,
-    /// The title or the body changed since the claim. Through M1a it stops
-    /// the run in every stage, since a run of M1a ends before `ready`; after
-    /// `ready` it is noted in the status comment, which M1b builds (ORCH-9).
+    /// The title or the body changed since the claim. Before the `ready`
+    /// stage it stops the run; from `ready` on it is noted in the status
+    /// comment (ORCH-9).
     TitleOrBodyChanged,
     /// The pull request was closed by a human without merging.
     PullRequestClosed,
@@ -667,6 +667,15 @@ pub enum Event {
         /// The row.
         cause: CancelCause,
     },
+    /// The test-merge of 12.3 conflicts, or its tree fails a test of WS-12
+    /// or WS-13, which counts as a conflict. In [`Mode::Foreground`] it stops
+    /// a run that rests at `human_review` (ORCH-11, ORCH-12); the base update
+    /// of 12.4 that answers it in [`Mode::Daemon`] is M2's, and there it is
+    /// ignored.
+    MergeConflicted {
+        /// The run.
+        run: RunId,
+    },
 }
 
 /// An external write (ORCH-3). The executor finds the repository, the issue,
@@ -718,6 +727,12 @@ pub enum Write {
     },
     /// Close the pull request.
     ClosePullRequest,
+    /// Close the issue as completed where it is still open: the first write
+    /// of `done` (12.3, step 4).
+    CloseIssue,
+    /// Delete the work branch where it is still there: a write of `done`
+    /// (12.3, step 4, 18.2).
+    DeleteBranch,
     /// Where the issue carries `state:in-review`, set `state:in-progress`
     /// in its place, and otherwise change no label: the label of a return
     /// to `implement` after a publish (7.2, ORCH-10).
@@ -743,6 +758,8 @@ impl Write {
             Self::RequestReview => "request_review",
             Self::Merge { .. } => "merge",
             Self::ClosePullRequest => "close_pull_request",
+            Self::CloseIssue => "close_issue",
+            Self::DeleteBranch => "delete_branch",
             Self::LeaveReview => "leave_review",
         }
     }
@@ -897,6 +914,9 @@ pub enum Stop {
     /// The create of the ref met a ref that this run did not make. The run
     /// is closed as `cancelled` (ORCH-11).
     ForeignRef,
+    /// The test-merge of 12.3 conflicts, or its tree fails a test of WS-12
+    /// or WS-13 (ORCH-11).
+    MergeConflict,
 }
 
 /// Why a run of [`Mode::Foreground`] is at rest, which `sf run` reports
@@ -1002,6 +1022,10 @@ pub struct Run {
     pub approval: Option<Approval>,
     /// The reviews that were applied; one starts at most one round.
     pub reviews: BTreeSet<ReviewId>,
+    /// Whether the title or the body changed after the pull request was
+    /// ready, which the status comment notes (ORCH-9). It is set by the read
+    /// of the start of `sf run`, and held by no record.
+    pub edited: bool,
     /// The next sequence number of the run.
     pub next_seq: u64,
 }
@@ -1061,7 +1085,8 @@ pub fn step(mut state: State, event: Event) -> (State, Vec<Effect>) {
         | Event::ChecksConcluded { run, .. }
         | Event::ReviewSubmitted { run, .. }
         | Event::PullRequestMerged { run }
-        | Event::CancelObserved { run, .. } => Some(*run),
+        | Event::CancelObserved { run, .. }
+        | Event::MergeConflicted { run } => Some(*run),
     };
     if let Event::Claim {
         run,
@@ -1109,6 +1134,7 @@ pub fn step(mut state: State, event: Event) -> (State, Vec<Effect>) {
         } => step.review_submitted(review, &reviewer, commit, verdict),
         Event::PullRequestMerged { .. } => step.pull_request_merged(),
         Event::CancelObserved { .. } => step.cancel(),
+        Event::MergeConflicted { .. } => step.merge_conflicted(),
     }
     (state, effects)
 }
@@ -1153,6 +1179,7 @@ fn claim(
         returned_from: None,
         approval: None,
         reviews: BTreeSet::new(),
+        edited: false,
         next_seq: 0,
     };
     Step {
@@ -1321,9 +1348,13 @@ impl Step<'_> {
                     self.await_write(Write::Merge { head });
                 }
             }
-            // In the foreground `done` is a writing stage from M1b, whose
-            // write is the final status comment (ORCH-7).
-            Stage::Done if self.foreground() && self.run.status_comment => {
+            // In the foreground `done` is a writing stage from M1b: the
+            // issue closed where it is open, the branch deleted, and the
+            // final status comment as its last write (12.3, step 4, GH-4,
+            // ORCH-7).
+            Stage::Done if self.foreground() => {
+                self.await_write(Write::CloseIssue);
+                self.await_write(Write::DeleteBranch);
                 self.status_update();
             }
             Stage::Done => {
@@ -1751,6 +1782,16 @@ impl Step<'_> {
                 Observation::NeedsHumanApplied => stopped = Some(Stop::NeedsHumanApplied),
                 Observation::HoldApplied => stopped = Some(Stop::Hold),
                 Observation::RestartApplied => stopped = Some(Stop::Restart),
+                // After the pull request is ready the edit is noted, by
+                // whomever it was made (ORCH-9).
+                Observation::TitleOrBodyChanged
+                    if matches!(
+                        self.run.stage,
+                        Stage::Ready | Stage::HumanReview | Stage::Merge
+                    ) =>
+                {
+                    self.run.edited = true;
+                }
                 Observation::LabelsChanged | Observation::TitleOrBodyChanged => {
                     stopped = Some(Stop::SpecChanged);
                 }
@@ -1841,6 +1882,19 @@ impl Step<'_> {
                 }
             }
             ReviewVerdict::Approved | ReviewVerdict::Commented => {}
+        }
+    }
+
+    /// A test-merge that conflicts (12.3). In the foreground it stops a run
+    /// at rest in `human_review`, with the report in the status comment
+    /// (ORCH-11); the daemon's base update (12.4) is M2's.
+    fn merge_conflicted(&mut self) {
+        if self.foreground()
+            && self.in_pipeline()
+            && self.run.stage == Stage::HumanReview
+            && self.run.rest == Some(Rest::InReview)
+        {
+            self.stop(Stop::MergeConflict);
         }
     }
 

@@ -27,6 +27,8 @@
 //! | `GET /repos/{o}/{r}/git/blobs/{sha}` | | the blob in base64, with a line break after every 60 characters, as in P-47; `404 Not Found` for any other SHA, which was not observed |
 //! | `POST /repos/{o}/{r}/git/refs` | an installation token that holds `contents: write`, as for each write below | `201` with the ref; a `422` with the message that P-1 saw for each fault: `Object does not exist` before anything else, `Reference already exists`, and `Reference update failed` for a tree or a blob and for a name that collides with another branch's. Under a rule of type `creation`, or `required_status_checks` without `do_not_enforce_on_create`, `422 Reference update failed` whether the ref exists or not, as in P-45. A token without the permission gets `403 Resource not accessible by integration`, and a request without a credential `401 Requires authentication` (P-1) |
 //! | `PATCH /repos/{o}/{r}/git/refs/heads/{branch}` | | the ref at `sha`, with `force`; a rule of type `update`, or of type `non_fast_forward` for a forced update, refuses it with a `422` that names the rule, as in P-45. Without `force` an update to another commit is refused, since the fake keeps no history to tell a fast-forward by, which was not observed |
+//! | `PATCH /repos/{o}/{r}/issues/{n}` | `issues: write` | `200` with the issue; a `state` of `closed` closes it as the App's bot with the `state_reason` that the request names, as GitHub documents it, which was not observed; `404 Not Found` for an issue that is not there |
+//! | `DELETE /repos/{o}/{r}/git/refs/heads/{branch}` | `contents: write` | `204`, and the branch is gone; `422 Reference does not exist` for a branch that is not there, as GitHub documents it, which was not observed |
 //! | `GET /repos/{o}/{r}/issues/{n}/labels` | | the labels that the issue carries, as GitHub documents it, which was not observed |
 //! | `POST /repos/{o}/{r}/issues/{n}/labels` | `issues: write` | adds each label that the issue lacks, as the App's bot, and creates a label that the repository lacks, as in P-25; `200` with the issue's labels |
 //! | `DELETE /repos/{o}/{r}/issues/{n}/labels/{name}` | `issues: write` | removes the label as the App's bot, `200` with the labels left; `404 Label does not exist` for a label that the issue does not carry, as GitHub documents it, which was not observed |
@@ -590,6 +592,19 @@ impl FakeGitHub {
         Some(repository.issues.get(&number)?.is_open())
     }
 
+    /// The `state_reason` of the close of the issue `number`, where a close
+    /// named one.
+    #[must_use]
+    pub fn issue_state_reason(&self, repository: &str, number: u64) -> Option<String> {
+        let state = lock(&self.state);
+        let repository = state.repositories.get(repository)?;
+        repository
+            .issues
+            .get(&number)?
+            .state_reason()
+            .map(str::to_owned)
+    }
+
     /// The comments of the issue `number`, the oldest first, each with its
     /// id, its author's login as REST gives it, and its body.
     #[must_use]
@@ -859,7 +874,7 @@ async fn answer(request: Request<Incoming>, state: &Mutex<State>) -> Answer {
         Value::Array(items) => page(items, &path),
         value => (value, None),
     };
-    // A redirect has no body, and its `Location` is the value's.
+    // The `Location` of a redirect is the value's.
     let location = (status == StatusCode::FOUND)
         .then(|| {
             value
@@ -868,6 +883,7 @@ async fn answer(request: Request<Incoming>, state: &Mutex<State>) -> Answer {
                 .map(str::to_owned)
         })
         .flatten();
+    // A redirect has no body.
     let body = match location {
         Some(_) => Bytes::new(),
         None => Bytes::from(value.to_string()),
@@ -1145,6 +1161,20 @@ fn route(
             let name = format!("{owner}/{repo}");
             match writer(state, token.as_ref(), bearer, &name, "contents") {
                 Ok(_) => update_ref(state, &name, &branch.join("/"), body),
+                Err(refused) => refused,
+            }
+        }
+        (&Method::DELETE, ["repos", owner, repo, "git", "refs", "heads", branch @ ..]) => {
+            let name = format!("{owner}/{repo}");
+            match writer(state, token.as_ref(), bearer, &name, "contents") {
+                Ok(_) => delete_ref(state, &name, &branch.join("/")),
+                Err(refused) => refused,
+            }
+        }
+        (&Method::PATCH, ["repos", owner, repo, "issues", number]) => {
+            let name = format!("{owner}/{repo}");
+            match writer(state, token.as_ref(), bearer, &name, "issues") {
+                Ok(bot) => update_issue(state, &name, number, &bot, body),
                 Err(refused) => refused,
             }
         }
@@ -1518,6 +1548,55 @@ fn update_ref(
     }
     repository.git.set_branch(branch, sha);
     (StatusCode::OK, ref_json(name, branch, sha))
+}
+
+/// `DELETE /repos/{o}/{r}/git/refs/heads/{branch}`: `204` with no body,
+/// and `422 Reference does not exist` for a branch that is not there, as
+/// GitHub documents it, which was not observed.
+fn delete_ref(state: &mut State, name: &str, branch: &str) -> (StatusCode, Value) {
+    let repository = state.repository(name);
+    if repository.git.head(branch).is_none() {
+        return error(StatusCode::UNPROCESSABLE_ENTITY, "Reference does not exist");
+    }
+    repository.git.delete_branch(branch);
+    (StatusCode::NO_CONTENT, Value::Null)
+}
+
+/// `PATCH /repos/{o}/{r}/issues/{n}` with `state` and `state_reason`: a
+/// `state` of `closed` closes the issue as `bot`, with the `state_reason`
+/// that the request names, and the answer is the issue, as GitHub documents
+/// it, which was not observed. Nothing else of the request is read.
+fn update_issue(
+    state: &mut State,
+    name: &str,
+    number: &str,
+    bot: &Actor,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let Ok(number) = number.parse::<u64>() else {
+        return not_found();
+    };
+    let field = |key: &str| body.and_then(|body| body.get(key)).and_then(Value::as_str);
+    if field("state") == Some("closed") {
+        let reason = field("state_reason").unwrap_or("completed").to_owned();
+        change_issue(state, name, number, Some(bot), Change::CloseAs(&reason));
+    }
+    let Some(issue) = state
+        .repositories
+        .get(name)
+        .and_then(|repository| repository.issues.get(&number))
+    else {
+        return not_found();
+    };
+    (
+        StatusCode::OK,
+        json!({
+            "number": number,
+            "state": if issue.is_open() { "open" } else { "closed" },
+            "state_reason": issue.state_reason(),
+            "title": issue.title(),
+        }),
+    )
 }
 
 /// The labels of the issue `number` of the repository `name` as REST lists

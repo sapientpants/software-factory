@@ -653,13 +653,7 @@ async fn repositories(context: &Context<'_>, row: &RunRow, dirs: &RunDir) -> Res
         .await
         .map_err(|error| format!("the default branch of {repository} cannot be read: {error}"))?;
     let default = Branch::new(&default).map_err(|error| error.to_string())?;
-    let mirror = context
-        .config
-        .data_dir
-        .as_path()
-        .join("mirrors")
-        .join(repository.owner())
-        .join(format!("{}.git", repository.name()));
+    let mirror = mirror(context);
     let remote = (context.sessions.remote)(repository)?;
     git.fetch_mirror(&mirror, &remote)
         .await
@@ -682,6 +676,19 @@ async fn repositories(context: &Context<'_>, row: &RunRow, dirs: &RunDir) -> Res
         rename(&new, &workspace)?;
     }
     Ok(())
+}
+
+/// The bare mirror of the repository of `context`, below the data directory
+/// (9.1).
+pub(super) fn mirror(context: &Context<'_>) -> PathBuf {
+    let repository = context.repository;
+    context
+        .config
+        .data_dir
+        .as_path()
+        .join("mirrors")
+        .join(repository.owner())
+        .join(format!("{}.git", repository.name()))
 }
 
 /// Why `sandbox` cannot provide the level of `config`, where it cannot

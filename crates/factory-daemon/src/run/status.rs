@@ -14,9 +14,12 @@
 //!   row and from the engine's run (5.4); a field of a later milestone is
 //!   `null`, or 0 for a counter. Its stage is `done` or `cancelled` once the
 //!   run ends there (GH-4).
-//! - **The human-readable part.** The host's own text but for the last
-//!   error, which is the report that `sf run` prints and holds paths and
-//!   text from GitHub, an agent or a log: it passes through the encoder in a
+//! - **The human-readable part.** The host's own text, with a note where
+//!   the title or the body changed after the pull request was ready
+//!   (ORCH-9) and, in the final comment of `done`, `foreign-merge` where
+//!   the merged head is none that the factory pushed (7.7). The last error
+//!   is not the host's: it is the report that `sf run` prints, and holds
+//!   paths and text from GitHub, an agent or a log: it passes through the encoder in a
 //!   fence (GH-5a). The whole text is searched by the literal-token scan on
 //!   its way (SEC-13), and a hit stops the run as a hit in any text for
 //!   GitHub does.
@@ -91,12 +94,14 @@ pub(super) fn marker(row: &RunRow, run: &engine::Run) -> Result<Marker, String> 
 }
 
 /// The text of the status comment of the run of `row`, whose engine is
-/// `run`, with `last_error` where a return or a stop reports one (5.4).
+/// `run`, with `last_error` where a return or a stop reports one (5.4), and
+/// `foreign-merge` where the final comment of `done` records a merged head
+/// that the factory did not push (7.7).
 fn text(
     repository: &str,
     row: &RunRow,
     run: &engine::Run,
-    last_error: Option<&str>,
+    (last_error, foreign_merge): (Option<&str>, bool),
 ) -> Result<Text, String> {
     let marker = marker(row, run)?;
     // SEC-4: the comments that the snapshot left out.
@@ -139,7 +144,20 @@ fn text(
             .map_or("not detected", factory_core::enforcement::Mode::name),
         marker.run_id,
     );
-    let text = Text::new(marker.block()).host(human);
+    let mut text = Text::new(marker.block()).host(human);
+    // ORCH-9: an edit after the pull request was ready is noted, and the
+    // run goes on with the text of its claim.
+    if run.edited {
+        text = text.host(
+            "\n**Note.** The title or the body of the issue changed after the pull request \
+             was ready. The run goes on with the text that it was claimed with (ORCH-9).\n",
+        );
+    }
+    if foreign_merge {
+        text = text.host(
+            "\n**foreign-merge.** The merged head is not one that the factory pushed (7.7).\n",
+        );
+    }
     Ok(match last_error {
         None => text,
         Some(error) => text
@@ -170,24 +188,30 @@ pub(super) async fn make(
         row,
         run,
         write,
-        (last_error, true),
+        (last_error, true, false),
     )
     .await
 }
 
 /// [`make`], with the App and the repository alone, as the claim has them.
 /// A create looks the comment up first where `replay` says that an earlier
-/// `sf run` may have made it (ORCH-7).
+/// `sf run` may have made it (ORCH-7). `foreign_merge` records the merge of
+/// a head that the factory did not push in the final comment of `done`.
 pub(super) async fn write_comment(
     app: &factory_github::app::App,
     repository: &factory_github::app::Repository,
     row: &mut RunRow,
     run: &engine::Run,
     write: &Write,
-    (last_error, replay): (Option<&str>, bool),
+    (last_error, replay, foreign_merge): (Option<&str>, bool, bool),
 ) -> Result<Written, String> {
     let number = row.issue.number;
-    let text = text(&repository.to_string(), row, run, last_error)?;
+    let text = text(
+        &repository.to_string(),
+        row,
+        run,
+        (last_error, foreign_merge),
+    )?;
     let id = match (write, row.status_comment) {
         (Write::CreateStatusComment, Some(id)) => {
             return Ok(Written::succeeded(json!({ "comment": id, "replay": true })));

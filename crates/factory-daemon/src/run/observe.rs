@@ -15,8 +15,14 @@
 //!   the claim's (8.2). A head that is `base_sha`, the head last pushed or
 //!   the candidate of the row is the factory's own; any other, or none, is a
 //!   foreign commit.
-//! - **The answer.** A merged pull request: the run enters `done`, and the
-//!   final status comment, whose marker is `done`, is its write (GH-4). A
+//! - **The answer.** A merged pull request: the run enters `done`, whose
+//!   writes are those of step 4 of 12.3, each after a read that finds it
+//!   still to be made: the issue closed as completed where it is open, the
+//!   work branch deleted, and as the last the final status comment, whose
+//!   marker is `done` (GH-4). The row is `done` once every write has its
+//!   result (ORCH-7). A title or a body changed after the pull request is
+//!   ready is noted in each status comment that this `sf run` writes, and
+//!   the run goes on (ORCH-9). A
 //!   closed issue or `state:triage`: the cancel, which closes the pull
 //!   request, takes the state label that the run had set and writes the
 //!   final status comment, whose marker is `cancelled`, each write under its
@@ -174,6 +180,20 @@ async fn read(app: &App, repository: &Repository, row: &RunRow) -> Result<Read, 
     })
 }
 
+/// What the read of ORCH-9 came to.
+#[derive(Debug)]
+pub(super) enum Settled {
+    /// The run ended or stopped.
+    Ended(Box<Outcome>),
+    /// The run goes on at the start of its recorded stage, or reports its
+    /// hit there (SEC-13).
+    GoesOn {
+        /// Whether the title or the body changed after the pull request
+        /// was ready, which the status comment notes (ORCH-9).
+        edited: bool,
+    },
+}
+
 /// What `sf run` reads and writes of GitHub for the answer of ORCH-9.
 pub(super) struct Settling<'a> {
     pub(super) app: &'a App,
@@ -184,15 +204,15 @@ pub(super) struct Settling<'a> {
 
 impl Settling<'_> {
     /// Reads GitHub for the run `run` and answers the rows of 7.7 that the
-    /// read found: the outcome of a run that ends or stops, or `None` where
-    /// it goes on at the start of its recorded stage.
+    /// read found: the outcome of a run that ends or stops, or that it goes
+    /// on at the start of its recorded stage.
     ///
     /// # Errors
     ///
     /// What failed in the store, a read that failed, or a write that met a
     /// Transient failure that the retries of GH-14 did not end (8.6): the run
     /// then keeps its stage, and the next `sf run` reads again.
-    pub(super) async fn settle(&self, run: RunId) -> Result<Option<Outcome>, String> {
+    pub(super) async fn settle(&self, run: RunId) -> Result<Settled, String> {
         let (mut row, next_seq) = super::stored_run(self.store, run)?;
         let read = read(self.app, self.repository, &row).await?;
         let claimed = claimed_classes(&row.snapshot)?;
@@ -228,6 +248,10 @@ impl Settling<'_> {
         let mut pending: VecDeque<Effect> = effects.into();
         let mut stop = None;
         let mut removed = Vec::new();
+        let (mut issue_closed, mut branch_deleted) = (false, None);
+        // 7.7: a merged head that the factory did not push.
+        let merged_head = read.pull.as_ref().and_then(|pull| pull.head.clone());
+        let foreign_merge = merged_head.is_some() && merged_head != row.pushed_head;
         while let Some(effect) = pending.pop_front() {
             // The writes of the stage that goes on are its own (ORCH-8).
             let Effect::Write { id, write } = effect else {
@@ -247,6 +271,18 @@ impl Settling<'_> {
                     written
                 }
                 Write::ClosePullRequest => self.close(&row).await?,
+                Write::CloseIssue => {
+                    let written = self.close_issue(&row).await?;
+                    issue_closed = written.detail["closed"] == true;
+                    written
+                }
+                Write::DeleteBranch => {
+                    let written = self.delete_branch(&row).await?;
+                    if written.detail["deleted"] == true {
+                        branch_deleted = Some(work_branch(row.issue.number));
+                    }
+                    written
+                }
                 Write::UpdateStatusComment => {
                     let now = engine_run(&state)?;
                     let stopped =
@@ -271,7 +307,11 @@ impl Settling<'_> {
                         &mut row,
                         &now,
                         &write,
-                        (last_error.as_deref(), true),
+                        (
+                            last_error.as_deref(),
+                            true,
+                            now.stage == Stage::Done && foreign_merge,
+                        ),
                     )
                     .await?
                 }
@@ -307,9 +347,7 @@ impl Settling<'_> {
             RunStatus::Done => {
                 row.stage = now.stage;
                 row.status = now.status;
-                let pull = read.pull.as_ref();
-                let head = pull.and_then(|pull| pull.head.clone());
-                let foreign_merge = head.is_some() && head != row.pushed_head;
+                let head = merged_head;
                 self.commit(
                     &row,
                     "done",
@@ -317,35 +355,40 @@ impl Settling<'_> {
                         "pull_request": row.pull_request,
                         "merged_head": head.as_ref().map(|head| &head.0),
                         "foreign_merge": foreign_merge,
+                        "issue_closed": issue_closed,
+                        "branch_deleted": branch_deleted.is_some(),
+                        "edited": now.edited,
                         "reviews": reviews_json(&read.reviews),
                     }),
                 )?;
-                return Ok(Some(Outcome::Finished {
+                return Ok(Settled::Ended(Box::new(Outcome::Finished {
                     run,
                     pull_request: row.pull_request.unwrap_or_default(),
                     head,
                     foreign_merge,
-                }));
+                    issue_closed,
+                    branch_deleted,
+                })));
             }
             RunStatus::Cancelled => {
-                return Ok(Some(Outcome::Cancelled {
+                return Ok(Settled::Ended(Box::new(Outcome::Cancelled {
                     run,
                     stage: row.stage,
                     cause,
                     pull_request: row.pull_request,
                     removed,
-                }));
+                })));
             }
             RunStatus::Active => {}
         }
         // A hit, or no row that stops: `go_on` starts the stage or reports
         // the hit (SEC-13).
-        Ok(stopped_outcome(
-            &row,
-            &now,
-            stop,
-            (&read, &observed, &claimed),
-        ))
+        Ok(
+            match stopped_outcome(&row, &now, stop, (&read, &observed, &claimed)) {
+                Some(outcome) => Settled::Ended(Box::new(outcome)),
+                None => Settled::GoesOn { edited: now.edited },
+            },
+        )
     }
 
     /// Commits an event of `kind` with `detail`, and the row.
@@ -385,6 +428,32 @@ impl Settling<'_> {
             removed.push(*label);
         }
         Ok(Written::succeeded(json!({ "removed": removed })))
+    }
+
+    /// Closes the issue as completed where it is open (12.3, step 4).
+    async fn close_issue(&self, row: &RunRow) -> Result<Written, String> {
+        let number = row.issue.number;
+        match self.app.close_issue(self.repository, number).await {
+            Ok(closed) => {
+                failpoint::hit("close-issue");
+                Ok(Written::succeeded(json!({ "closed": closed })))
+            }
+            Err(error) => deterministic("the close of the issue", row.stage, &error),
+        }
+    }
+
+    /// Deletes the work branch where it is there (12.3, step 4, 18.2).
+    async fn delete_branch(&self, row: &RunRow) -> Result<Written, String> {
+        let branch = work_branch(row.issue.number);
+        match self.app.delete_branch(self.repository, &branch).await {
+            Ok(deleted) => {
+                failpoint::hit("delete-branch");
+                Ok(Written::succeeded(
+                    json!({ "branch": branch, "deleted": deleted }),
+                ))
+            }
+            Err(error) => deterministic("the delete of the work branch", row.stage, &error),
+        }
     }
 
     /// Closes the run's pull request under its key of 8.5.

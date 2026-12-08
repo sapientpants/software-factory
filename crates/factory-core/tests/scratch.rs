@@ -94,7 +94,7 @@ fn verify_runs_the_first_checks_of_agents_md_and_ci_runs_them_all() {
 }
 
 #[test]
-fn an_implementer_can_run_each_check_that_agents_md_lists() {
+fn the_policy_names_a_check_tool_for_each_check_outside_the_toolchain() {
     // The advisory check reads the database that the host shows a worker from
     // M1b (VAL-1a). Each check that is no component of the toolchain needs a
     // check tool, named by its subcommand (WS-7a).
@@ -150,7 +150,7 @@ fn the_workflow_runs_on_the_events_of_val_6_and_reads_the_contents_alone() {
 
 #[test]
 fn the_vm_requires_the_check_of_the_workflow_from_github_actions() {
-    // GitHub Actions is the App 15368 (VAL-8).
+    // The check runs of GitHub Actions carry the App id 15368.
     let text = config_text().expect("setup.sh writes the configuration from a here-document");
     let config =
         OperatorConfig::parse(text.as_bytes()).expect("the configuration of the VM is valid");

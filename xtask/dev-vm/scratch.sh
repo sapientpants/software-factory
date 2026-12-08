@@ -11,9 +11,9 @@
 # `push` commits the tracked files of xtask/dev-vm/scratch/ onto the default
 # branch of the scratch repository, which has no ruleset, as the operator, and
 # leaves every other file of that branch as it is. Its files include the CI
-# workflow, so the operator's `gh` login needs the scope `workflow`. `labels` creates each label
-# of xtask/dev-vm/labels.tsv, or sets the colour and the description of one
-# that is there. The labels are the operator's inputs to the factory, so the
+# workflow, so the operator's `gh` login needs the scope `workflow`. `labels`
+# creates each label of xtask/dev-vm/labels.tsv, or sets the colour and the
+# description of one that is there. The labels are the operator's inputs to the factory, so the
 # operator runs it on their own instruction (D-21, GH-3a). `check` exits with
 # 0 only where every line it prints says `ok`. `verify` clones the default
 # branch in the development VM, without a credential, and runs the verify

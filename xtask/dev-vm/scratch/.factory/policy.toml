@@ -4,7 +4,8 @@
 # dependency, so no setup command runs. `cargo deny` is a check tool so that an
 # implementer session can run it on the advisory database that the host shows
 # it (VAL-1a); like the factory repository's, the verify list leaves it out,
-# and CI runs it (BOOT-6).
+# and CI runs it (BOOT-6). The required check, the job `check` of
+# .github/workflows/ci.yml, is operator configuration (VAL-8).
 schema_version = 1
 ecosystem = "rust"
 
@@ -22,11 +23,6 @@ commands = [
 [tools]
 cargo-deny = "0.22.1"
 cargo-nextest = "0.9.152"
-
-# The required check is operator configuration (VAL-8), the job `check` of
-# .github/workflows/ci.yml. The wait is the default of 8.2.
-[ci]
-timeout_secs = 3600
 
 [merge]
 strategy = "human"

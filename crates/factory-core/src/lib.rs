@@ -3,6 +3,7 @@
 pub mod base_tree;
 pub mod check_tool;
 pub mod ci;
+pub mod codeowners;
 pub mod config;
 pub mod ecosystem;
 pub mod enforcement;

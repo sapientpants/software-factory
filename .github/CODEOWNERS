@@ -1,0 +1,53 @@
+# The entries of SPEC VAL-3a: one for each protected path, with the operator
+# as its owner, written at the onboarding of this repository (BOOT-6). They
+# are the last lines of the file, and no other line may stand among them
+# (D-37): a later line decides the owner of a path. A pattern without a
+# leading `/` is written with `**/` before it. A change to the three lists
+# changes these lines in the same pull request, and a test of `factory-core`
+# compares them.
+#
+# The built-in list of 11.3 with the names of VAL-5j for the `rust` ecosystem,
+# then the instruction directories and `protected_extra` of the policy.
+**/.factory/** @sapientpants
+**/AGENTS.md @sapientpants
+**/CLAUDE.md @sapientpants
+**/CLAUDE.local.md @sapientpants
+**/.claude/** @sapientpants
+**/.mcp.json @sapientpants
+**/.github/** @sapientpants
+**/CODEOWNERS @sapientpants
+**/.gitattributes @sapientpants
+**/.gitignore @sapientpants
+**/docs/specs/** @sapientpants
+**/deny.toml @sapientpants
+**/clippy.toml @sapientpants
+**/rust-toolchain.toml @sapientpants
+**/.cargo/** @sapientpants
+**/.clippy.toml @sapientpants
+**/rust-toolchain @sapientpants
+**/.deny.toml @sapientpants
+**/deny.exceptions.toml @sapientpants
+**/.deny.exceptions.toml @sapientpants
+**/rustfmt.toml @sapientpants
+**/.rustfmt.toml @sapientpants
+**/nextest.toml @sapientpants
+/GLOSSARY.md @sapientpants
+**/SPEC.md @sapientpants
+**/GLOSSARY.md @sapientpants
+**/docs/research/** @sapientpants
+**/crates/** @sapientpants
+**/xtask/** @sapientpants
+**/.githooks/** @sapientpants
+**/Cargo.toml @sapientpants
+**/mise.toml @sapientpants
+**/docs/agents/** @sapientpants
+**/lima.yaml @sapientpants
+/.* @sapientpants
+/.*/** @sapientpants
+**/mise.*.toml @sapientpants
+**/mise/** @sapientpants
+**/typos.toml @sapientpants
+**/_typos.toml @sapientpants
+**/pyproject.toml @sapientpants
+**/.ignore @sapientpants
+**/dist-workspace.toml @sapientpants

@@ -365,15 +365,17 @@ fn a_file_that_a_tool_reads_beside_its_own_is_known_by_its_path() {
 
 /// The files of the `factory-*` crates that may name a Cargo file or a cargo
 /// command (SPEC 9.5): the two of the `rust` implementation of `Ecosystem`,
-/// the tests of the matcher of path patterns, whose tables hold examples
-/// of VAL-5b and VAL-5d and pairs of probe P-29 that name Cargo files, and
-/// the tests of the form of a path, whose table holds the examples of GH-5c,
-/// a link at `.cargo` among them, the tests of the integrity rules,
-/// whose tables hold the examples of VAL-5e, VAL-5f and VAL-3b, and the
-/// sandbox test that runs `cargo deny` in an instance that is shown the
-/// host's advisory database (VAL-1a).
+/// the tests of the matcher of path patterns, whose tables hold examples of
+/// VAL-5b and VAL-5d and pairs of probe P-29 that name Cargo files, the
+/// tests of the form of a path, whose table holds the examples of GH-5c, a
+/// link at `.cargo` among them, the tests of the integrity rules, whose tables hold the examples of
+/// VAL-5e, VAL-5f and VAL-3b, the tests of the `CODEOWNERS` entries, whose
+/// table holds those of the built-in list of that implementation (VAL-3a),
+/// and the sandbox test that runs `cargo deny` in an instance that is shown
+/// the host's advisory database (VAL-1a).
 const LEFT_OUT: &[&str] = &[
     "crates/factory-core/src/ecosystem/rust.rs",
+    "crates/factory-core/tests/codeowners.rs",
     "crates/factory-core/tests/ecosystem_rust.rs",
     "crates/factory-core/tests/integrity.rs",
     "crates/factory-core/tests/path_form.rs",
@@ -476,4 +478,125 @@ fn a_cargo_name_is_found_as_a_word_in_any_letter_case() {
     ] {
         assert_eq!(cargo_name_in(text), None, "{text}");
     }
+}
+
+/// The repository's policy, written at its onboarding (SPEC BOOT-6), as TOML.
+fn policy() -> toml::Table {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../.factory/policy.toml");
+    let text = std::fs::read_to_string(path).expect("read .factory/policy.toml");
+    text.parse().expect("the policy is TOML")
+}
+
+/// The strings of the list at `table.key` of the policy.
+fn list<'a>(policy: &'a toml::Table, table: &str, key: &str) -> Vec<&'a str> {
+    policy[table][key]
+        .as_array()
+        .unwrap_or_else(|| panic!("the policy has a list `{table}.{key}`"))
+        .iter()
+        .map(|value| value.as_str().expect("a string"))
+        .collect()
+}
+
+/// The paths of the table of BOOT-4, from `SPEC.md`: the code spans of the
+/// first column of each row.
+fn paths_of_boot_4() -> Vec<String> {
+    let spec = Path::new(env!("CARGO_MANIFEST_DIR")).join("../SPEC.md");
+    let text = std::fs::read_to_string(spec).expect("read SPEC.md");
+    let (_, rest) = text
+        .split_once("- **BOOT-4.**")
+        .expect("SPEC.md holds BOOT-4");
+    let (_, table) = rest
+        .split_once("| Paths | What they hold |")
+        .expect("BOOT-4 holds its table");
+    let mut paths = Vec::new();
+    for row in table
+        .lines()
+        .skip(2)
+        .map(str::trim)
+        .take_while(|line| line.starts_with('|'))
+    {
+        let cell = row.split('|').nth(1).expect("a first column");
+        paths.extend(cell.split('`').skip(1).step_by(2).map(str::to_owned));
+    }
+    paths
+}
+
+#[test]
+fn the_policy_protects_every_path_of_boot_4() {
+    let policy = policy();
+    let protected = list(&policy, "paths", "protected_extra");
+    let paths = paths_of_boot_4();
+    assert!(
+        paths.len() > 10,
+        "the table of BOOT-4 was not read: {paths:?}"
+    );
+    let missing: Vec<&String> = paths
+        .iter()
+        .filter(|path| !protected.contains(&path.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "`[paths] protected_extra` of .factory/policy.toml lacks paths of SPEC BOOT-4: {missing:?}"
+    );
+}
+
+#[test]
+fn each_verify_command_of_the_policy_is_a_step_of_the_check_command() {
+    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .arg("steps")
+        .output()
+        .expect("run xtask steps");
+    assert!(output.status.success(), "{output:?}");
+    let steps = String::from_utf8(output.stdout).expect("the steps are UTF-8");
+    let steps: Vec<&str> = steps.lines().collect();
+    let policy = policy();
+    let verify = list(&policy, "verify", "commands");
+    assert!(!verify.is_empty());
+    for command in verify {
+        assert!(
+            steps.contains(&command),
+            "the verify command `{command}` is no step of `cargo xtask check` (SPEC DEV-2): {steps:?}"
+        );
+    }
+}
+
+/// The check tools that `mise.toml` pins: every tool of its `[tools]` but the
+/// toolchain, each under the name of its program, with its version. A name
+/// that names a backend, `github:Boshen/cargo-shear` for one, is the last
+/// part of it.
+fn pinned_check_tools() -> BTreeMap<String, String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../mise.toml");
+    let text = std::fs::read_to_string(path).expect("read mise.toml");
+    let mise: toml::Table = text.parse().expect("mise.toml is TOML");
+    mise["tools"]
+        .as_table()
+        .expect("mise.toml has [tools]")
+        .iter()
+        .filter(|(name, _)| name.as_str() != "rust")
+        .map(|(name, version)| {
+            let program = name.rsplit([':', '/']).next().unwrap_or(name);
+            let version = version.as_str().expect("a version");
+            (program.to_owned(), version.to_owned())
+        })
+        .collect()
+}
+
+#[test]
+fn the_policy_names_the_check_tools_that_mise_pins_at_their_versions() {
+    let policy = policy();
+    let tools: BTreeMap<String, String> = policy["tools"]
+        .as_table()
+        .expect("the policy has [tools]")
+        .iter()
+        .map(|(name, version)| {
+            let version = version.as_str().expect("a version");
+            (name.clone(), version.to_owned())
+        })
+        .collect();
+    let pinned = pinned_check_tools();
+    assert!(pinned.contains_key("cargo-shear"), "{pinned:?}");
+    assert_eq!(
+        tools, pinned,
+        "`[tools]` of .factory/policy.toml is not the check tools of mise.toml (SPEC DEV-2)"
+    );
 }

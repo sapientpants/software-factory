@@ -144,6 +144,13 @@ impl Error {
             Self::Exhausted { failure, .. } => *failure,
         }
     }
+
+    /// Whether GitHub answered `404 Not Found`: for an object that the
+    /// installation does not see, as for one that is none.
+    #[must_use]
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::Status { status, .. } if *status == StatusCode::NOT_FOUND)
+    }
 }
 
 /// The exponential backoff of GH-14 and its attempts.

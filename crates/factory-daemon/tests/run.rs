@@ -1788,6 +1788,67 @@ async fn a_triage_label_cancels_the_run_and_the_next_claim_takes_its_ref() {
     }
 }
 
+/// ORCH-9, D-63: a pull request that GitHub answers with `404 Not Found`
+/// passes the cancel, which leaves it as it is. A read of it that fails in
+/// another way fails the read, and the run is not cancelled.
+#[tokio::test]
+async fn a_cancel_passes_over_a_pull_request_that_is_not_found_alone() {
+    for refused in [None, Some(403)] {
+        let world = World::new(&format!("cancel-unread-{refused:?}"));
+        let number = world.approved("Title", BODY);
+        let mut row = world.claimed(number, &mut Rising(0)).await;
+        // A number that the fake holds no pull request under: a 404.
+        row.pull_request = Some(999);
+        world
+            .store()
+            .commit(
+                Transition::event(NewEvent {
+                    run: row.id,
+                    at: row.claimed_at,
+                    kind: "published".to_owned(),
+                    detail: "{}".to_owned(),
+                })
+                .with_run(RunWrite::Update(row.clone())),
+            )
+            .unwrap();
+        world.change(number, Change::Label("state:triage"));
+        if let Some(status) = refused {
+            world.fake.refuse_once(
+                "GET",
+                &format!("/repos/{SCRATCH}/pulls/999"),
+                &factory_testkit::fake_github::Refusal::new(status, &[], "Forbidden"),
+            );
+        }
+
+        let report = world.run_ids(number, &mut Rising(10)).await;
+
+        if refused.is_some() {
+            assert_eq!(report.exit_code(), std::process::ExitCode::FAILURE);
+            let text = report.text();
+            assert!(text.contains("pull request #999 cannot be read"), "{text}");
+            assert_eq!(world.row(row.id).status, RunStatus::Active);
+            continue;
+        }
+        let Outcome::Cancelled {
+            pull_request,
+            unreadable,
+            ..
+        } = &report.outcome
+        else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        assert_eq!((*pull_request, *unreadable), (None, Some(999)));
+        assert_eq!(world.row(row.id).status, RunStatus::Cancelled);
+        assert!(
+            !world
+                .fake
+                .requests()
+                .iter()
+                .any(|request| request.method == "PATCH" && request.path.contains("/pulls/")),
+        );
+    }
+}
+
 /// ORCH-9, 8.6, ORCH-11: a write of the cancel that GitHub refuses stops the
 /// run in its stage, which is not cancelled; the next `sf run` cancels it.
 /// Each write of the read is an effect after the last stage execution.

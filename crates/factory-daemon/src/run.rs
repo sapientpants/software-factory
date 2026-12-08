@@ -371,6 +371,9 @@ pub enum Outcome {
         cause: CancelCause,
         /// The pull request that the cancel closed, where the run had one.
         pull_request: Option<u64>,
+        /// The run's pull request where GitHub did not give it to the App,
+        /// which the cancel left as it is (ORCH-9, D-63).
+        unreadable: Option<u64>,
         /// The labels that the cancel took from the issue.
         removed: Vec<String>,
     },
@@ -906,6 +909,7 @@ impl Report {
                 stage,
                 cause,
                 pull_request,
+                unreadable,
                 removed,
             } => json!({
                 "outcome": "cancelled",
@@ -913,6 +917,7 @@ impl Report {
                 "stage": stage.name(),
                 "reason": cause.name(),
                 "pull_request": pull_request,
+                "unreadable": unreadable,
                 "removed": removed,
                 "text": "the run is cancelled (7.7, ORCH-9)",
             }),
@@ -1315,6 +1320,7 @@ pub(crate) fn outcome_text(target: &str, outcome: &Outcome) -> String {
             stage,
             cause,
             pull_request,
+            unreadable,
             removed,
         } => {
             let why = match cause {
@@ -1330,6 +1336,12 @@ pub(crate) fn outcome_text(target: &str, outcome: &Outcome) -> String {
             );
             if let Some(number) = pull_request {
                 let _ = writeln!(text, "  closed: pull request #{number}");
+            }
+            if let Some(number) = unreadable {
+                let _ = writeln!(
+                    text,
+                    "  left: pull request #{number}, which GitHub does not give the App"
+                );
             }
             for label in removed {
                 let _ = writeln!(text, "  removed: `{label}`");

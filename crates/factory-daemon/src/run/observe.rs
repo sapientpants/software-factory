@@ -5,8 +5,10 @@
 //!   body, in one query and none of the lists of GH-21: the title and the
 //!   body are the fields whose hash the claim recorded. The head
 //!   of the work branch. Where the row holds the number of its pull request,
-//!   that pull request with its reviews. No row of M1a reads a review; the
-//!   reviews go into the journal of a run that ends.
+//!   that pull request with its reviews. No row of 7.7 reads a review: the
+//!   reviews go into the journal of a run that ends, and to the run that
+//!   goes on in `human_review`, where a review that requests changes starts
+//!   a round (ORCH-10, ORCH-12).
 //! - **The rows.** The read gives the rows of 7.7 that it found true, as the
 //!   engine's [`Observation`]s, and [`engine::step`] evaluates them in the
 //!   order of that table on [`Event::Resume`]. A changed title or body is
@@ -191,6 +193,9 @@ pub(super) enum Settled {
         /// Whether the title or the body changed after the pull request
         /// was ready, which the status comment notes (ORCH-9).
         edited: bool,
+        /// The reviews of the pull request, the oldest first, which a run
+        /// in `human_review` reads for one that starts a round (ORCH-12).
+        reviews: Vec<Review>,
     },
 }
 
@@ -386,7 +391,10 @@ impl Settling<'_> {
         Ok(
             match stopped_outcome(&row, &now, stop, (&read, &observed, &claimed)) {
                 Some(outcome) => Settled::Ended(Box::new(outcome)),
-                None => Settled::GoesOn { edited: now.edited },
+                None => Settled::GoesOn {
+                    edited: now.edited,
+                    reviews: read.reviews,
+                },
             },
         )
     }
@@ -580,6 +588,7 @@ mod tests {
             hit: None,
             enforcement_mode: None,
             size_strikes: 0,
+            review: None,
             spend: Usage::default(),
         }
     }

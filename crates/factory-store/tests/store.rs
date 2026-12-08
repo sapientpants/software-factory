@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 
 use factory_core::enforcement::Mode;
 use factory_core::engine::{
-    ActivityId, ActivityOutcome, IssueKey, RepoId, Rounds, RunId, RunStatus, Sha, Stage, Timestamp,
+    ActivityId, ActivityOutcome, IssueKey, RepoId, ReviewId, Rounds, RunId, RunStatus, Sha, Stage,
+    Timestamp,
 };
 use factory_store::{
     ActivityEnd, ActivityState, ActivityWrite, Candidate, NewActivity, NewEvent, ProcessRecord,
@@ -63,7 +64,7 @@ fn opening_creates_the_four_tables_of_m1a_in_wal_mode() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
 }
 
 #[test]
@@ -111,6 +112,7 @@ fn claimed(id: u128) -> RunRow {
         hit: None,
         enforcement_mode: None,
         size_strikes: 0,
+        review: None,
         spend: Usage::default(),
     }
 }
@@ -730,11 +732,49 @@ fn a_store_of_version_2_gains_the_size_strikes_at_0() {
     drop(store);
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
-        db.execute_batch("ALTER TABLE runs DROP COLUMN size_strikes; PRAGMA user_version = 2;")
-            .unwrap();
+        db.execute_batch(
+            "ALTER TABLE runs DROP COLUMN review_id; ALTER TABLE runs DROP COLUMN size_strikes; \
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
     }
     let store = SqliteStore::open(scratch.path()).unwrap();
     assert_eq!(store.run(RunId(1)).unwrap().unwrap().size_strikes, 0);
+}
+
+/// The id of the review that last started a round is on the row (ORCH-6):
+/// none for a new row, and what an update wrote.
+#[test]
+fn the_review_of_a_row_reads_back() {
+    let scratch = Scratch::new("review");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    assert_eq!(store.run(RunId(1)).unwrap().unwrap().review, None);
+    let mut row = store.run(RunId(1)).unwrap().unwrap();
+    row.review = Some(ReviewId(4_000_000_001));
+    store
+        .commit(Transition::event(event(1, "review")).with_run(RunWrite::Update(row)))
+        .unwrap();
+    assert_eq!(
+        store.run(RunId(1)).unwrap().unwrap().review,
+        Some(ReviewId(4_000_000_001))
+    );
+}
+
+/// A store of version 3 gains the column with no review on any row.
+#[test]
+fn a_store_of_version_3_gains_the_review_as_none() {
+    let scratch = Scratch::new("review-migrate");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    drop(store);
+    {
+        let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
+        db.execute_batch("ALTER TABLE runs DROP COLUMN review_id; PRAGMA user_version = 3;")
+            .unwrap();
+    }
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    assert_eq!(store.run(RunId(1)).unwrap().unwrap().review, None);
 }
 
 #[test]
@@ -743,12 +783,12 @@ fn a_store_migrated_by_a_newer_release_is_refused() {
     drop(SqliteStore::open(scratch.path()).unwrap());
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
-        db.pragma_update(None, "user_version", 4).unwrap();
+        db.pragma_update(None, "user_version", 5).unwrap();
     }
 
     let error = SqliteStore::open(scratch.path()).unwrap_err();
     assert!(
-        matches!(error, StoreError::NewerSchema { found: 4, known: 3 }),
+        matches!(error, StoreError::NewerSchema { found: 5, known: 4 }),
         "{error:?}"
     );
 }

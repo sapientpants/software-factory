@@ -18,9 +18,14 @@
 //! has no call that ends a draft, so the mark is the GraphQL mutation
 //! `markPullRequestReadyForReview`, by the node id of the pull request.
 //!
+//! A review is read with its body and the kind and the id of its author,
+//! and its line comments by the review's id, so that the review of an
+//! authorised actor that requests changes becomes gate feedback (PR-1).
+//!
 //! The calls are `GET /repos/{o}/{r}/pulls` with `head` and `state`, `POST
 //! /repos/{o}/{r}/pulls`, `GET` and `PATCH /repos/{o}/{r}/pulls/{n}`, `GET
-//! /repos/{o}/{r}/pulls/{n}/reviews`, `GET` and `POST
+//! /repos/{o}/{r}/pulls/{n}/reviews`, `GET
+//! /repos/{o}/{r}/pulls/{n}/reviews/{id}/comments`, `GET` and `POST
 //! /repos/{o}/{r}/pulls/{n}/requested_reviewers` and the mutation, as
 //! GitHub documents them. No probe wrote or read a pull request.
 
@@ -30,6 +35,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use factory_core::engine::Sha;
+use factory_core::readiness::{Account, AccountKind};
 
 use crate::app::{App, Repository};
 use crate::gateway::{Error, Request};
@@ -71,6 +77,40 @@ pub struct Review {
     pub state: String,
     /// The head that it was submitted on.
     pub commit: Option<Sha>,
+    /// The kind of its author, where GitHub names one.
+    pub author_kind: Option<AccountKind>,
+    /// The id of its author in REST, where GitHub names one.
+    pub author_id: Option<u64>,
+    /// Its body, empty where it has none.
+    pub body: String,
+}
+
+impl Review {
+    /// Its author as an [`Account`], whose permission SEC-1 asks for where
+    /// it is a User.
+    #[must_use]
+    pub fn author(&self) -> Option<Account> {
+        Some(Account {
+            kind: self.author_kind?,
+            login: self.login.clone()?,
+            id: self.author_id,
+        })
+    }
+}
+
+/// A line comment of a review (PR-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewComment {
+    /// Its id in REST.
+    pub id: u64,
+    /// Its author, where GitHub names one.
+    pub author: Option<Account>,
+    /// The path that it is on.
+    pub path: String,
+    /// Its line in the current diff, `None` where it is on no line of it.
+    pub line: Option<u64>,
+    /// Its text.
+    pub body: String,
 }
 
 /// The answer of `GET /repos/{o}/{r}/pulls/{n}`.
@@ -110,11 +150,46 @@ struct RestReview {
     user: Option<User>,
     state: String,
     commit_id: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+/// A line comment of a review as REST gives it.
+#[derive(Deserialize)]
+struct RestComment {
+    id: u64,
+    user: Option<User>,
+    path: String,
+    line: Option<u64>,
+    #[serde(default)]
+    body: String,
 }
 
 #[derive(Deserialize)]
 struct User {
     login: String,
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+}
+
+impl User {
+    fn kind(&self) -> AccountKind {
+        match self.kind.as_deref() {
+            Some("User") => AccountKind::User,
+            Some("Bot") => AccountKind::Bot,
+            _ => AccountKind::Other,
+        }
+    }
+
+    fn account(self) -> Account {
+        Account {
+            kind: self.kind(),
+            id: self.id,
+            login: self.login,
+        }
+    }
 }
 
 impl App {
@@ -229,9 +304,42 @@ impl App {
             .into_iter()
             .map(|review| Review {
                 id: review.id,
+                author_kind: review.user.as_ref().map(User::kind),
+                author_id: review.user.as_ref().and_then(|user| user.id),
                 login: review.user.map(|user| user.login),
                 state: review.state,
                 commit: review.commit_id.map(Sha),
+                body: review.body.unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    /// The line comments of the review `review` of the pull request
+    /// `number`, in the order that GitHub gives them.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::token`].
+    pub async fn review_comments(
+        &self,
+        repository: &Repository,
+        number: u64,
+        review: u64,
+    ) -> Result<Vec<ReviewComment>, Error> {
+        let comments: Vec<RestComment> = self
+            .list(
+                repository,
+                &format!("pulls/{number}/reviews/{review}/comments"),
+            )
+            .await?;
+        Ok(comments
+            .into_iter()
+            .map(|comment| ReviewComment {
+                id: comment.id,
+                author: comment.user.map(User::account),
+                path: comment.path,
+                line: comment.line,
+                body: comment.body,
             })
             .collect())
     }

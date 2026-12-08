@@ -2,7 +2,8 @@
 //! publish (9.4), of the read and the cancel of ORCH-9 and of `ready`
 //! (7.3): `GET /repos/{o}/{r}/pulls` with `head` and `state`, `POST
 //! /repos/{o}/{r}/pulls`, `GET` and `PATCH /repos/{o}/{r}/pulls/{n}`, `GET
-//! /repos/{o}/{r}/pulls/{n}/reviews`, `GET` and `POST
+//! /repos/{o}/{r}/pulls/{n}/reviews`, `GET
+//! /repos/{o}/{r}/pulls/{n}/reviews/{id}/comments`, `GET` and `POST
 //! /repos/{o}/{r}/pulls/{n}/requested_reviewers`, and the GraphQL mutation
 //! `markPullRequestReadyForReview` by the node id of a pull request. No
 //! probe wrote or read a pull request, so none of the answers was observed.
@@ -41,6 +42,39 @@ pub struct Review {
     pub state: String,
     /// The head that it was submitted on.
     pub commit: String,
+    pub body: String,
+    /// Its line comments, each with its id.
+    pub comments: Vec<(u64, StoredComment)>,
+}
+
+/// A line comment of a review, as the fake keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredComment {
+    pub user: Actor,
+    pub path: String,
+    pub line: Option<u64>,
+    pub body: String,
+}
+
+/// A review that a test submits with a body and line comments (PR-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Submitted<'a> {
+    pub user: &'a Actor,
+    /// `APPROVED`, `CHANGES_REQUESTED` or `COMMENTED`.
+    pub state: &'a str,
+    pub body: &'a str,
+    pub comments: &'a [LineComment<'a>],
+}
+
+/// A line comment of a [`Submitted`] review. Its author can be another
+/// account than the review's, as a reply in its thread is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LineComment<'a> {
+    pub user: &'a Actor,
+    pub path: &'a str,
+    /// Its line in the current diff; `None` for one on no line of it.
+    pub line: Option<u64>,
+    pub body: &'a str,
 }
 
 /// A pull request that the fake holds.
@@ -211,11 +245,46 @@ pub(super) fn reviews(repository: &Repository, number: &str) -> (StatusCode, Val
                 "user": review.user.rest(),
                 "state": review.state,
                 "commit_id": review.commit,
-                "body": "",
+                "body": review.body,
             })
         })
         .collect();
     (StatusCode::OK, reviews)
+}
+
+/// `GET /repos/{o}/{r}/pulls/{n}/reviews/{id}/comments`: the line comments
+/// of the review, in the order submitted, as GitHub documents it; `404 Not
+/// Found` for a pull request or a review that is none.
+pub(super) fn review_comments(
+    repository: &Repository,
+    number: &str,
+    review: &str,
+) -> (StatusCode, Value) {
+    let found = number
+        .parse::<u64>()
+        .ok()
+        .and_then(|number| repository.pulls.get(&number))
+        .zip(review.parse::<u64>().ok())
+        .and_then(|(pull, id)| pull.reviews.iter().find(|review| review.id == id));
+    let Some(review) = found else {
+        return error(StatusCode::NOT_FOUND, "Not Found");
+    };
+    let comments = review
+        .comments
+        .iter()
+        .map(|(id, comment)| {
+            json!({
+                "id": id,
+                "pull_request_review_id": review.id,
+                "user": comment.user.rest(),
+                "path": comment.path,
+                "line": comment.line,
+                "commit_id": review.commit,
+                "body": comment.body,
+            })
+        })
+        .collect();
+    (StatusCode::OK, comments)
 }
 
 /// What a test does to a pull request as a human.
@@ -231,17 +300,21 @@ pub enum PullChange<'a> {
     /// Closes it without a merge.
     Close,
     /// Submits a review of this actor, in this state as GitHub spells it,
-    /// on the head of its branch.
+    /// on the head of its branch, with no body and no line comment.
     Review(&'a Actor, &'a str),
+    /// Submits a review with its body and its line comments, on the head of
+    /// its branch.
+    Submit(Submitted<'a>),
 }
 
 /// Makes `change` to the pull request `number` of `repository`; a review
-/// takes the id `id`. The issues that a merge closes are given back.
+/// takes the id `id`, and its line comments the ids `comment_ids`, in
+/// order. The issues that a merge closes are given back.
 pub(super) fn change(
     repository: &mut Repository,
     number: u64,
     change: PullChange<'_>,
-    id: u64,
+    (id, comment_ids): (u64, &[u64]),
 ) -> Vec<u64> {
     let default = repository.git.default_branch().to_owned();
     let Some(head) = repository
@@ -278,8 +351,65 @@ pub(super) fn change(
                 user: user.clone(),
                 state: state.to_owned(),
                 commit: head.unwrap_or_default(),
+                body: String::new(),
+                comments: Vec::new(),
             });
             Vec::new()
+        }
+        PullChange::Submit(submitted) => {
+            pull.requested
+                .retain(|login| *login != submitted.user.rest_login());
+            let comments = comment_ids
+                .iter()
+                .zip(submitted.comments)
+                .map(|(id, comment)| {
+                    (
+                        *id,
+                        StoredComment {
+                            user: comment.user.clone(),
+                            path: comment.path.to_owned(),
+                            line: comment.line,
+                            body: comment.body.to_owned(),
+                        },
+                    )
+                })
+                .collect();
+            pull.reviews.push(Review {
+                id,
+                user: submitted.user.clone(),
+                state: submitted.state.to_owned(),
+                commit: head.unwrap_or_default(),
+                body: submitted.body.to_owned(),
+                comments,
+            });
+            Vec::new()
+        }
+    }
+}
+
+/// Edits the review `review` of the pull request `number`, as its author
+/// does on GitHub: its body where `body` names one, and the text of each
+/// line comment that `comments` names by its index.
+pub(super) fn edit_review(
+    repository: &mut Repository,
+    number: u64,
+    review: u64,
+    body: Option<&str>,
+    comments: &[(usize, &str)],
+) {
+    let Some(found) = repository
+        .pulls
+        .get_mut(&number)
+        .and_then(|pull| pull.reviews.iter_mut().find(|found| found.id == review))
+    else {
+        return;
+    };
+    if let Some(body) = body {
+        body.clone_into(&mut found.body);
+    }
+    for (index, text) in comments {
+        if let Some((_, comment)) = found.comments.get_mut(*index) {
+            (*text).clone_into(&mut comment.body);
         }
     }
 }

@@ -2,7 +2,8 @@
 //! implementer session (SPEC 10.4, AG-10, ORCH-10, BUD-7, VAL-9).
 
 use factory_core::implementer::{
-    CheckFeedback, Deadline, Exit, Feedback, GateFeedback, Limit, Split,
+    CheckFeedback, Deadline, Exit, Feedback, GateFeedback, Limit, LineComment, ReviewFeedback,
+    Split,
 };
 
 fn output(lines: usize) -> String {
@@ -283,4 +284,48 @@ fn an_integrity_fail_names_each_rule_that_failed_with_its_paths() {
     );
     assert!(text.find("workflow") < text.find("deny list"), "{text}");
     assert!(!text.contains("cut short"), "{text}");
+}
+
+/// PR-1, ORCH-10: a review that requests changes gives the head, the
+/// review and its author, its body and each line comment with its path, its
+/// line and its author, each text fenced so that none closes its block.
+#[test]
+fn review_feedback_gives_the_body_and_each_line_comment() {
+    let review = ReviewFeedback::new(
+        (77, "operator", "c0ffee"),
+        "Please rename `x`.\n```\nnot a fence end\n",
+        vec![
+            LineComment {
+                author: "operator".to_owned(),
+                path: "src/lib.rs".to_owned(),
+                line: Some(12),
+                body: "Too long.".to_owned(),
+            },
+            LineComment {
+                author: "operator".to_owned(),
+                path: "README.md".to_owned(),
+                line: None,
+                body: "Outdated.".to_owned(),
+            },
+        ],
+    );
+    let text = Feedback::Review(review).render();
+    for part in [
+        "on the head that was published, `c0ffee`: the review 77 of `operator`",
+        "same branch",
+        "````text\nPlease rename `x`.\n```\nnot a fence end\n````\n",
+        "`src/lib.rs`, line 12, by `operator`:",
+        "Too long.",
+        "`README.md`, on no line of the current diff, by `operator`:",
+        "Outdated.",
+    ] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+}
+
+#[test]
+fn review_feedback_without_a_body_or_comments_says_so() {
+    let text = Feedback::Review(ReviewFeedback::new((1, "op", "abc"), "", Vec::new())).render();
+    assert!(text.contains("The review has no body."), "{text}");
+    assert!(text.contains("no line comments"), "{text}");
 }

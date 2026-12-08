@@ -25,7 +25,8 @@ use std::path::PathBuf;
 
 use factory_core::enforcement::Mode;
 use factory_core::engine::{
-    ActivityId, ActivityOutcome, IssueKey, Rounds, RunId, RunStatus, Sha, Stage, Timestamp,
+    ActivityId, ActivityOutcome, IssueKey, ReviewId, Rounds, RunId, RunStatus, Sha, Stage,
+    Timestamp,
 };
 
 pub use factory_core::usage::{SpendKind, Usage};
@@ -103,6 +104,9 @@ pub struct RunRow {
     /// How many times the size budget has failed the run (11.3, ORCH-10):
     /// it moves in the transaction of a return that it failed.
     pub size_strikes: u32,
+    /// The id of the review that last started a round (ORCH-6, ORCH-10): a
+    /// review whose id the row holds starts no second one.
+    pub review: Option<ReviewId>,
     /// The sums of the run's `spend` rows (ORCH-6). The store keeps them: a
     /// row that is inserted or updated has its sums left as the store holds
     /// them, and a new row starts at zero.

@@ -54,7 +54,9 @@ give() {
 
 # The operator configuration of the VM, from the example of SPEC 16.4. The App
 # is the scratch App (docs/research/17-scratch-app.md). The toolchains
-# directory and the tools directory are those that `tools` fills.
+# directory and the tools directory are those that `tools` fills. The required
+# check is the job `check` of the scratch repository's CI workflow (VAL-8), from
+# GitHub Actions, whose check runs carry the App id 15368.
 config() {
   cat <<'TOML'
 schema_version = 1
@@ -87,6 +89,7 @@ cache_write_1h = 8.00
 
 [[repository]]
 name = "sapientpants/sf-scratch"
+required_checks = [{ name = "check", app_id = 15368 }]
 TOML
 }
 
@@ -179,11 +182,13 @@ case "${1:-}" in
         from=$HOME/.local/share/mise/installs/$name/$version
         test -d "$from" || { echo "$from is not there: mise installed no $name $version" >&2; exit 1; }
         sudo install -d -o root -g root -m 0755 "/srv/tools/$name" "/srv/tools/$name/.$version" "/srv/tools/$name/.$version/bin"
-        find "$from" -maxdepth 1 -type f -perm -u+x -exec sudo install -o root -g root -m 0755 {} "/srv/tools/$name/.$version/bin/" \;
+        # mise keeps some binaries one directory down, as cargo-deny in the
+        # directory of its release archive.
+        find "$from" -maxdepth 2 -type f -perm -u+x -exec sudo install -o root -g root -m 0755 {} "/srv/tools/$name/.$version/bin/" \;
         # WS-7a: a tool is present where its bin holds an executable file.
         test -n "$(ls "/srv/tools/$name/.$version/bin")" || {
           sudo rm -rf "/srv/tools/$name/.$version"
-          echo "$from holds no executable file at its top" >&2
+          echo "$from holds no executable file at its top or one directory down" >&2
           exit 1
         }
         sudo mv "/srv/tools/$name/.$version" "$to"

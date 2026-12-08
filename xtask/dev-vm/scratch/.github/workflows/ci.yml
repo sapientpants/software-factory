@@ -1,0 +1,107 @@
+# The CI workflow of the scratch repository, whose one check the operator
+# configuration of the development VM requires by name (SPEC VAL-8): the job
+# `check`, from GitHub Actions. A change that renames the job changes that
+# configuration with it (xtask/dev-vm/setup.sh). It runs every check that
+# AGENTS.md lists, after a fetch, in a network namespace without network
+# access (VAL-6).
+
+name: CI
+
+# VAL-6: these three events and nothing else.
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main]
+
+# VAL-6: read the contents and nothing more. The workflow uses no secret.
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rustup installs the toolchain that rust-toolchain.toml names, with the
+      # components that the file lists.
+      - name: Install the toolchain
+        run: rustup toolchain install
+
+      # The check tools at the versions of .factory/policy.toml, each checked
+      # against the hash of its archive.
+      - name: Install the check tools
+        run: |
+          set -eu
+          bin=${CARGO_HOME:-$HOME/.cargo}/bin
+          get() {
+            curl --fail --silent --show-error --location --output "$RUNNER_TEMP/$1" "$2"
+            echo "$3  $RUNNER_TEMP/$1" | sha256sum --check --strict
+          }
+          get nextest.tar.gz https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz \
+            d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$bin" cargo-nextest
+          get deny.tar.gz https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.1/cargo-deny-0.22.1-x86_64-unknown-linux-musl.tar.gz \
+            13f7e825e9cb811c2f8de63f29b0f45851dfb53004029f0f2501af524728364d
+          tar -xzf "$RUNNER_TEMP/deny.tar.gz" -C "$bin" --strip-components=1 cargo-deny-0.22.1-x86_64-unknown-linux-musl/cargo-deny
+          cargo nextest --version
+          cargo deny --version
+
+      # Everything the checks read from the network, while the job still has
+      # it: the dependencies, of which the crate has none, and the advisory
+      # database.
+      - name: Fetch
+        run: |
+          cargo fetch --locked
+          cargo deny fetch db
+
+      # A network namespace that holds only `lo`, entered as the runner's user,
+      # as the factory repository's CI enters it (DEV-6).
+      - name: Create a network namespace without network access
+        run: |
+          sudo ip netns add offline
+          sudo ip netns exec offline ip link set lo up
+          cat > "$RUNNER_TEMP/offline" <<EOF
+          #!/bin/sh
+          exec sudo ip netns exec offline \\
+            setpriv --reuid=$(id -u) --regid=$(id -g) --init-groups -- \\
+            env -i \\
+              HOME="$HOME" USER="$USER" PATH="$PATH" \\
+              CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \\
+              RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \\
+              CARGO_TERM_COLOR=always \\
+              "\$@"
+          EOF
+          chmod +x "$RUNNER_TEMP/offline"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Show that the namespace reaches no host outside it
+        run: |
+          set -u
+          links=$(offline ip -o link show | cut -d: -f2 | tr -d ' ')
+          echo "interfaces in the namespace: $links"
+          test "$links" = lo
+          for url in https://github.com https://1.1.1.1; do
+            if offline curl --silent --show-error --max-time 10 --output /dev/null "$url"; then
+              echo "::error::the namespace reached $url"
+              exit 1
+            fi
+            echo "$url: not reached, as it must not be"
+          done
+
+      # The checks of AGENTS.md, in its order.
+      - name: cargo fmt
+        run: offline cargo fmt --all --check
+      - name: cargo clippy
+        run: offline cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: cargo nextest
+        run: offline cargo nextest run --workspace --locked
+      - name: doc tests
+        run: offline cargo test --doc --workspace --locked
+      - name: cargo deny
+        run: offline cargo deny --locked --offline check advisories

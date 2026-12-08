@@ -1,8 +1,11 @@
 # The policy of the scratch repository, the first that `sf` reads (SPEC
-# BOOT-6). It holds what the one real issue of M1a needs, and its verify
-# commands need nothing that M1a does not show a worker: no setup command
-# runs, the crate has no dependency, and no command reads the advisory
-# database, which a worker is shown from M1b (VAL-1a).
+# BOOT-6). It holds what the pipeline of M1b reads on this repository. The
+# verify commands need nothing that a worker is not shown: the crate has no
+# dependency, so no setup command runs. `cargo deny` is a check tool so that an
+# implementer session can run it on the advisory database that the host shows
+# it (VAL-1a); like the factory repository's, the verify list leaves it out,
+# and CI runs it (BOOT-6). The required check, the job `check` of
+# .github/workflows/ci.yml, is operator configuration (VAL-8).
 schema_version = 1
 ecosystem = "rust"
 
@@ -18,6 +21,7 @@ commands = [
 ]
 
 [tools]
+cargo-deny = "0.22.1"
 cargo-nextest = "0.9.152"
 
 [merge]

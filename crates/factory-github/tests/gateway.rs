@@ -8,7 +8,7 @@
 )]
 
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use factory_github::gateway::{
     self, API_VERSION, Auth, Backoff, Error, Failure, Gateway, Request, SECONDARY_WAIT,
@@ -134,11 +134,14 @@ fn the_backoff_is_capped_at_five_minutes() {
 #[tokio::test]
 async fn a_primary_rate_limit_waits_until_its_reset() {
     let server = MockServer::start().await;
-    let reset = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 1_800;
+    let (gateway, timer) = gateway(&server, 0.0);
+    // The gateway reads the fake's wall clock, which stands still until the
+    // first sleep: the wait is known to the nanosecond (GH-14).
+    let wall = {
+        use factory_github::timer::Timer as _;
+        timer.wall()
+    };
+    let reset = wall.duration_since(UNIX_EPOCH).unwrap().as_secs() + 1_800;
     first(
         &server,
         1,
@@ -149,12 +152,9 @@ async fn a_primary_rate_limit_waits_until_its_reset() {
     )
     .await;
     then_ok(&server).await;
-    let (gateway, timer) = gateway(&server, 0.0);
     assert_eq!(gateway.send(&read("/x")).await.unwrap().status, 200);
-    let sleeps = timer.sleeps();
-    assert_eq!(sleeps.len(), 1);
-    // The fake's wall clock started a moment before `reset` was read.
-    assert!((1_799..=1_801).contains(&sleeps[0].as_secs()), "{sleeps:?}");
+    let until = UNIX_EPOCH + Duration::from_secs(reset);
+    assert_eq!(timer.sleeps(), [until.duration_since(wall).unwrap()]);
 }
 
 #[tokio::test]

@@ -1,8 +1,9 @@
-//! What the scratch repository is given for the one real issue of M1a (SPEC
+//! What the scratch repository is given for the runs of M1a and M1b (SPEC
 //! BOOT-6), held to the parsers of this crate: the policy that `sf` reads
-//! there first, its `AGENTS.md` (AG-2b), the operator configuration that
-//! `xtask/dev-vm/setup.sh` writes in the development VM (16.4, DEV-4), and the
-//! labels of 5.2 that `xtask/dev-vm/scratch.sh` creates there (GH-3a).
+//! there, its `AGENTS.md` (AG-2b), its CI workflow, whose check the operator
+//! configuration that `xtask/dev-vm/setup.sh` writes in the development VM
+//! requires (16.4, DEV-4, VAL-8), and the labels of 5.2 that
+//! `xtask/dev-vm/scratch.sh` creates there (GH-3a).
 
 use factory_core::config::OperatorConfig;
 use factory_core::instructions::FILE_CAP;
@@ -12,6 +13,7 @@ use factory_core::policy::{MergeStrategy, Policy, PolicyError};
 const POLICY: &str = include_str!("../../../xtask/dev-vm/scratch/.factory/policy.toml");
 const AGENTS_MD: &[u8] = include_bytes!("../../../xtask/dev-vm/scratch/AGENTS.md");
 const SETUP: &str = include_str!("../../../xtask/dev-vm/setup.sh");
+const WORKFLOW: &str = include_str!("../../../xtask/dev-vm/scratch/.github/workflows/ci.yml");
 const LABEL_ROWS: &str = include_str!("../../../xtask/dev-vm/labels.tsv");
 const PINS: &str = include_str!("../../../mise.toml");
 
@@ -38,19 +40,132 @@ fn the_policy_parses_and_names_a_model_for_the_implementer() {
     assert_eq!(policy.merge.strategy, MergeStrategy::Human);
 }
 
+/// The commands of the one `sh` block of `AGENTS.md`, in its order.
+fn checks_of_agents_md() -> Option<Vec<&'static str>> {
+    let text = std::str::from_utf8(AGENTS_MD).ok()?;
+    let (_, rest) = text.split_once("```sh\n")?;
+    let (block, _) = rest.split_once("```")?;
+    Some(
+        block
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect(),
+    )
+}
+
+/// The `name` of each job of the workflow: the check-run names that GitHub
+/// gives its check runs.
+fn job_names() -> Option<Vec<&'static str>> {
+    let (_, jobs) = WORKFLOW.split_once("\njobs:\n")?;
+    Some(
+        jobs.lines()
+            .filter_map(|line| line.strip_prefix("    name: "))
+            .collect(),
+    )
+}
+
 #[test]
-fn no_command_of_the_policy_needs_what_m1a_does_not_show_a_worker() {
+fn no_command_of_the_policy_needs_the_registry() {
+    // The crate has no dependency, so no setup command runs.
     let policy = policy().expect("the scratch policy is valid");
-    // The advisory database is shown from M1b (VAL-1a), and no setup command
-    // runs, so nothing needs the registry.
     assert!(
         policy.setup.commands.is_empty(),
         "{:?}",
         policy.setup.commands
     );
-    for command in &policy.verify.commands {
-        assert!(!command.contains("deny"), "{command}");
+}
+
+#[test]
+fn verify_runs_the_first_checks_of_agents_md_and_ci_runs_them_all() {
+    let policy = policy().expect("the scratch policy is valid");
+    let checks = checks_of_agents_md().expect("AGENTS.md lists its checks");
+    let verify: Vec<&str> = policy.verify.commands.iter().map(String::as_str).collect();
+    assert_eq!(verify, checks[..verify.len()]);
+    // CI runs each command in the namespace without network access.
+    for check in &checks {
+        assert!(
+            WORKFLOW
+                .lines()
+                .any(|line| line.trim() == format!("run: offline {check}")),
+            "the workflow does not run `{check}`"
+        );
     }
+}
+
+#[test]
+fn an_implementer_can_run_each_check_that_agents_md_lists() {
+    // The advisory check reads the database that the host shows a worker from
+    // M1b (VAL-1a). Each check that is no component of the toolchain needs a
+    // check tool, named by its subcommand (WS-7a).
+    let policy = policy().expect("the scratch policy is valid");
+    for check in checks_of_agents_md().expect("AGENTS.md lists its checks") {
+        let subcommand = check.split_whitespace().nth(1).unwrap_or_default();
+        if ["fmt", "clippy", "test"].contains(&subcommand) {
+            continue;
+        }
+        assert!(
+            policy
+                .tools
+                .iter()
+                .any(|tool| tool.name().ends_with(&format!("-{subcommand}"))),
+            "the policy names no check tool for `{check}`"
+        );
+    }
+}
+
+#[test]
+fn ci_installs_each_check_tool_at_the_version_of_the_policy() {
+    let policy = policy().expect("the scratch policy is valid");
+    for tool in &policy.tools {
+        let archive = format!("/{}-{}-", tool.name(), tool.version());
+        assert!(
+            WORKFLOW.contains(&archive),
+            "the workflow downloads no archive of {} {}",
+            tool.name(),
+            tool.version()
+        );
+    }
+}
+
+#[test]
+fn the_workflow_runs_on_the_events_of_val_6_and_reads_the_contents_alone() {
+    assert!(
+        WORKFLOW
+            .contains("\non:\n  pull_request:\n  merge_group:\n  push:\n    branches: [main]\n\n")
+    );
+    assert!(WORKFLOW.contains("\npermissions:\n  contents: read\n\n"));
+    assert!(!WORKFLOW.contains("secrets."));
+    // Every action is pinned to a full commit SHA.
+    for line in WORKFLOW.lines().filter(|line| line.contains("uses: ")) {
+        let (_, action) = line.split_once("uses: ").expect("an action");
+        let (_, sha) = action.split_once('@').expect("a pinned action");
+        let sha = sha.split_whitespace().next().unwrap_or_default();
+        assert!(
+            sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn the_vm_requires_the_check_of_the_workflow_from_github_actions() {
+    // GitHub Actions is the App 15368 (VAL-8).
+    let text = config_text().expect("setup.sh writes the configuration from a here-document");
+    let config =
+        OperatorConfig::parse(text.as_bytes()).expect("the configuration of the VM is valid");
+    let scratch = config
+        .repositories
+        .iter()
+        .find(|repository| repository.name == "sapientpants/sf-scratch")
+        .expect("the VM names the scratch repository");
+    let required: Vec<(&str, u64)> = scratch
+        .required_checks
+        .iter()
+        .map(|check| (check.name.as_str(), check.app_id))
+        .collect();
+    assert_eq!(required, [("check", 15368)]);
+    assert_eq!(job_names().expect("the workflow has jobs"), ["check"]);
 }
 
 #[test]

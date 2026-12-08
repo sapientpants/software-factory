@@ -54,7 +54,9 @@ give() {
 
 # The operator configuration of the VM, from the example of SPEC 16.4. The App
 # is the scratch App (docs/research/17-scratch-app.md). The toolchains
-# directory and the tools directory are those that `tools` fills.
+# directory and the tools directory are those that `tools` fills. The required
+# check is the job `check` of the scratch repository's CI workflow, from GitHub
+# Actions, the App 15368 (VAL-8).
 config() {
   cat <<'TOML'
 schema_version = 1
@@ -87,6 +89,7 @@ cache_write_1h = 8.00
 
 [[repository]]
 name = "sapientpants/sf-scratch"
+required_checks = [{ name = "check", app_id = 15368 }]
 TOML
 }
 

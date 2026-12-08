@@ -1,5 +1,5 @@
 #!/bin/sh
-# Prepares the scratch repository for the one real issue of M1a (SPEC BOOT-6),
+# Prepares the scratch repository for the runs of M1a and M1b (SPEC BOOT-6),
 # and reads back what it holds. The operator runs it on the Mac, in the work
 # tree, with their own `gh` login:
 #
@@ -10,7 +10,8 @@
 #
 # `push` commits the tracked files of xtask/dev-vm/scratch/ onto the default
 # branch of the scratch repository, which has no ruleset, as the operator, and
-# leaves every other file of that branch as it is. `labels` creates each label
+# leaves every other file of that branch as it is. Its files include the CI
+# workflow, so the operator's `gh` login needs the scope `workflow`. `labels` creates each label
 # of xtask/dev-vm/labels.tsv, or sets the colour and the description of one
 # that is there. The labels are the operator's inputs to the factory, so the
 # operator runs it on their own instruction (D-21, GH-3a). `check` exits with
@@ -57,7 +58,7 @@ push() {
     return
   fi
   git diff --cached --stat
-  git commit --quiet -m "The policy, AGENTS.md and the crate of the scratch repository" \
+  git commit --quiet -m "The policy, AGENTS.md, the CI workflow and the crate of the scratch repository" \
     -m "From $tree of sapientpants/software-factory at $(git -C "$root" rev-parse --short HEAD) (SPEC BOOT-6)."
   git push --quiet origin HEAD
   echo "pushed $(git rev-parse --short HEAD) to the default branch of $repo"

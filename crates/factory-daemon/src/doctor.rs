@@ -492,9 +492,17 @@ const UNKNOWN_OPTION: &str = "unknown option";
 /// which a result schema of draft 2020-12 drew (10.5).
 const REFUSED_VALUE: &str = "Error: ";
 
+/// The output format of the driver's invocation (AG-1), which every start
+/// carries: Claude Code 2.1.326 refuses `--input-format stream-json`,
+/// `--include-partial-messages` and `--forward-subagent-text` without it, in
+/// a line that begins with `Error: ` and the flag, as it refuses a value
+/// (#268).
+const OUTPUT_FORMAT: [&str; 3] = ["--output-format", "stream-json", "--verbose"];
+
 /// The agent CLI that `config` names knows each flag of the driver's
 /// invocation, [`claude::flags`] (AG-1). The CLI is started once for each
-/// flag, with `-p`, a prompt and that flag with its values, on the host,
+/// flag, with `-p`, a prompt, the output format of the invocation, which
+/// some flags require, and that flag with its values, on the host,
 /// with the stub model endpoint of `factory-net` as its model host, a new
 /// home and no credential (CLI-1). A flag is reported where the CLI's
 /// output holds an unknown-option error that names it, or a line that
@@ -577,9 +585,12 @@ async fn try_flag(
         .await
         .map_err(|error| format!("cannot create {}: {error}", stderr_file.display()))?;
     let mut command = Command::new(cli);
+    command.args(["-p", FLAG_PROMPT]).args(OUTPUT_FORMAT);
+    // The output format is tried as it stands in every start.
+    if !OUTPUT_FORMAT.contains(&flag.name.as_str()) {
+        command.arg(&flag.name).args(&flag.values);
+    }
     command
-        .args(["-p", FLAG_PROMPT, &flag.name])
-        .args(&flag.values)
         .current_dir(work)
         .env("HOME", home)
         .env("ANTHROPIC_BASE_URL", url)

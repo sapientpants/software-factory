@@ -9,6 +9,10 @@
 //!   reviews go into the journal of a run that ends, and to the run that
 //!   goes on in `human_review`, where a review that requests changes starts
 //!   a round (ORCH-10, ORCH-12).
+//! - **A pull request that GitHub does not give.** Where GitHub answers the
+//!   read of the pull request with `404 Not Found`, neither it nor its
+//!   reviews are read. A cancel goes on and leaves the pull request as it
+//!   is; anything else fails as a read that failed (D-63).
 //! - **The rows.** The read gives the rows of 7.7 that it found true, as the
 //!   engine's [`Observation`]s, and [`engine::step`] evaluates them in the
 //!   order of that table on [`Event::Resume`]. A changed title or body is
@@ -68,9 +72,13 @@ struct Read {
     issue: IssueFields,
     /// The head of the work branch, where it is there.
     head: Option<Sha>,
-    /// The run's pull request, where the row holds its number.
+    /// The run's pull request, where the row holds its number and GitHub
+    /// gives it.
     pull: Option<PullRequestRead>,
     reviews: Vec<Review>,
+    /// Where GitHub answered the read of the run's pull request with
+    /// `404 Not Found`, the report of that read (D-63).
+    unreadable: Option<String>,
 }
 
 /// The rows of 7.7 that `read` found true of the run of `row`, in the order
@@ -159,19 +167,30 @@ async fn read(app: &App, repository: &Repository, row: &RunRow) -> Result<Read, 
         .branch_head(repository, &branch)
         .await
         .map_err(failed(&format!("the head of `{branch}`")))?;
-    let (pull, reviews) = match row.pull_request {
-        None => (None, Vec::new()),
+    let (pull, reviews, unreadable) = match row.pull_request {
+        None => (None, Vec::new(), None),
         Some(pull) => {
             let what = format!("pull request #{pull}");
-            let read = app
-                .pull_request(repository, pull)
-                .await
-                .map_err(failed(&what))?;
+            let read = match app.pull_request(repository, pull).await {
+                Ok(read) => read,
+                // D-63: GitHub does not give the App the pull request. Its
+                // merge cannot be known, and the cancel passes over it.
+                Err(error) if error.is_not_found() => {
+                    return Ok(Read {
+                        issue,
+                        head,
+                        pull: None,
+                        reviews: Vec::new(),
+                        unreadable: Some(failed(&what)(error)),
+                    });
+                }
+                Err(error) => return Err(failed(&what)(error)),
+            };
             let reviews = app
                 .reviews(repository, pull)
                 .await
                 .map_err(failed(&format!("the reviews of {what}")))?;
-            (Some(read), reviews)
+            (Some(read), reviews, None)
         }
     };
     Ok(Read {
@@ -179,6 +198,7 @@ async fn read(app: &App, repository: &Repository, row: &RunRow) -> Result<Read, 
         head,
         pull,
         reviews,
+        unreadable,
     })
 }
 
@@ -243,11 +263,28 @@ impl Settling<'_> {
         } else {
             CancelCause::TriageApplied
         };
-        if engine_run(&state)?.cancelling {
+        let cancelling = engine_run(&state)?.cancelling;
+        if let Some(unreadable) = &read.unreadable
+            && !cancelling
+        {
+            // D-63: without the pull request no row of 7.7 is answered but
+            // the cancel, which the operator can always ask for.
+            return Err(format!(
+                "{unreadable}. GitHub does not give the App the run's pull request, so \
+                 whether it is merged or closed cannot be known. The run keeps its stage. To \
+                 end it, apply `state:triage` or close the issue, and run `sf run` again: the \
+                 cancel leaves the pull request as it is (ORCH-9, D-63)"
+            ));
+        }
+        if cancelling {
             self.commit(
                 &row,
                 "cancel",
-                json!({ "cause": cause.name(), "reviews": reviews_json(&read.reviews) }),
+                json!({
+                    "cause": cause.name(),
+                    "reviews": reviews_json(&read.reviews),
+                    "unreadable": read.unreadable,
+                }),
             )?;
         }
         let mut pending: VecDeque<Effect> = effects.into();
@@ -274,6 +311,13 @@ impl Settling<'_> {
                             .collect();
                     }
                     written
+                }
+                Write::ClosePullRequest if read.unreadable.is_some() => {
+                    // D-63: GitHub gives the App no pull request to close.
+                    Written::succeeded(json!({
+                        "pull_request": row.pull_request,
+                        "unreadable": true,
+                    }))
                 }
                 Write::ClosePullRequest => self.close(&row).await?,
                 Write::CloseIssue => {
@@ -376,11 +420,13 @@ impl Settling<'_> {
                 })));
             }
             RunStatus::Cancelled => {
+                let unreadable = read.unreadable.as_ref().and(row.pull_request);
                 return Ok(Settled::Ended(Box::new(Outcome::Cancelled {
                     run,
                     stage: row.stage,
                     cause,
-                    pull_request: row.pull_request,
+                    pull_request: row.pull_request.filter(|_| unreadable.is_none()),
+                    unreadable,
                     removed,
                 })));
             }
@@ -610,6 +656,7 @@ mod tests {
                 head: Some(sha("pushed")),
             }),
             reviews: Vec::new(),
+            unreadable: None,
         }
     }
 

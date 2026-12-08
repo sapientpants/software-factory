@@ -217,6 +217,8 @@ async fn a_comment_on_an_issue_that_is_not_there_is_a_404() {
         matches!(error, Error::Status { status, .. } if status == StatusCode::NOT_FOUND),
         "{error:?}"
     );
+    // D-63: the 404 that a cancel passes over.
+    assert!(error.is_not_found());
 }
 
 #[tokio::test]
@@ -232,6 +234,7 @@ async fn an_installation_without_issues_write_is_refused_the_comment() {
             if status == StatusCode::FORBIDDEN && message == "Resource not accessible by integration"),
         "{error:?}"
     );
+    assert!(!error.is_not_found());
 }
 
 #[tokio::test]

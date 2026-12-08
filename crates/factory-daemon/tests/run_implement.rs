@@ -6562,6 +6562,87 @@ fn a_pull_request_closed_without_a_merge_stops_the_run() {
     });
 }
 
+/// ORCH-9, D-63: a pull request that GitHub answers the App with
+/// `404 Not Found` is no merged one and none that the cancel can close. A
+/// closed issue or `state:triage` cancels the run, which leaves the pull
+/// request as it is and takes the state label; the report names it.
+fn a_cancel_passes_over_a_pull_request_that_github_does_not_give() {
+    for change in [Change::Close, Change::Label("state:triage")] {
+        within(async {
+            let (world, number, pull) = published("pr-gone-cancel").await;
+            world
+                .fake
+                .change_issue(SCRATCH, number, Some(&world.operator), change);
+            world.fake.refuse_once(
+                "GET",
+                &format!("/repos/{SCRATCH}/pulls/{pull}"),
+                &Refusal::new(404, &[], "Not Found"),
+            );
+            let reviews = format!("/pulls/{pull}/reviews");
+            let read = requests_to(&world, "GET", &reviews);
+
+            let report = world.run(&world.config(""), number).await;
+
+            let Outcome::Cancelled {
+                pull_request,
+                unreadable,
+                removed,
+                ..
+            } = &report.outcome
+            else {
+                panic!("{:?}\n{}", report.outcome, report.text());
+            };
+            assert_eq!(*pull_request, None);
+            assert_eq!(*unreadable, Some(pull));
+            assert_eq!(removed, &["state:in-review".to_owned()]);
+            assert_eq!(report.exit_code(), ExitCode::SUCCESS);
+            // The manifest of `ready` alone: no close was sent.
+            assert_eq!(requests_to(&world, "PATCH", &format!("/pulls/{pull}")), 1);
+            assert_eq!(requests_to(&world, "GET", &reviews), read);
+            let row = run_row(&world);
+            assert_eq!(row.status, factory_core::engine::RunStatus::Cancelled);
+            assert_eq!(status_comment(&world, number).1.stage, "cancelled");
+            let text = report.text();
+            assert!(
+                text.contains(&format!("left: pull request #{pull}")),
+                "{text}"
+            );
+            assert_eq!(json(&report)["unreadable"], pull);
+        });
+    }
+}
+
+/// ORCH-9, D-63: without a cancel, a pull request that GitHub answers the
+/// App with `404 Not Found` fails the read: the run keeps its stage, nothing
+/// is written, and the report names the cancel as the way on.
+fn a_pull_request_that_github_does_not_give_stops_the_run() {
+    within(async {
+        let (world, number, pull) = published("pr-gone").await;
+        world.fake.refuse_once(
+            "GET",
+            &format!("/repos/{SCRATCH}/pulls/{pull}"),
+            &Refusal::new(404, &[], "Not Found"),
+        );
+        let written = writes(&world);
+
+        let report = world.run(&world.config(""), number).await;
+
+        assert_eq!(report.exit_code(), ExitCode::FAILURE);
+        let text = report.text();
+        assert!(
+            text.contains(&format!("pull request #{pull} cannot be read")),
+            "{text}"
+        );
+        assert!(text.contains("apply `state:triage`"), "{text}");
+        assert_eq!(writes(&world), written);
+        let row = run_row(&world);
+        assert_eq!(
+            (row.stage, row.status),
+            (Stage::HumanReview, factory_core::engine::RunStatus::Active)
+        );
+    });
+}
+
 /// GH-22, 8.6, ORCH-11: a push that GitHub refuses stops the run with the
 /// lines that git printed from the remote, which name the rule; nothing is
 /// published, and the run keeps the stage `publish`. Once the cause is gone,
@@ -7309,6 +7390,14 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_pull_request_closed_without_a_merge_stops_the_run",
         a_pull_request_closed_without_a_merge_stops_the_run,
+    ),
+    (
+        "a_cancel_passes_over_a_pull_request_that_github_does_not_give",
+        a_cancel_passes_over_a_pull_request_that_github_does_not_give,
+    ),
+    (
+        "a_pull_request_that_github_does_not_give_stops_the_run",
+        a_pull_request_that_github_does_not_give_stops_the_run,
     ),
     (
         "a_push_that_github_refuses_stops_the_run_with_its_lines",

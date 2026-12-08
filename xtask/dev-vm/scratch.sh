@@ -10,7 +10,10 @@
 #
 # `push` commits the tracked files of xtask/dev-vm/scratch/ onto the default
 # branch of the scratch repository, which has no ruleset, as the operator, and
-# leaves every other file of that branch as it is. Its files include the CI
+# leaves every other file of that branch as it is. The crate's code under
+# src/ is the runs' to change: `push` writes a file there only where the
+# branch lacks it, and `check` reports one that differs and fails on none
+# (#268). Its files include the CI
 # workflow, so the operator's `gh` login needs the scope `workflow`. `labels`
 # creates each label of xtask/dev-vm/labels.tsv, or sets the colour and the
 # description of one that is there. The labels are the operator's inputs to the factory, so the
@@ -34,6 +37,15 @@ fail() {
   exit 1
 }
 
+# Whether the factory's runs on the repository change the path $1, of the
+# tree: the crate's code, which merged runs leave as they changed it.
+runs_change() {
+  case "$1" in
+    src/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # The rows of labels.tsv, without its comments and blank lines.
 label_rows() {
   grep -v -e '^#' -e '^$' "$rows"
@@ -48,6 +60,9 @@ push() {
   # The files of the tree have plain names, with no white space.
   for file in $(git ls-files -- "$tree"); do
     to=$work/clone/${file#"$tree"/}
+    if runs_change "${file#"$tree"/}" && test -e "$to"; then
+      continue
+    fi
     mkdir -p "$(dirname "$to")"
     cp -- "$file" "$to"
   done
@@ -118,9 +133,11 @@ check() {
   echo "$branch at $head"
   for file in $(git ls-files -- "$tree"); do
     path=${file#"$tree"/}
-    if theirs=$(gh api "repos/$repo/contents/$path?ref=$head" --jq .sha 2> /dev/null) &&
-      test "$theirs" = "$(git rev-parse "HEAD:$file")"; then
+    theirs=$(gh api "repos/$repo/contents/$path?ref=$head" --jq .sha 2> /dev/null) || theirs=
+    if test "$theirs" = "$(git rev-parse "HEAD:$file")"; then
       ok "$path is that of $tree"
+    elif runs_change "$path" && test -n "$theirs"; then
+      echo "changed by runs: $path differs from that of $tree"
     else
       bad "$path is not that of $tree: run \`scratch.sh push\`"
     fi

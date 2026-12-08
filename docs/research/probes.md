@@ -5502,3 +5502,46 @@ The operator ran each script of `xtask/dev-vm/` on the Mac, in the work tree of 
 1. The rows of P-26 and P-50 in 23.2.
 2. 10.5: the result schema is of draft-07; CLI-1: the flag check gives `--json-schema` that schema, and reports a line that refuses a flag's value.
 3. `AGENTS.md`: M1a is done.
+
+## P-51, in the pipeline of M1b on the scratch repository
+
+Answered 2026-12-08 for #268, by the runs of M1b's pipeline that the operator made on `sapientpants/sf-scratch` from development builds in the development VM `sf-dev` (BOOT-2, DEV-4). The builds were made from the branch of #268 at `239351a`, which gave the scratch repository its CI workflow and the VM its required check. P-51 is answered by the red checks of those runs. The rest of the runs is recorded here with it, since together they are #268's criteria. The session wrote the scripts and the issues and ran none of the steps. The operator brought back the logs, and the session read GitHub with the operator's `gh` login and the VM's run directories.
+
+**Answer.**
+
+- **P-51.** The check run `147602131135` of the job `check` is the job `147602131135`. `GET /repos/{o}/{r}/actions/jobs/{id}` gave its 15 steps, each with its `conclusion` and with `started_at` and `completed_at` to the second. `GET …/jobs/{id}/logs` answered the scratch App's installation token, and `sf run` wrote the log it fetched. Each line of the log is its time in UTC to a tenth of a microsecond, a space and the text, and the first line begins with a byte-order mark. The failed `run:` step ended with `##[error]Process completed with exit code 1.`. On #146's red check `sf run` found the failing step by its conclusion, took its 95 lines by their times and the exit code 1 (VAL-9).
+- **Once, the step list held no failed step.** On #150's red check the job was the same but for its head, and the feedback said that no step of the job was marked as failed, so it gave the last 100 of the log's 294 lines (VAL-9). Read later, that job's step 13 has the conclusion `failure`. The likeliest cause is that GitHub's step list lagged the check run's conclusion when `sf run` read it, at the first poll after the job ended. Nothing recorded the list as read, so this is not shown. The log's last line was the step's `error:` line, and the next session acted on it.
+- **#268's criteria were met.** #144 went from the claim through `ci` and `ready` to `human_review`. The operator merged it, and `sf run` finished it in `done`. #150 made a round after a red check, and #152 one after a review of the operator's that requested changes. Each reached `human_review` again, and the operator merged both. `sf doctor` reported the scratch repository's enforcement mode as `factory-enforced`, with each rule of 20.3 that it lacks.
+
+### The parts
+
+| Part | When (UTC) | What it reported |
+|---|---|---|
+| The scratch repository | 15:16 | `scratch.sh push` wrote `.factory/policy.toml`, `.github/workflows/ci.yml` and `AGENTS.md` at `baee075`; `check` printed `ok` on every line |
+| The VM | 15:21 | The configuration written anew with `required_checks = [{ name = "check", app_id = 15368 }]`; `cargo xtask check` passed; `setup.sh tools` wrote `/srv/tools/cargo-deny/0.22.1`. `sf doctor` passed 17 checks and failed the flag check (below); the enforcement mode was `factory-enforced`, with no rule of 20.3 on `main` |
+| `scratch.sh verify` | 15:22 | The four verify commands in `sf sandbox exec`, exit 0 in 0.8 s, no denied request |
+| #144 | 15:30 to 15:34 | Run `01a25646…`: session, capture, integrity and verify passed; draft pull request #147; `check` of App 15368 `success` after 2 polls; ready, `state:in-review`, review requested; exit 0. Run again, it waited in `human_review` after a clean test-merge. The operator merged #147, and the next `sf run` finished the run in `done` and deleted the branch |
+| #145 | 15:35 to 16:01 | Run `01a2564b…` reached `human_review` with #148, whose CI was green: the red step was not yet on `main`. A commit that the operator pushed to `factory/issue-145` stopped the run as a foreign commit (ORCH-9). Then #148, closed without a merge, stopped it. After an `archived` event on #148 the App read it as `404`, and every later `sf run` on #145 failed before the rows of 7.7 (#288) |
+| The red step | 15:43 | The operator pushed to `main` a step of the job `check` that fails until `src/lib.rs` holds a test of a given name (`dfe56f0`) |
+| #146 | 15:47 to 16:12 | Run `01a25657…`: CI red on the step, and the feedback named the step, 95 lines and exit code 1. The next session returned `needs_human`, since the step asked for a function that its issue did not name (ORCH-11). It did so twice. An edit of the body then stopped the run (SEC-4), and `state:triage` cancelled it and closed #149. The claims after that were refused by WI-3 and by rule 6 of 5.3, for the operator's edits |
+| #150 | 16:04 to 16:10 | The text of #145 in a new issue. Run `01a25666…`: CI red on the step, a CI round, with the feedback of the whole log (above). The next session added the test, the candidate went to the same pull request #151, CI was green, and the run reached `human_review`. Merged, then `done` |
+| #152 | 16:13 to 16:18 | The text of #146 in a new issue. Run `01a2566e…` reached `human_review` with #153. The operator's review requested changes at 16:16:23, and the `sf run` that found it started the round itself (ORCH-10). The candidate went to the same pull request, CI was green, and the run reached `human_review` again. Approved, merged, then `done` |
+
+No log that came back holds the value of the token: `run.sh` counted the lines that do and found none.
+
+### Found on the way
+
+- **`sf doctor` failed its flag check on flags that the runs used.** Claude Code 2.1.326 answers `-p ok --input-format stream-json` with `Error: --input-format=stream-json requires output-format=stream-json.`, and `--include-partial-messages` and `--forward-subagent-text` each with `Error: <flag> requires --print and --output-format=stream-json.`. The check of #215 reads a line that begins with `Error: ` and the flag as a refused value, so it reported the three as unknown, though every session of the runs passed them. Each start of the check now carries `--output-format stream-json --verbose`. With them, the CLI in the VM printed no error for the three and still printed `error: unknown option '--bogus-flag'` for a made-up flag.
+- **`scratch.sh` and merged runs.** The runs that the operator merged changed `src/lib.rs` on `main`. `check` then failed on it, and `push` would have written the crate of `xtask/dev-vm/scratch/` over the merged one. `push` now writes a file under `src/` only where the branch lacks it, and `check` reports one that differs without failing.
+- **The red step stayed on `main`.** The operator's `git revert HEAD`, run after #151 had merged, reverted #151 (`defc0c3`), and a second revert reapplied it (`1607526`). The step of `dfe56f0` was still on `main` at the end of the runs. `scratch.sh push` from this branch writes the workflow of `xtask/dev-vm/scratch/` back.
+- **The runs of M1a.** The runs of #140 and #142 are still at `ci` in the VM's store, with their draft pull requests open, and every `sf run` names them.
+
+### Still open
+
+- **The step list that lagged** (P-51): one case, not reproduced, and its cause not shown.
+- **A pull request that GitHub no longer gives the App:** #288.
+
+### What changed in the spec
+
+1. The row of P-51 in 23.2.
+2. CLI-1: each start of the flag check carries the output format of the invocation.

@@ -327,13 +327,23 @@ fn each_flag_of_the_driver_is_tried_alone_against_the_stub_model_endpoint() {
             fields.next().unwrap(),
             fields.next().unwrap(),
         );
-        // Each start is `-p`, a prompt and one flag with its values.
-        assert!(args.starts_with("-p "), "{start}");
+        // Each start is `-p`, a prompt, the output format of the driver,
+        // which three of its flags require, and one flag with its values.
+        assert!(
+            args.starts_with("-p ok --output-format stream-json --verbose"),
+            "{start}"
+        );
         let named: Vec<&str> = args
             .split_whitespace()
             .filter(|arg| arg.starts_with("--"))
+            .filter(|arg| !["--output-format", "--verbose"].contains(arg))
             .collect();
-        assert_eq!(named, [flag.as_str()], "{start}");
+        let tried: &[&str] = if ["--output-format", "--verbose"].contains(&flag.as_str()) {
+            &[]
+        } else {
+            &[flag.as_str()]
+        };
+        assert_eq!(named, tried, "{start}");
         assert!(!args.contains("--help"), "{start}");
         assert!(url.starts_with("http://127.0.0.1:"), "{start}");
         assert!(Path::new(home).starts_with(&work), "{start}");
@@ -400,6 +410,32 @@ fn a_value_that_the_cli_refuses_is_reported_by_its_flag() {
     assert!(!passed(&check), "{check:?}");
     assert!(check.text.contains("`--json-schema`"), "{}", check.text);
     assert!(!check.text.contains("`--model`"), "{}", check.text);
+}
+
+/// A stand-in of Claude Code 2.1.326 for the three flags that require the
+/// output format `stream-json` (#268): without it, each draws a line that
+/// begins with `Error: ` and the flag, as a refused value does.
+fn stand_in_with_requirements(scratch: &Scratch, log: &Path) -> PathBuf {
+    scratch.write(
+        "claude",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then\n  echo '2.1.326 (Claude Code)'\n  exit 0\nfi\nprintf '%s\\n' \"$*\" >> {log:?}\ncase \" $* \" in\n  *' --output-format stream-json '*) ;;\n  *)\n    for flag in --input-format --include-partial-messages --forward-subagent-text; do\n      case \" $* \" in *\" $flag \"*) echo \"Error: $flag requires --print and --output-format=stream-json.\" >&2; exit 1 ;; esac\n    done ;;\nesac\necho 'Invalid API key' >&2\nexit 1\n"
+        ),
+        0o755,
+    )
+}
+
+#[test]
+fn a_flag_that_requires_the_output_format_is_tried_with_it_and_passes() {
+    let scratch = Scratch::new("requires");
+    let log = scratch.0.join("starts.log");
+    let cli = stand_in_with_requirements(&scratch, &log);
+
+    let check = block_on(doctor::agent_flags(
+        &with_cli(&scratch, &cli),
+        &scratch.0.join("work"),
+    ));
+    assert!(passed(&check), "{check:?}");
 }
 
 #[test]

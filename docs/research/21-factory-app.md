@@ -29,11 +29,11 @@ Before it was handed over it was tried in the development VM, against a stand-in
 | Criterion | Observed |
 |---|---|
 | Owned by the operator's account | `GET /app`: `owner.login` is `sapientpants`. Created 2026-12-08T22:08:48Z |
-| Installable on that account only | An anonymous `GET /apps/software-factory-sf-app` returned 404, as it did for the scratch App. That this means "installable on this account only" is an **(inference)**. The session did not read the settings page |
+| Installable on that account only | An anonymous `GET /apps/software-factory-sf-app` returned 404, as it did for the scratch App. That this means "installable on this account only" is an **(inference)**. The session did not read the settings page. The operator states that it shows "Only on this account" |
 | No webhook | `GET /app`: `events` is empty. `GET /app/hook/config` returned 404, which is read as an inactive webhook, as in `17-scratch-app.md` **(inference)** |
 | Exactly the permissions of the table of 5.7 | `GET /app`: `actions: read`, `checks: write`, `contents: write`, `issues: write`, `metadata: read`, `pull_requests: write`, `statuses: read`, and no other key. `GET /app/installations/190641564` returned the same seven. Neither holds `workflows` or `administration` (GH-11) |
 | Installed on selected repositories, this repository alone | `GET /app`: `installations_count` is 1. `GET /app/installations`: one installation, 190641564, on `sapientpants`, `repository_selection: selected`, not suspended, created 2026-12-08T22:10:42Z. Under a token restricted to `metadata: read`, `GET /installation/repositories` listed `sapientpants/software-factory` alone (`total_count` 1), and the token was then revoked (204). `GET /repos/sapientpants/software-factory/installation` returned that installation, and `GET /repos/sapientpants/sf-scratch/installation` returned 404 |
-| The key where 13.5 says, mode 0600, nowhere in this repository | `/etc/sf/app-key.pem`, `sf:sf`, mode 0600. `/etc/sf` is `root:root` 0755 and is in no git work tree. GitHub accepted a token whose issuer is 6124145 and whose signature this file made, so the file belongs to this App. No tracked file of this repository holds a key: on 2026-12-08 a `git grep` for a PEM private-key header found it only in the parser of `factory-github` and in tests that give that parser malformed keys |
+| The key where 13.5 says, mode 0600, nowhere in this repository | `/etc/sf/app-key.pem`, `sf:sf`, mode 0600. `/etc/sf` is `root:root` 0755 and is in no git work tree. GitHub accepted a token whose issuer is 6124145 and whose signature this file made, so the file belongs to this App. No tracked file of this repository holds a key: on 2026-12-08 a `git grep` for a PEM private-key header found it only in the parser of `factory-github` and in tests that give that parser malformed keys. The operator states that no other copy of the key remains, on the Mac or in their home directory on the server |
 | A script reads back both sets of permissions, recorded beside the scratch App's | Sections 3 and 4 |
 
 ## 3. The script
@@ -328,7 +328,7 @@ every line marked ok holds
 
 ## 5. What was not observed
 
-- **That the App is installable on the operator's account only.** The anonymous 404 is the only evidence of it (section 2).
-- **That no other copy of the key remains**, either on the operator's Mac, where the browser downloaded it, or in the operator's home directory on the server, where it was copied before it was installed. The script read the server's key file alone.
+- **That the App is installable on the operator's account only.** The anonymous 404 is the only evidence the session saw. That the settings page says so is the operator's statement of 2026-12-08 (section 2).
+- **That no other copy of the key remains**, either on the operator's Mac, where the browser downloaded it, or in the operator's home directory on the server, where it was copied before it was installed. The script read the server's key file alone. That no copy remains is the operator's statement of 2026-12-08.
 - **A ruleset bypass list** (GH-11). The App has been put on no list. The ruleset of 20.3 is created later in M1b (BOOT-6), and whether the App is on its list is read then.
 - **Anything the App can do.** The only token was restricted to `metadata: read`, so nothing here says what the seven permissions allow or refuse.

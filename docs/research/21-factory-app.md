@@ -1,10 +1,10 @@
 # 21 - The factory's App
 
-Begun 2026-12-08, for issue #271: the factory's App, created by hand in GitHub's settings and installed on this repository alone, before step 1 of 20.1 (SPEC GH-11b, BOOT-6). It is the counterpart of `17-scratch-app.md`, and GH-11a keeps the name of the App out of the spec, so this report is where its identifiers are read from.
+Recorded 2026-12-08. Resolves issue #271: the factory's App, created by hand in GitHub's settings and installed on this repository alone, before step 1 of 20.1 (SPEC GH-11b, BOOT-6). It is the counterpart of `17-scratch-app.md`, and GH-11a keeps the name of the App out of the spec, so this report is where its identifiers are read from.
 
-**This record is not complete.** The operator has not yet created the App or run the script below. Sections 1 and 2 are written from the output they bring back, in the same pull request.
+Method: the operator created the App by hand in GitHub's settings on 2026-12-08, installed it, put its private key at `/etc/sf/app-key.pem` on the server, owned by the factory's user with mode 0600 (13.5, 16.4), and ran the script of section 3 there as that user. They brought back its output, which section 4 holds as printed. The script is handed over and recorded here, as the server's scripts are (D-59), not kept under `xtask/`.
 
-Method: the operator creates the App by hand, puts its private key at `/etc/sf/app-key.pem` on the server, owned by the factory's user with mode 0600 (13.5, 16.4), and runs the script of section 3 there as that user. The script is handed over and recorded here, as the server's scripts are (D-59), not kept under `xtask/`.
+The repository is public. The identifiers below are not secrets: an App's id and slug appear on every comment and check run it writes. The key is not in this repository, and its content appears nowhere in this report. A statement marked **(inference)** is a reading of a response, not something the response shows.
 
 The script authenticates as the App, as was done for the scratch App: a JSON Web Token signed with the key file by `openssl`, valid for ten minutes. On top of the requests of `17-scratch-app.md` it does two things that the scratch App's read-back did not:
 
@@ -17,11 +17,24 @@ Before it was handed over it was tried in the development VM, against a stand-in
 
 ## 1. Answer
 
-To be written from the operator's run: the App id, the slug, the installation id, and the path of the key file.
+| The ticket asks | Answer |
+|---|---|
+| App id | 6124145 |
+| Slug | `software-factory-sf-app` (the name is the same) |
+| Installation id | 190641564, on the account `sapientpants` |
+| Path of the key file | `/etc/sf/app-key.pem` on the server, owned by `sf:sf`, mode 0600, 1679 bytes |
 
 ## 2. The acceptance criteria of #271 against what GitHub returned
 
-To be written from the operator's run.
+| Criterion | Observed |
+|---|---|
+| Owned by the operator's account | `GET /app`: `owner.login` is `sapientpants`. Created 2026-12-08T22:08:48Z |
+| Installable on that account only | An anonymous `GET /apps/software-factory-sf-app` returned 404, as it did for the scratch App. That this means "installable on this account only" is an **(inference)**. The session did not read the settings page |
+| No webhook | `GET /app`: `events` is empty. `GET /app/hook/config` returned 404, which is read as an inactive webhook, as in `17-scratch-app.md` **(inference)** |
+| Exactly the permissions of the table of 5.7 | `GET /app`: `actions: read`, `checks: write`, `contents: write`, `issues: write`, `metadata: read`, `pull_requests: write`, `statuses: read`, and no other key. `GET /app/installations/190641564` returned the same seven. Neither holds `workflows` or `administration` (GH-11) |
+| Installed on selected repositories, this repository alone | `GET /app`: `installations_count` is 1. `GET /app/installations`: one installation, 190641564, on `sapientpants`, `repository_selection: selected`, not suspended, created 2026-12-08T22:10:42Z. Under a token restricted to `metadata: read`, `GET /installation/repositories` listed `sapientpants/software-factory` alone (`total_count` 1), and the token was then revoked (204). `GET /repos/sapientpants/software-factory/installation` returned that installation, and `GET /repos/sapientpants/sf-scratch/installation` returned 404 |
+| The key where 13.5 says, mode 0600, nowhere in this repository | `/etc/sf/app-key.pem`, `sf:sf`, mode 0600. `/etc/sf` is `root:root` 0755 and is in no git work tree. GitHub accepted a token whose issuer is 6124145 and whose signature this file made, so the file belongs to this App. No tracked file of this repository holds a key: on 2026-12-08 a `git grep` for a PEM private-key header found it only in the parser of `factory-github` and in tests that give that parser malformed keys |
+| A script reads back both sets of permissions, recorded beside the scratch App's | Sections 3 and 4 |
 
 ## 3. The script
 
@@ -246,3 +259,76 @@ expect "$status" 404 "$owner/sf-scratch has no installation of the App" "$owner/
 if test "$failed" = 0; then echo "every line marked ok holds"; else echo "a line differs"; fi
 exit "$failed"
 ```
+
+## 4. The output
+
+As the operator brought it back from the server, from the run of 2026-12-08 at 22:16:45Z.
+
+```text
+marc@media:~$ sudo -u sf sh -s -- 6124145 < ~/app-readback.sh
+date: 2026-12-08T22:16:45Z
+user: sf
+tools: OpenSSL 3.5.10 1 Dec 2026 (Library: OpenSSL 3.5.10 1 Dec 2026), curl 8.14.1, Python 3.13.5
+== the key file
+/etc/sf/app-key.pem sf:sf 600 1679 bytes
+ok: mode 0600
+ok: owned by sf
+/etc/sf root:root 755
+ok: /etc/sf is inside no git work tree
+== a JSON Web Token as App 6124145
+signed; not printed
+== the App
+GET /app: 200
+id: 6124145
+slug: software-factory-sf-app
+name: software-factory-sf-app
+owner: sapientpants
+created: 2026-12-08T22:08:48Z
+events: []
+installations_count: 1
+permissions: actions=read checks=write contents=write issues=write metadata=read pull_requests=write statuses=read
+ok: the key is App 6124145's
+ok: owned by sapientpants
+ok: subscribed to no event
+ok: the App's permissions are the table of 5.7
+GET /app/hook/config: 404
+ok: no webhook configuration
+== installable by whom (unauthenticated)
+GET /apps/software-factory-sf-app: 404
+ok: GitHub does not show the App to an anonymous request: installable on sapientpants only (inference)
+== the installations
+GET /app/installations: 200
+ok: one installation
+GET /app/installations/190641564: 200
+installation: 190641564
+account: sapientpants
+repository_selection: selected
+created: 2026-12-08T22:10:42.000Z
+suspended: null
+events: []
+permissions: actions=read checks=write contents=write issues=write metadata=read pull_requests=write statuses=read
+ok: on sapientpants
+ok: on selected repositories
+ok: not suspended
+ok: the installation grants the table of 5.7
+POST /app/installations/190641564/access_tokens: 201
+token permissions: metadata=read; token not printed
+GET /installation/repositories?per_page=100: 200
+total_count: 1
+repositories: sapientpants/software-factory
+ok: the selection is sapientpants/software-factory alone
+DELETE /installation/token: 204
+ok: the token is revoked
+GET /repos/sapientpants/software-factory/installation: 200
+ok: sapientpants/software-factory has an installation of the App: 190641564
+GET /repos/sapientpants/sf-scratch/installation: 404
+ok: sapientpants/sf-scratch has no installation of the App
+every line marked ok holds
+```
+
+## 5. What was not observed
+
+- **That the App is installable on the operator's account only.** The anonymous 404 is the only evidence of it (section 2).
+- **That no other copy of the key remains**, either on the operator's Mac, where the browser downloaded it, or in the operator's home directory on the server, where it was copied before it was installed. The script read the server's key file alone.
+- **A ruleset bypass list** (GH-11). The App has been put on no list. The ruleset of 20.3 is created later in M1b (BOOT-6), and whether the App is on its list is read then.
+- **Anything the App can do.** The only token was restricted to `metadata: read`, so nothing here says what the seven permissions allow or refuse.

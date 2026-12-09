@@ -58,7 +58,7 @@ Open design work is tracked on a wayfinder map: the GitHub issue labelled `wayfi
 
 `state:ready`, `factory:plan-approved`, `factory:hold`, `factory:restart`, `factory:stop`, `tier:*`, `risk:*`, `priority:*`, `type:ci` and `type:spec-delta` are the operator's inputs to the factory (SPEC 5.2, SEC-1). Only the operator applies or removes them. An agent that applies one with the operator's `gh` login has approved work in the operator's name.
 
-No label of SPEC 5.2 exists on this repository before its onboarding (D-21). A session creates none of them on its own: creating them is step 5 of SPEC 20.1, and it waits for the operator's instruction.
+The labels of SPEC 5.2 exist on this repository: the operator created them on 2026-12-09, at step 5 of SPEC 20.1 (D-21, GH-3a). A session creates, changes or deletes none of them on its own.
 
 ## Agent skills
 

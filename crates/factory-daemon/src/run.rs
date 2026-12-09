@@ -1,7 +1,10 @@
 //! `sf run <owner/repo#n>` (CLI-3, 8.8), as far as this build has made it:
 //! the start of ORCH-8, the claim (8.2) with its status comment (5.4), the
-//! stages of M1a's pipeline to `publish`, and the wait at `ci` (ORCH-12). It
-//! is the first join of the engine, the store and the GitHub adapter.
+//! stages of M1a's pipeline to `publish`, the wait at `ci` (ORCH-12), the
+//! stage `ready` (7.3), the wait at `human_review` with the test-merge of
+//! 12.3 and the return of a review that requests changes (ORCH-10), and the
+//! finish of a run whose pull request is merged, in `done` (ORCH-9). It is
+//! the first join of the engine, the store and the GitHub adapter.
 //!
 //! - Before anything else the value of the subscription token is read, and
 //!   a value that is too short ends the command (SEC-13).

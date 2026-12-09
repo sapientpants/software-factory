@@ -1,0 +1,74 @@
+# The factory repository's policy, written at its onboarding (SPEC BOOT-6).
+# It holds every setting that the pipeline of M1b reads, and nothing for a
+# stage that does not exist yet: each later key is added in the change that
+# turns its stage on (CFG-3). The round caps and the size budget keep their
+# defaults, and the required checks are operator configuration (VAL-8).
+#
+# The structural test holds `[paths] protected_extra` to the table of BOOT-4,
+# each `[verify]` command to a step of `cargo xtask check` and `[tools]` to the
+# pins of `mise.toml` (DEV-2). A test of `factory-core` holds
+# `.github/CODEOWNERS` to the three lists of VAL-3a.
+schema_version = 1
+ecosystem = "rust"
+
+[models]
+# The model that the $20 of D-22 is priced for (BUD-6).
+implement = { id = "claude-opus-5-5", effort = "medium" }
+
+[setup]
+# Each sandbox instance starts with an empty `CARGO_HOME` (WS-4).
+commands = ["cargo fetch --locked"]
+
+[verify]
+# The four commands of 11.2, and not `cargo xtask check`: the candidate's own
+# `xtask` defines that command, and CI already runs it (BOOT-6).
+commands = [
+  "cargo fmt --all --check",
+  "cargo clippy --workspace --all-targets --locked -- -D warnings",
+  "cargo nextest run --workspace --locked",
+  "cargo test --doc --workspace --locked",
+]
+
+[tools]
+# Every check tool that `cargo xtask check` runs, at the version that
+# `mise.toml` pins, so that an implementer can run a check that the verify
+# list leaves out (WS-7a, BOOT-6).
+cargo-deny = "0.22.1"
+cargo-llvm-cov = "0.9.2"
+cargo-mutants = "27.1.0"
+cargo-nextest = "0.9.152"
+cargo-shear = "1.14.1"
+typos = "1.52.2"
+
+[merge]
+strategy = "human"
+
+[instructions]
+# The instruction set is `AGENTS.md` and `GLOSSARY.md` (AG-2a, AG-2b).
+directories = ["/GLOSSARY.md"]
+
+[paths]
+# The paths of BOOT-4 that the built-in list of 11.3 does not name.
+protected_extra = [
+  "SPEC.md",
+  "GLOSSARY.md",
+  "docs/research/**",
+  "crates/**",
+  "xtask/**",
+  ".githooks/**",
+  "Cargo.toml",
+  "mise.toml",
+  "docs/agents/**",
+  "lima.yaml",
+  "/.*",
+  "/.*/**",
+  "mise.*.toml",
+  "mise/**",
+  "typos.toml",
+  "_typos.toml",
+  "pyproject.toml",
+  ".ignore",
+  "dist-workspace.toml",
+]
+# Anchored, since a match exempts a file from the size budget (VAL-5b).
+lockfiles = ["/Cargo.lock"]

@@ -134,6 +134,16 @@ pub fn main() -> ExitCode {
     }
 }
 
+/// `cargo xtask steps`: each step of the set, one to a line, as the command
+/// names it in its messages. The structural test holds the verify commands
+/// of the policy to these lines (DEV-2, BOOT-6).
+pub fn print_steps() -> ExitCode {
+    for step in steps() {
+        println!("{step}");
+    }
+    ExitCode::SUCCESS
+}
+
 /// Whether `sf_sandbox`, the value of `SF_SANDBOX`, names the level of a
 /// worker's sandbox: the command knows a worker's sandbox by that variable
 /// alone (AG-11a, DEV-11).

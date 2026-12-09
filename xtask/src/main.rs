@@ -1,6 +1,7 @@
 //! Developer automation (SPEC 19.1). Run as `cargo xtask <task>`.
 
 mod check;
+mod coverage;
 mod fetch;
 mod hook_skip;
 mod links;
@@ -15,6 +16,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
         Some("check") => check::main(),
+        Some("coverage") => coverage::main(),
         Some("fetch") => fetch::main(),
         Some("links") => links::main(),
         Some("mutants") => mutants::main(),
@@ -27,7 +29,7 @@ fn main() -> ExitCode {
         }
         None => {
             eprintln!(
-                "usage: cargo xtask <check | fetch | links | mutants | pre-tool-use | references | steps>"
+                "usage: cargo xtask <check | coverage | fetch | links | mutants | pre-tool-use | references | steps>"
             );
             ExitCode::FAILURE
         }

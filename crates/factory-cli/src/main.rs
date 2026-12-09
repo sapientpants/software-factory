@@ -46,10 +46,12 @@ enum Command {
     /// what an `sf run` that was killed left (ORCH-8), names every other
     /// non-terminal run of the store, claims the issue where the store holds
     /// no run of it, or reads GitHub for the run that it holds (ORCH-9), and
-    /// goes on from the run's stage. It exits with 0 where the run's draft
-    /// pull request is published (ORCH-12) and where it finishes or cancels
-    /// the run (ORCH-9), and otherwise with a failure and a report of where
-    /// the run stopped.
+    /// goes on from the run's stage. Once the head is published it waits in
+    /// the foreground at `ci` for the head's required checks (ORCH-12). It
+    /// exits with 0 where the run enters `human_review`, where the run waits
+    /// in `human_review` for the human's merge (ORCH-12), and where it
+    /// finishes or cancels the run (ORCH-9); every other outcome exits with
+    /// a failure and a report of where the run stopped.
     Run {
         /// The issue, `owner/repo#n`.
         #[arg(value_name = "owner/repo#n")]

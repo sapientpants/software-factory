@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) and other coding age
 
 ## State of the repository
 
-M1a is done: its exit check passed in the development VM on 2026-12-05, from development builds run against the scratch repository (SPEC 22, BOOT-2), and M1b is cut next (BOOT-1a). M0's passed on the server on 2026-11-29, from the installed `v0.1.0` (BOOT-3). The repository holds a spec, its evidence and a Cargo workspace whose crates hold what M0 and M1a built (SPEC 19.1).
+M1a is done: its exit check passed in the development VM on 2026-12-05, from development builds run against the scratch repository (SPEC 22, BOOT-2), and M1b is built: its tagged build, `v0.2.0`, passed both gates of BOOT-3 on the server on 2026-12-09, and its exit check is next. M0's passed on the server on 2026-11-29, from the installed `v0.1.0` (BOOT-3). The repository holds a spec, its evidence and a Cargo workspace whose crates hold what M0 and M1a built (SPEC 19.1).
 
 - `SPEC.md` is the single source of truth for the design. Its status row says which draft it is and whether that draft was reviewed.
 - `GLOSSARY.md` defines the spec's terms. Use each term as defined there, in code, documents and issues alike.

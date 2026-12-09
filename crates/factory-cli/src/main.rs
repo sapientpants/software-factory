@@ -17,10 +17,13 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Reports on the installation: the operator configuration, the
-    /// credential files it names, the git and bubblewrap versions,
-    /// unprivileged user namespaces, a sandbox instance at the configured
-    /// level and the agent CLI. Exits with 0 where every check passes
-    /// (CLI-1).
+    /// credential files it names and the length of the subscription token,
+    /// the git and bubblewrap versions, unprivileged user namespaces, a
+    /// sandbox instance at the configured level, the agent CLI, its version
+    /// in the tested range and its flags, the App's permissions and those of
+    /// its installation, and for each repository the policy, the toolchain,
+    /// the check tools, the row of the price table and the enforcement mode.
+    /// Exits with 0 where every check passes (CLI-1).
     Doctor {
         /// The report as JSON.
         #[arg(long)]

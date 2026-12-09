@@ -86,8 +86,10 @@ fn steps() -> Vec<Step> {
         // (DEV-2a). The task finds the base and runs the tool, so the version
         // check asks the tool and not the task.
         Step::new("cargo", &["xtask", "mutants"]).running("mutants"),
-        // Coverage, reported without a floor (DEV-2).
-        Step::new("cargo", &["llvm-cov", "nextest", "--workspace", "--locked"]),
+        // Coverage, reported without a floor (DEV-2). The task runs
+        // `cargo llvm-cov nextest --workspace --locked` and removes the
+        // profile files that the run left in the work tree (DEV-2a).
+        Step::new("cargo", &["xtask", "coverage"]).running("llvm-cov"),
     ]
 }
 
@@ -599,7 +601,7 @@ mod tests {
         let on_the_mac: Vec<String> = macos_steps().iter().map(ToString::to_string).collect();
         let (mutation, coverage) = (
             "cargo xtask mutants".to_owned(),
-            "cargo llvm-cov nextest --workspace --locked".to_owned(),
+            "cargo xtask coverage".to_owned(),
         );
 
         assert!(steps.contains(&mutation), "{steps:?}");
@@ -610,8 +612,8 @@ mod tests {
     }
 
     #[test]
-    fn the_mutation_task_is_checked_for_the_version_of_cargo_mutants() {
-        let scratch = Scratch::new("version-mutants");
+    fn the_mutation_and_coverage_tasks_are_checked_for_the_versions_of_their_tools() {
+        let scratch = Scratch::new("version-tasks");
         let cargo = cargo_that_reports(&scratch, "27.1.0");
         let pins = [
             ("cargo:cargo-mutants".to_owned(), "27.1.0".to_owned()),
@@ -619,7 +621,7 @@ mod tests {
         ];
         let steps = [
             Step::new(&cargo, &["xtask", "mutants"]).running("mutants"),
-            Step::new(&cargo, &["llvm-cov", "nextest"]),
+            Step::new(&cargo, &["xtask", "coverage"]).running("llvm-cov"),
         ];
 
         let outcome = check_versions(&steps, &pins);

@@ -1,1 +1,4 @@
 /target
+# Profile files that an instrumented binary writes into its working
+# directory where it is started without `LLVM_PROFILE_FILE` (DEV-2a).
+*.profraw

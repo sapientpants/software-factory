@@ -44,8 +44,9 @@
 //!   with its event (ORCH-3, ORCH-6). The run's state is the engine's: the row
 //!   is made from what [`engine::step`] makes of [`Event::Claim`].
 //! - Steps 3 to 5 are the writes that [`engine::step`] returns, each made
-//!   by `sf run` itself in the order returned, through the serial queue of
-//!   GH-13 and under its key of 8.5, with no outbox (ORCH-7). The attempt of
+//!   by the one executor of `sf run`, as its module `execute` says, in the
+//!   order returned, through the serial queue of GH-13 and under its key of
+//!   8.5, with no outbox (ORCH-7). The attempt of
 //!   the create is on the row before the create is sent. The result of each
 //!   write is an [`Event::WriteCompleted`], committed with the row in one
 //!   transaction, and the row leaves `claim` only when every write has its
@@ -125,7 +126,7 @@ use factory_core::ecosystem::HostTriple;
 use factory_core::enforcement::Detection;
 use factory_core::engine::{
     self, CancelCause, CiConclusion, Clock, Effect, EngineConfig, Event, IdGen, IssueKey, Mode,
-    PublicState, Rest, Return, RunId, RunStatus, Sha, Stage, State, Timestamp, Write, WriteOutcome,
+    Rest, Return, RunId, RunStatus, Sha, Stage, State, Timestamp, WriteOutcome,
 };
 use factory_core::integrity::Listing;
 use factory_core::issue::{ClaimRule, IdFault, Reason, claim_rules};
@@ -159,6 +160,7 @@ mod capture;
 mod checks;
 mod ci;
 mod command;
+mod execute;
 pub mod implement;
 mod integrity;
 mod manifest;
@@ -170,6 +172,7 @@ mod review;
 mod status;
 mod verify;
 
+use execute::{Executor, Pass};
 use implement::Sessions;
 use reap::Reaped;
 
@@ -2557,6 +2560,12 @@ async fn claim(
         number: target.number,
     };
     others.retain(|other| other.issue != issue);
+    let executor = Executor {
+        app,
+        store,
+        repository,
+        clock,
+    };
     // GH-3a: `sf run` reads the labels at its start, whether it claims or
     // goes on with a run.
     let names = app
@@ -2588,15 +2597,7 @@ async fn claim(
                 observed: Vec::new(),
             },
         );
-        let claim = Claiming {
-            app,
-            store,
-            repository,
-            issue,
-            clock,
-            replay,
-        };
-        return claim.complete(row, state, writes).await;
+        return complete(&executor, replay, row, state, writes).await;
     }
     let read = match read(app, config, target, triple).await? {
         Ok(read) => read,
@@ -2667,16 +2668,8 @@ async fn claim(
     store
         .commit(Transition::event(event).with_run(RunWrite::Insert(row.clone())))
         .map_err(stored)?;
-    // Steps 3 and 4.
-    let claim = Claiming {
-        app,
-        store,
-        repository,
-        issue,
-        clock,
-        replay: false,
-    };
-    claim.complete(row, state, writes).await
+    // Steps 3 to 5.
+    complete(&executor, false, row, state, writes).await
 }
 
 /// Goes on with the run `run` at the start of its stage, `implement`,
@@ -3041,156 +3034,70 @@ fn deterministic_claim(
     deterministic(what, Stage::Claim, error)
 }
 
-/// The claim's writes of one run, as `sf run` makes them (ORCH-7).
-struct Claiming<'a> {
-    app: &'a App,
-    store: &'a SqliteStore,
-    repository: &'a Repository,
-    issue: IssueKey,
-    clock: &'a dyn Clock,
-    /// Whether the attempt of the create was on the row when this `sf run`
-    /// started (8.2, ORCH-7).
+/// Has the executor make the writes of the claim that `step` returned in
+/// `writes`, for the run of `row` whose engine is `state`, and reports where
+/// the run then is (ORCH-7). `replay` says whether the attempt of the create
+/// was on the row when this `sf run` started (8.2).
+async fn complete(
+    executor: &Executor<'_>,
     replay: bool,
+    mut row: RunRow,
+    state: State,
+    writes: Vec<Effect>,
+) -> Result<Outcome, String> {
+    let made = executor
+        .execute(&mut row, state, writes, Pass { replay })
+        .await?;
+    let run = made
+        .state
+        .runs
+        .get(&row.id)
+        .ok_or_else(|| "the engine lost the run of the claim".to_owned())?;
+    match (run.rest, made.stop) {
+        (Some(Rest::Claimed), _) => Ok(Outcome::Claimed {
+            run: run.id,
+            stage: run.stage,
+            branch: work_branch(row.issue.number),
+        }),
+        (Some(Rest::Stopped(_)), Some(stop)) => Ok(Outcome::Stopped {
+            run: run.id,
+            stage: run.stage,
+            status: run.status,
+            stop,
+        }),
+        // SEC-13: a hit in the text of the status comment.
+        (Some(Rest::Stopped(engine::Stop::Hit)), None) => Ok(Outcome::Halted {
+            run: run.id,
+            stage: run.stage,
+            halt: Halt::Hit {
+                places: row
+                    .hit
+                    .as_deref()
+                    .unwrap_or_default()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect(),
+            },
+        }),
+        (rest, _) => Err(format!(
+            "the engine left the run of the claim at the stage `{}`, at rest as {rest:?}",
+            run.stage.name()
+        )),
+    }
 }
 
-impl Claiming<'_> {
-    /// Makes each write that `step` returns, in its order, and commits the
-    /// result event of each with the row (ORCH-3, ORCH-7), until the engine
-    /// asks for none; then reports where the run is.
-    async fn complete(
-        &self,
-        mut row: RunRow,
-        mut state: State,
-        writes: Vec<Effect>,
-    ) -> Result<Outcome, String> {
-        let stored = |error: factory_store::StoreError| error.to_string();
-        let mut pending: std::collections::VecDeque<Effect> = writes.into();
-        let mut stop = None;
-        while let Some(effect) = pending.pop_front() {
-            let Effect::Write { id, write } = effect else {
-                continue;
-            };
-            let run = state
-                .runs
-                .get(&row.id)
-                .cloned()
-                .ok_or_else(|| "the engine lost the run of the claim".to_owned())?;
-            let written = self.make(&mut row, &run, &write).await?;
-            let (next, more) = engine::step(
-                state,
-                Event::WriteCompleted {
-                    effect: id,
-                    outcome: written.outcome,
-                },
-            );
-            state = next;
-            pending.extend(more);
-            if matches!(write, Write::CreateBranch { .. })
-                && written.outcome == WriteOutcome::Succeeded
-            {
-                // The row records the work branch once the run holds its
-                // ref, so that a cancel of the run is known to leave it
-                // (8.2).
-                row.branch = Some(work_branch(self.issue.number));
-            }
-            let run = state
-                .runs
-                .get(&row.id)
-                .ok_or_else(|| "the engine lost the run of the claim".to_owned())?;
-            row.stage = run.stage;
-            row.status = run.status;
-            row.attempt = run.attempt;
-            row.rounds = run.rounds;
-            let mut detail = json!({
-                "effect": id.seq,
-                "write": write.name(),
-                "outcome": written.outcome.name(),
-            });
-            if let (Value::Object(detail), Value::Object(more)) = (&mut detail, written.detail) {
-                detail.extend(more);
-            }
-            let event = NewEvent {
-                run: row.id,
-                at: self.clock.now(),
-                kind: "write_completed".to_owned(),
-                detail: detail.to_string(),
-            };
-            self.store
-                .commit(Transition::event(event).with_run(RunWrite::Update(row.clone())))
-                .map_err(stored)?;
-            if written.stop.is_some() {
-                stop = written.stop;
-            }
-        }
-        let run = state
-            .runs
-            .get(&row.id)
-            .ok_or_else(|| "the engine lost the run of the claim".to_owned())?;
-        match (run.rest, stop) {
-            (Some(Rest::Claimed), _) => Ok(Outcome::Claimed {
-                run: run.id,
-                stage: run.stage,
-                branch: work_branch(self.issue.number),
-            }),
-            (Some(Rest::Stopped(_)), Some(stop)) => Ok(Outcome::Stopped {
-                run: run.id,
-                stage: run.stage,
-                status: run.status,
-                stop,
-            }),
-            // SEC-13: a hit in the text of the status comment.
-            (Some(Rest::Stopped(engine::Stop::Hit)), None) => Ok(Outcome::Halted {
-                run: run.id,
-                stage: run.stage,
-                halt: Halt::Hit {
-                    places: row
-                        .hit
-                        .as_deref()
-                        .unwrap_or_default()
-                        .lines()
-                        .map(str::to_owned)
-                        .collect(),
-                },
-            }),
-            (rest, _) => Err(format!(
-                "the engine left the run of the claim at the stage `{}`, at rest as {rest:?}",
-                run.stage.name()
-            )),
-        }
-    }
-
-    /// Makes one write of the claim, for the run of `row` whose engine is
-    /// `run`.
-    async fn make(
+/// The writes of the claim, each under its key of 8.5, as the executor
+/// makes them (ORCH-7).
+impl Executor<'_> {
+    /// Step 3 of 8.2. The create is a replay where `replay` says that the
+    /// attempt was on the row when this `sf run` started (ORCH-7).
+    async fn create_branch(
         &self,
         row: &mut RunRow,
-        run: &engine::Run,
-        write: &Write,
+        base_sha: &Sha,
+        replay: bool,
     ) -> Result<Written, String> {
-        match write {
-            Write::CreateBranch { base_sha } => self.create_branch(row, base_sha).await,
-            Write::SetState(PublicState::InProgress) => self.set_in_progress().await,
-            // Step 5 of 8.2, under its key of 8.5 (ORCH-7).
-            Write::CreateStatusComment => {
-                status::write_comment(
-                    self.app,
-                    self.repository,
-                    row,
-                    run,
-                    write,
-                    (None, self.replay, false),
-                )
-                .await
-            }
-            other => Err(format!(
-                "the engine asked for {other:?} during the claim, which this build does not make"
-            )),
-        }
-    }
-
-    /// Step 3 of 8.2.
-    async fn create_branch(&self, row: &mut RunRow, base_sha: &Sha) -> Result<Written, String> {
-        let branch = work_branch(self.issue.number);
+        let branch = work_branch(row.issue.number);
         if !row.ref_attempted {
             // 8.5: the attempt is journalled before the create is sent.
             row.ref_attempted = true;
@@ -3219,7 +3126,7 @@ impl Claiming<'_> {
             return Ok(Written::succeeded(json!({ "branch": branch })));
         };
         // A 422: the read of the ref by its exact name decides (8.2).
-        let replay = self.replay || created.after_transient;
+        let replay = replay || created.after_transient;
         let head = match self.app.branch_head(self.repository, &branch).await {
             Ok(head) => head,
             Err(error) => return deterministic_claim("the read of the ref", &error),
@@ -3250,7 +3157,7 @@ impl Claiming<'_> {
                 json!({ "branch": branch, "message": message, "replay": true }),
             ));
         }
-        if self.left_by_a_cancelled_run()? {
+        if self.left_by_a_cancelled_run(row.issue)? {
             if let Err(error) = self.app.force_ref(self.repository, &branch, base_sha).await {
                 return deterministic_claim("the force-update of the ref", &error);
             }
@@ -3270,10 +3177,10 @@ impl Claiming<'_> {
     /// issue (8.2): one whose row records the branch, which it does once the
     /// run holds its ref. A run that was closed at its claim for a ref it
     /// did not make left none (ORCH-11).
-    fn left_by_a_cancelled_run(&self) -> Result<bool, String> {
+    fn left_by_a_cancelled_run(&self, issue: IssueKey) -> Result<bool, String> {
         let runs = self
             .store
-            .issue_runs(self.issue)
+            .issue_runs(issue)
             .map_err(|error| error.to_string())?;
         Ok(runs
             .iter()
@@ -3284,8 +3191,8 @@ impl Claiming<'_> {
     /// read, `state:in-progress` is added where the issue lacks it, and each
     /// label that the step removes is removed where the issue carries it, so
     /// that a replay changes no label twice (INV-7).
-    async fn set_in_progress(&self) -> Result<Written, String> {
-        let number = self.issue.number;
+    async fn set_in_progress(&self, row: &RunRow) -> Result<Written, String> {
+        let number = row.issue.number;
         let labels = match self.app.issue_labels(self.repository, number).await {
             Ok(labels) => labels,
             Err(error) => return deterministic_claim("the read of the issue's labels", &error),

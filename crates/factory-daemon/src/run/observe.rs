@@ -357,6 +357,7 @@ impl Settling<'_> {
             RunStatus::Done => {
                 row.stage = now.stage;
                 row.status = now.status;
+                row.engine = factory_store::EngineRun::of(&now);
                 let head = merged_head;
                 self.commit(
                     &row,
@@ -616,6 +617,7 @@ mod tests {
             enforcement_mode: None,
             size_strikes: 0,
             review: None,
+            engine: factory_store::EngineRun::default(),
             spend: Usage::default(),
         }
     }

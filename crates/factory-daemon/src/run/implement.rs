@@ -1196,6 +1196,7 @@ fn abandon(
     if let Some(run) = state.runs.get(&row.id) {
         row.stage = run.stage;
         row.status = run.status;
+        row.engine = factory_store::EngineRun::of(run);
     }
     context
         .store
@@ -1279,6 +1280,7 @@ async fn end(
     }
     row.stage = run.stage;
     row.status = run.status;
+    row.engine = factory_store::EngineRun::of(&run);
     row.attempt = run.attempt;
     row.rounds = run.rounds;
     let outcome_name = outcome_name(&ran.outcome);

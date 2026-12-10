@@ -225,6 +225,7 @@ impl<'a> Executor<'a> {
             let run = state.runs.get(&row.id).ok_or_else(lost)?;
             row.stage = run.stage;
             row.status = run.status;
+            row.engine = factory_store::EngineRun::of(run);
             row.attempt = run.attempt;
             row.rounds = run.rounds;
             let entry = Entry {

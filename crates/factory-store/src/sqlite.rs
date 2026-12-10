@@ -16,10 +16,16 @@ use crate::codec;
 use crate::lock::DataDirLock;
 use crate::schema;
 use crate::{
-    ActivityEnd, ActivityRow, ActivityState, ActivityWrite, Candidate, NewActivity, NewEvent,
-    ProcessRecord, RunRow, RunWrite, STATE_VERSION, SpendRecord, Store, StoreError, StoredSnapshot,
-    Transition, Usage,
+    ActivityEnd, ActivityRow, ActivityState, ActivityWrite, Candidate, EngineRun, NewActivity,
+    NewEvent, ProcessRecord, RunRow, RunWrite, STATE_VERSION, SpendRecord, Store, StoreError,
+    StoredSnapshot, Transition, UnknownRun, Usage,
 };
+
+/// The columns of a `runs` row as it is read, with `next_seq`: the
+/// sequence number one above the last stage execution that the store
+/// records of the run, which a row of version 1 is converted with (18.1).
+const SELECT_RUNS: &str = "SELECT runs.*, (SELECT coalesce(max(seq) + 1, 0) FROM activities \
+     WHERE activities.run_id = runs.run_id) AS next_seq FROM runs";
 
 /// The name of the database file in the data directory.
 pub const STORE_FILE: &str = "store.db";
@@ -84,6 +90,37 @@ impl SqliteStore {
     }
 }
 
+impl SqliteStore {
+    /// Every non-terminal run, in the order of their claims: the row of each
+    /// that is of a version this release knows, and the run, its issue and
+    /// its version of each that is not (18.1).
+    fn stored_active_runs(&self) -> Result<Vec<Result<RunRow, UnknownRun>>, StoreError> {
+        self.call(|db| {
+            let mut statement = db.prepare(&format!(
+                "{SELECT_RUNS} WHERE status = 'active' ORDER BY claimed_at, run_id"
+            ))?;
+            let rows = statement.query_map([], read_run)?;
+            let mut runs = Vec::new();
+            for row in rows {
+                runs.push(match row? {
+                    Ok(row) => Ok(row),
+                    Err(StoreError::UnknownStateVersion {
+                        run,
+                        issue,
+                        version,
+                    }) => Err(UnknownRun {
+                        run,
+                        issue,
+                        version,
+                    }),
+                    Err(error) => return Err(error),
+                });
+            }
+            Ok(runs)
+        })
+    }
+}
+
 impl Drop for SqliteStore {
     fn drop(&mut self) {
         drop(self.jobs.take());
@@ -106,7 +143,7 @@ impl Store for SqliteStore {
     fn run(&self, id: RunId) -> Result<Option<RunRow>, StoreError> {
         self.call(move |db| {
             db.query_row(
-                "SELECT * FROM runs WHERE run_id = ?1",
+                &format!("{SELECT_RUNS} WHERE run_id = ?1"),
                 [codec::run_id(id)],
                 read_run,
             )
@@ -118,7 +155,7 @@ impl Store for SqliteStore {
     fn active_run(&self, issue: IssueKey) -> Result<Option<RunRow>, StoreError> {
         self.call(move |db| {
             db.query_row(
-                "SELECT * FROM runs WHERE repo_id = ?1 AND issue = ?2 AND status = 'active'",
+                &format!("{SELECT_RUNS} WHERE repo_id = ?1 AND issue = ?2 AND status = 'active'"),
                 (issue.repo.0, issue.number),
                 read_run,
             )
@@ -128,20 +165,26 @@ impl Store for SqliteStore {
     }
 
     fn active_runs(&self) -> Result<Vec<RunRow>, StoreError> {
-        self.call(|db| {
-            let mut statement = db.prepare(
-                "SELECT * FROM runs WHERE status = 'active' ORDER BY claimed_at, run_id",
-            )?;
-            let rows = statement.query_map([], read_run)?;
-            rows.map(|row| row?).collect()
-        })
+        Ok(self
+            .stored_active_runs()?
+            .into_iter()
+            .filter_map(Result::ok)
+            .collect())
+    }
+
+    fn unknown_runs(&self) -> Result<Vec<UnknownRun>, StoreError> {
+        Ok(self
+            .stored_active_runs()?
+            .into_iter()
+            .filter_map(Result::err)
+            .collect())
     }
 
     fn issue_runs(&self, issue: IssueKey) -> Result<Vec<RunRow>, StoreError> {
         self.call(move |db| {
-            let mut statement = db.prepare(
-                "SELECT * FROM runs WHERE repo_id = ?1 AND issue = ?2 ORDER BY claimed_at, run_id",
-            )?;
+            let mut statement = db.prepare(&format!(
+                "{SELECT_RUNS} WHERE repo_id = ?1 AND issue = ?2 ORDER BY claimed_at, run_id"
+            ))?;
             let rows = statement.query_map((issue.repo.0, issue.number), read_run)?;
             rows.map(|row| row?).collect()
         })
@@ -255,10 +298,15 @@ fn claim_refused(issue: IssueKey) -> impl FnOnce(rusqlite::Error) -> StoreError 
     }
 }
 
+/// The values of a run row, each by its name.
+type RunParams<'a> = Vec<(&'static str, Box<dyn ToSql + 'a>)>;
+
 /// The values of a run row, by the names that the statements of `runs` bind.
-fn run_params(row: &RunRow) -> Vec<(&'static str, Box<dyn ToSql + '_>)> {
+fn run_params(row: &RunRow) -> Result<RunParams<'_>, StoreError> {
     let candidate = row.candidate.as_ref();
-    vec![
+    let engine = serde_json::to_string(&row.engine)
+        .map_err(|error| StoreError::Corrupt(format!("the engine's run: {error}")))?;
+    Ok(vec![
         (":run_id", Box::new(codec::run_id(row.id))),
         (":repo_id", Box::new(row.issue.repo.0)),
         (":issue", Box::new(row.issue.number)),
@@ -313,12 +361,13 @@ fn run_params(row: &RunRow) -> Vec<(&'static str, Box<dyn ToSql + '_>)> {
         ),
         (":size_strikes", Box::new(row.size_strikes)),
         (":review_id", Box::new(row.review.map(|review| review.0))),
-    ]
+        (":engine", Box::new(engine)),
+    ])
 }
 
 /// Executes a statement of `runs` with the values of the row.
 fn execute_run(tx: &Transaction<'_>, sql: &str, row: &RunRow) -> Result<usize, StoreError> {
-    let params = run_params(row);
+    let params = run_params(row)?;
     let params: Vec<(&str, &dyn ToSql)> = params
         .iter()
         .map(|(name, value)| (*name, value.as_ref() as &dyn ToSql))
@@ -337,14 +386,14 @@ fn insert_run(tx: &Transaction<'_>, run: RunId, row: &RunRow) -> Result<(), Stor
             rounds_merge_conflict, deadline, branch, pull_request, status_comment, snapshot,
             snapshot_sha256, title_body_sha256, base_sha, policy_sha, ref_attempted,
             candidate_sha, candidate_tree, captured_tree, pushed_head, feedback, hit,
-            enforcement_mode, size_strikes, review_id
+            enforcement_mode, size_strikes, review_id, engine
         ) VALUES (
             :run_id, :repo_id, :issue, :state_version, :claimed_at, :stage, :status, :attempt,
             :rounds_plan, :rounds_verify, :rounds_ci, :rounds_review, :rounds_human,
             :rounds_merge_conflict, :deadline, :branch, :pull_request, :status_comment, :snapshot,
             :snapshot_sha256, :title_body_sha256, :base_sha, :policy_sha, :ref_attempted,
             :candidate_sha, :candidate_tree, :captured_tree, :pushed_head, :feedback, :hit,
-            :enforcement_mode, :size_strikes, :review_id
+            :enforcement_mode, :size_strikes, :review_id, :engine
         )",
         row,
     )?;
@@ -369,7 +418,7 @@ fn update_run(tx: &Transaction<'_>, run: RunId, row: &RunRow) -> Result<(), Stor
             candidate_sha = :candidate_sha, candidate_tree = :candidate_tree,
             captured_tree = :captured_tree, pushed_head = :pushed_head,
             feedback = :feedback, hit = :hit, enforcement_mode = :enforcement_mode,
-            size_strikes = :size_strikes, review_id = :review_id
+            size_strikes = :size_strikes, review_id = :review_id, engine = :engine
         WHERE run_id = :run_id AND repo_id = :repo_id AND issue = :issue
             AND claimed_at = :claimed_at",
         row,
@@ -590,6 +639,8 @@ fn read_run(row: &Row<'_>) -> rusqlite::Result<Result<RunRow, StoreError>> {
     let enforcement_mode: Option<String> = row.get("enforcement_mode")?;
     let size_strikes = row.get("size_strikes")?;
     let review = row.get::<_, Option<u64>>("review_id")?.map(ReviewId);
+    let engine: Option<String> = row.get("engine")?;
+    let next_seq: u64 = row.get("next_seq")?;
     let spend = Usage {
         input_tokens: row.get("spend_input_tokens")?,
         output_tokens: row.get("spend_output_tokens")?,
@@ -599,14 +650,28 @@ fn read_run(row: &Row<'_>) -> rusqlite::Result<Result<RunRow, StoreError>> {
     };
     Ok((|| {
         let id = codec::read_run_id(&id)?;
-        if version != STATE_VERSION {
-            return Err(StoreError::UnknownStateVersion {
-                run: id,
-                issue,
-                version,
-            });
-        }
-        Ok(RunRow {
+        // 18.1: a row of version 1 is converted once its columns are read.
+        let engine = match (version, engine) {
+            (1, _) => None,
+            (STATE_VERSION, Some(engine)) => {
+                Some(serde_json::from_str::<EngineRun>(&engine).map_err(|error| {
+                    StoreError::Corrupt(format!("the engine's run of a row: {error}"))
+                })?)
+            }
+            (STATE_VERSION, None) => {
+                return Err(StoreError::Corrupt(
+                    "a row of the current version without the engine's run".to_owned(),
+                ));
+            }
+            _ => {
+                return Err(StoreError::UnknownStateVersion {
+                    run: id,
+                    issue,
+                    version,
+                });
+            }
+        };
+        let mut row = RunRow {
             id,
             issue,
             claimed_at,
@@ -640,8 +705,13 @@ fn read_run(row: &Row<'_>) -> rusqlite::Result<Result<RunRow, StoreError>> {
                 .transpose()?,
             size_strikes,
             review,
+            engine: engine.clone().unwrap_or_default(),
             spend,
-        })
+        };
+        if engine.is_none() {
+            row.engine = EngineRun::of_version_1(&row, next_seq);
+        }
+        Ok(row)
     })())
 }
 

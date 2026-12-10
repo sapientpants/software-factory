@@ -154,7 +154,8 @@ use factory_github::key::AppKey;
 use factory_github::reads::{BranchRule, work_branch};
 use factory_github::timer::{SystemTimer, Timer};
 use factory_store::{
-    NewEvent, RunRow, RunWrite, SqliteStore, Store, StoredSnapshot, Transition, Usage,
+    EngineRun, NewEvent, RunRow, RunWrite, SqliteStore, Store, StoredSnapshot, Transition,
+    UnknownRun, Usage,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -615,6 +616,9 @@ pub struct Report {
     pub reaped: Vec<Reaped>,
     /// The other non-terminal runs of the store (ORCH-12).
     pub others: Vec<OtherRun>,
+    /// The non-terminal runs whose rows are of a version this build does
+    /// not know, which are not driven (18.1).
+    pub unknown: Vec<UnknownRun>,
     /// The fetch of the advisory database, where it failed (VAL-1a).
     pub advisory: Option<advisory::Failure>,
     pub outcome: Outcome,
@@ -626,6 +630,7 @@ impl Report {
             target: target.to_string(),
             reaped: Vec::new(),
             others: Vec::new(),
+            unknown: Vec::new(),
             advisory: None,
             outcome: Outcome::Refused(text),
         }
@@ -666,6 +671,17 @@ impl Report {
         }
         if let Some(failure) = &self.advisory {
             let _ = writeln!(text, "{}", failure.text());
+        }
+        for unknown in &self.unknown {
+            let _ = writeln!(
+                text,
+                "sf run: run {} of issue #{} of repository {} has state version {}, which this \
+                 build does not know; it is not driven (18.1)",
+                run_id_text(unknown.run),
+                unknown.issue.number,
+                unknown.issue.repo.0,
+                unknown.version,
+            );
         }
         for other in &self.others {
             let _ = writeln!(
@@ -1015,7 +1031,24 @@ impl Report {
             }
         };
         let reaped: Vec<Value> = self.reaped.iter().map(Reaped::json).collect();
-        let mut report = json!({ "ok": self.succeeded(), "reaped": reaped, "others": others });
+        let unknown: Vec<Value> = self
+            .unknown
+            .iter()
+            .map(|unknown| {
+                json!({
+                    "run": run_id_text(unknown.run),
+                    "repository_id": unknown.issue.repo.0,
+                    "issue": unknown.issue.number,
+                    "state_version": unknown.version,
+                })
+            })
+            .collect();
+        let mut report = json!({
+            "ok": self.succeeded(),
+            "reaped": reaped,
+            "others": others,
+            "unknown": unknown,
+        });
         report["target"] = json!(self.target);
         if let Some(failure) = &self.advisory {
             report["advisory_fetch"] = json!({
@@ -2367,8 +2400,24 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
                 target: target.to_string(),
                 reaped: not.reaped,
                 others: Vec::new(),
+                unknown: Vec::new(),
                 advisory: None,
                 outcome: Outcome::Failed(not.error),
+            };
+        }
+    };
+    // 18.1: a run whose row is of a version this build does not know is
+    // named, and not driven.
+    let unknown = match store.unknown_runs() {
+        Ok(unknown) => unknown,
+        Err(error) => {
+            return Report {
+                target: target.to_string(),
+                reaped,
+                others: Vec::new(),
+                unknown: Vec::new(),
+                advisory: None,
+                outcome: Outcome::Failed(error.to_string()),
             };
         }
     };
@@ -2376,6 +2425,7 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
         target: target.to_string(),
         reaped: reaped.clone(),
         others,
+        unknown: unknown.clone(),
         advisory,
         outcome,
     };
@@ -2750,6 +2800,7 @@ async fn claim(
         enforcement_mode: Some(read.enforcement.mode),
         size_strikes: 0,
         review: None,
+        engine: EngineRun::of(claimed),
         spend: Usage::default(),
     };
     let event = NewEvent {

@@ -194,6 +194,12 @@ async fn concluded(
         .map(|run| run.stage)
         .ok_or("the engine lost the run of the wait")?;
     row.stage = stage;
+    row.engine = factory_store::EngineRun::of(
+        state
+            .runs
+            .get(&run)
+            .ok_or("the engine lost the run of the wait")?,
+    );
     let detail = json!({
         "conclusion": conclusion_name(wait.ended),
         "head": wait.head.0,
@@ -233,6 +239,7 @@ async fn concluded(
         .ok_or("the engine lost the run of the wait")?;
     row.stage = now.stage;
     row.status = now.status;
+    row.engine = factory_store::EngineRun::of(now);
     let mut detail = detail;
     detail["writes"] = written;
     detail["rest"] = json!(match now.rest {

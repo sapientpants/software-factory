@@ -2565,6 +2565,7 @@ async fn claim(
         store,
         repository,
         clock,
+        host: None,
     };
     // GH-3a: `sf run` reads the labels at its start, whether it claims or
     // goes on with a run.
@@ -3046,7 +3047,15 @@ async fn complete(
     writes: Vec<Effect>,
 ) -> Result<Outcome, String> {
     let made = executor
-        .execute(&mut row, state, writes, Pass { replay })
+        .execute(
+            &mut row,
+            state,
+            writes,
+            Pass {
+                replay,
+                ..Pass::default()
+            },
+        )
         .await?;
     let run = made
         .state

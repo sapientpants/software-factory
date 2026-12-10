@@ -34,6 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use factory_agent::driver::{AgentDriver, Capabilities, Error, SessionHandle, SessionSpec};
+use factory_agent::session::Token;
 use factory_core::ci::CheckState;
 use factory_core::config::OperatorConfig;
 use factory_core::ecosystem::{AdvisoryDatabase, Ecosystem as _, HostTriple, Rust};
@@ -43,9 +44,11 @@ use factory_core::engine::{
     Sha, Stage, Timestamp,
 };
 use factory_core::labels::{IN_PROGRESS, IN_REVIEW, LABELS};
+use factory_core::literal_scan::Scan;
 use factory_core::status::Marker;
+use factory_daemon::run::driver::{Driver, Going, Parts};
 use factory_daemon::run::implement::{Agent, RunDir, Sessions};
-use factory_daemon::run::{self, Halt, Inputs, Outcome, Report, SessionReport, Target};
+use factory_daemon::run::{self, Halt, Inputs, Made, Outcome, Report, SessionReport, Target};
 use factory_git::{GitCli, Remote};
 use factory_github::permissions::TABLE;
 use factory_github::timer::{Timer, Wait as TimerWait};
@@ -315,46 +318,9 @@ impl World {
             .map(|(key, level)| (*key, level.as_str()))
             .collect();
         fake.add_app(APP, "sf-scratch-app", &key, &table);
-        fake.install(APP, &[SCRATCH], &table);
-        for label in LABELS {
-            fake.add_label(SCRATCH, label);
-        }
-        let policy = policy(setup, verify);
-        let files: Vec<(&str, &[u8])> = vec![
-            ("AGENTS.md", AGENTS_MD.as_bytes()),
-            ("docs/guide.md", GUIDE.as_bytes()),
-            ("NOTES.md", b"Not for a session.\n"),
-            (".factory/policy.toml", policy.as_bytes()),
-            (Rust.toolchain_file(), TOOLCHAIN.as_bytes()),
-            ("src/lib.rs", b"pub fn it() {}\n"),
-            // Under the coverage run of DEV-2 the fake agent is
-            // instrumented, and in the sandbox, which clears its
-            // environment, it writes its profile into the workspace.
-            // Capture leaves out what the workspace ignores (9.4), so no
-            // candidate holds that binary file, which the binary rule
-            // would flag (VAL-5i).
-            (".gitignore", b"default_*.profraw\n"),
-        ];
-        let (upstream, head) = upstream(&dir, &files);
-        let entries: Vec<(&str, Entry<'_>)> = files
-            .iter()
-            .map(|(path, bytes)| (*path, Entry::File(bytes)))
-            .collect();
-        fake.commit_as(SCRATCH, &head, &entries);
-        // 19.4: the branches live in the repository that the host pushes
-        // to.
-        fake.attach_git(SCRATCH, &upstream);
-        fake.add_check_run_on_every_commit(
-            SCRATCH,
-            CheckRun {
-                name: "test",
-                app_id: ACTIONS,
-                status: "completed",
-                conclusion: Some("success"),
-            },
-        );
         let operator = Actor::user("sapientpants", 305_936);
-        fake.set_role(SCRATCH, &operator, "admin");
+        let policy = policy(setup, verify);
+        let (upstream, head) = fit(&fake, SCRATCH, &dir, &policy, &operator);
         Self {
             dir,
             installed,
@@ -628,6 +594,62 @@ exec '{}' \"$@\"
         )
         .await
     }
+}
+
+/// Makes `repository` of `fake` fit for the factory, as `operator`'s, with
+/// the App installed on it: the labels of 5.2, a bare repository below
+/// `dir` that serves its commits to the host's fetch and takes its pushes,
+/// whose default branch holds `policy` with the files of a session, and the
+/// required check [`GREEN`] green on every commit. The bare repository, and
+/// the head of its default branch.
+fn fit(
+    fake: &FakeGitHub,
+    repository: &str,
+    dir: &Path,
+    policy: &str,
+    operator: &Actor,
+) -> (PathBuf, String) {
+    let table: Vec<_> = TABLE
+        .iter()
+        .map(|(key, level)| (*key, level.as_str()))
+        .collect();
+    fake.install(APP, &[repository], &table);
+    for label in LABELS {
+        fake.add_label(repository, label);
+    }
+    let files: Vec<(&str, &[u8])> = vec![
+        ("AGENTS.md", AGENTS_MD.as_bytes()),
+        ("docs/guide.md", GUIDE.as_bytes()),
+        ("NOTES.md", b"Not for a session.\n"),
+        (".factory/policy.toml", policy.as_bytes()),
+        (Rust.toolchain_file(), TOOLCHAIN.as_bytes()),
+        ("src/lib.rs", b"pub fn it() {}\n"),
+        // Under the coverage run of DEV-2 the fake agent is
+        // instrumented, and in the sandbox, which clears its environment,
+        // it writes its profile into the workspace. Capture leaves out what
+        // the workspace ignores (9.4), so no candidate holds that binary
+        // file, which the binary rule would flag (VAL-5i).
+        (".gitignore", b"default_*.profraw\n"),
+    ];
+    let (upstream, head) = upstream(dir, &files);
+    let entries: Vec<(&str, Entry<'_>)> = files
+        .iter()
+        .map(|(path, bytes)| (*path, Entry::File(bytes)))
+        .collect();
+    fake.commit_as(repository, &head, &entries);
+    // 19.4: the branches live in the repository that the host pushes to.
+    fake.attach_git(repository, &upstream);
+    fake.add_check_run_on_every_commit(
+        repository,
+        CheckRun {
+            name: "test",
+            app_id: ACTIONS,
+            status: "completed",
+            conclusion: Some("success"),
+        },
+    );
+    fake.set_role(repository, operator, "admin");
+    (upstream, head)
 }
 
 /// The one file of the advisory database of [`World::with_advisory`].
@@ -1370,6 +1392,190 @@ fn a_session_that_succeeds_is_captured_as_a_candidate_with_its_records() {
             store.run(RUN).unwrap().unwrap().status_comment,
             Some(world.fake.comments(SCRATCH, number)[0].id)
         );
+    });
+}
+
+/// The second repository of [`a_driver_advances_the_runs_of_two_repositories_of_one_store`].
+const OTHER: &str = "sapientpants/sf-scratch-other";
+
+/// An id generator that gives `ids` in their order.
+struct Ids(Vec<RunId>);
+
+impl IdGen for Ids {
+    fn run_id(&mut self) -> RunId {
+        self.0.remove(0)
+    }
+}
+
+/// CLI-3: one driver, bound to no repository and to no invocation, advances
+/// a run of each of two repositories of one store in one process, each in
+/// its turn, from the claim to `human_review`. The repository of each run,
+/// with its installation and its entry of `[[repository]]`, is found from
+/// the run (16.4).
+fn a_driver_advances_the_runs_of_two_repositories_of_one_store() {
+    within(async {
+        let world = World::new("two", &[ADD_FILE]);
+        let (other, _) = fit(
+            &world.fake,
+            OTHER,
+            &world.dir.join("other"),
+            &policy(&[ADD_FILE], (VERIFY, VERIFY_TIMEOUT)),
+            &world.operator,
+        );
+        // Each entry has its required check (VAL-8).
+        let config = world.config(&format!(
+            "{GREEN}[[repository]]\nname = \"{OTHER}\"\n{GREEN}"
+        ));
+        world.script(&[echo(), turn("msg_1"), result(&implemented("success", &[]))]);
+        let first = RUN;
+        let second = RunId(RUN.0 + 1);
+        // Each claim is that of `sf run` given nothing to run a session
+        // with, which leaves the run at `implement`. The run of the second
+        // entry of `[[repository]]` comes first, so that the driver, which
+        // knows no repository, reads the first entry's id and passes it by.
+        let mut claimed = Vec::new();
+        for (repository, run) in [(OTHER, second), (SCRATCH, first)] {
+            let number =
+                world
+                    .fake
+                    .open_issue(repository, Some(&world.operator), "Do the thing", BODY);
+            world.fake.change_issue(
+                repository,
+                number,
+                Some(&world.operator),
+                Change::Label("state:ready"),
+            );
+            let target = Target::parse(&format!("{repository}#{number}")).unwrap();
+            let report = run::run(
+                &config,
+                &target,
+                Inputs {
+                    api: world.fake.url(),
+                    timer: world.timer.clone(),
+                    triple: Some(HOST),
+                    clock: &FixedClock,
+                    ids: &mut Ids(vec![run]),
+                    sessions: None,
+                    shutdown: CancellationToken::new(),
+                },
+            )
+            .await;
+            assert!(
+                matches!(report.outcome, Outcome::Claimed { run: claimed, stage: Stage::Implement, .. } if claimed == run),
+                "{}",
+                report.text()
+            );
+            claimed.push((repository, number, run));
+        }
+
+        let store = world.store();
+        let token = Token::read(&world.dir.join("token")).unwrap();
+        let scan = Scan::new([token.value()]).unwrap();
+        let app = run::app(APP, &world.key, world.fake.url(), world.timer.clone(), scan).unwrap();
+        let git = GitCli::new(git_program());
+        let remotes = [
+            (SCRATCH, Remote::path(&world.upstream).unwrap()),
+            (OTHER, Remote::path(&other).unwrap()),
+        ];
+        let remote = move |repository: &factory_github::app::Repository| {
+            let name = repository.to_string();
+            remotes
+                .iter()
+                .find(|(known, _)| *known == name)
+                .map(|(_, remote)| remote.clone())
+                .ok_or_else(|| format!("no remote of {name}"))
+        };
+        let fake = FakeAgent {
+            program: std::env::current_exe().unwrap(),
+            script: world.fake_dir().join("script"),
+            pids: world.fake_dir().join("pids"),
+        };
+        let backend = OnTheHost::new(&world.fake_dir());
+        let sessions = Sessions {
+            sandbox: Ok(&backend),
+            connect: nowhere,
+            git: &git,
+            remote: &remote,
+            agent: Agent::Driver {
+                driver: &fake,
+                mounts: Vec::new(),
+                cli: FAKE_CLI,
+            },
+            idle: Duration::from_secs(3_600),
+            batch_interval: Duration::ZERO,
+            advisory: None,
+        };
+        let shutdown = CancellationToken::new();
+        let driver = Driver::new(Parts {
+            app: &app,
+            store: &store,
+            config: &config,
+            clock: &FixedClock,
+            triple: Some(HOST),
+            token: Some(&token),
+            sessions: Some(&sessions),
+            shutdown: &shutdown,
+            timer: world.timer.as_ref(),
+        });
+        let since = world.timer.wall();
+        let mut going = [Going::new(since), Going::new(since)];
+        let mut made = [Made::default(), Made::default()];
+        let mut rested: [Option<Outcome>; 2] = [None, None];
+        let mut advances = 0;
+        while rested.iter().any(Option::is_none) {
+            for (index, (_, _, run)) in claimed.iter().enumerate() {
+                if rested[index].is_some() {
+                    continue;
+                }
+                let advanced = driver.advance(*run, &mut going[index]).await.unwrap();
+                rested[index] = made[index].take(advanced, &mut going[index]);
+                advances += 1;
+                world.sync_clocks();
+            }
+        }
+        // implement, capture, integrity, verify, publish, and the wait at
+        // `ci` with the writes of `ready`, for each run.
+        assert_eq!(advances, 12);
+        for ((repository, number, run), outcome) in claimed.iter().zip(rested) {
+            let Some(Outcome::Published {
+                run: published_run,
+                stage: Stage::HumanReview,
+                published,
+                verified: Some(verified),
+                wait: Some(_),
+            }) = outcome
+            else {
+                panic!("{repository}: {outcome:?}");
+            };
+            assert_eq!(published_run, *run);
+            assert!(verified.captured.is_some());
+            assert_eq!(
+                published.url,
+                format!(
+                    "https://github.com/{repository}/pull/{}",
+                    published.pull_request
+                )
+            );
+            let row = store.run(*run).unwrap().unwrap();
+            assert_eq!(row.stage, Stage::HumanReview);
+            assert_eq!(row.issue.repo.0, world.fake.repository_id(repository));
+            assert_eq!(row.issue.number, *number);
+            // Each pull request is in the repository of its run, from its
+            // work branch.
+            let pulls = world.fake.pull_requests(repository);
+            assert_eq!(pulls.len(), 1, "{repository}: {pulls:?}");
+            assert_eq!(pulls[0].number, published.pull_request);
+            assert_eq!(
+                world
+                    .fake
+                    .branch(repository, &format!("factory/issue-{number}")),
+                row.pushed_head.map(|head| head.0)
+            );
+            assert_eq!(
+                world.fake.issue_labels(repository, *number),
+                [IN_REVIEW.to_owned()]
+            );
+        }
     });
 }
 
@@ -7490,6 +7696,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_session_that_succeeds_is_captured_as_a_candidate_with_its_records",
         a_session_that_succeeds_is_captured_as_a_candidate_with_its_records,
+    ),
+    (
+        "a_driver_advances_the_runs_of_two_repositories_of_one_store",
+        a_driver_advances_the_runs_of_two_repositories_of_one_store,
     ),
     (
         "a_failed_setup_command_stops_the_run_and_starts_no_session",

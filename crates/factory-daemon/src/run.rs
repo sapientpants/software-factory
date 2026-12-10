@@ -61,6 +61,14 @@
 //!   of `done` and of a cancel is made by the one executor, as the claim's
 //!   are.
 //!
+//! `sf run` goes on with a run through its module `driver`, which advances
+//! the run from its row by one stage execution or as far as one wait, finds
+//! its repository from the run, and returns what happened as data. What
+//! belongs to this invocation stays here: the issue that the command names,
+//! the claim of a new run of it, the start from which the `ci` wait is
+//! counted, the other non-terminal runs that it names, the report made from
+//! what the advances came to, and the exit status (CLI-3).
+//!
 //! A claim that is complete leaves the run at `implement`, and `sf run` goes
 //! on there in the same invocation, as it does on a run of the store at
 //! `implement` (ORCH-8, step 3): one implementer session, as
@@ -143,7 +151,6 @@ use factory_github::app::{App, Repository};
 use factory_github::commit::PolicyFault;
 use factory_github::gateway::{Backoff, Failure, Gateway};
 use factory_github::key::AppKey;
-use factory_github::pulls::Review;
 use factory_github::reads::{BranchRule, work_branch};
 use factory_github::timer::{SystemTimer, Timer};
 use factory_store::{
@@ -162,6 +169,7 @@ mod capture;
 mod checks;
 mod ci;
 mod command;
+pub mod driver;
 mod execute;
 pub mod implement;
 mod integrity;
@@ -174,6 +182,7 @@ mod review;
 mod status;
 mod verify;
 
+use driver::{Advanced, Driver, Going, Parts};
 use execute::{Executor, Pass};
 use implement::Sessions;
 use reap::Reaped;
@@ -2397,11 +2406,19 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
     };
     let mut others = Vec::new();
     let mut existed = false;
-    // ORCH-9: whether the read found the title or the body changed after
-    // the pull request was ready.
-    let mut edited = false;
-    // ORCH-12: the reviews that the read found, for a run in `human_review`.
-    let mut reviews = Vec::new();
+    let driver = Driver::new(Parts {
+        app: &app,
+        store: &store,
+        config,
+        clock,
+        triple,
+        token: token.as_ref(),
+        sessions: sessions.as_ref(),
+        shutdown: &shutdown,
+        timer: waits.as_ref(),
+    });
+    // What the read of ORCH-9 found, which every advance is given.
+    let mut going = Going::new(started);
     // No activity is live during the claim or the read of ORCH-9, so a
     // shutdown drops either as a kill would: the next `sf run` completes the
     // claim, or reads again (ORCH-7, ORCH-8).
@@ -2410,6 +2427,7 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
         () = shutdown.cancelled() => Ok(interrupted.clone()),
         outcome = async {
             let outcome = claim(
+                &driver,
                 &app,
                 &store,
                 config,
@@ -2418,24 +2436,30 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
                 (&mut others, &mut existed),
             )
             .await;
+            // ORCH-8, step 3: the claim of a run at `claim` is completed
+            // first.
+            let outcome = match outcome {
+                Ok(Outcome::Exists { run, stage: Stage::Claim }) => {
+                    match driver.advance(run, &mut going).await {
+                        Ok(Advanced::Rests(outcome)) => Ok(*outcome),
+                        Ok(_) => Err(format!(
+                            "the driver left the claim of run {} incomplete",
+                            run_id_text(run)
+                        )),
+                        Err(error) => Err(error),
+                    }
+                }
+                outcome => outcome,
+            };
             // ORCH-8, step 3: a run that exists, whose claim is complete, is
             // read before any stage starts (ORCH-9).
             match outcome {
                 Ok(Outcome::Claimed { run, .. } | Outcome::Exists { run, .. }) if existed => {
-                    let settling = observe::Settling {
-                        app: &app,
-                        store: &store,
-                        repository: &target.repository,
-                        clock,
-                    };
-                    match settling.settle(run).await {
+                    match driver.settle(run).await {
                         Ok(observe::Settled::Ended(ended)) => Ok(*ended),
-                        Ok(observe::Settled::GoesOn {
-                            edited: noted,
-                            reviews: read,
-                        }) => {
-                            edited = noted;
-                            reviews = read;
+                        Ok(observe::Settled::GoesOn { edited, reviews }) => {
+                            going.edited = edited;
+                            going.reviews = reviews;
                             outcome
                         }
                         Err(error) => Err(error),
@@ -2476,25 +2500,101 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
                 advisory::Fetched::Failed(failure) => advisory_failure = Some(failure),
                 advisory::Fetched::Recent | advisory::Fetched::Updated => {}
             }
-            let context = implement::Context {
-                app: &app,
-                store: &store,
-                config,
-                repository: &target.repository,
-                clock,
-                triple,
-                token: token.as_ref(),
-                sessions,
-                shutdown: &shutdown,
-                timer: waits.as_ref(),
-                started,
-            };
-            go_on(&context, run, edited, &reviews).await
+            go_on(&driver, run, &mut going).await
         }
         (outcome, _) => outcome,
     }
     .unwrap_or_else(Outcome::Failed);
     report(others, advisory_failure, outcome)
+}
+
+/// Has `driver` advance the run `run` until it rests, a stage that leaves
+/// the run at the next followed by it in the same `sf run`, started from the
+/// row as the next `sf run` would start it (ORCH-8, step 3): where the run
+/// came to, with what this `sf run` made on the way named in it.
+async fn go_on(driver: &Driver<'_>, run: RunId, going: &mut Going) -> Result<Outcome, String> {
+    let mut made = Made::default();
+    loop {
+        let advanced = driver.advance(run, going).await?;
+        if let Some(outcome) = made.take(advanced, going) {
+            return Ok(outcome);
+        }
+    }
+}
+
+/// What the advances of one `sf run` came to before the last, which its
+/// report names (CLI-3), kept apart from the driver: the session, the capture, the integrity check and the
+/// verify that it made, each until the next takes it in.
+#[derive(Debug, Default)]
+pub struct Made {
+    implemented: Option<(String, SessionReport)>,
+    captured: Option<Capture>,
+    checked: Option<Vec<Flag>>,
+    verified: Option<Box<Verified>>,
+    /// Whether this caller's last advance was the `ci` wait that followed its
+    /// own publish.
+    waited: bool,
+}
+
+impl Made {
+    /// Takes in what `advanced` came to, and says where the run then
+    /// rests, with what this caller made named in it: `None` where it goes
+    /// on, with `going` ready for the next advance.
+    pub fn take(&mut self, advanced: Advanced, going: &mut Going) -> Option<Outcome> {
+        match advanced {
+            Advanced::Implemented { summary, session } => {
+                self.implemented = Some((summary, session));
+            }
+            Advanced::Captured { seq } => {
+                self.captured = Some(Capture {
+                    seq,
+                    session: self.implemented.take(),
+                });
+            }
+            Advanced::Checked(flags) => self.checked = Some(flags),
+            Advanced::Verified(mut passed) => {
+                passed.flags = self.checked.take();
+                passed.captured = self.captured.take();
+                self.verified = Some(passed);
+            }
+            Advanced::Published {
+                mut outcome,
+                pushed,
+            } => {
+                if let Outcome::Published { verified, .. } = outcome.as_mut() {
+                    *verified = self.verified.take();
+                }
+                going.published = Some(outcome);
+                going.since = going.since.max(pushed);
+                self.waited = true;
+            }
+            Advanced::Round => {}
+            Advanced::Rests(outcome) => return Some(self.named(*outcome)),
+        }
+        None
+    }
+
+    /// `outcome` with the session whose work a gate returned, where this
+    /// caller ran it: a return of the `ci` wait names none.
+    fn named(&mut self, mut outcome: Outcome) -> Outcome {
+        if let Outcome::Returned { session, .. } = &mut outcome
+            && session.is_none()
+            && !self.waited
+        {
+            *session = self
+                .implemented
+                .take()
+                .or_else(|| self.captured.take().and_then(|captured| captured.session))
+                .or_else(|| {
+                    self.verified
+                        .take()
+                        .and_then(|verified| verified.captured)
+                        .and_then(|captured| captured.session)
+                })
+                .map(|(_, session)| session);
+        }
+        outcome
+    }
 }
 
 /// Fetches the advisory database of the one ecosystem of v1 (9.5) into the
@@ -2517,8 +2617,21 @@ async fn fetch_advisory(
     }
 }
 
-/// The App of `[github]`, through a gateway with the retries of GH-14.
-fn app(id: u64, key: &Path, api: &str, timer: Arc<dyn Timer>, scan: Scan) -> Result<App, String> {
+/// The App `id` with the private key in the file `key`, as `[github]` names
+/// them (16.4), through a gateway to `api` with the retries of GH-14, and
+/// with `scan` the literal-token scan of what it writes (SEC-13).
+///
+/// # Errors
+///
+/// A key file that cannot be read or holds no key of an App, or an `api`
+/// that is no address.
+pub fn app(
+    id: u64,
+    key: &Path,
+    api: &str,
+    timer: Arc<dyn Timer>,
+    scan: Scan,
+) -> Result<App, String> {
     let bytes =
         std::fs::read(key).map_err(|error| format!("cannot read {}: {error}", key.display()))?;
     let key = AppKey::from_pem(&bytes)
@@ -2532,6 +2645,7 @@ fn app(id: u64, key: &Path, api: &str, timer: Arc<dyn Timer>, scan: Scan) -> Res
 /// later failure is reported with them, and `existed` says whether the
 /// store held a run of the issue.
 async fn claim(
+    driver: &Driver<'_>,
     app: &App,
     store: &SqliteStore,
     config: &OperatorConfig,
@@ -2553,7 +2667,7 @@ async fn claim(
         })
         .collect();
     let repository = &target.repository;
-    let repo = app
+    let repo = driver
         .repository_id(repository)
         .await
         .map_err(|error| format!("{repository} cannot be read: {error}"))?;
@@ -2581,26 +2695,12 @@ async fn claim(
     }
     if let Some(row) = store.active_run(issue).map_err(stored)? {
         *existed = true;
-        if row.stage != Stage::Claim {
-            return Ok(Outcome::Exists {
-                run: row.id,
-                stage: row.stage,
-            });
-        }
-        // ORCH-8, step 3: the claim is completed first. The create is a
-        // replay where the attempt was on the row when this `sf run`
-        // started (ORCH-7).
-        let replay = row.ref_attempted;
-        let mut state = State::new(engine_config());
-        state.runs.insert(row.id, claiming(&row));
-        let (state, writes) = engine::step(
-            state,
-            Event::Resume {
-                run: row.id,
-                observed: Vec::new(),
-            },
-        );
-        return complete(&executor, replay, row, state, writes).await;
+        // ORCH-8, step 3: a run at `claim` has its claim completed first,
+        // by the driver.
+        return Ok(Outcome::Exists {
+            run: row.id,
+            stage: row.stage,
+        });
     }
     let read = match read(app, config, target, triple).await? {
         Ok(read) => read,
@@ -2675,176 +2775,6 @@ async fn claim(
     complete(&executor, false, row, state, writes).await
 }
 
-/// Goes on with the run `run` at the start of its stage, `implement`,
-/// `capture`, `integrity`, `verify` or `publish` (ORCH-8, step 3): a new
-/// stage execution, with a `<seq>` that no activity of the run has, or the
-/// writes of `publish`. A stage that leaves the run at the next of them is
-/// followed by it in the same `sf run`, started from the row as the next
-/// `sf run` would start it. A run at `ci` waits for its checks, as its
-/// module `ci` says, and one at `ready` is published, which is where this
-/// build ends its pipeline (ORCH-12).
-async fn go_on(
-    context: &implement::Context<'_>,
-    run: RunId,
-    edited: bool,
-    reviews: &[Review],
-) -> Result<Outcome, String> {
-    let store = context.store;
-    let mut implemented = None;
-    let mut captured: Option<Capture> = None;
-    let mut checked: Option<Vec<Flag>> = None;
-    let mut verified: Option<Box<Verified>> = None;
-    loop {
-        let (row, next_seq) = stored_run(store, run)?;
-        let mut state = State::new(engine_config());
-        let mut engine_run = engine_run(&row, next_seq);
-        engine_run.edited = edited;
-        state.runs.insert(row.id, engine_run);
-        let (state, effects) = engine::step(
-            state,
-            Event::Resume {
-                run,
-                observed: Vec::new(),
-            },
-        );
-        let mut row = row;
-        let hit = |row: &RunRow| Outcome::Halted {
-            run,
-            stage: row.stage,
-            halt: Halt::Hit {
-                places: row
-                    .hit
-                    .as_deref()
-                    .unwrap_or_default()
-                    .lines()
-                    .map(str::to_owned)
-                    .collect(),
-            },
-        };
-        // SEC-13: a run that a hit stopped never goes on. Its status comment
-        // holds the report since the stop (GH-4), so nothing is written.
-        if state.runs.get(&run).and_then(|run| run.rest) == Some(Rest::Stopped(engine::Stop::Hit)) {
-            let halted = hit(&row);
-            let (_, outcome) = status::report(context, &mut row, state, effects, halted).await?;
-            return Ok(outcome);
-        }
-        // `publish` and `ready` start no activity: their writes are the
-        // effects, the status comment that shows the stage first (GH-4, 7.3).
-        if matches!(row.stage, Stage::Publish | Stage::Ready) {
-            let mut outcome = publish::run(context, row, state, effects).await?;
-            match &mut outcome {
-                // The head is pushed at the end of `publish`.
-                Outcome::Published {
-                    stage: Stage::Ci,
-                    verified: slot,
-                    ..
-                } => *slot = verified,
-                _ => {
-                    let captured = verified.and_then(|verified| verified.captured);
-                    with_session(&mut outcome, captured);
-                    return Ok(outcome);
-                }
-            }
-            // The head is pushed at the end of `publish`, and the run waits
-            // at `ci` (ORCH-12).
-            let pushed = context.timer.wall();
-            return ci::wait(context, run, Some(pushed), outcome).await;
-        }
-        // GH-4: the status comment shows the stage before its stage
-        // execution starts, or the rest at `ci` or in `human_review`.
-        let shown = status::show(context, &mut row, state, effects).await?;
-        let status::Shown {
-            state,
-            others: effects,
-            stop,
-            ..
-        } = shown;
-        let rest = state.runs.get(&run).and_then(|run| run.rest);
-        // A write of the comment that failed stops the run before its stage
-        // execution starts; one that the scan refused holds a hit.
-        if let Some(Rest::Stopped(_)) = rest {
-            return Ok(stop.map_or_else(
-                || hit(&row),
-                |stop| Outcome::Stopped {
-                    run,
-                    stage: row.stage,
-                    status: row.status,
-                    stop,
-                },
-            ));
-        }
-        let started = effects.iter().find_map(|effect| match effect {
-            Effect::StartActivity { id, stage } => Some((*id, *stage)),
-            _ => None,
-        });
-        // ORCH-12: the pull request is ready. A review that requests
-        // changes and has started no round returns the run to `implement`,
-        // and this `sf run` goes on there (ORCH-10); otherwise it makes the
-        // test-merge once and waits for no review.
-        if rest == Some(Rest::InReview) {
-            match review::rest(context, row, state, edited, reviews).await? {
-                review::Rested::Round => continue,
-                review::Rested::Ended(outcome) => return Ok(*outcome),
-            }
-        }
-        // ORCH-12: a `sf run` that starts on a run at `ci` waits once more.
-        if row.stage == Stage::Ci {
-            let published = publish::published(context, &row, false, false)?;
-            return ci::wait(context, run, None, published).await;
-        }
-        match started {
-            Some((id, Stage::Implement)) => match implement::run(context, row, state, id).await? {
-                Outcome::Implemented {
-                    stage: Stage::Capture,
-                    summary,
-                    session,
-                    ..
-                } => implemented = Some((summary, session)),
-                outcome => return Ok(outcome),
-            },
-            Some((id, Stage::Capture)) => match capture::run(context, row, state, id).await? {
-                capture::Ended::Candidate { seq } => {
-                    captured = Some(Capture {
-                        seq,
-                        session: implemented.take(),
-                    });
-                }
-                capture::Ended::Stopped(mut outcome) => {
-                    if let Outcome::Returned { session, .. } = outcome.as_mut() {
-                        *session = implemented.map(|(_, session)| session);
-                    }
-                    return Ok(*outcome);
-                }
-            },
-            Some((id, Stage::Integrity)) => match integrity::run(context, row, state, id).await? {
-                integrity::Ended::ToVerify(flags) => checked = Some(flags),
-                integrity::Ended::Stopped(mut outcome) => {
-                    with_session(&mut outcome, captured);
-                    return Ok(*outcome);
-                }
-            },
-            Some((id, Stage::Verify)) => match verify::run(context, row, state, id).await? {
-                verify::Ended::Passed(mut passed) => {
-                    passed.flags = checked.take();
-                    passed.captured = captured.take();
-                    verified = Some(passed);
-                }
-                verify::Ended::Stopped(mut outcome) => {
-                    with_session(&mut outcome, captured);
-                    return Ok(*outcome);
-                }
-            },
-            _ => {
-                return Err(format!(
-                    "the engine started no stage execution of run {} at the stage `{}`",
-                    run_id_text(run),
-                    row.stage.name()
-                ));
-            }
-        }
-    }
-}
-
 /// The row of the run `run`, and the sequence number that its next stage
 /// execution takes: one above the last that the store records (ORCH-8).
 ///
@@ -2863,14 +2793,6 @@ fn stored_run(store: &SqliteStore, run: RunId) -> Result<(RunRow, u64), String> 
         .last()
         .map_or(0, |activity| activity.id.seq + 1);
     Ok((row, next_seq))
-}
-
-/// A return of a gate after capture names the session whose work it
-/// returned, where this `sf run` ran it.
-fn with_session(outcome: &mut Outcome, captured: Option<Capture>) {
-    if let Outcome::Returned { session, .. } = outcome {
-        *session = captured.and_then(|c| c.session).map(|(_, session)| session);
-    }
 }
 
 /// The engine of `sf run` (8.8).

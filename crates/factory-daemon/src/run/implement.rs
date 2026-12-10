@@ -254,12 +254,16 @@ impl RunDir {
     }
 }
 
-/// What the stage is run with: the parts of `sf run` that it uses.
+/// What the stage is run with: what the driver shares between runs, with
+/// the repository of the run and what the caller of the driver brings.
 pub(super) struct Context<'a> {
     pub(super) app: &'a App,
     pub(super) store: &'a SqliteStore,
     pub(super) config: &'a OperatorConfig,
+    /// The repository of the run, found from the run (16.4).
     pub(super) repository: &'a Repository,
+    /// Its entry of `[[repository]]` (16.4).
+    pub(super) entry: &'a factory_core::config::Repository,
     pub(super) clock: &'a dyn Clock,
     pub(super) triple: Option<HostTriple>,
     pub(super) token: Option<&'a Token>,
@@ -268,7 +272,8 @@ pub(super) struct Context<'a> {
     pub(super) shutdown: &'a CancellationToken,
     /// The clock and the waits of the `ci` wait (ORCH-12), the gateway's.
     pub(super) timer: &'a dyn Timer,
-    /// When this `sf run` started, by [`Self::timer`] (ORCH-12).
+    /// The earliest time from which the `ci` wait is counted, by
+    /// [`Self::timer`]: what the caller brings (ORCH-12).
     pub(super) started: SystemTime,
 }
 

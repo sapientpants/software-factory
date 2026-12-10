@@ -1353,12 +1353,12 @@ async fn end(
     }?;
     // ORCH-10, step 2, and ORCH-11: the report, before the transaction.
     let outcome = if matches!(run.rest, Some(Rest::Returned | Rest::Stopped(_))) {
-        let (outcome, written) =
+        let reported =
             super::status::reported(context, &mut row, kept, state, effects, outcome).await?;
-        if let Some(written) = written {
+        if let Some(written) = reported.status {
             detail["status_comment"] = written;
         }
-        outcome
+        reported.outcome
     } else {
         outcome
     };

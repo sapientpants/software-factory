@@ -17,9 +17,16 @@
 //!   one transaction before the next write is made. The row takes from the
 //!   engine where the run stands after the result, so it leaves a stage that
 //!   writes only when every write of that stage has its result (ORCH-7).
+//! - **The end of a stage execution.** The writes of a return and of a stop
+//!   come before the transaction that ends the stage execution (ORCH-10,
+//!   ORCH-11). Their results are committed with the row as the store holds
+//!   it, so that the row keeps the stage of the failed gate, its candidate
+//!   and its counters until that transaction moves them, with what the
+//!   writes changed of it, a hit in the text of the status comment among
+//!   them ([`Pass::held`]).
 //! - **The status comment.** What it says is the caller's: a [`Pass`] names
-//!   the report that the comment takes as its last error where a write
-//!   before it stopped the run (5.4, ORCH-11).
+//!   the report that the comment takes as its last error (5.4, ORCH-10,
+//!   ORCH-11).
 //!
 //! A Transient failure that the retries of GH-14 did not end reaches no
 //! engine (8.6): it ends the command with no result, and the next `sf run`
@@ -36,7 +43,7 @@ use factory_store::{NewEvent, RunRow, RunWrite, SqliteStore, Store as _, Transit
 use serde_json::{Value, json};
 
 use super::implement::Context;
-use super::{WriteStop, Written, checks, publish, ready, status};
+use super::{WriteStop, Written, checks, ci, observe, publish, ready, run_id_text, status};
 use crate::failpoint;
 
 /// What makes the external writes of one `sf run`, and commits their
@@ -47,17 +54,20 @@ pub(super) struct Executor<'a> {
     pub(super) repository: &'a Repository,
     pub(super) clock: &'a dyn Clock,
     /// What the writes of a stage after the claim read of the host: the run
-    /// directory, git and the policy. The claim has none.
+    /// directory, git and the policy. The claim and the read of ORCH-9 have
+    /// none.
     pub(super) host: Option<&'a Context<'a>>,
 }
 
 /// What a write of the status comment says of the run (5.4).
-pub(super) enum Says {
-    /// Where the run stands, and no last error.
-    Stands,
-    /// Where the run stands, with this report as its last error (ORCH-10,
+#[derive(Default)]
+pub(super) struct Says {
+    /// The report of a return or a stop, as the last error (ORCH-10,
     /// ORCH-11).
-    LastError(String),
+    pub(super) last_error: Option<String>,
+    /// That the final comment of `done` records a merged head that the
+    /// factory did not push (7.7).
+    pub(super) foreign_merge: bool,
 }
 
 /// What a write of the status comment says, for the run of the row whose
@@ -65,6 +75,9 @@ pub(super) enum Says {
 /// what stopped the run, where one of them failed, and what each came to.
 pub(super) type Report<'p> =
     &'p dyn Fn(&RunRow, &engine::Run, Option<&WriteStop>, &[Entry]) -> Result<Says, String>;
+
+/// Whether the pass makes a write, for the run whose engine is the run.
+pub(super) type Makes<'p> = &'p dyn Fn(&engine::Run, &Write) -> bool;
 
 /// What the executor is told of the writes that one step of the engine
 /// asked for.
@@ -75,8 +88,21 @@ pub(super) struct Pass<'p> {
     /// (8.2, ORCH-7).
     pub(super) replay: bool,
     /// What a write of the status comment says. Without it the comment
-    /// shows where the run stands.
+    /// shows where the run stands, with no last error.
     pub(super) report: Option<Report<'p>>,
+    /// Which writes the pass makes. Where it says no, the pass ends there,
+    /// and that write and every one after it are left to the stage that
+    /// goes on (ORCH-8). Without it the pass makes every write.
+    pub(super) makes: Option<Makes<'p>>,
+    /// That the writes end a stage execution, whose transaction moves the
+    /// row (ORCH-10, ORCH-11): each result is committed with the row as the
+    /// store holds it, and the caller commits what the writes and the stage
+    /// execution changed of it in that transaction. A `sf run` that is cut
+    /// off between the two starts the stage over (ORCH-8).
+    pub(super) held: bool,
+    /// That GitHub does not give the App the run's pull request (D-63): the
+    /// close of it is left, and taken as made.
+    pub(super) unreadable: bool,
 }
 
 /// What a write came to, as its result event holds it.
@@ -91,7 +117,7 @@ pub(super) struct Entry {
 impl Entry {
     /// The detail of the result event (ORCH-3): the effect id, the write
     /// and its outcome, with what the write says of itself.
-    fn json(&self) -> Value {
+    pub(super) fn json(&self) -> Value {
         let mut detail = json!({
             "effect": self.effect.seq,
             "write": self.write.name(),
@@ -113,6 +139,9 @@ pub(super) struct Made {
     pub(super) stop: Option<WriteStop>,
     /// What each write came to, in the order in which they were made.
     pub(super) written: Vec<Entry>,
+    /// Every effect that is no write made by the pass, in order: the start
+    /// of a stage execution, and the writes that the pass left.
+    pub(super) others: Vec<Effect>,
 }
 
 impl<'a> Executor<'a> {
@@ -144,14 +173,35 @@ impl<'a> Executor<'a> {
         pass: Pass<'_>,
     ) -> Result<Made, String> {
         let lost = || "the engine lost the run of a write".to_owned();
+        // ORCH-10: the row as the store holds it, which the writes that end
+        // a stage execution leave at its stage.
+        let held = if pass.held {
+            Some(
+                self.store
+                    .run(row.id)
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| format!("the store has no run {}", run_id_text(row.id)))?,
+            )
+        } else {
+            None
+        };
         let mut pending: VecDeque<Effect> = effects.into();
         let mut stop = None;
         let mut entries = Vec::new();
+        let mut others = Vec::new();
         while let Some(effect) = pending.pop_front() {
             let Effect::Write { id, write } = effect else {
+                others.push(effect);
                 continue;
             };
             let run = state.runs.get(&row.id).cloned().ok_or_else(lost)?;
+            if let Some(makes) = pass.makes
+                && !makes(&run, &write)
+            {
+                others.push(Effect::Write { id, write });
+                others.extend(pending);
+                break;
+            }
             let written = self
                 .make(row, &run, &write, &pass, (stop.as_ref(), &entries))
                 .await?;
@@ -183,11 +233,18 @@ impl<'a> Executor<'a> {
                 outcome: written.outcome,
                 detail: written.detail,
             };
-            self.commit(row, "write_completed", &entry.json())?;
+            self.commit(
+                held.as_ref().unwrap_or(row),
+                "write_completed",
+                &entry.json(),
+            )?;
             // Each result is committed before the next write is made: after
             // the last of `ready` the row is at `human_review`, and its
             // status comment follows (GH-4).
-            failpoint::hit(&format!("committed-{}", entry.write.name()));
+            // The result of a write that ends a stage execution has a
+            // failpoint of its own (19.4).
+            let end = if held.is_some() { "at-end-" } else { "" };
+            failpoint::hit(&format!("committed-{end}{}", entry.write.name()));
             if stop.is_none() {
                 stop = written.stop;
             }
@@ -197,6 +254,7 @@ impl<'a> Executor<'a> {
             state,
             stop,
             written: entries,
+            others,
         })
     }
 
@@ -211,6 +269,10 @@ impl<'a> Executor<'a> {
         pass: &Pass<'_>,
         (stop, written): (Option<&WriteStop>, &[Entry]),
     ) -> Result<Written, String> {
+        let observed = || observe::Writing {
+            app: self.app,
+            repository: self.repository,
+        };
         match write {
             Write::CreateBranch { base_sha } => {
                 self.create_branch(row, base_sha, pass.replay).await
@@ -228,16 +290,26 @@ impl<'a> Executor<'a> {
             Write::MarkReady => ready::mark_ready(self.host()?, row).await,
             Write::SetState(PublicState::InReview) => ready::in_review(self.host()?, row).await,
             Write::RequestReview => ready::request_review(self.host()?, row).await,
+            // ORCH-10, step 2: the label of a return after a publish (7.2).
+            Write::LeaveReview => ci::leave_review(self.host()?, row).await,
+            Write::RemoveReady => observed().remove_ready(row).await,
+            Write::RemoveState => observed().remove_state(row).await,
+            Write::ClosePullRequest if pass.unreadable => {
+                // D-63: GitHub gives the App no pull request to close.
+                Ok(Written::succeeded(json!({
+                    "pull_request": row.pull_request,
+                    "unreadable": true,
+                })))
+            }
+            Write::ClosePullRequest => observed().close(row).await,
+            Write::CloseIssue => observed().close_issue(row).await,
+            Write::DeleteBranch => observed().delete_branch(row).await,
             // Step 5 of 8.2, and the marker of a stage or the report of a
-            // stop as the last error (5.4, ORCH-11).
+            // return or a stop as the last error (5.4, ORCH-10, ORCH-11).
             Write::CreateStatusComment | Write::UpdateStatusComment => {
                 let says = match pass.report {
                     Some(report) => report(row, run, stop, written)?,
-                    None => Says::Stands,
-                };
-                let last_error = match &says {
-                    Says::Stands => None,
-                    Says::LastError(report) => Some(report.as_str()),
+                    None => Says::default(),
                 };
                 status::write_comment(
                     self.app,
@@ -245,7 +317,7 @@ impl<'a> Executor<'a> {
                     row,
                     run,
                     write,
-                    (last_error, pass.replay, false),
+                    (says.last_error.as_deref(), pass.replay, says.foreign_merge),
                 )
                 .await
             }

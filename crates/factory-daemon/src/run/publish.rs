@@ -38,6 +38,8 @@
 //!
 //! The writes of `ready` take the same way, one after another with each
 //! result committed with the row, as its module `ready` says (7.3, ORCH-7).
+//! A `sf run` that starts on a run at `publish` or `ready` hands this module
+//! the writes of the stage, the status comment that shows it first (GH-4).
 
 use std::path::Path;
 
@@ -87,11 +89,14 @@ pub(super) async fn run(
     // of a stop as the last error (5.4, ORCH-11).
     let report = |row: &RunRow, run: &engine::Run, stop: Option<&WriteStop>, written: &[Entry]| {
         let Some(Rest::Stopped(_)) = run.rest else {
-            return Ok(Says::Stands);
+            return Ok(Says::default());
         };
         let outcome = ended(context, row, run, stop.cloned(), created(written))?;
         let target = format!("{}#{}", context.repository, row.issue.number);
-        Ok(Says::LastError(outcome_text(&target, &outcome)))
+        Ok(Says {
+            last_error: Some(outcome_text(&target, &outcome)),
+            foreign_merge: false,
+        })
     };
     let pass = Pass {
         report: Some(&report),

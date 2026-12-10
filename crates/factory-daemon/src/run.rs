@@ -57,7 +57,9 @@
 //!   before its stage execution starts, at `ci`, at each return and stop,
 //!   whose report it takes as its last error before the transaction that
 //!   commits it, and when the run ends, as its module `status` says (GH-4,
-//!   ORCH-10, ORCH-11).
+//!   ORCH-10, ORCH-11). Every write of every stage, of a return, of a stop,
+//!   of `done` and of a cancel is made by the one executor, as the claim's
+//!   are.
 //!
 //! A claim that is complete leaves the run at `implement`, and `sf run` goes
 //! on there in the same invocation, as it does on a run of the store at
@@ -2723,15 +2725,34 @@ async fn go_on(
         // holds the report since the stop (GH-4), so nothing is written.
         if state.runs.get(&run).and_then(|run| run.rest) == Some(Rest::Stopped(engine::Stop::Hit)) {
             let halted = hit(&row);
-            let (shown, outcome) =
-                status::report(context, &mut row, state, effects, halted).await?;
-            journal_status(context, &row, &shown)?;
+            let (_, outcome) = status::report(context, &mut row, state, effects, halted).await?;
             return Ok(outcome);
         }
+        // `publish` and `ready` start no activity: their writes are the
+        // effects, the status comment that shows the stage first (GH-4, 7.3).
+        if matches!(row.stage, Stage::Publish | Stage::Ready) {
+            let mut outcome = publish::run(context, row, state, effects).await?;
+            match &mut outcome {
+                // The head is pushed at the end of `publish`.
+                Outcome::Published {
+                    stage: Stage::Ci,
+                    verified: slot,
+                    ..
+                } => *slot = verified,
+                _ => {
+                    let captured = verified.and_then(|verified| verified.captured);
+                    with_session(&mut outcome, captured);
+                    return Ok(outcome);
+                }
+            }
+            // The head is pushed at the end of `publish`, and the run waits
+            // at `ci` (ORCH-12).
+            let pushed = context.timer.wall();
+            return ci::wait(context, run, Some(pushed), outcome).await;
+        }
         // GH-4: the status comment shows the stage before its stage
-        // execution starts, or the rest at `ci`.
+        // execution starts, or the rest at `ci` or in `human_review`.
         let shown = status::show(context, &mut row, state, effects).await?;
-        journal_status(context, &row, &shown)?;
         let status::Shown {
             state,
             others: effects,
@@ -2772,28 +2793,6 @@ async fn go_on(
             return ci::wait(context, run, None, published).await;
         }
         match started {
-            // `publish` and `ready` start no activity: their writes are the
-            // effects (7.3).
-            None => {
-                let mut outcome = publish::run(context, row, state, effects).await?;
-                match &mut outcome {
-                    // The head is pushed at the end of `publish`.
-                    Outcome::Published {
-                        stage: Stage::Ci,
-                        verified: slot,
-                        ..
-                    } => *slot = verified,
-                    _ => {
-                        let captured = verified.and_then(|verified| verified.captured);
-                        with_session(&mut outcome, captured);
-                        return Ok(outcome);
-                    }
-                }
-                // The head is pushed at the end of `publish`, and the run
-                // waits at `ci` (ORCH-12).
-                let pushed = context.timer.wall();
-                return ci::wait(context, run, Some(pushed), outcome).await;
-            }
             Some((id, Stage::Implement)) => match implement::run(context, row, state, id).await? {
                 Outcome::Implemented {
                     stage: Stage::Capture,
@@ -2864,30 +2863,6 @@ fn stored_run(store: &SqliteStore, run: RunId) -> Result<(RunRow, u64), String> 
         .last()
         .map_or(0, |activity| activity.id.seq + 1);
     Ok((row, next_seq))
-}
-
-/// Commits what the writes of the status comment that `shown` made came to,
-/// with the row, where it made any (ORCH-7).
-fn journal_status(
-    context: &implement::Context<'_>,
-    row: &RunRow,
-    shown: &status::Shown,
-) -> Result<(), String> {
-    if shown.detail.is_empty() {
-        return Ok(());
-    }
-    context
-        .store
-        .commit(
-            Transition::event(NewEvent {
-                run: row.id,
-                at: context.clock.now(),
-                kind: "write_completed".to_owned(),
-                detail: json!({ "writes": shown.detail }).to_string(),
-            })
-            .with_run(RunWrite::Update(row.clone())),
-        )
-        .map_err(|error| error.to_string())
 }
 
 /// A return of a gate after capture names the session whose work it

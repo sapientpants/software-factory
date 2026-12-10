@@ -54,11 +54,8 @@
 //! The result is committed with the row in one transaction, with an event
 //! that holds the two heads and what the merge found.
 
-use std::collections::VecDeque;
-
 use factory_core::engine::{
-    self, Actor, ActorKind, Effect, Event, Rest, Return, ReviewId, ReviewVerdict, Sha, State, Stop,
-    Write,
+    self, Actor, ActorKind, Event, Rest, Return, ReviewId, ReviewVerdict, Sha, State, Stop,
 };
 use factory_core::implementer::{Feedback, LineComment, ReviewFeedback};
 use factory_core::literal_scan::Scan;
@@ -69,7 +66,7 @@ use factory_store::{NewEvent, RunRow, RunWrite, Store as _, Transition};
 use serde_json::{Value, json};
 
 use super::implement::{Context, RunDir, mirror};
-use super::{Conflict, Outcome, ci, engine_config, engine_run, publish, status, stored_run};
+use super::{Conflict, Outcome, engine_config, engine_run, publish, status, stored_run};
 use crate::failpoint;
 
 /// What a run at rest in `human_review` came to.
@@ -339,65 +336,27 @@ async fn round(
         .map_err(|error| format!("cannot write {}: {error}", feedback_file.display()))?;
     failpoint::hit("review-return-feedback");
     detail["feedback"] = json!(name);
-    // ORCH-10, step 2: the label of 7.2, and then the status comment.
-    let mut state = state;
-    let mut pending: VecDeque<Effect> = effects.into();
-    let mut others = Vec::new();
-    let mut stop = None;
-    while let Some(effect) = pending.pop_front() {
-        let Effect::Write {
-            id,
-            write: Write::LeaveReview,
-        } = effect
-        else {
-            others.push(effect);
-            continue;
-        };
-        let written = ci::leave_review(context, &row).await?;
-        failpoint::hit("review-return-label");
-        detail["label"] = written.detail.clone();
-        let (next, more) = engine::step(
-            state,
-            Event::WriteCompleted {
-                effect: id,
-                outcome: written.outcome,
-            },
-        );
-        state = next;
-        pending.extend(more);
-        stop = written.stop;
-    }
-    let now = state
-        .runs
-        .get(&run)
-        .ok_or("the engine lost the run of the review")?;
-    row.stage = now.stage;
-    row.rounds = now.rounds;
-    let outcome = match stop {
-        // The label write failed, which undid the return: the run stops in
-        // `human_review` (ORCH-11).
-        Some(stop) => Outcome::Stopped {
-            run,
-            stage: now.stage,
-            status: now.status,
-            stop,
-        },
-        None => {
-            // ORCH-6: the row holds no candidate after a return.
-            row.feedback = Some(name);
-            row.candidate = None;
-            Outcome::Returned {
-                run,
-                cause: Return::ChangesRequested,
-                feedback: feedback_file,
-                session: None,
-                wait: None,
-            }
-        }
+    // ORCH-6: the row holds no candidate after a return. It keeps the
+    // stage of the wait until the return is committed, and takes the
+    // engine's after its writes.
+    row.feedback = Some(name);
+    row.candidate = None;
+    let outcome = Outcome::Returned {
+        run,
+        cause: Return::ChangesRequested,
+        feedback: feedback_file,
+        session: None,
+        wait: None,
     };
-    let (outcome, written) =
-        status::reported(context, &mut row, kept, state, others, outcome).await?;
-    if let Some(written) = written {
+    // ORCH-10, step 2: the label of 7.2, and then the status comment. A
+    // label that fails undoes the return: the run stops in `human_review`
+    // (ORCH-11).
+    let reported = status::reported(context, &mut row, kept, state, effects, outcome).await?;
+    let outcome = reported.outcome;
+    if let Some(label) = reported.label {
+        detail["label"] = label;
+    }
+    if let Some(written) = reported.status {
         detail["writes"] = written;
     }
     let returned = matches!(outcome, Outcome::Returned { .. });

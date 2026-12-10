@@ -599,12 +599,12 @@ async fn end(
     // ORCH-10, step 2, and ORCH-11: the report, before the transaction.
     let ended = match ended {
         Ended::Stopped(outcome) => {
-            let (outcome, written) =
+            let reported =
                 status::reported(context, &mut row, kept, state, effects, *outcome).await?;
-            if let Some(written) = written {
+            if let Some(written) = reported.status {
                 detail["status_comment"] = written;
             }
-            stopped(outcome)
+            stopped(reported.outcome)
         }
         ended => ended,
     };
@@ -658,11 +658,11 @@ async fn abandon(
     };
     // ORCH-11: the report, before the transaction.
     let kept = status::Kept::of(&row);
-    let (outcome, written) =
-        status::reported(context, &mut row, kept, state, effects, halted).await?;
+    let reported = status::reported(context, &mut row, kept, state, effects, halted).await?;
+    let outcome = reported.outcome;
     let mut detail =
         json!({ "seq": id.seq, "stage": Stage::Capture.name(), "timeout_secs": seconds });
-    if let Some(written) = written {
+    if let Some(written) = reported.status {
         detail["status_comment"] = written;
     }
     let at = context.clock.now();

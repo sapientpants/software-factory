@@ -601,7 +601,7 @@ async fn end(
         Ended::Stopped(outcome) => {
             let reported =
                 status::reported(context, &mut row, kept, state, effects, *outcome).await?;
-            if let Some(written) = reported.status {
+            if let Some(written) = reported.written {
                 detail["status_comment"] = written;
             }
             stopped(reported.outcome)
@@ -662,7 +662,7 @@ async fn abandon(
     let outcome = reported.outcome;
     let mut detail =
         json!({ "seq": id.seq, "stage": Stage::Capture.name(), "timeout_secs": seconds });
-    if let Some(written) = reported.status {
+    if let Some(written) = reported.written {
         detail["status_comment"] = written;
     }
     let at = context.clock.now();

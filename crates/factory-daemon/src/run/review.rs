@@ -356,7 +356,7 @@ async fn round(
     if let Some(label) = reported.label {
         detail["label"] = label;
     }
-    if let Some(written) = reported.status {
+    if let Some(written) = reported.written {
         detail["writes"] = written;
     }
     let returned = matches!(outcome, Outcome::Returned { .. });

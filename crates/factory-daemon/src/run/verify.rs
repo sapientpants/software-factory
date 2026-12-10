@@ -566,7 +566,7 @@ async fn end(
         Ended::Stopped(outcome) => {
             let reported =
                 status::reported(context, &mut row, kept, state, effects, *outcome).await?;
-            if let Some(written) = reported.status {
+            if let Some(written) = reported.written {
                 detail["status_comment"] = written;
             }
             stopped(reported.outcome)

@@ -404,8 +404,9 @@ impl Kept {
 pub(super) struct Reported {
     /// The outcome, after the writes.
     pub(super) outcome: Outcome,
-    /// What each write came to, where one was made.
-    pub(super) status: Option<Value>,
+    /// What each write came to, the label's among them, where one was
+    /// made.
+    pub(super) written: Option<Value>,
     /// What the label of a return after a publish came to, where it was
     /// changed (7.2).
     pub(super) label: Option<Value>,
@@ -440,7 +441,7 @@ pub(super) async fn reported(
     if !asks {
         return Ok(Reported {
             outcome,
-            status: None,
+            written: None,
             label: None,
         });
     }
@@ -480,7 +481,7 @@ pub(super) async fn reported(
         .iter()
         .find(|entry| entry.write == Write::LeaveReview)
         .map(|entry| entry.detail.clone());
-    let statuses: Vec<Value> = made.written.iter().map(Entry::json).collect();
+    let written: Vec<Value> = made.written.iter().map(Entry::json).collect();
     let shown = Shown::of(made);
     let outcome = after(row, &shown, outcome)?;
     let run = shown
@@ -498,7 +499,7 @@ pub(super) async fn reported(
     }
     Ok(Reported {
         outcome,
-        status: (!statuses.is_empty()).then(|| Value::from(statuses)),
+        written: (!written.is_empty()).then(|| Value::from(written)),
         label,
     })
 }

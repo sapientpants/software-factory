@@ -1355,7 +1355,7 @@ async fn end(
     let outcome = if matches!(run.rest, Some(Rest::Returned | Rest::Stopped(_))) {
         let reported =
             super::status::reported(context, &mut row, kept, state, effects, outcome).await?;
-        if let Some(written) = reported.status {
+        if let Some(written) = reported.written {
             detail["status_comment"] = written;
         }
         reported.outcome

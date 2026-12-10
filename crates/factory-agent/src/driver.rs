@@ -8,6 +8,7 @@ use std::process::ExitStatus;
 use std::time::Duration;
 
 use factory_core::policy::Model;
+pub use factory_core::role::Role;
 use factory_proc::{Line, Process, StopTimes, StoppedBy};
 use factory_sandbox::{BoxFuture, ExecSpec, SandboxInstance};
 use serde_json::Value;
@@ -47,19 +48,6 @@ pub struct Capabilities {
     pub budget_cap: bool,
     /// It reports the dollars of a session (BUD-4).
     pub reports_cost: bool,
-}
-
-/// The role of a session (10.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    /// The planner.
-    Planner,
-    /// The test author.
-    TestAuthor,
-    /// The implementer.
-    Implementer,
-    /// The reviewer.
-    Reviewer,
 }
 
 /// The limits of a session (section 14, 8.2).

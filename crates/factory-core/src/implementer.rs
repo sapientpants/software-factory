@@ -11,13 +11,12 @@ mod feedback;
 mod prompt;
 mod result;
 
+pub use crate::input::{FeedbackFile, Handoff};
 pub use feedback::{
     CheckFeedback, Deadline, Exit, Feedback, GateFeedback, Limit, LineComment, ReviewFeedback,
     Split, TAIL_LINES,
 };
-pub use prompt::{
-    BUILT_IN_ROLE_PROMPT, FeedbackFile, Handoff, PROMPT_PATH, prompt, role_prompt, system_prompt,
-};
+pub use prompt::{BUILT_IN_ROLE_PROMPT, PROMPT_PATH, prompt, role_prompt, system_prompt};
 pub use result::{
     CriterionResult, CriterionState, FollowUp, ImplementerResult, ResultError, Status,
     check_result, result_schema,

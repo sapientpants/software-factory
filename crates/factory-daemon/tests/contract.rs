@@ -347,6 +347,39 @@ fn a_case_runs_as_a_stages_session_reports_its_version_and_leaves_nothing() {
     assert_eq!(scratch.left(), Vec::<String>::new());
 }
 
+/// The read-only case's session has the tools of its role, and works in a
+/// directory that the sandbox shows read-only (10.2, AG-22). The recorded
+/// stream is the implementer's, so `system/init` lists other tools.
+#[test]
+fn a_read_only_role_has_its_tools_and_a_read_only_working_directory() {
+    let scratch = Scratch::new("read-only");
+    let cli = scratch.cli(RECORDED, true);
+    let backend = OnTheHost::default();
+    let case = *CASES.iter().find(|case| case.name == "read-only").unwrap();
+
+    let (report, _) = run(&scratch.config(&cli, true), &[case], &backend);
+    let report = report.unwrap();
+
+    let args = scratch.kept("args");
+    assert!(args.contains("--tools\nRead,Glob,Grep\n"), "{args}");
+    assert!(args.contains("--allowedTools\nRead,Glob,Grep\n"), "{args}");
+    let failures = &report.cases[0].ran.as_ref().unwrap().failures;
+    assert!(
+        failures
+            .iter()
+            .any(|failure| failure.contains("beyond those of the role")),
+        "{failures:?}"
+    );
+    let policies = backend.policies.lock().unwrap();
+    let work: Vec<Access> = policies[0]
+        .mounts
+        .iter()
+        .filter(|mount| mount.sandbox == Path::new(WORK))
+        .map(|mount| mount.access)
+        .collect();
+    assert_eq!(work, [Access::ReadOnly]);
+}
+
 #[test]
 fn a_case_whose_stream_shows_something_else_fails_with_what_it_showed() {
     let scratch = Scratch::new("fails");

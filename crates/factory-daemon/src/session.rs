@@ -11,7 +11,7 @@ use std::time::Duration;
 use factory_agent::driver::{Cap, Error, Limits, Outcome, SessionHandle, SessionOutcome};
 use factory_agent::event::AgentEvent;
 use factory_core::config::SessionLimits;
-use factory_core::engine::{ActivityId, ActivityOutcome, Event};
+use factory_core::engine::{ActivityId, ActivityOutcome, Event, Stage};
 use factory_core::implementer::{Deadline, Feedback, Limit};
 use factory_core::policy;
 use factory_core::usage::Usage;
@@ -32,16 +32,23 @@ pub const BATCH_INTERVAL: Duration = Duration::from_secs(5);
 /// The idle deadline of a session *(tunable)* (8.2).
 pub const IDLE: Duration = Duration::from_secs(300);
 
-/// The limits of an `implement` session (section 14, 8.2).
+/// The limits of the session of `stage` (section 14, 8.2): the turns and the
+/// wall clock of every session, the spend limit of the stage and the time of
+/// one tool call of the policy. A stage whose spend limit this build does not
+/// know has none, and no session of it starts (BUD-11).
 #[must_use]
-pub fn implement_limits(session: &SessionLimits, policy: &policy::Limits) -> Limits {
-    Limits {
+pub fn limits_of(stage: Stage, session: &SessionLimits, policy: &policy::Limits) -> Option<Limits> {
+    let usd = match stage {
+        Stage::Implement => session.implement_usd.get(),
+        _ => return None,
+    };
+    Some(Limits {
         turns: u32::try_from(session.turns.get()).unwrap_or(u32::MAX),
-        usd: session.implement_usd.get(),
+        usd,
         wall_clock: Duration::from_secs(session.minutes.get().saturating_mul(60)),
         idle: IDLE,
         tool_call: Duration::from_secs(policy.tool_call_timeout_secs.get()),
-    }
+    })
 }
 
 /// How one session is supervised.

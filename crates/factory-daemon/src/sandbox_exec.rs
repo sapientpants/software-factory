@@ -42,6 +42,7 @@ use factory_core::config::{CredentialMode, OperatorConfig, SandboxLevel};
 use factory_core::ecosystem::{Ecosystem, HostTriple, Rust, ToolchainFileError};
 use factory_core::engine::RunId;
 use factory_core::policy::EcosystemName;
+use factory_core::role::Role;
 use factory_net::proxy::{self, Allowlist, BindError, Connect, Denial, Failure, ListError, Proxy};
 use factory_proc::{Line, StopTimes};
 use factory_sandbox::{
@@ -518,11 +519,28 @@ fn writable(dir: &Path) {
 /// [`TARGET`], and what the host gives read-only, each at its own path.
 #[must_use]
 pub fn policy(dir: &Path, layout: &Layout, given: &Given) -> SandboxPolicy {
+    policy_with(dir, Access::ReadWrite, layout, given)
+}
+
+/// The sandbox policy of a session of `role`: that of [`policy`], with the
+/// directory that the role works in read-only where the role does not write.
+/// The mount mode holds a read-only role, and not its tools alone (10.2).
+#[must_use]
+pub fn role_policy(role: Role, dir: &Path, layout: &Layout, given: &Given) -> SandboxPolicy {
+    let access = if role.writes() {
+        Access::ReadWrite
+    } else {
+        Access::ReadOnly
+    };
+    policy_with(dir, access, layout, given)
+}
+
+fn policy_with(dir: &Path, work: Access, layout: &Layout, given: &Given) -> SandboxPolicy {
     let mut mounts = vec![
         Mount {
             host: dir.to_owned(),
             sandbox: WORK.into(),
-            access: Access::ReadWrite,
+            access: work,
         },
         Mount {
             host: layout.home.clone(),

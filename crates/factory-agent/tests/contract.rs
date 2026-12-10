@@ -20,9 +20,11 @@ use serde_json::{Value, json};
 
 const SESSION: &str = include_str!("fixtures/claude-2.1.326/session.jsonl");
 const SESSION_ID: &str = "4bdff552-b456-4c45-9c8f-e5dd4450928a";
+const READ_ONLY: &str = include_str!("fixtures/claude-2.1.326/read-only.jsonl");
+const READ_ONLY_ID: &str = "9b811b08-bb6f-4b8c-8b93-5b5de9d68f0c";
 const SUBAGENT: &str = include_str!("fixtures/claude-2.1.326/subagent.jsonl");
 const SUBAGENT_ID: &str = "0ef5a34d-467f-456d-b23c-6be0d9c7e204";
-/// The model that both sessions were started with.
+/// The model that the sessions were started with.
 const MODEL: &str = "claude-opus-5-5";
 
 fn case(name: &str) -> &'static Case {
@@ -131,6 +133,45 @@ fn the_recorded_streams_pass_their_cases() {
     );
 }
 
+/// The stream of the case `read-only` was recorded on 2026-12-10 in the
+/// development VM, inside the sandbox at level `process` (CLI-8). Its
+/// `system/init` lists the read-only role's tools and `StructuredOutput`;
+/// with one more tool listed there, or one fewer, the case fails (AG-22).
+#[test]
+fn the_recorded_read_only_stream_passes_and_fails_with_another_tool() {
+    let case = case("read-only");
+    let recorded = lines(READ_ONLY);
+    assert_eq!(
+        check(case, READ_ONLY_ID, &recorded, 0, &BTreeSet::new()),
+        Vec::<String>::new()
+    );
+    let init = |tools: Value| {
+        changed(READ_ONLY, |line| {
+            if is(line, "system", Some("init")) {
+                line["tools"] = tools.clone();
+            }
+        })
+    };
+    for tools in [
+        json!(["Bash", "Glob", "Grep", "Read", "StructuredOutput"]),
+        json!(["Glob", "Grep", "StructuredOutput"]),
+    ] {
+        let failures = check(
+            case,
+            READ_ONLY_ID,
+            &init(tools.clone()),
+            0,
+            &BTreeSet::new(),
+        );
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure.contains("`system/init` lists the tools")),
+            "{tools}: {failures:?}"
+        );
+    }
+}
+
 #[test]
 fn a_case_gives_each_assertion_that_failed() {
     let no_result: Vec<Value> = lines(SESSION)
@@ -144,11 +185,12 @@ fn a_case_gives_each_assertion_that_failed() {
 }
 
 #[test]
-fn the_cases_have_the_implementers_tools_a_schema_and_the_caps_of_cli_6() {
+fn the_cases_have_the_tools_of_a_role_a_schema_and_the_caps_of_cli_6() {
     assert_eq!(
         CASES.iter().map(|case| case.name).collect::<Vec<_>>(),
         [
             "session",
+            "read-only",
             "subagent",
             "lockdown-start",
             "lockdown-agents-md",
@@ -159,8 +201,14 @@ fn the_cases_have_the_implementers_tools_a_schema_and_the_caps_of_cli_6() {
         ]
     );
     for case in CASES {
-        // Through M1 the cases name the implementer alone (CLI-8).
-        assert_eq!(case.role, Role::Implementer, "{}", case.name);
+        // One case has a session of a read-only role, and the others the
+        // implementer's (CLI-8).
+        let role = if case.name == "read-only" {
+            Role::Reviewer
+        } else {
+            Role::Implementer
+        };
+        assert_eq!(case.role, role, "{}", case.name);
         let schema: Value = serde_json::from_str(case.schema).unwrap();
         for assert in case.asserts {
             if let Assert::Answer(pointer, _) = assert {
@@ -737,8 +785,8 @@ fn id_of(lines: &[Value]) -> String {
 fn the_recorded_lockdown_streams_pass_and_fail_where_a_plant_took_effect() {
     assert_eq!(
         LOCKDOWN_STREAMS.len(),
-        CASES.len() - 2,
-        "a stream for every case beside `session` and `subagent`"
+        CASES.len() - 3,
+        "a stream for every case beside `session`, `read-only` and `subagent`"
     );
     let changed_config = [".claude/settings.json holds other content".to_owned()];
     for (name, stream) in LOCKDOWN_STREAMS {

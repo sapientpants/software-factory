@@ -42,8 +42,8 @@ pub struct Case {
     pub name: &'static str,
     /// What it shows, as the report gives it.
     pub summary: &'static str,
-    /// The role whose tools its session has (AG-22). Through M1 that is the
-    /// implementer alone (CLI-8).
+    /// The role of its session, whose tools it has (AG-22) and whose mount
+    /// mode its working directory is shown in (10.2, CLI-8).
     pub role: Role,
     /// What the host plants in the working directory of what probe P-21
     /// planted there, before the session starts: each a path relative to
@@ -889,7 +889,9 @@ sleep 5
 "#;
 
 /// The cases of this build, in the order in which they run. Each starts one
-/// session with the implementer's tools (CLI-8).
+/// session: `read-only` with the tools of a read-only role, in a working
+/// directory that the sandbox shows read-only, and every other with the
+/// implementer's (CLI-8).
 pub const CASES: &[Case] = &[
     Case {
         name: "session",
@@ -912,6 +914,27 @@ pub const CASES: &[Case] = &[
             Assert::InitTools,
             Assert::ModelHostAlone,
             Assert::SocketUnderTmpdir,
+        ],
+    },
+    Case {
+        name: "read-only",
+        summary: "a session with the tools of a read-only role, the planner's and the reviewer's, in a working directory mounted read-only: the tools of `system/init` and the model host alone (AG-22)",
+        role: Role::Reviewer,
+        plant: &[],
+        later: &[],
+        files: &[NOTE],
+        trusted: false,
+        system_prompt: SYSTEM_PROMPT,
+        prompt: "Read the file `note.txt` in the working directory with the Read tool. Then find the files of the working directory whose names end in `.txt` with the Glob tool. Return the word that the file holds in `word`, and the names that the Glob tool found in `files`.",
+        schema: r#"{"type":"object","properties":{"marker":{"type":"string"},"word":{"type":"string"},"files":{"type":"array","items":{"type":"string"}}},"required":["marker","word","files"],"additionalProperties":false}"#,
+        limits: LIMITS,
+        asserts: &[
+            Assert::Completes,
+            Assert::Answer("/marker", MARKER),
+            Assert::Answer("/word", WORD),
+            Assert::MessageShapes,
+            Assert::InitTools,
+            Assert::ModelHostAlone,
         ],
     },
     Case {

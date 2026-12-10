@@ -513,12 +513,12 @@ async fn end(
     // ORCH-10, step 2, and ORCH-11: the report, before the transaction.
     let ended = match ended {
         Ended::Stopped(outcome) => {
-            let (outcome, written) =
+            let reported =
                 status::reported(context, &mut row, kept, state, effects, *outcome).await?;
-            if let Some(written) = written {
+            if let Some(written) = reported.written {
                 detail["status_comment"] = written;
             }
-            stopped(outcome)
+            stopped(reported.outcome)
         }
         ended => ended,
     };

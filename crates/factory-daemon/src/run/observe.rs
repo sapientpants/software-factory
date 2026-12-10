@@ -31,8 +31,9 @@
 //!   the run goes on (ORCH-9). A
 //!   closed issue or `state:triage`: the cancel, which closes the pull
 //!   request, takes the state label that the run had set and writes the
-//!   final status comment, whose marker is `cancelled`, each write under its
-//!   key of 8.5 and with its result committed with the row (ORCH-7); the row
+//!   final status comment, whose marker is `cancelled`, each write made by
+//!   the executor of `sf run` under its key of 8.5 and with its result
+//!   committed with the row, as its module `execute` says (ORCH-7); the row
 //!   is `cancelled` once every write has its result. A row that stops: the
 //!   run keeps its stage, and the report goes into the status comment as its
 //!   last error (ORCH-11). `state:ready` on the run is removed and
@@ -40,11 +41,9 @@
 //!   which is [`super::go_on`]'s; a run that a hit stopped reports it there
 //!   (SEC-13).
 
-use std::collections::VecDeque;
-
 use factory_core::engine::{
-    self, CancelCause, Clock, Effect, Event, Observation, Rest, RunId, RunStatus, Sha, Stage,
-    State, Stop, Write,
+    self, CancelCause, Clock, Event, Observation, Rest, RunId, RunStatus, Sha, Stage, State, Stop,
+    Write,
 };
 use factory_core::labels::{HOLD, IN_PROGRESS, IN_REVIEW, NEEDS_HUMAN, READY, RESTART, TRIAGE};
 use factory_core::readiness::is_class;
@@ -56,9 +55,10 @@ use factory_github::reads::work_branch;
 use factory_store::{NewEvent, RunRow, RunWrite, SqliteStore, Store as _, Transition};
 use serde_json::{Value, json};
 
+use super::execute::{Entry, Executor, Pass, Says};
 use super::{
     Found, Outcome, WriteStop, Written, claimed_classes, deterministic, engine_config, engine_run,
-    outcome_text, status,
+    outcome_text,
 };
 use crate::failpoint;
 
@@ -244,7 +244,7 @@ impl Settling<'_> {
         let observed = observations(&row, &read, &claimed);
         let mut state = State::new(engine_config());
         state.runs.insert(row.id, engine_run(&row, next_seq));
-        let (mut state, effects) = engine::step(
+        let (state, effects) = engine::step(
             state,
             Event::Resume {
                 run,
@@ -287,110 +287,71 @@ impl Settling<'_> {
                 }),
             )?;
         }
-        let mut pending: VecDeque<Effect> = effects.into();
-        let mut stop = None;
-        let mut removed = Vec::new();
-        let (mut issue_closed, mut branch_deleted) = (false, None);
         // 7.7: a merged head that the factory did not push.
         let merged_head = read.pull.as_ref().and_then(|pull| pull.head.clone());
         let foreign_merge = merged_head.is_some() && merged_head != row.pushed_head;
-        while let Some(effect) = pending.pop_front() {
-            // The writes of the stage that goes on are its own (ORCH-8).
-            let Effect::Write { id, write } = effect else {
-                continue;
+        // The status comment of a stop takes its report as the last error
+        // (ORCH-11); the final one of `done` or of a cancel takes none (GH-4).
+        let says = |row: &RunRow, now: &engine::Run, stop: Option<&WriteStop>, _: &[Entry]| {
+            let stopped = matches!(now.rest, Some(Rest::Stopped(stopped)) if stopped != Stop::Hit);
+            let last_error = if stopped {
+                let outcome =
+                    stopped_outcome(row, now, stop.cloned(), (&read, &observed, &claimed));
+                let target = format!("{}#{}", self.repository, row.issue.number);
+                outcome.map(|outcome| outcome_text(&target, &outcome))
+            } else {
+                None
             };
-            let written = match &write {
-                Write::RemoveReady => self.remove(&row, &[READY]).await?,
-                Write::RemoveState => {
-                    let written = self.remove(&row, &SET_BY_A_RUN).await?;
-                    if let Some(labels) = written.detail["removed"].as_array() {
-                        removed = labels
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_owned)
-                            .collect();
-                    }
-                    written
-                }
-                Write::ClosePullRequest if read.unreadable.is_some() => {
-                    // D-63: GitHub gives the App no pull request to close.
-                    Written::succeeded(json!({
-                        "pull_request": row.pull_request,
-                        "unreadable": true,
-                    }))
-                }
-                Write::ClosePullRequest => self.close(&row).await?,
-                Write::CloseIssue => {
-                    let written = self.close_issue(&row).await?;
-                    issue_closed = written.detail["closed"] == true;
-                    written
-                }
-                Write::DeleteBranch => {
-                    let written = self.delete_branch(&row).await?;
-                    if written.detail["deleted"] == true {
-                        branch_deleted = Some(work_branch(row.issue.number));
-                    }
-                    written
-                }
-                Write::UpdateStatusComment => {
-                    let now = engine_run(&state)?;
-                    let stopped =
-                        matches!(now.rest, Some(Rest::Stopped(stopped)) if stopped != Stop::Hit);
-                    let last_error = if stopped {
-                        // ORCH-11: the report of the stop, as its last error.
-                        let outcome =
-                            stopped_outcome(&row, &now, stop.clone(), (&read, &observed, &claimed));
-                        let target = format!("{}#{}", self.repository, row.issue.number);
-                        outcome.map(|outcome| outcome_text(&target, &outcome))
-                    } else if now.cancelling || now.stage == Stage::Done {
-                        // GH-4: the final status comment.
-                        None
-                    } else {
-                        // The write of a stage that goes on is `go_on`'s, as
-                        // is the report of a hit (SEC-13).
-                        continue;
-                    };
-                    status::write_comment(
-                        self.app,
-                        self.repository,
-                        &mut row,
-                        &now,
-                        &write,
-                        (
-                            last_error.as_deref(),
-                            true,
-                            now.stage == Stage::Done && foreign_merge,
-                        ),
-                    )
-                    .await?
-                }
-                _ => continue,
-            };
-            let (next, more) = engine::step(
-                state,
-                Event::WriteCompleted {
-                    effect: id,
-                    outcome: written.outcome,
-                },
-            );
-            state = next;
-            pending.extend(more);
-            let now = engine_run(&state)?;
-            row.stage = now.stage;
-            row.status = now.status;
-            let mut detail = json!({
-                "effect": id.seq,
-                "write": write.name(),
-                "outcome": written.outcome.name(),
-            });
-            if let (Value::Object(detail), Value::Object(more)) = (&mut detail, written.detail) {
-                detail.extend(more);
-            }
-            self.commit(&row, "write_completed", detail)?;
-            if stop.is_none() {
-                stop = written.stop;
-            }
-        }
+            Ok(Says {
+                last_error,
+                foreign_merge: now.stage == Stage::Done && foreign_merge,
+            })
+        };
+        // The writes of the stage that goes on are its own (ORCH-8), its
+        // status comment among them, as is the report of a hit (SEC-13).
+        let makes = |now: &engine::Run, write: &Write| {
+            *write == Write::RemoveReady
+                || matches!(now.rest, Some(Rest::Stopped(_)))
+                || now.cancelling
+                || now.stage == Stage::Done
+        };
+        let pass = Pass {
+            report: Some(&says),
+            makes: Some(&makes),
+            unreadable: read.unreadable.is_some(),
+            ..Pass::default()
+        };
+        let executor = Executor {
+            app: self.app,
+            store: self.store,
+            repository: self.repository,
+            clock: self.clock,
+            host: None,
+        };
+        let made = executor.execute(&mut row, state, effects, pass).await?;
+        let state = made.state;
+        let stop = made.stop;
+        let detail = |write: &Write| {
+            made.written
+                .iter()
+                .find(|entry| entry.write == *write)
+                .map(|entry| &entry.detail)
+        };
+        let removed: Vec<String> = detail(&Write::RemoveState)
+            .and_then(|detail| detail["removed"].as_array())
+            .map(|labels| {
+                labels
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let issue_closed =
+            detail(&Write::CloseIssue).is_some_and(|detail| detail["closed"] == true);
+        let branch_deleted = detail(&Write::DeleteBranch)
+            .is_some_and(|detail| detail["deleted"] == true)
+            .then(|| work_branch(row.issue.number));
         let now = engine_run(&state)?;
         match now.status {
             RunStatus::Done => {
@@ -459,6 +420,26 @@ impl Settling<'_> {
             )
             .map_err(|error| error.to_string())
     }
+}
+
+/// The writes of the answer of ORCH-9, as the executor makes them, each
+/// under its key of 8.5 (ORCH-7).
+pub(super) struct Writing<'a> {
+    pub(super) app: &'a App,
+    pub(super) repository: &'a Repository,
+}
+
+impl Writing<'_> {
+    /// Removes `state:ready`, which was applied while the run is active, and
+    /// ignores it (7.7).
+    pub(super) async fn remove_ready(&self, row: &RunRow) -> Result<Written, String> {
+        self.remove(row, &[READY]).await
+    }
+
+    /// Removes the state label that the run had set (ORCH-9, on a cancel).
+    pub(super) async fn remove_state(&self, row: &RunRow) -> Result<Written, String> {
+        self.remove(row, &SET_BY_A_RUN).await
+    }
 
     /// Removes from the issue each label of `labels` that it carries, with
     /// the endpoints of GH-1, after a read of its labels (8.5).
@@ -485,7 +466,7 @@ impl Settling<'_> {
     }
 
     /// Closes the issue as completed where it is open (12.3, step 4).
-    async fn close_issue(&self, row: &RunRow) -> Result<Written, String> {
+    pub(super) async fn close_issue(&self, row: &RunRow) -> Result<Written, String> {
         let number = row.issue.number;
         match self.app.close_issue(self.repository, number).await {
             Ok(closed) => {
@@ -497,7 +478,7 @@ impl Settling<'_> {
     }
 
     /// Deletes the work branch where it is there (12.3, step 4, 18.2).
-    async fn delete_branch(&self, row: &RunRow) -> Result<Written, String> {
+    pub(super) async fn delete_branch(&self, row: &RunRow) -> Result<Written, String> {
         let branch = work_branch(row.issue.number);
         match self.app.delete_branch(self.repository, &branch).await {
             Ok(deleted) => {
@@ -511,7 +492,7 @@ impl Settling<'_> {
     }
 
     /// Closes the run's pull request under its key of 8.5.
-    async fn close(&self, row: &RunRow) -> Result<Written, String> {
+    pub(super) async fn close(&self, row: &RunRow) -> Result<Written, String> {
         let number = row
             .pull_request
             .ok_or("the engine asked to close a pull request that the row does not hold")?;

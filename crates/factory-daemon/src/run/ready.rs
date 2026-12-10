@@ -1,8 +1,8 @@
 //! The stage `ready` of `sf run` (7.3): the writes that [`engine::step`]
 //! asks for once every required check is satisfied on the head (ORCH-12),
-//! each made by `sf run` itself in that order and under its key of 8.5, with
-//! the result of each committed with the row in one transaction, as the
-//! module `publish` makes those of `publish` (ORCH-7). The row leaves `ready`
+//! each made by the executor of `sf run` in that order and under its key of
+//! 8.5, with the result of each committed with the row in one transaction,
+//! as its module `execute` says (ORCH-7). The row leaves `ready`
 //! only when all have their results, so a `sf run` that is cut off before
 //! that leaves the run at `ready`, and the next one starts the stage over:
 //! the key of each write finds what is there already, and GitHub receives

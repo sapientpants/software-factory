@@ -1,4 +1,5 @@
-//! The status comment of a run, as `sf run` writes it (5.4, ORCH-7): its
+//! The status comment of a run, as the executor of `sf run` writes it (5.4,
+//! ORCH-7): its
 //! create at the claim (8.2, step 5), and its edit in place at each start of
 //! a stage, at a return to `implement` (ORCH-10) and at a stop (ORCH-11),
 //! where the report goes into it as its last error, and when the run ends
@@ -24,15 +25,14 @@
 //!   its way (SEC-13), and a hit stops the run as a hit in any text for
 //!   GitHub does.
 
-use factory_core::engine::{
-    self, Effect, Event, Rest, RunStatus, State, Stop, Write, WriteOutcome,
-};
+use factory_core::engine::{self, Effect, Rest, RunStatus, State, Stop, Write, WriteOutcome};
 use factory_core::status::{self, CANCELLED, DONE, Marker, Rounds};
 use factory_github::gateway::Error as GitHubError;
 use factory_github::text::Text;
 use factory_store::RunRow;
 use serde_json::{Map, Value, json};
 
+use super::execute::{Entry, Executor, Made, Pass, Says};
 use super::implement::Context;
 use super::{Halt, Outcome, WriteStop, Written, deterministic, outcome_text, run_id_text};
 use crate::failpoint;
@@ -167,36 +167,17 @@ fn text(
 }
 
 /// Makes `write`, a write of the status comment, for the run of `row` whose
-/// engine is `run`, with `last_error` in it where there is one. The create
-/// looks up the comment first (ORCH-7), and records its id on the row.
+/// engine is `run`, with `last_error` in it where there is one, as the
+/// executor asks (ORCH-7). A create looks the comment up first where
+/// `replay` says that an earlier `sf run` may have made it, and records its
+/// id on the row. `foreign_merge` records the merge of a head that the
+/// factory did not push in the final comment of `done`.
 ///
 /// # Errors
 ///
 /// What failed on the host, or a failure of GitHub that is no Deterministic
 /// one (8.6). The run then keeps its stage, which the next `sf run` starts
 /// over.
-pub(super) async fn make(
-    context: &Context<'_>,
-    row: &mut RunRow,
-    run: &engine::Run,
-    write: &Write,
-    last_error: Option<&str>,
-) -> Result<Written, String> {
-    write_comment(
-        context.app,
-        context.repository,
-        row,
-        run,
-        write,
-        (last_error, true, false),
-    )
-    .await
-}
-
-/// [`make`], with the App and the repository alone, as the claim has them.
-/// A create looks the comment up first where `replay` says that an earlier
-/// `sf run` may have made it (ORCH-7). `foreign_merge` records the merge of
-/// a head that the factory did not push in the final comment of `done`.
 pub(super) async fn write_comment(
     app: &factory_github::app::App,
     repository: &factory_github::app::Repository,
@@ -288,110 +269,60 @@ fn failed(row: &mut RunRow, error: &GitHubError, what: &str) -> Result<Written, 
 }
 
 /// Where a run stands after the writes of the status comment that the engine
-/// asked for, which [`show`] and [`report`] make.
+/// asked for, which [`show`] and [`report`] have the executor make.
 pub(super) struct Shown {
     pub(super) state: State,
     /// What each write came to, for the journal.
     pub(super) detail: Vec<Value>,
     /// What stopped the run, where a write failed.
     pub(super) stop: Option<WriteStop>,
-    /// Every other effect, in order: the start of a stage execution, and
-    /// the writes that are the stage's own.
+    /// Every other effect, in order: the start of a stage execution.
     pub(super) others: Vec<Effect>,
 }
 
-/// Makes each write of the status comment that the engine awaits for the
-/// run of `row`, from `effects` on, with `last_error` in each, and steps
-/// the engine on each result.
-async fn walk(
-    context: &Context<'_>,
-    row: &mut RunRow,
-    mut state: State,
-    effects: Vec<Effect>,
-    last_error: Option<&str>,
-) -> Result<Shown, String> {
-    let mut pending: std::collections::VecDeque<Effect> = effects.into();
-    let mut detail = Vec::new();
-    let mut stop = None;
-    let mut others = Vec::new();
-    while let Some(effect) = pending.pop_front() {
-        let (id, write) = match effect {
-            Effect::Write { id, write }
-                if matches!(
-                    write,
-                    Write::CreateStatusComment | Write::UpdateStatusComment
-                ) =>
-            {
-                (id, write)
-            }
-            other => {
-                others.push(other);
-                continue;
-            }
-        };
-        let run = state
-            .runs
-            .get(&row.id)
-            .cloned()
-            .ok_or("the engine lost the run of the status comment")?;
-        let written = make(context, row, &run, &write, last_error).await?;
-        let (next, more) = engine::step(
-            state,
-            Event::WriteCompleted {
-                effect: id,
-                outcome: written.outcome,
-            },
-        );
-        state = next;
-        pending.extend(more);
-        let mut entry = json!({
-            "effect": id.seq,
-            "write": write.name(),
-            "outcome": written.outcome.name(),
-        });
-        if let (Value::Object(entry), Value::Object(more)) = (&mut entry, written.detail) {
-            entry.extend(more);
-        }
-        detail.push(entry);
-        if written.stop.is_some() {
-            stop = written.stop;
+impl Shown {
+    fn of(made: Made) -> Self {
+        Self {
+            state: made.state,
+            detail: made.written.iter().map(Entry::json).collect(),
+            stop: made.stop,
+            others: made.others,
         }
     }
-    Ok(Shown {
-        state,
-        detail,
-        stop,
-        others,
-    })
 }
 
-/// Makes the write of the status comment that shows where the run of `row`
-/// stands (GH-4), where the engine asked for it in `effects`: the stage
-/// that it starts, or its rest at `ci`. The start of the stage execution
-/// follows the result, among [`Shown::others`].
+/// Has the executor make the write of the status comment that shows where
+/// the run of `row` stands (GH-4), where the engine asked for it in
+/// `effects`: the stage that it starts, or its rest at `ci` or in
+/// `human_review`. The start of the stage execution follows the result,
+/// among [`Shown::others`].
 ///
 /// # Errors
 ///
-/// As [`make`].
+/// What failed on the host or the store, or a failure of GitHub that is no
+/// Deterministic one (8.6). The run then keeps its stage, which the next
+/// `sf run` starts over.
 pub(super) async fn show(
     context: &Context<'_>,
     row: &mut RunRow,
     state: State,
     effects: Vec<Effect>,
 ) -> Result<Shown, String> {
-    walk(context, row, state, effects, None).await
+    Executor::of(context)
+        .execute(row, state, effects, Pass::default())
+        .await
+        .map(Shown::of)
 }
 
-/// Writes the report of `outcome`, a return or a stop of the run of `row`,
-/// into the status comment as its last error, where the engine asked for
-/// that write in `effects` (ORCH-10, step 2, ORCH-11), and gives where the
-/// run then stands. A write that fails changes the outcome: a return is
-/// undone, so that the run keeps the stage of the failed gate, and a hit in
-/// the text stops the run for it (SEC-13).
+/// Has the executor write the report of `outcome`, a stop of the run of
+/// `row`, into the status comment as its last error, where the engine asked
+/// for that write in `effects` (ORCH-11), and gives where the run then
+/// stands. A write that fails changes the outcome: a hit in the text stops
+/// the run for it (SEC-13), and another failure stops it for the write.
 ///
 /// # Errors
 ///
-/// As [`make`].
+/// As [`show`].
 pub(super) async fn report(
     context: &Context<'_>,
     row: &mut RunRow,
@@ -401,15 +332,34 @@ pub(super) async fn report(
 ) -> Result<(Shown, Outcome), String> {
     let target = format!("{}#{}", context.repository, row.issue.number);
     let last_error = outcome_text(&target, &outcome);
-    let shown = walk(context, row, state, effects, Some(&last_error)).await?;
+    let says = |_: &RunRow, _: &engine::Run, _: Option<&WriteStop>, _: &[Entry]| {
+        Ok(Says {
+            last_error: Some(last_error.clone()),
+            foreign_merge: false,
+        })
+    };
+    let pass = Pass {
+        report: Some(&says),
+        ..Pass::default()
+    };
+    let made = Executor::of(context)
+        .execute(row, state, effects, pass)
+        .await?;
+    let shown = Shown::of(made);
+    let outcome = after(row, &shown, outcome)?;
+    Ok((shown, outcome))
+}
+
+/// `outcome`, a return or a stop of the run of `row`, after the writes that
+/// came to `shown`: a hit in the text of the status comment, or a return
+/// that a failed write undid, makes the stop of that write the outcome.
+fn after(row: &RunRow, shown: &Shown, outcome: Outcome) -> Result<Outcome, String> {
     let run = shown
         .state
         .runs
         .get(&row.id)
         .ok_or("the engine lost the run of the status comment")?;
-    // A hit in the text of the comment, or a return that a failed write of
-    // it undid: the write's stop is the outcome.
-    let outcome = match (run.rest, &shown.stop) {
+    Ok(match (run.rest, &shown.stop) {
         (Some(Rest::Stopped(Stop::Hit)), _) => Outcome::Halted {
             run: row.id,
             stage: run.stage,
@@ -430,12 +380,11 @@ pub(super) async fn report(
             stop: stop.clone(),
         },
         _ => outcome,
-    };
-    Ok((shown, outcome))
+    })
 }
 
 /// What the row held before a return changed it: what a return that a
-/// failed write of the status comment undoes puts back (ORCH-10).
+/// failed write undoes puts back (ORCH-10).
 pub(super) struct Kept {
     feedback: Option<String>,
     candidate: Option<factory_store::Candidate>,
@@ -451,17 +400,31 @@ impl Kept {
     }
 }
 
-/// The end of a stage execution of the run of `row`, whose engine `state`
-/// has at rest after a return or a stop, before the transaction that
-/// commits it: the report of `outcome` goes into the status comment as its
-/// last error, where the engine asked for it in `effects` (ORCH-10, step 2,
-/// ORCH-11). The row then takes what the engine holds, and a return that
-/// the write undid puts back what `kept` holds. Gives the outcome and what
-/// the writes came to, for the event of the transaction.
+/// What the writes that end a stage execution came to.
+pub(super) struct Reported {
+    /// The outcome, after the writes.
+    pub(super) outcome: Outcome,
+    /// What each write came to, the label's among them, where one was
+    /// made.
+    pub(super) written: Option<Value>,
+    /// What the label of a return after a publish came to, where it was
+    /// changed (7.2).
+    pub(super) label: Option<Value>,
+}
+
+/// The end of a stage execution, or of a wait, of the run of `row`, whose
+/// engine `state` has at rest after a return or a stop, before the
+/// transaction that commits it: the executor makes the writes that the
+/// engine asked for in `effects`, the label of a return after a publish
+/// (7.2) and the report of `outcome` in the status comment as its last
+/// error (ORCH-10, step 2, ORCH-11), each result committed with the row as
+/// the store holds it, which keeps its stage until that transaction. The
+/// row then takes what the engine holds, and a return that a failed write
+/// undid puts back what `kept` holds; the report is then that of the stop.
 ///
 /// # Errors
 ///
-/// As [`make`]: the run then keeps the stage of the stage execution, whose
+/// As [`show`]: the run then keeps the stage of the stage execution, whose
 /// activity stays live for the next `sf run` to reap, which starts the
 /// stage over and comes to the return again (ORCH-10).
 pub(super) async fn reported(
@@ -471,21 +434,56 @@ pub(super) async fn reported(
     state: State,
     effects: Vec<Effect>,
     outcome: Outcome,
-) -> Result<(Outcome, Option<Value>), String> {
-    let asks = effects.iter().any(|effect| {
-        matches!(
-            effect,
-            Effect::Write {
-                write: Write::UpdateStatusComment,
-                ..
-            }
-        )
-    });
+) -> Result<Reported, String> {
+    let asks = effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Write { .. }));
     if !asks {
-        return Ok((outcome, None));
+        return Ok(Reported {
+            outcome,
+            written: None,
+            label: None,
+        });
     }
     let returned = matches!(outcome, Outcome::Returned { .. });
-    let (shown, outcome) = report(context, row, state, effects, outcome).await?;
+    let target = format!("{}#{}", context.repository, row.issue.number);
+    let text = outcome_text(&target, &outcome);
+    // A label that failed undid the return, and the run stops in the stage
+    // of the failed gate (ORCH-10, ORCH-11).
+    let says = |row: &RunRow, run: &engine::Run, stop: Option<&WriteStop>, _: &[Entry]| {
+        let last_error = match stop {
+            Some(stop) => outcome_text(
+                &target,
+                &Outcome::Stopped {
+                    run: row.id,
+                    stage: run.stage,
+                    status: run.status,
+                    stop: stop.clone(),
+                },
+            ),
+            None => text.clone(),
+        };
+        Ok(Says {
+            last_error: Some(last_error),
+            foreign_merge: false,
+        })
+    };
+    let pass = Pass {
+        report: Some(&says),
+        held: true,
+        ..Pass::default()
+    };
+    let made = Executor::of(context)
+        .execute(row, state, effects, pass)
+        .await?;
+    let label = made
+        .written
+        .iter()
+        .find(|entry| entry.write == Write::LeaveReview)
+        .map(|entry| entry.detail.clone());
+    let written: Vec<Value> = made.written.iter().map(Entry::json).collect();
+    let shown = Shown::of(made);
+    let outcome = after(row, &shown, outcome)?;
     let run = shown
         .state
         .runs
@@ -499,5 +497,9 @@ pub(super) async fn reported(
         row.feedback = kept.feedback;
         row.candidate = kept.candidate;
     }
-    Ok((outcome, Some(Value::from(shown.detail))))
+    Ok(Reported {
+        outcome,
+        written: (!written.is_empty()).then(|| Value::from(written)),
+        label,
+    })
 }

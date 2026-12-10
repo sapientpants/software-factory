@@ -1,8 +1,9 @@
 //! The stage `publish` of `sf run` (9.4, 8.5): the push of the candidate of
 //! the `runs` row, the draft pull request and the three factory checks, the
-//! writes that [`engine::step`] asks for, each made by `sf run` itself in
-//! that order and under its key of 8.5, with the result of each committed
-//! with the row in one transaction (ORCH-7). The row leaves `publish` only
+//! writes that [`engine::step`] asks for, each made by the executor of
+//! `sf run` in that order and under its key of 8.5, with the result of each
+//! committed with the row in one transaction, as its module `execute` says
+//! (ORCH-7). The row leaves `publish` only
 //! when all have their results, so a `sf run` that is cut off before that
 //! leaves the run at `publish`, and the next one starts the stage over: the
 //! key of each write finds what is there already.
@@ -37,27 +38,27 @@
 //!
 //! The writes of `ready` take the same way, one after another with each
 //! result committed with the row, as its module `ready` says (7.3, ORCH-7).
+//! A `sf run` that starts on a run at `publish` or `ready` hands this module
+//! the writes of the stage, the status comment that shows it first (GH-4).
 
 use std::path::Path;
 
 use factory_core::ecosystem::Reason;
-use factory_core::engine::{
-    self, Effect, Event, PublicState, Rest, Sha, Stage, State, Stop, Write, WriteOutcome,
-};
+use factory_core::engine::{self, Effect, Rest, Sha, Stage, State, Stop, Write, WriteOutcome};
 use factory_core::issue::pull_request_title;
 use factory_core::outbound::fence;
 use factory_git::{Branch, Credential, Error as GitError, Git as _, Oid};
 use factory_github::gateway::Error as GitHubError;
 use factory_github::reads::work_branch;
 use factory_github::text::{Surface, Text};
-use factory_store::{NewEvent, RunRow, RunWrite, Store as _, Transition};
+use factory_store::{RunRow, Store as _};
 use serde_json::{Value, json};
 
+use super::execute::{Entry, Executor, Pass, Says};
 use super::implement::{Context, RunDir};
 use super::manifest::{LISTING_CAP, Manifest, Sources};
 use super::{
-    Halt, Outcome, Published, WriteStop, Written, approver, checks, decode, deterministic,
-    outcome_text, ready, status,
+    Halt, Outcome, Published, WriteStop, Written, approver, decode, deterministic, outcome_text,
 };
 use crate::failpoint;
 
@@ -69,8 +70,9 @@ const TOKEN_USER: &str = "x-access-token";
 const ORIGIN: &str = "factory:origin";
 const PROTECTED: &str = "factory:protected-change";
 
-/// Makes the writes of `publish` that the engine asked for in `effects`,
-/// for the run of `row` whose engine is `state`, and says where the run is.
+/// Has the executor make the writes of `publish` that the engine asked for
+/// in `effects`, for the run of `row` whose engine is `state`, and says
+/// where the run is.
 ///
 /// # Errors
 ///
@@ -80,108 +82,42 @@ const PROTECTED: &str = "factory:protected-change";
 pub(super) async fn run(
     context: &Context<'_>,
     mut row: RunRow,
-    mut state: State,
+    state: State,
     effects: Vec<Effect>,
 ) -> Result<Outcome, String> {
-    let mut pending: std::collections::VecDeque<Effect> = effects.into();
-    let mut stop = None;
-    let mut created = false;
-    while let Some(effect) = pending.pop_front() {
-        let Effect::Write { id, write } = effect else {
-            continue;
+    // The marker of `ci`, with the head and the pull request, or the report
+    // of a stop as the last error (5.4, ORCH-11).
+    let report = |row: &RunRow, run: &engine::Run, stop: Option<&WriteStop>, written: &[Entry]| {
+        let Some(Rest::Stopped(_)) = run.rest else {
+            return Ok(Says::default());
         };
-        let written = match &write {
-            Write::Push { candidate } => push(context, &mut row, candidate).await?,
-            Write::ReportCheck { check, head } => {
-                checks::report(context, &mut row, *check, head).await?
-            }
-            // At `ready` the body is the manifest of the head (7.3).
-            Write::UpsertPullRequest if row.stage == Stage::Ready => {
-                ready::write_manifest(context, &mut row).await?
-            }
-            Write::UpsertPullRequest => {
-                let (written, made) = pull_request(context, &mut row).await?;
-                created = made;
-                written
-            }
-            Write::MarkReady => ready::mark_ready(context, &row).await?,
-            Write::SetState(PublicState::InReview) => ready::in_review(context, &row).await?,
-            Write::RequestReview => ready::request_review(context, &row).await?,
-            // The marker of `ci`, with the head and the pull request, or the
-            // report of a stop as the last error (5.4, ORCH-11).
-            Write::UpdateStatusComment => {
-                let run = state
-                    .runs
-                    .get(&row.id)
-                    .cloned()
-                    .ok_or("the engine lost the run of the publish")?;
-                let last_error = match run.rest {
-                    Some(Rest::Stopped(_)) => {
-                        let outcome = ended(context, &row, &run, stop.clone(), created)?;
-                        let target = format!("{}#{}", context.repository, row.issue.number);
-                        Some(outcome_text(&target, &outcome))
-                    }
-                    _ => None,
-                };
-                status::make(context, &mut row, &run, &write, last_error.as_deref()).await?
-            }
-            other => {
-                return Err(format!(
-                    "the engine asked for {other:?} at `{}`, which this build does not make",
-                    row.stage.name()
-                ));
-            }
-        };
-        let (next, more) = engine::step(
-            state,
-            Event::WriteCompleted {
-                effect: id,
-                outcome: written.outcome,
-            },
-        );
-        state = next;
-        pending.extend(more);
-        let run = state
-            .runs
-            .get(&row.id)
-            .ok_or("the engine lost the run of the publish")?;
-        row.stage = run.stage;
-        row.status = run.status;
-        let mut detail = json!({
-            "effect": id.seq,
-            "write": write.name(),
-            "outcome": written.outcome.name(),
-        });
-        if let (Value::Object(detail), Value::Object(more)) = (&mut detail, written.detail) {
-            detail.extend(more);
-        }
-        context
-            .store
-            .commit(
-                Transition::event(NewEvent {
-                    run: row.id,
-                    at: context.clock.now(),
-                    kind: "write_completed".to_owned(),
-                    detail: detail.to_string(),
-                })
-                .with_run(RunWrite::Update(row.clone())),
-            )
-            .map_err(|error| error.to_string())?;
-        // Each result is committed before the next write: after the last of
-        // `ready`, the row is at `human_review`, and its status comment
-        // follows (GH-4).
-        failpoint::hit(&format!("committed-{}", write.name()));
-        // The first stop is the one reported: a write of the status comment
-        // that fails after it keeps it (ORCH-11).
-        if stop.is_none() {
-            stop = written.stop;
-        }
-    }
-    let run = state
+        let outcome = ended(context, row, run, stop.cloned(), created(written))?;
+        let target = format!("{}#{}", context.repository, row.issue.number);
+        Ok(Says {
+            last_error: Some(outcome_text(&target, &outcome)),
+            foreign_merge: false,
+        })
+    };
+    let pass = Pass {
+        report: Some(&report),
+        ..Pass::default()
+    };
+    let made = Executor::of(context)
+        .execute(&mut row, state, effects, pass)
+        .await?;
+    let run = made
+        .state
         .runs
         .get(&row.id)
         .ok_or("the engine lost the run of the publish")?;
-    ended(context, &row, run, stop, created)
+    ended(context, &row, run, made.stop, created(&made.written))
+}
+
+/// Whether a write of `written` created the pull request.
+fn created(written: &[Entry]) -> bool {
+    written
+        .iter()
+        .any(|entry| entry.write == Write::UpsertPullRequest && entry.detail["created"] == true)
 }
 
 /// Where the run of `row`, whose engine is `run`, stands after the writes of
@@ -274,7 +210,11 @@ async fn credential(context: &Context<'_>) -> Result<Result<Credential, Written>
 }
 
 /// The push of `candidate` under its key of 8.5.
-async fn push(context: &Context<'_>, row: &mut RunRow, candidate: &Sha) -> Result<Written, String> {
+pub(super) async fn push(
+    context: &Context<'_>,
+    row: &mut RunRow,
+    candidate: &Sha,
+) -> Result<Written, String> {
     let credential = match credential(context).await? {
         Ok(credential) => credential,
         Err(written) => return Ok(written),
@@ -345,9 +285,12 @@ async fn push(context: &Context<'_>, row: &mut RunRow, candidate: &Sha) -> Resul
     ))
 }
 
-/// The upsert of the pull request under its key of 8.5, with its labels,
-/// and whether it created the pull request.
-async fn pull_request(context: &Context<'_>, row: &mut RunRow) -> Result<(Written, bool), String> {
+/// The upsert of the pull request under its key of 8.5, with its labels.
+/// Its result says whether it created the pull request.
+pub(super) async fn pull_request(
+    context: &Context<'_>,
+    row: &mut RunRow,
+) -> Result<Written, String> {
     let app = context.app;
     let repository = context.repository;
     let candidate = row
@@ -370,8 +313,7 @@ async fn pull_request(context: &Context<'_>, row: &mut RunRow) -> Result<(Writte
     let open = match app.open_pull_request(repository, &name).await {
         Ok(open) => open,
         Err(error) => {
-            return deterministic("the read of the pull request", Stage::Publish, &error)
-                .map(|written| (written, false));
+            return deterministic("the read of the pull request", Stage::Publish, &error);
         }
     };
     let created = open.is_none();
@@ -389,8 +331,7 @@ async fn pull_request(context: &Context<'_>, row: &mut RunRow) -> Result<(Writte
             let base = match app.default_branch(repository).await {
                 Ok(base) => base,
                 Err(error) => {
-                    return deterministic("the read of the default branch", Stage::Publish, &error)
-                        .map(|written| (written, false));
+                    return deterministic("the read of the default branch", Stage::Publish, &error);
                 }
             };
             let snapshot = decode(&row.snapshot)?;
@@ -406,10 +347,9 @@ async fn pull_request(context: &Context<'_>, row: &mut RunRow) -> Result<(Writte
     };
     let pull = match written {
         Ok(pull) => pull,
-        Err(GitHubError::Credential { surface }) => return Ok((hit(row, surface), false)),
+        Err(GitHubError::Credential { surface }) => return Ok(hit(row, surface)),
         Err(error) => {
-            return deterministic("the write of the pull request", Stage::Publish, &error)
-                .map(|written| (written, false));
+            return deterministic("the write of the pull request", Stage::Publish, &error);
         }
     };
     row.pull_request = Some(pull.number);
@@ -421,8 +361,7 @@ async fn pull_request(context: &Context<'_>, row: &mut RunRow) -> Result<(Writte
                 "the read of the pull request's labels",
                 Stage::Publish,
                 &error,
-            )
-            .map(|written| (written, created));
+            );
         }
     };
     let wanted: &[&str] = if flagged {
@@ -441,19 +380,15 @@ async fn pull_request(context: &Context<'_>, row: &mut RunRow) -> Result<(Writte
                 "the add of the pull request's labels",
                 Stage::Publish,
                 &error,
-            )
-            .map(|written| (written, created));
+            );
         }
         failpoint::hit("add-pull-request-labels");
     }
-    Ok((
-        Written::succeeded(json!({
-            "pull_request": pull.number,
-            "created": created,
-            "labels": added,
-        })),
-        created,
-    ))
+    Ok(Written::succeeded(json!({
+        "pull_request": pull.number,
+        "created": created,
+        "labels": added,
+    })))
 }
 
 /// The result of a write whose text held a value of the literal-token scan

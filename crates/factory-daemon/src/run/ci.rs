@@ -47,14 +47,11 @@
 
 use std::time::{Duration, SystemTime};
 
-use std::collections::VecDeque;
 use std::path::Path;
 
 use factory_core::ci::{self, CheckState, Seen};
 use factory_core::config::RequiredCheck;
-use factory_core::engine::{
-    self, CiConclusion, Effect, Event, Rest, Return, RunId, Stage, State, Stop, Write,
-};
+use factory_core::engine::{self, CiConclusion, Event, Rest, Return, RunId, Stage, State, Stop};
 use factory_core::implementer::{CheckFeedback, Feedback};
 use factory_core::labels::{IN_PROGRESS, IN_REVIEW};
 use factory_git::Oid;
@@ -379,65 +376,26 @@ async fn returned(
         .map_err(|error| format!("cannot write {}: {error}", feedback_file.display()))?;
     failpoint::hit("ci-return-feedback");
     detail["feedback"] = json!(name);
-    // ORCH-10, step 2: the label of 7.2, and then the status comment.
-    let mut state = state;
-    let mut pending: VecDeque<Effect> = effects.into();
-    let mut others = Vec::new();
-    let mut stop = None;
-    while let Some(effect) = pending.pop_front() {
-        let Effect::Write {
-            id,
-            write: Write::LeaveReview,
-        } = effect
-        else {
-            others.push(effect);
-            continue;
-        };
-        let written = leave_review(context, &row).await?;
-        failpoint::hit("ci-return-label");
-        detail["label"] = written.detail.clone();
-        let (next, more) = engine::step(
-            state,
-            Event::WriteCompleted {
-                effect: id,
-                outcome: written.outcome,
-            },
-        );
-        state = next;
-        pending.extend(more);
-        stop = written.stop;
-    }
-    let now = state
-        .runs
-        .get(&run)
-        .ok_or("the engine lost the run of the wait")?;
-    row.stage = now.stage;
-    row.rounds = now.rounds;
-    let outcome = match stop {
-        // The label write failed, which undid the return: the run stops at
-        // `ci` (ORCH-11).
-        Some(stop) => Outcome::Stopped {
-            run,
-            stage: now.stage,
-            status: now.status,
-            stop,
-        },
-        None => {
-            // ORCH-6: the row holds no candidate after a return.
-            row.feedback = Some(name);
-            row.candidate = None;
-            Outcome::Returned {
-                run,
-                cause: Return::ChecksRed,
-                feedback: feedback_file,
-                session: None,
-                wait: Some(Box::new(wait)),
-            }
-        }
+    // ORCH-6: the row holds no candidate after a return. It keeps the
+    // stage of the wait until the return is committed, and takes the
+    // engine's after its writes.
+    row.feedback = Some(name);
+    row.candidate = None;
+    let outcome = Outcome::Returned {
+        run,
+        cause: Return::ChecksRed,
+        feedback: feedback_file,
+        session: None,
+        wait: Some(Box::new(wait)),
     };
-    let (outcome, written) =
-        status::reported(context, &mut row, kept, state, others, outcome).await?;
-    if let Some(written) = written {
+    // ORCH-10, step 2: the label of 7.2, and then the status comment. A
+    // label that fails undoes the return: the run stops at `ci` (ORCH-11).
+    let reported = status::reported(context, &mut row, kept, state, effects, outcome).await?;
+    let outcome = reported.outcome;
+    if let Some(label) = reported.label {
+        detail["label"] = label;
+    }
+    if let Some(written) = reported.written {
         detail["writes"] = written;
     }
     detail["rest"] = json!(match outcome {
@@ -465,7 +423,21 @@ async fn returned(
 /// `state:in-review`, `state:in-progress` is added where it lacks it and
 /// `state:in-review` removed, each after a read of its labels, so that a
 /// replay changes no label twice (8.5).
+///
+/// The failpoint after it is named by the wait that returned the run, `ci`
+/// or the review (19.4).
 pub(super) async fn leave_review(context: &Context<'_>, row: &RunRow) -> Result<Written, String> {
+    let written = leave(context, row).await;
+    failpoint::hit(if row.stage == Stage::Ci {
+        "ci-return-label"
+    } else {
+        "review-return-label"
+    });
+    written
+}
+
+/// [`leave_review`], without its failpoint.
+async fn leave(context: &Context<'_>, row: &RunRow) -> Result<Written, String> {
     let number = row.issue.number;
     let app = context.app;
     let carried = match app.issue_labels(context.repository, number).await {

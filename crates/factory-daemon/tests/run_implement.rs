@@ -1749,8 +1749,8 @@ fn a_refused_edit_at_the_start_of_a_stage_starts_no_stage_execution() {
             .find(|(kind, _)| kind == "write_completed")
             .unwrap()
             .1;
-        assert_eq!(written["writes"][0]["write"], "update_status_comment");
-        assert_eq!(written["writes"][0]["outcome"], "failed");
+        assert_eq!(written["write"], "update_status_comment");
+        assert_eq!(written["outcome"], "failed");
 
         // The next `sf run` starts the stage over, with its session.
         world.script(&[echo(), result(&implemented("success", &[]))]);
@@ -5035,6 +5035,50 @@ fn killed_between_the_steps_of_a_ci_return_moves_the_counter_once() {
     });
 }
 
+/// ORCH-7, ORCH-10: the result of each write of a return is committed with
+/// the row as the store held it, so `sf run` killed after the commit of the
+/// status comment leaves the run at `ci` with its counter, and the next one
+/// comes to the return again and moves the counter once.
+fn killed_after_the_status_comment_of_a_return_the_row_keeps_the_gate() {
+    within(async {
+        let world = World::new("ci-kstat", &[ADD_FILE]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let red = world.fake.add_check_run_on_every_commit(
+            SCRATCH,
+            test_check(ACTIONS, "completed", Some("failure")),
+        );
+        world.fake.add_job(SCRATCH, red, &RED_STEPS, RED_LOG);
+        world.for_sf_run_with(number, REQUIRED);
+
+        world
+            .sf_run_process(Some("committed-at-end-update_status_comment"))
+            .await;
+
+        {
+            let row = run_row(&world);
+            assert_eq!(row.stage, Stage::Ci);
+            assert_eq!(row.rounds.ci, 0);
+            assert_eq!(row.feedback, None);
+            assert!(row.candidate.is_some());
+            let last = events(&world).into_iter().last().unwrap();
+            assert_eq!(last.0, "write_completed");
+            assert_eq!(last.1["write"], "update_status_comment");
+        }
+
+        world.sync_clocks();
+        let report = world.run(&world.config(REQUIRED), number).await;
+
+        let (cause, _) = returned(&report);
+        assert_eq!(cause, Return::ChecksRed);
+        let row = run_row(&world);
+        assert_eq!(row.rounds.ci, 1);
+        assert_eq!(row.stage, Stage::Implement);
+        assert!(row.candidate.is_none());
+        assert_eq!(status_comment(&world, number).1.rounds.ci, 1);
+    });
+}
+
 /// A timer that, when the `ci` wait first sleeps between two polls, cancels
 /// `polled` and sleeps until `resume` is cancelled, so that a test acts
 /// between the two; otherwise it is [`FakeTimer`].
@@ -7278,6 +7322,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "killed_between_the_steps_of_a_ci_return_moves_the_counter_once",
         killed_between_the_steps_of_a_ci_return_moves_the_counter_once,
+    ),
+    (
+        "killed_after_the_status_comment_of_a_return_the_row_keeps_the_gate",
+        killed_after_the_status_comment_of_a_return_the_row_keeps_the_gate,
     ),
     (
         "interrupted_during_the_wait_the_next_run_waits_once_more",

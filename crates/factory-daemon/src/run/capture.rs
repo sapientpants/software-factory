@@ -549,6 +549,7 @@ async fn end(
     }
     row.stage = run.stage;
     row.status = run.status;
+    row.engine = factory_store::EngineRun::of(&run);
     row.attempt = run.attempt;
     row.rounds = run.rounds;
     // ORCH-6: the candidate of the current round, and the tree that the
@@ -650,6 +651,7 @@ async fn abandon(
         .ok_or("the engine lost the run of the capture")?;
     row.stage = run.stage;
     row.status = run.status;
+    row.engine = factory_store::EngineRun::of(&run);
     let seconds = prepared.limits.staging.as_secs();
     let halted = Outcome::Halted {
         run: row.id,

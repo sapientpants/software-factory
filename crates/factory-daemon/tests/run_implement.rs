@@ -3993,6 +3993,7 @@ fn left_live(world: &World, run: RunId, seq: u64, tmp: &Path) -> IssueKey {
         enforcement_mode: None,
         size_strikes: 0,
         review: None,
+        engine: factory_store::EngineRun::default(),
         spend: Usage::default(),
     };
     let event = |kind: &str| NewEvent {

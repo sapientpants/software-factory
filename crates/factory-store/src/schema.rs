@@ -5,7 +5,8 @@
 //! transaction with the new version. M1a creates four tables of 18.1:
 //! `runs`, `events`, `activities` and `spend` (ORCH-6), and M1b gives `runs`
 //! the enforcement mode (DEP-1), the count of the size budget (11.3) and
-//! the id of the review that last started a round (ORCH-10).
+//! the id of the review that last started a round (ORCH-10). Milestone M2
+//! gives it what the engine keeps of a run beyond those columns (ORCH-6).
 //! `outbox`, `etags` and `probes` arrive each with a migration of its own.
 
 use rusqlite::{Connection, TransactionBehavior};
@@ -13,7 +14,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use crate::StoreError;
 
 /// The migrations, in order; the store's version is the count it has run.
-const MIGRATIONS: &[&str] = &[M1, M2, M3, M4];
+const MIGRATIONS: &[&str] = &[M1, M2, M3, M4, M5];
 
 /// The four tables of M1a (ORCH-6).
 ///
@@ -140,6 +141,12 @@ const M3: &str = "ALTER TABLE runs ADD COLUMN size_strikes INTEGER NOT NULL DEFA
 /// The id of the review that last started a round (ORCH-6, ORCH-10). A row
 /// of an earlier build has none: no review had started a round.
 const M4: &str = "ALTER TABLE runs ADD COLUMN review_id INTEGER CHECK (review_id >= 0);";
+
+/// What the engine keeps of a run beyond the other columns, as one JSON
+/// value whose form is that of the row's `state_version` (ORCH-6, 18.1). A
+/// row of an earlier build has none: it is of version 1, and is converted
+/// when it is read.
+const M5: &str = "ALTER TABLE runs ADD COLUMN engine TEXT;";
 
 /// Sets the connection up and runs every migration the store has not run.
 ///

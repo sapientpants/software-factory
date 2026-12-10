@@ -460,6 +460,7 @@ fn other_row(id: u128, issue: IssueKey, stage: Stage) -> RunRow {
         enforcement_mode: None,
         size_strikes: 0,
         review: None,
+        engine: factory_store::EngineRun::default(),
         spend: Usage::default(),
     }
 }
@@ -519,6 +520,60 @@ async fn every_other_non_terminal_run_is_named_with_its_issue_and_its_stage() {
     let others = &json(&report)["others"];
     assert_eq!(others[1]["issue"], 40);
     assert_eq!(others[1]["stage"], "ci");
+}
+
+/// A run whose row is of a version that this build does not know is not
+/// driven, and the report names it (18.1); the issue named is claimed
+/// beside it.
+#[tokio::test]
+async fn a_run_of_an_unknown_state_version_is_named_and_not_driven() {
+    let world = World::new("unknown-version");
+    let number = world.approved("Title", BODY);
+    let elsewhere = IssueKey {
+        repo: RepoId(99),
+        number: 4,
+    };
+    {
+        std::fs::create_dir_all(world.data_dir()).unwrap();
+        insert(&world.store(), other_row(1, elsewhere, Stage::Implement)).unwrap();
+        let db =
+            rusqlite::Connection::open(world.data_dir().join(factory_store::STORE_FILE)).unwrap();
+        db.execute("UPDATE runs SET state_version = 99", [])
+            .unwrap();
+    }
+    let report = world.run(number).await;
+    assert!(
+        matches!(report.outcome, Outcome::Claimed { .. }),
+        "{report:?}"
+    );
+    assert_eq!(report.others, []);
+    assert_eq!(
+        report.unknown,
+        [factory_store::UnknownRun {
+            run: RunId(1),
+            issue: elsewhere,
+            version: 99,
+        }]
+    );
+    let text = report.text();
+    assert!(
+        text.contains(
+            "issue #4 of repository 99 has state version 99, which this build does not know; \
+             it is not driven (18.1)"
+        ),
+        "{text}"
+    );
+    assert_eq!(json(&report)["unknown"][0]["state_version"], 99);
+    // Nothing of it changed: its row is as it was written.
+    let db = rusqlite::Connection::open(world.data_dir().join(factory_store::STORE_FILE)).unwrap();
+    let (version, stage): (u32, String) = db
+        .query_row(
+            "SELECT state_version, stage FROM runs WHERE issue = 4",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((version, stage.as_str()), (99, "implement"));
 }
 
 #[tokio::test]

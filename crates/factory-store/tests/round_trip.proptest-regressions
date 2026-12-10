@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 107598a6f0fd28d010fba7e5eb82c012b3f391e98c15d1941a23a74b289e74e4 # shrinks to merge_strategy = Human, mode = Daemon, actions = [Claim(0), Complete(Index(0), Succeeded), Complete(Index(1084708), Succeeded), Complete(Index(11069847360205884339), Succeeded), End(Index(2216457479537479205), Passed), End(Index(6700519136174318422), Passed), End(Index(13306058481271488596), Failed)]

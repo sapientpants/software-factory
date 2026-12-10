@@ -491,6 +491,7 @@ pub(super) async fn reported(
         .ok_or("the engine lost the run of the status comment")?;
     row.stage = run.stage;
     row.status = run.status;
+    row.engine = factory_store::EngineRun::of(run);
     row.attempt = run.attempt;
     row.rounds = run.rounds;
     if returned && run.rest != Some(Rest::Returned) {

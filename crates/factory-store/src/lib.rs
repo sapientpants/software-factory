@@ -21,21 +21,122 @@ mod lock;
 mod schema;
 mod sqlite;
 
+use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 
 use factory_core::enforcement::Mode;
 use factory_core::engine::{
-    ActivityId, ActivityOutcome, IssueKey, ReviewId, Rounds, RunId, RunStatus, Sha, Stage,
-    Timestamp,
+    self, ActivityId, ActivityOutcome, Approval, EffectId, EscalationCategory, Feedback, IssueKey,
+    Rest, Returned, ReviewId, Rounds, RunId, RunStatus, Sha, Stage, Timestamp, Write,
 };
+use serde::{Deserialize, Serialize};
 
 pub use factory_core::usage::{SpendKind, Usage};
 pub use sqlite::{STORE_FILE, SqliteStore};
 
 /// The version of the form in which this release writes a `runs` row
-/// (18.1). A row of another version is reported as
+/// (18.1). Version 1 is the row of M1a and M1b, which held no
+/// [`EngineRun`]: it is converted on load ([`EngineRun::of_version_1`]). A
+/// row of any other version is reported as
 /// [`StoreError::UnknownStateVersion`].
-pub const STATE_VERSION: u32 = 1;
+pub const STATE_VERSION: u32 = 2;
+
+/// What the engine keeps of a run that no other column of the `runs` row
+/// holds (ORCH-6): the counts of 8.6 and CLI-4, the escalation with its
+/// category (7.5), the write whose result the run awaits and those queued
+/// behind it (ORCH-3, ORCH-7), the approval (PR-2), and the rest of
+/// [`engine::Run`] but the run's id, its issue, its claim time, `base_sha`,
+/// the attempt, the stage, the status and the rounds, which have columns
+/// of their own.
+///
+/// The row holds it as one value, the JSON object of the column `engine`,
+/// whose form is that of the row's `state_version` (ORCH-6, 18.1). Each
+/// field is that of [`engine::Run`] of the same name.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineRun {
+    pub escalation: Option<EscalationCategory>,
+    pub rest: Option<Rest>,
+    pub restarts: u32,
+    pub abandoned: u32,
+    pub activity: Option<ActivityId>,
+    pub starting: Option<ActivityId>,
+    pub awaiting: Option<EffectId>,
+    pub awaited: Option<Write>,
+    pub queued: VecDeque<Write>,
+    pub cancelling: bool,
+    pub candidate: Option<Sha>,
+    pub feedback: Option<Feedback>,
+    pub hit: bool,
+    pub flagged: bool,
+    pub head: Option<Sha>,
+    pub pushed: BTreeSet<Sha>,
+    pub pull_request: bool,
+    pub status_comment: bool,
+    pub returned_from: Option<Box<Returned>>,
+    pub approval: Option<Approval>,
+    pub reviews: BTreeSet<ReviewId>,
+    pub edited: bool,
+    pub next_seq: u64,
+}
+
+impl EngineRun {
+    /// What the row holds of `run`.
+    #[must_use]
+    pub fn of(run: &engine::Run) -> Self {
+        Self {
+            escalation: run.escalation,
+            rest: run.rest,
+            restarts: run.restarts,
+            abandoned: run.abandoned,
+            activity: run.activity,
+            starting: run.starting,
+            awaiting: run.awaiting,
+            awaited: run.awaited.clone(),
+            queued: run.queued.clone(),
+            cancelling: run.cancelling,
+            candidate: run.candidate.clone(),
+            feedback: run.feedback,
+            hit: run.hit,
+            flagged: run.flagged,
+            head: run.head.clone(),
+            pushed: run.pushed.clone(),
+            pull_request: run.pull_request,
+            status_comment: run.status_comment,
+            returned_from: run.returned_from.clone(),
+            approval: run.approval.clone(),
+            reviews: run.reviews.clone(),
+            edited: run.edited,
+            next_seq: run.next_seq,
+        }
+    }
+
+    /// The value of a row of version 1, which a build of M1a or M1b wrote
+    /// without one (18.1): what its columns say, as `sf run` read them
+    /// through M1, and nothing in flight, since through M1 an effect id
+    /// lived within one `sf run` and the next started the stage over
+    /// (ORCH-7, ORCH-8). `next_seq` is one above the last stage execution
+    /// that the store records of the run. The feedback of a return is left
+    /// out: the row names its file and not the stage execution and the cause
+    /// that the engine keeps, and `sf run` reads the file (ORCH-10).
+    #[must_use]
+    pub fn of_version_1(row: &RunRow, next_seq: u64) -> Self {
+        Self {
+            candidate: row
+                .candidate
+                .as_ref()
+                .map(|candidate| candidate.sha.clone()),
+            hit: row.hit.is_some(),
+            head: row.pushed_head.clone(),
+            pushed: row.pushed_head.iter().cloned().collect(),
+            pull_request: row.pull_request.is_some(),
+            status_comment: row.status_comment.is_some(),
+            reviews: row.review.into_iter().collect(),
+            next_seq,
+            ..Self::default()
+        }
+    }
+}
 
 /// The snapshot of the issue as the run row holds it (8.2, SEC-4): its
 /// encoded bytes, which the store does not read, and its two hashes.
@@ -107,10 +208,55 @@ pub struct RunRow {
     /// The id of the review that last started a round (ORCH-6, ORCH-10): a
     /// review whose id the row holds starts no second one.
     pub review: Option<ReviewId>,
+    /// What the engine keeps of the run beyond the columns above (ORCH-2,
+    /// ORCH-6).
+    pub engine: EngineRun,
     /// The sums of the run's `spend` rows (ORCH-6). The store keeps them: a
     /// row that is inserted or updated has its sums left as the store holds
     /// them, and a new row starts at zero.
     pub spend: Usage,
+}
+
+impl RunRow {
+    /// The engine's run of the row (ORCH-2): what a run that goes on is
+    /// stepped from.
+    #[must_use]
+    pub fn engine_run(&self) -> engine::Run {
+        let engine = self.engine.clone();
+        engine::Run {
+            id: self.id,
+            issue: self.issue,
+            claimed_at: self.claimed_at,
+            base_sha: self.base_sha.clone(),
+            attempt: self.attempt,
+            stage: self.stage,
+            status: self.status,
+            escalation: engine.escalation,
+            rest: engine.rest,
+            rounds: self.rounds,
+            restarts: engine.restarts,
+            abandoned: engine.abandoned,
+            activity: engine.activity,
+            starting: engine.starting,
+            awaiting: engine.awaiting,
+            awaited: engine.awaited,
+            queued: engine.queued,
+            cancelling: engine.cancelling,
+            candidate: engine.candidate,
+            feedback: engine.feedback,
+            hit: engine.hit,
+            flagged: engine.flagged,
+            head: engine.head,
+            pushed: engine.pushed,
+            pull_request: engine.pull_request,
+            status_comment: engine.status_comment,
+            returned_from: engine.returned_from,
+            approval: engine.approval,
+            reviews: engine.reviews,
+            edited: engine.edited,
+            next_seq: engine.next_seq,
+        }
+    }
 }
 
 /// What a transition does to the `runs` row.
@@ -269,6 +415,15 @@ pub struct ActivityRow {
     pub state: ActivityState,
 }
 
+/// A non-terminal run whose row is of a version that this release does not
+/// know (18.1): it is not driven, and `sf run` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnknownRun {
+    pub run: RunId,
+    pub issue: IssueKey,
+    pub version: u32,
+}
+
 /// A failure of the store.
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -309,7 +464,12 @@ pub enum StoreError {
     /// The row was written in a form that this release does not know (18.1).
     /// The run and its issue are given, so that the caller can move the run
     /// to `needs-human` with `infrastructure`.
-    #[error("run {run:?} has state version {version}, which this release does not know")]
+    #[error(
+        "run {run:?} of issue #{} of repository {} has state version {version}, which this \
+         build does not know, so it is not driven (18.1)",
+        issue.number,
+        issue.repo.0
+    )]
     UnknownStateVersion {
         run: RunId,
         issue: IssueKey,
@@ -354,11 +514,21 @@ pub trait Store {
 
     /// Every non-terminal run of the store, of whichever issue, in the
     /// order of their claims, which `sf run` names at its start (ORCH-12).
+    /// A run whose row is of a version this release does not know is left
+    /// out: [`Store::unknown_runs`] names it.
     ///
     /// # Errors
     ///
-    /// As [`Store::run`].
+    /// Where SQLite fails or a row cannot be read.
     fn active_runs(&self) -> Result<Vec<RunRow>, StoreError>;
+
+    /// Every non-terminal run whose row is of a version this release does
+    /// not know, in the order of their claims (18.1): none is driven.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::active_runs`].
+    fn unknown_runs(&self) -> Result<Vec<UnknownRun>, StoreError>;
 
     /// Every run of an issue, terminal or not, in the order of their
     /// claims: the claim reads it for the ref that a cancelled run left

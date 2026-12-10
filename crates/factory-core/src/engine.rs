@@ -58,6 +58,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use serde::{Deserialize, Serialize};
+
 use crate::implementer::Limit;
 use crate::usage::UsageBatch;
 
@@ -73,7 +75,7 @@ pub trait Clock {
 }
 
 /// A run id: a UUIDv7 (`GLOSSARY.md`), as its 128 bits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct RunId(pub u128);
 
 /// The source of the run id of a claim (ORCH-1, 19.1). The engine never calls
@@ -97,11 +99,11 @@ pub struct IssueKey {
 }
 
 /// A commit SHA.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Sha(pub String);
 
 /// The id of an effect: its run and the run's sequence number (8.5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct EffectId {
     /// The run that requested the effect.
     pub run: RunId,
@@ -111,7 +113,7 @@ pub struct EffectId {
 
 /// The id of an activity, a stage execution (ORCH-3). A restarted activity
 /// gets a new one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ActivityId {
     /// The run of the stage execution.
     pub run: RunId,
@@ -120,11 +122,12 @@ pub struct ActivityId {
 }
 
 /// The id of a submitted pull request review.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ReviewId(pub u64);
 
 /// A stage of the internal pipeline (7.3) or of a tier 2 parent (7.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Stage {
     /// `claim` (8.2).
     Claim,
@@ -204,7 +207,8 @@ pub enum RunStatus {
 }
 
 /// The category of an escalation (7.5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum EscalationCategory {
     /// `clarification`.
     Clarification,
@@ -231,7 +235,8 @@ pub enum EscalationCategory {
 }
 
 /// The public state of 7.1, a `state:*` label.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PublicState {
     /// `state:triage`.
     Triage,
@@ -246,7 +251,7 @@ pub enum PublicState {
 }
 
 /// The round counters of a run (7.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Rounds {
     /// Plan rounds (PLAN-3). Neither mode moves one.
     pub plan: u32,
@@ -407,7 +412,7 @@ pub enum ReviewVerdict {
 }
 
 /// An approval that counts under PR-2.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approval {
     /// The review.
     pub review: ReviewId,
@@ -692,7 +697,8 @@ pub enum Event {
 
 /// An external write (ORCH-3). The executor finds the repository, the issue,
 /// the branch and the pull request on the run.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Write {
     /// Create `refs/heads/factory/issue-<n>` at `base_sha` (8.2).
     CreateBranch {
@@ -779,7 +785,8 @@ impl Write {
 
 /// One of the three check runs that the factory reports on every head that
 /// it publishes (5.5).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FactoryCheck {
     /// `factory/integrity` (11.3).
     Integrity,
@@ -830,7 +837,8 @@ pub enum Effect {
 
 /// What returned a run to `implement`: a row of the table of ORCH-10 that
 /// is built.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Return {
     /// Capture rejected a path or the subject (9.4). The verify counter
     /// moves.
@@ -881,7 +889,7 @@ impl Return {
 /// (ORCH-10, step 1). The file is named by the stage execution whose outcome
 /// it describes, which the `runs` row so names (step 3), and the handoff
 /// block of the next session takes it (10.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Feedback {
     /// The stage execution whose outcome the feedback describes.
     pub activity: ActivityId,
@@ -891,7 +899,8 @@ pub struct Feedback {
 
 /// What stopped a run in its stage: a case of the table of ORCH-11 that M1a
 /// has, or a hit (SEC-13).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Stop {
     /// A write failed with a Deterministic failure (8.6).
     WriteFailed,
@@ -940,7 +949,8 @@ pub enum Stop {
 
 /// Why a run of [`Mode::Foreground`] is at rest, which `sf run` reports
 /// before it exits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Rest {
     /// The claim is complete, and the run waits at `implement` for the
     /// [`Event::Resume`] of `sf run`.
@@ -957,7 +967,7 @@ pub enum Rest {
 /// What a return to `implement` left, in [`Mode::Foreground`], until its
 /// write of the status comment has its result: the stage of the failed gate
 /// is left only then (ORCH-10, step 2).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Returned {
     /// The stage that the run returned from.
     pub stage: Stage,
@@ -1045,7 +1055,7 @@ pub struct Run {
     pub reviews: BTreeSet<ReviewId>,
     /// Whether the title or the body changed after the pull request was
     /// ready, which the status comment notes (ORCH-9). It is set by the read
-    /// of the start of `sf run`, and held by no record.
+    /// of the start of `sf run`, which sets it again on every start.
     pub edited: bool,
     /// The next sequence number of the run.
     pub next_seq: u64,

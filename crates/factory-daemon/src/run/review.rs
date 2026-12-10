@@ -254,6 +254,7 @@ async fn round(
             .ok_or("the engine lost the run of the review")?;
         row.stage = now.stage;
         row.status = now.status;
+        row.engine = factory_store::EngineRun::of(now);
         detail["places"] = json!(places);
         detail["rest"] = json!(match now.rest {
             Some(Rest::Stopped(Stop::ReviewHit)) => "withheld",
@@ -449,6 +450,7 @@ async fn merge(
         .ok_or("the engine lost the run of the test-merge")?;
     row.stage = now.stage;
     row.status = now.status;
+    row.engine = factory_store::EngineRun::of(now);
     detail["rest"] = json!(match now.rest {
         Some(Rest::Stopped(Stop::MergeConflict)) => "merge_conflict",
         Some(Rest::Stopped(_)) => "stopped",

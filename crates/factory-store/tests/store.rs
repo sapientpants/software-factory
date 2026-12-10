@@ -5,13 +5,14 @@ use std::path::{Path, PathBuf};
 
 use factory_core::enforcement::Mode;
 use factory_core::engine::{
-    ActivityId, ActivityOutcome, IssueKey, RepoId, ReviewId, Rounds, RunId, RunStatus, Sha, Stage,
-    Timestamp,
+    ActivityId, ActivityOutcome, Effect, EngineConfig, Event, IssueKey, MergeStrategy,
+    Mode as EngineMode, RepoId, ReviewId, RoundCaps, Rounds, RunId, RunStatus, Sha, Stage, State,
+    Timestamp, Write, step,
 };
 use factory_store::{
-    ActivityEnd, ActivityState, ActivityWrite, Candidate, NewActivity, NewEvent, ProcessRecord,
-    RunRow, RunWrite, STORE_FILE, SpendKind, SpendRecord, SqliteStore, Store, StoreError,
-    StoredSnapshot, Transition, Usage,
+    ActivityEnd, ActivityState, ActivityWrite, Candidate, EngineRun, NewActivity, NewEvent,
+    ProcessRecord, RunRow, RunWrite, STORE_FILE, SpendKind, SpendRecord, SqliteStore, Store,
+    StoreError, StoredSnapshot, Transition, UnknownRun, Usage,
 };
 
 /// A fresh directory for one test, removed when the value is dropped.
@@ -64,7 +65,7 @@ fn opening_creates_the_four_tables_of_m1a_in_wal_mode() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
 }
 
 #[test]
@@ -113,6 +114,7 @@ fn claimed(id: u128) -> RunRow {
         enforcement_mode: None,
         size_strikes: 0,
         review: None,
+        engine: EngineRun::default(),
         spend: Usage::default(),
     }
 }
@@ -673,6 +675,42 @@ fn a_row_of_an_unknown_state_version_is_reported() {
         ),
         "{error:?}"
     );
+    assert!(error.to_string().contains("not driven"), "{error}");
+    // It is not driven: it is no active run to go on, and it is named.
+    assert_eq!(store.active_runs().unwrap(), []);
+    assert_eq!(
+        store.unknown_runs().unwrap(),
+        [UnknownRun {
+            run: RunId(1),
+            issue: ISSUE,
+            version: 99
+        }]
+    );
+}
+
+/// A run of an unknown version leaves the others of the store to be driven.
+#[test]
+fn a_row_of_an_unknown_state_version_leaves_the_other_runs_known() {
+    let scratch = Scratch::new("version-others");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    let other = RunRow {
+        issue: IssueKey {
+            repo: RepoId(77),
+            number: 194,
+        },
+        ..claimed(2)
+    };
+    claim(&store, other.clone()).unwrap();
+    drop(store);
+    {
+        let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
+        db.execute("UPDATE runs SET state_version = 99 WHERE issue = 193", [])
+            .unwrap();
+    }
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    assert_eq!(store.active_runs().unwrap(), [other]);
+    assert_eq!(store.unknown_runs().unwrap().len(), 1);
 }
 
 #[test]
@@ -733,7 +771,8 @@ fn a_store_of_version_2_gains_the_size_strikes_at_0() {
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
         db.execute_batch(
-            "ALTER TABLE runs DROP COLUMN review_id; ALTER TABLE runs DROP COLUMN size_strikes; \
+            "ALTER TABLE runs DROP COLUMN engine; UPDATE runs SET state_version = 1; \
+             ALTER TABLE runs DROP COLUMN review_id; ALTER TABLE runs DROP COLUMN size_strikes; \
              PRAGMA user_version = 2;",
         )
         .unwrap();
@@ -770,11 +809,148 @@ fn a_store_of_version_3_gains_the_review_as_none() {
     drop(store);
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
-        db.execute_batch("ALTER TABLE runs DROP COLUMN review_id; PRAGMA user_version = 3;")
-            .unwrap();
+        db.execute_batch(
+            "ALTER TABLE runs DROP COLUMN engine; UPDATE runs SET state_version = 1; \
+             ALTER TABLE runs DROP COLUMN review_id; PRAGMA user_version = 3;",
+        )
+        .unwrap();
     }
     let store = SqliteStore::open(scratch.path()).unwrap();
     assert_eq!(store.run(RunId(1)).unwrap().unwrap().review, None);
+}
+
+/// A store that a build of M1b wrote, at version 4 with rows of state
+/// version 1, opens, and each of its non-terminal runs goes on at its
+/// recorded stage (18.1): the row reads back with what its columns held,
+/// and the engine's run of it starts that stage over, as `sf run` did
+/// through M1 (ORCH-8).
+#[test]
+fn a_store_of_m1b_opens_and_its_runs_go_on_at_their_recorded_stage() {
+    let scratch = Scratch::new("m1b");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    store
+        .commit(
+            Transition::event(event(1, "start")).with_activity(ActivityWrite::Start(session(1, 0))),
+        )
+        .unwrap();
+    let mut row = store.run(RunId(1)).unwrap().unwrap();
+    row.stage = Stage::Verify;
+    row.candidate = Some(Candidate {
+        sha: Sha("c".repeat(40)),
+        tree: Sha("d".repeat(40)),
+    });
+    row.status_comment = Some(31);
+    row.review = Some(ReviewId(8));
+    row.pushed_head = Some(Sha("e".repeat(40)));
+    row.pull_request = Some(12);
+    store
+        .commit(Transition::event(event(1, "captured")).with_run(RunWrite::Update(row)))
+        .unwrap();
+    // A run of another issue that a hit stopped (SEC-13).
+    let hit = RunRow {
+        issue: IssueKey {
+            repo: RepoId(77),
+            number: 194,
+        },
+        hit: Some("src/lib.rs".to_owned()),
+        ..claimed(2)
+    };
+    claim(&store, hit).unwrap();
+    drop(store);
+    {
+        let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
+        db.execute_batch(
+            "ALTER TABLE runs DROP COLUMN engine; UPDATE runs SET state_version = 1; \
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+    }
+
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    let row = store.run(RunId(1)).unwrap().unwrap();
+    assert_eq!(row.stage, Stage::Verify);
+    assert_eq!(
+        row.engine,
+        EngineRun {
+            candidate: Some(Sha("c".repeat(40))),
+            head: Some(Sha("e".repeat(40))),
+            pushed: [Sha("e".repeat(40))].into(),
+            pull_request: true,
+            status_comment: true,
+            reviews: [ReviewId(8)].into(),
+            next_seq: 1,
+            ..EngineRun::default()
+        }
+    );
+    let hit = store.run(RunId(2)).unwrap().unwrap();
+    assert_eq!(
+        hit.engine,
+        EngineRun {
+            hit: true,
+            ..EngineRun::default()
+        }
+    );
+    assert_eq!(store.active_runs().unwrap(), [row.clone(), hit]);
+
+    // The run goes on at `verify`: the status comment shows the stage, and
+    // the stage execution that follows takes the next number.
+    let mut state = State::new(EngineConfig {
+        caps: RoundCaps::default(),
+        merge_strategy: MergeStrategy::Human,
+        mode: EngineMode::Foreground,
+    });
+    state.runs.insert(row.id, row.engine_run());
+    let (state, effects) = step(
+        state,
+        Event::Resume {
+            run: row.id,
+            observed: Vec::new(),
+        },
+    );
+    let run = &state.runs[&row.id];
+    assert_eq!(run.stage, Stage::Verify);
+    assert_eq!(run.starting.map(|activity| activity.seq), Some(1));
+    assert!(
+        matches!(
+            effects.as_slice(),
+            [Effect::Write {
+                write: Write::UpdateStatusComment,
+                ..
+            }]
+        ),
+        "{effects:?}"
+    );
+
+    // Written again, the row is of the current version.
+    let mut row = row;
+    row.engine = EngineRun::of(run);
+    store
+        .commit(Transition::event(event(1, "resume")).with_run(RunWrite::Update(row.clone())))
+        .unwrap();
+    assert_eq!(store.run(RunId(1)).unwrap().unwrap(), row);
+}
+
+/// A row of the current version holds the engine's run: one without it is
+/// no row that a release writes.
+#[test]
+fn a_row_of_the_current_version_without_the_engines_run_is_refused() {
+    let scratch = Scratch::new("no-engine");
+    drop({
+        let store = SqliteStore::open(scratch.path()).unwrap();
+        claim(&store, claimed(1)).unwrap();
+        store
+    });
+    {
+        let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
+        db.execute("UPDATE runs SET engine = NULL", []).unwrap();
+    }
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    let error = store.run(RunId(1)).unwrap_err();
+    assert!(
+        matches!(&error, StoreError::Corrupt(what) if what.contains("without the engine's run")),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -783,12 +959,12 @@ fn a_store_migrated_by_a_newer_release_is_refused() {
     drop(SqliteStore::open(scratch.path()).unwrap());
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
-        db.pragma_update(None, "user_version", 5).unwrap();
+        db.pragma_update(None, "user_version", 6).unwrap();
     }
 
     let error = SqliteStore::open(scratch.path()).unwrap_err();
     assert!(
-        matches!(error, StoreError::NewerSchema { found: 5, known: 4 }),
+        matches!(error, StoreError::NewerSchema { found: 6, known: 5 }),
         "{error:?}"
     );
 }

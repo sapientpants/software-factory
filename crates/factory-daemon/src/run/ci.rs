@@ -45,7 +45,7 @@
 //!   no activity is live: the run keeps `ci`, and the next `sf run` waits
 //!   again (ORCH-8).
 
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use std::path::Path;
 
@@ -69,8 +69,7 @@ use crate::failpoint;
 pub(super) const POLL: Duration = Duration::from_secs(30);
 
 /// Waits at `ci` for the run `run`, whose pull request `published`
-/// reports, with `pushed` the time at which this `sf run` pushed its head,
-/// where it did.
+/// reports, from [`Context::started`] (ORCH-12).
 ///
 /// # Errors
 ///
@@ -80,7 +79,6 @@ pub(super) const POLL: Duration = Duration::from_secs(30);
 pub(super) async fn wait(
     context: &Context<'_>,
     run: RunId,
-    pushed: Option<SystemTime>,
     published: Outcome,
 ) -> Result<Outcome, String> {
     tokio::select! {
@@ -90,17 +88,12 @@ pub(super) async fn wait(
             stage: Some(Stage::Ci),
             seq: None,
         }),
-        outcome = polls(context, run, pushed, published) => outcome,
+        outcome = polls(context, run, published) => outcome,
     }
 }
 
 /// The polls of the wait, to its end.
-async fn polls(
-    context: &Context<'_>,
-    run: RunId,
-    pushed: Option<SystemTime>,
-    published: Outcome,
-) -> Result<Outcome, String> {
+async fn polls(context: &Context<'_>, run: RunId, published: Outcome) -> Result<Outcome, String> {
     let (row, _) = stored_run(context.store, run)?;
     let (required, timeout_secs) = required(context, &row).await?;
     // VAL-8: a list that is empty gates nothing.
@@ -116,8 +109,7 @@ async fn polls(
         .pushed_head
         .clone()
         .ok_or("the run stands at `ci` with no pushed head on its row (ORCH-6)")?;
-    let from = pushed.map_or(context.started, |pushed| pushed.max(context.started));
-    let deadline = from + Duration::from_secs(timeout_secs);
+    let deadline = context.started + Duration::from_secs(timeout_secs);
     let settling = context.settling();
     let mut polls = 0;
     loop {
@@ -169,9 +161,8 @@ pub(super) async fn required(
     let governing = at_commit::read(context.sessions.git, &host_git, &commit).await?;
     let policy = &governing.policy.ci;
     Ok((
-        ci::of_repository(
-            context.config,
-            &context.repository.to_string(),
+        ci::required(
+            &context.entry.required_checks,
             &policy.extra_required_checks,
         ),
         policy.timeout_secs.get(),

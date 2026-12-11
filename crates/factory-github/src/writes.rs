@@ -16,7 +16,7 @@ use serde_json::json;
 
 use crate::app::{App, Repository};
 use crate::commit::escape;
-use crate::gateway::{Error, Request, Response};
+use crate::gateway::{Content, Error, Request, Response, Scope};
 
 /// What `POST /repos/{o}/{r}/git/refs` answered, where it was a 201 or a
 /// 422.
@@ -38,6 +38,7 @@ impl App {
     /// neither a 201 nor a 422.
     pub async fn create_ref(
         &self,
+        scope: Scope,
         repository: &Repository,
         branch: &str,
         sha: &Sha,
@@ -47,7 +48,7 @@ impl App {
         let body = json!({ "ref": format!("refs/heads/{branch}"), "sha": sha.0 });
         let response = self
             .gateway()
-            .send(&Request::post(path, auth, body))
+            .send(&Request::post(path, auth, body, scope.class(Content::None)))
             .await?;
         let refused = match response.status {
             StatusCode::CREATED => None,
@@ -70,6 +71,7 @@ impl App {
     /// (GH-22).
     pub async fn force_ref(
         &self,
+        scope: Scope,
         repository: &Repository,
         branch: &str,
         sha: &Sha,
@@ -79,7 +81,12 @@ impl App {
         let body = json!({ "sha": sha.0, "force": true });
         let response = self
             .gateway()
-            .send(&Request::patch(path, auth, body))
+            .send(&Request::patch(
+                path,
+                auth,
+                body,
+                scope.class(Content::None),
+            ))
             .await?;
         if !response.status.is_success() {
             return Err(status(&response));
@@ -96,6 +103,7 @@ impl App {
     /// success.
     pub async fn add_labels(
         &self,
+        scope: Scope,
         repository: &Repository,
         number: u64,
         labels: &[&str],
@@ -105,7 +113,7 @@ impl App {
         let body = json!({ "labels": labels });
         let response = self
             .gateway()
-            .send(&Request::post(path, auth, body))
+            .send(&Request::post(path, auth, body, scope.class(Content::None)))
             .await?;
         if !response.status.is_success() {
             return Err(status(&response));
@@ -124,6 +132,7 @@ impl App {
     /// is no success.
     pub async fn remove_label(
         &self,
+        scope: Scope,
         repository: &Repository,
         number: u64,
         label: &str,
@@ -134,7 +143,10 @@ impl App {
             repository.path(),
             escape(label).replace('/', "%2F")
         );
-        let response = self.gateway().send(&Request::delete(path, auth)).await?;
+        let response = self
+            .gateway()
+            .send(&Request::delete(path, auth, scope.class(Content::None)))
+            .await?;
         if !response.status.is_success() && response.status != StatusCode::NOT_FOUND {
             return Err(status(&response));
         }

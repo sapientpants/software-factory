@@ -48,7 +48,7 @@ use factory_core::engine::{self, Effect, Rest, Sha, Stage, State, Stop, Write, W
 use factory_core::issue::pull_request_title;
 use factory_core::outbound::fence;
 use factory_git::{Branch, Credential, Error as GitError, Git as _, Oid};
-use factory_github::gateway::Error as GitHubError;
+use factory_github::gateway::{Error as GitHubError, Scope};
 use factory_github::reads::work_branch;
 use factory_github::text::{Surface, Text};
 use factory_store::{RunRow, Store as _};
@@ -290,6 +290,7 @@ pub(super) async fn push(
 pub(super) async fn pull_request(
     context: &Context<'_>,
     row: &mut RunRow,
+    scope: Scope,
 ) -> Result<Written, String> {
     let app = context.app;
     let repository = context.repository;
@@ -320,7 +321,7 @@ pub(super) async fn pull_request(
     let written = match open {
         Some(open) => {
             let updated = app
-                .update_pull_request_body(repository, open.number, &text)
+                .update_pull_request_body(scope, repository, open.number, &text)
                 .await;
             if updated.is_ok() {
                 failpoint::hit("update-pull-request");
@@ -337,7 +338,7 @@ pub(super) async fn pull_request(
             let snapshot = decode(&row.snapshot)?;
             let title = Text::new(pull_request_title(&snapshot.title.text));
             let made = app
-                .create_pull_request(repository, &name, &base, &title, &text)
+                .create_pull_request(scope, repository, &name, &base, &title, &text)
                 .await;
             if made.is_ok() {
                 failpoint::hit("create-pull-request");
@@ -375,7 +376,7 @@ pub(super) async fn pull_request(
         .filter(|label| !carried.iter().any(|carried| carried == label))
         .collect();
     if !added.is_empty() {
-        if let Err(error) = app.add_labels(repository, pull.number, &added).await {
+        if let Err(error) = app.add_labels(scope, repository, pull.number, &added).await {
             return deterministic(
                 "the add of the pull request's labels",
                 Stage::Publish,

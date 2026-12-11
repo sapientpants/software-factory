@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::app::{App, Repository};
 use crate::commit::escape;
-use crate::gateway::{Error, Request};
+use crate::gateway::{Content, Error, Request, Scope};
 
 impl App {
     /// Closes the issue `number` as completed where it is open, and says
@@ -20,7 +20,12 @@ impl App {
     ///
     /// As [`App::issue_fields`], and [`Error::Status`] where GitHub refuses
     /// the close.
-    pub async fn close_issue(&self, repository: &Repository, number: u64) -> Result<bool, Error> {
+    pub async fn close_issue(
+        &self,
+        scope: Scope,
+        repository: &Repository,
+        number: u64,
+    ) -> Result<bool, Error> {
         if !self.issue_fields(repository, number).await?.open {
             return Ok(false);
         }
@@ -28,7 +33,12 @@ impl App {
         let path = format!("{}/issues/{number}", repository.path());
         let body = json!({ "state": "closed", "state_reason": "completed" });
         self.gateway()
-            .send(&Request::patch(path, auth, body))
+            .send(&Request::patch(
+                path,
+                auth,
+                body,
+                scope.class(Content::None),
+            ))
             .await?
             .json::<serde_json::Value>()?;
         Ok(true)
@@ -45,6 +55,7 @@ impl App {
     /// that refused it (GH-22).
     pub async fn delete_branch(
         &self,
+        scope: Scope,
         repository: &Repository,
         branch: &str,
     ) -> Result<bool, Error> {
@@ -53,7 +64,10 @@ impl App {
         }
         let auth = self.token(repository).await?.auth();
         let path = format!("{}/git/refs/heads/{}", repository.path(), escape(branch));
-        let response = self.gateway().send(&Request::delete(path, auth)).await?;
+        let response = self
+            .gateway()
+            .send(&Request::delete(path, auth, scope.class(Content::None)))
+            .await?;
         if response.status.is_success() {
             return Ok(true);
         }

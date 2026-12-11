@@ -2,11 +2,12 @@
 //!
 //! M1a begins it with App authentication (GH-12) and the part of the gateway
 //! of 5.8 that M1a builds: the serial queue for mutations (GH-13), the
-//! retries (GH-14) and the pinned API version (GH-17). The reads that the
-//! claim makes of a repository and of an issue follow (8.2), with the policy
-//! at a default-branch commit (INV-10), and the one way that every written
-//! text takes, with the search of the literal-token scan
-//! and the encoder (SEC-13, GH-5a). The writes of the claim follow (8.2,
+//! retries (GH-14) and the pinned API version (GH-17), with the class that
+//! every mutation carries for M2's priorities and budget (GH-15, GH-16).
+//! The reads that the claim makes of a repository and of an issue follow
+//! (8.2), with the policy at a default-branch commit (INV-10), and the one
+//! way that every written text takes, with the search of the literal-token
+//! scan and the encoder (SEC-13, GH-5a). The writes of the claim follow (8.2,
 //! steps 3 to 5), and those of the pull request at publish (8.5, 9.4), with
 //! the status comment that the claim creates and later writes edit (5.4),
 //! the read of the check runs of a head that the `ci` wait makes (VAL-8),

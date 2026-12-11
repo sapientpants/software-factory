@@ -10,11 +10,11 @@
 use std::sync::Arc;
 
 use factory_core::ci::JobStep;
-use factory_core::engine::{FactoryCheck, Sha};
+use factory_core::engine::{FactoryCheck, RunId, Sha};
 use factory_core::literal_scan::Scan;
 use factory_github::app::{App, Repository};
 use factory_github::checks::{CheckReport, Reported};
-use factory_github::gateway::{Backoff, Error, Gateway};
+use factory_github::gateway::{Backoff, Error, Gateway, Priority, Scope};
 use factory_github::key::AppKey;
 use factory_github::permissions::TABLE;
 use factory_github::text::{Surface, Text};
@@ -23,6 +23,9 @@ use factory_testkit::fake_github::{
     CheckRun, Credential, FakeGitHub, JobStep as FakeStep, Refusal,
 };
 use factory_testkit::timer::FakeTimer;
+
+/// The run and the priority of the writes of these tests (GH-15).
+const SCOPE: Scope = Scope::of(RunId(1), Priority::Transition);
 
 const APP: u64 = 5_926_866;
 const ACTIONS: u64 = 15_368;
@@ -144,6 +147,7 @@ async fn report(
     let head = Sha(HEAD.to_owned());
     let title = Text::new("Passed");
     app.report_check(
+        SCOPE,
         &repository,
         &CheckReport {
             check,

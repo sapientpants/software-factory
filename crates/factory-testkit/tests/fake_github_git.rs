@@ -13,13 +13,17 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use factory_github::gateway::{Auth, Backoff, Gateway, Request};
+use factory_github::gateway::{Auth, Backoff, Class, Content, Gateway, Priority, Request, Scope};
 use factory_github::key::AppKey;
 use factory_proc::{Command, Line};
 use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_github::{Credential, FakeGitHub};
 use factory_testkit::timer::FakeTimer;
 use serde_json::{Value, json};
+
+/// The class of a mutation that these tests send through the gateway
+/// themselves; nothing in M1 reads it (GH-15, GH-16).
+const CLASS: Class = Scope::none(Priority::Transition).class(Content::None);
 
 const APP: u64 = 1;
 const SCRATCH: &str = "sapientpants/sf-scratch";
@@ -142,7 +146,8 @@ impl World {
         let path = format!("/app/installations/{installation}/access_tokens");
         let response = tokio::time::timeout(
             Duration::from_secs(5),
-            self.gateway.send(&Request::post(path, jwt, json!({}))),
+            self.gateway
+                .send(&Request::post(path, jwt, json!({}), CLASS)),
         )
         .await
         .unwrap()

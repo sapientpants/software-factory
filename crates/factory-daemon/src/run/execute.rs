@@ -28,6 +28,11 @@
 //!   the report that the comment takes as its last error (5.4, ORCH-10,
 //!   ORCH-11).
 //!
+//! - **The class.** Each write names its run and its priority to the
+//!   gateway ([`scope`], GH-15), and the adapter says whether it creates
+//!   content (GH-16). Nothing in M1 reads either: the writes are made in the
+//!   order above.
+//!
 //! A Transient failure that the retries of GH-14 did not end reaches no
 //! engine (8.6): it ends the command with no result, and the next `sf run`
 //! starts the stage over.
@@ -35,9 +40,10 @@
 use std::collections::VecDeque;
 
 use factory_core::engine::{
-    self, Clock, Effect, EffectId, Event, PublicState, Stage, State, Write, WriteOutcome,
+    self, Clock, Effect, EffectId, Event, PublicState, RunId, Stage, State, Write, WriteOutcome,
 };
 use factory_github::app::{App, Repository};
+use factory_github::gateway::{Priority, Scope};
 use factory_github::reads::work_branch;
 use factory_store::{NewEvent, RunRow, RunWrite, SqliteStore, Store as _, Transition};
 use serde_json::{Value, json};
@@ -270,29 +276,33 @@ impl<'a> Executor<'a> {
         pass: &Pass<'_>,
         (stop, written): (Option<&WriteStop>, &[Entry]),
     ) -> Result<Written, String> {
+        let scope = scope(row.id, run.stage, write);
         let observed = || observe::Writing {
             app: self.app,
             repository: self.repository,
+            scope,
         };
         match write {
             Write::CreateBranch { base_sha } => {
-                self.create_branch(row, base_sha, pass.replay).await
+                self.create_branch(row, base_sha, pass.replay, scope).await
             }
-            Write::SetState(PublicState::InProgress) => self.set_in_progress(row).await,
+            Write::SetState(PublicState::InProgress) => self.set_in_progress(row, scope).await,
             Write::Push { candidate } => publish::push(self.host()?, row, candidate).await,
             // At `ready` the body is the manifest of the head (7.3).
             Write::UpsertPullRequest if row.stage == Stage::Ready => {
-                ready::write_manifest(self.host()?, row).await
+                ready::write_manifest(self.host()?, row, scope).await
             }
-            Write::UpsertPullRequest => publish::pull_request(self.host()?, row).await,
+            Write::UpsertPullRequest => publish::pull_request(self.host()?, row, scope).await,
             Write::ReportCheck { check, head } => {
-                checks::report(self.host()?, row, *check, head).await
+                checks::report(self.host()?, row, *check, head, scope).await
             }
-            Write::MarkReady => ready::mark_ready(self.host()?, row).await,
-            Write::SetState(PublicState::InReview) => ready::in_review(self.host()?, row).await,
-            Write::RequestReview => ready::request_review(self.host()?, row).await,
+            Write::MarkReady => ready::mark_ready(self.host()?, row, scope).await,
+            Write::SetState(PublicState::InReview) => {
+                ready::in_review(self.host()?, row, scope).await
+            }
+            Write::RequestReview => ready::request_review(self.host()?, row, scope).await,
             // ORCH-10, step 2: the label of a return after a publish (7.2).
-            Write::LeaveReview => ci::leave_review(self.host()?, row).await,
+            Write::LeaveReview => ci::leave_review(self.host()?, row, scope).await,
             Write::RemoveReady => observed().remove_ready(row).await,
             Write::RemoveState => observed().remove_state(row).await,
             Write::ClosePullRequest if pass.unreadable => {
@@ -318,6 +328,7 @@ impl<'a> Executor<'a> {
                     row,
                     run,
                     write,
+                    scope,
                     (says.last_error.as_deref(), pass.replay, says.foreign_merge),
                 )
                 .await
@@ -351,5 +362,87 @@ impl<'a> Executor<'a> {
                 .with_run(RunWrite::Update(row.clone())),
             )
             .map_err(|error| error.to_string())
+    }
+}
+
+/// The run of `write` and its priority (GH-15), for the run `run` at
+/// `stage`: the writes of the claim and the merge first, then those of a
+/// state transition, which are every other write of a run, the marker of
+/// the status comment, its other edits, the labels, the pull request and
+/// its review, its close and the writes of `done` among them, then the
+/// check runs.
+pub(super) fn scope(run: RunId, stage: Stage, write: &Write) -> Scope {
+    let priority = match write {
+        Write::ReportCheck { .. } => Priority::CheckRun,
+        Write::Merge { .. } => Priority::ClaimMerge,
+        Write::CreateBranch { .. }
+        | Write::SetState(PublicState::InProgress)
+        | Write::CreateStatusComment
+            if stage == Stage::Claim =>
+        {
+            Priority::ClaimMerge
+        }
+        _ => Priority::Transition,
+    };
+    Scope::of(run, priority)
+}
+
+#[cfg(test)]
+mod tests {
+    use factory_core::engine::{PublicState, RunId, Sha, Stage, Write};
+    use factory_github::gateway::Priority;
+
+    use super::scope;
+
+    const RUN: RunId = RunId(7);
+
+    fn priority(stage: Stage, write: &Write) -> Priority {
+        let scope = scope(RUN, stage, write);
+        assert_eq!(scope.run, Some(RUN));
+        scope.priority
+    }
+
+    /// GH-15: the writes of the claim and the merge first, the check runs
+    /// last, and every other write of a run between.
+    #[test]
+    fn each_write_has_the_priority_of_gh_15() {
+        let sha = Sha("0".repeat(40));
+        let claim = [
+            Write::CreateBranch {
+                base_sha: sha.clone(),
+            },
+            Write::SetState(PublicState::InProgress),
+            Write::CreateStatusComment,
+        ];
+        for write in &claim {
+            assert_eq!(priority(Stage::Claim, write), Priority::ClaimMerge);
+        }
+        assert_eq!(
+            priority(Stage::Merge, &Write::Merge { head: sha.clone() }),
+            Priority::ClaimMerge
+        );
+        let check = Write::ReportCheck {
+            check: factory_core::engine::FactoryCheck::Verify,
+            head: sha.clone(),
+        };
+        assert_eq!(priority(Stage::Publish, &check), Priority::CheckRun);
+        let transitions = [
+            (Stage::Implement, Write::SetState(PublicState::InProgress)),
+            (Stage::Implement, Write::UpdateStatusComment),
+            (Stage::Publish, Write::Push { candidate: sha }),
+            (Stage::Publish, Write::UpsertPullRequest),
+            (Stage::Ready, Write::MarkReady),
+            (Stage::Ready, Write::SetState(PublicState::InReview)),
+            (Stage::Ready, Write::RequestReview),
+            (Stage::Ci, Write::LeaveReview),
+            (Stage::Review, Write::RemoveReady),
+            (Stage::Review, Write::RemoveState),
+            (Stage::Review, Write::ClosePullRequest),
+            (Stage::Done, Write::CloseIssue),
+            (Stage::Done, Write::DeleteBranch),
+        ];
+        for (stage, write) in &transitions {
+            assert_eq!(priority(*stage, write), Priority::Transition, "{write:?}");
+        }
     }
 }

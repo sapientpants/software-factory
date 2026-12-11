@@ -4,6 +4,13 @@
 //! bounded reads and the ETag cache of GH-14, the priorities of GH-15 and the
 //! content budget of GH-16 are M2's.
 //!
+//! - **The class (GH-15, GH-16).** Every mutation carries its [`Class`]: the
+//!   run that it is for, or none, one of the three priorities of GH-15, and
+//!   whether it creates content as GH-16 counts it. A mutation cannot be
+//!   built without one, and a read has none and creates no content. Nothing
+//!   reads the class yet: the queue sends every mutation in the order it
+//!   came, whatever its class says.
+//!
 //! The HTTP client is octocrab's, built without its retry and without
 //! following a redirect, and with no credential of its own: the gateway
 //! sends the `Authorization` header of each request.
@@ -31,6 +38,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use factory_core::engine::RunId;
 use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
 use http::{Method, StatusCode};
 use http_body_util::BodyExt as _;
@@ -194,6 +202,84 @@ impl Default for Backoff {
     }
 }
 
+/// The priority of a mutation (GH-15), first to last. It applies between
+/// runs, never within one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Priority {
+    /// The claim and the merge, and the mint of an installation token that
+    /// every write waits for.
+    ClaimMerge,
+    /// A state transition, marker writes included: every other write of a
+    /// run.
+    Transition,
+    /// A check run.
+    CheckRun,
+}
+
+/// What the caller of a write of the adapter says of it: the run that it is
+/// for, or none, and its priority (GH-15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Scope {
+    /// The run, or `None` for a write that belongs to none.
+    pub run: Option<RunId>,
+    /// The priority.
+    pub priority: Priority,
+}
+
+impl Scope {
+    /// A write of `run` at `priority`.
+    #[must_use]
+    pub const fn of(run: RunId, priority: Priority) -> Self {
+        Self {
+            run: Some(run),
+            priority,
+        }
+    }
+
+    /// A write that belongs to no run, at `priority`.
+    #[must_use]
+    pub const fn none(priority: Priority) -> Self {
+        Self {
+            run: None,
+            priority,
+        }
+    }
+
+    /// The class of a mutation of this scope that creates content, or none
+    /// (GH-16).
+    #[must_use]
+    pub const fn class(self, content: Content) -> Class {
+        Class {
+            run: self.run,
+            priority: self.priority,
+            content,
+        }
+    }
+}
+
+/// Whether a request creates content, as the budget of GH-16 counts it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Content {
+    /// It creates content: a pull request or a comment, or an edit of a
+    /// comment or of the body of a pull request, which counts as one until
+    /// probe P-10 is answered.
+    Creates,
+    /// It creates none.
+    None,
+}
+
+/// The class of a mutation: its run, its priority (GH-15) and whether it
+/// creates content (GH-16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Class {
+    /// The run, or `None` for a mutation that belongs to none.
+    pub run: Option<RunId>,
+    /// The priority.
+    pub priority: Priority,
+    /// Whether it creates content.
+    pub content: Content,
+}
+
 /// The credential of one request.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Auth {
@@ -229,6 +315,8 @@ pub struct Request {
     query: bool,
     /// Whether it is a GraphQL mutation, which goes through the queue.
     write: bool,
+    /// The class of a mutation; a read has none.
+    class: Option<Class>,
 }
 
 impl Request {
@@ -242,12 +330,18 @@ impl Request {
             body: None,
             query: false,
             write: false,
+            class: None,
         }
     }
 
-    /// A `POST` of `body` to `path`.
+    /// A `POST` of `body` to `path`, of `class`.
     #[must_use]
-    pub fn post(path: impl Into<String>, auth: Auth, body: serde_json::Value) -> Self {
+    pub fn post(
+        path: impl Into<String>,
+        auth: Auth,
+        body: serde_json::Value,
+        class: Class,
+    ) -> Self {
         Self {
             method: Method::POST,
             path: path.into(),
@@ -255,44 +349,59 @@ impl Request {
             body: Some(body),
             query: false,
             write: false,
+            class: Some(class),
         }
     }
 
-    /// A `PATCH` of `body` to `path`.
+    /// A `PATCH` of `body` to `path`, of `class`.
     #[must_use]
-    pub fn patch(path: impl Into<String>, auth: Auth, body: serde_json::Value) -> Self {
+    pub fn patch(
+        path: impl Into<String>,
+        auth: Auth,
+        body: serde_json::Value,
+        class: Class,
+    ) -> Self {
         Self {
             method: Method::PATCH,
-            ..Self::post(path, auth, body)
+            ..Self::post(path, auth, body, class)
         }
     }
 
-    /// A `DELETE` of `path`, with no body.
+    /// A `DELETE` of `path`, with no body, of `class`.
     #[must_use]
-    pub fn delete(path: impl Into<String>, auth: Auth) -> Self {
+    pub fn delete(path: impl Into<String>, auth: Auth, class: Class) -> Self {
         Self {
             method: Method::DELETE,
+            class: Some(class),
             ..Self::get(path, auth)
         }
     }
 
     /// The GraphQL query `document` with `variables`, which MUST hold no
-    /// mutation: it does not go through the serial queue.
+    /// mutation: it does not go through the serial queue, and has no class.
     #[must_use]
     pub fn query(document: &str, variables: serde_json::Value, auth: Auth) -> Self {
         let body = serde_json::json!({ "query": document, "variables": variables });
         Self {
+            method: Method::POST,
+            body: Some(body),
             query: true,
-            ..Self::post("/graphql", auth, body)
+            ..Self::get("/graphql", auth)
         }
     }
 
-    /// The GraphQL mutation `document` with `variables`, which goes through
-    /// the serial queue as every write does (GH-13).
+    /// The GraphQL mutation `document` with `variables`, of `class`, which
+    /// goes through the serial queue as every write does (GH-13).
     #[must_use]
-    pub fn mutation(document: &str, variables: serde_json::Value, auth: Auth) -> Self {
+    pub fn mutation(
+        document: &str,
+        variables: serde_json::Value,
+        auth: Auth,
+        class: Class,
+    ) -> Self {
         Self {
             write: true,
+            class: Some(class),
             ..Self::query(document, variables, auth)
         }
     }
@@ -301,6 +410,20 @@ impl Request {
     #[must_use]
     pub fn is_mutation(&self) -> bool {
         self.write || (!self.query && self.method != Method::GET && self.method != Method::HEAD)
+    }
+
+    /// The class of a mutation (GH-15, GH-16); `None` for a read.
+    #[must_use]
+    pub fn class(&self) -> Option<Class> {
+        self.class
+    }
+
+    /// Whether the request creates content, as GH-16 counts it: a read
+    /// creates none.
+    #[must_use]
+    pub fn creates_content(&self) -> bool {
+        self.class
+            .is_some_and(|class| class.content == Content::Creates)
     }
 }
 
@@ -396,6 +519,10 @@ fn message(body: &[u8]) -> String {
         .unwrap_or_else(|_| String::from_utf8_lossy(body).into_owned())
 }
 
+/// What sees each request that the gateway is given, before it is sent: the
+/// tests of 19.4 that hold the class of every call of the adapter.
+pub type Witness = Arc<dyn Fn(&Request) + Send + Sync>;
+
 /// The gateway of 5.8.
 pub struct Gateway {
     client: Octocrab,
@@ -406,6 +533,7 @@ pub struct Gateway {
     /// The serial queue of GH-13: held by a mutation from before its first
     /// send to after its last, with the time of the last send.
     queue: Mutex<Option<Instant>>,
+    witness: Option<Witness>,
 }
 
 impl fmt::Debug for Gateway {
@@ -438,7 +566,19 @@ impl Gateway {
             timer,
             backoff,
             queue: Mutex::new(None),
+            witness: None,
         })
+    }
+
+    /// The gateway, with `witness` shown each request that it is given. It
+    /// changes nothing of what is sent, or when.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn witnessed(self, witness: Witness) -> Self {
+        Self {
+            witness: Some(witness),
+            ..self
+        }
     }
 
     /// The base of the REST API, without a trailing `/`.
@@ -462,6 +602,9 @@ impl Gateway {
     /// failure or a rate limit, and [`Error::Invalid`] where the request
     /// cannot be built.
     pub async fn send(&self, request: &Request) -> Result<Response, Error> {
+        if let Some(witness) = &self.witness {
+            witness(request);
+        }
         if request.is_mutation() {
             let mut last = self.queue.lock().await;
             self.attempts(request, Some(&mut last)).await

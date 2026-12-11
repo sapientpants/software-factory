@@ -9,16 +9,19 @@
 
 use std::sync::Arc;
 
+use factory_core::engine::RunId;
 use factory_core::literal_scan::Scan;
 use factory_github::app::{App, Repository};
-use factory_github::gateway::Error;
-use factory_github::gateway::{Backoff, Gateway};
+use factory_github::gateway::{Backoff, Error, Gateway, Priority, Scope};
 use factory_github::key::AppKey;
 use factory_github::permissions::TABLE;
 use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_github::{Actor, Change, Entry, FakeGitHub, Refusal};
 use factory_testkit::timer::FakeTimer;
 use http::StatusCode;
+
+/// The run and the priority of the writes of these tests (GH-15).
+const SCOPE: Scope = Scope::of(RunId(1), Priority::Transition);
 
 const APP: u64 = 5_926_866;
 const SCRATCH: &str = "sapientpants/sf-scratch";
@@ -69,7 +72,7 @@ async fn an_open_issue_is_closed_as_completed_once() {
     let operator = Actor::user("sapientpants", 305_936);
     let number = w.fake.open_issue(SCRATCH, Some(&operator), "Do it", "");
 
-    assert!(w.app.close_issue(&scratch(), number).await.unwrap());
+    assert!(w.app.close_issue(SCOPE, &scratch(), number).await.unwrap());
 
     assert_eq!(w.fake.issue_open(SCRATCH, number), Some(false));
     assert_eq!(
@@ -77,7 +80,7 @@ async fn an_open_issue_is_closed_as_completed_once() {
         Some("completed")
     );
     // A closed issue is not closed again.
-    assert!(!w.app.close_issue(&scratch(), number).await.unwrap());
+    assert!(!w.app.close_issue(SCOPE, &scratch(), number).await.unwrap());
     assert_eq!(
         writes(&w),
         [(
@@ -93,7 +96,7 @@ async fn an_issue_that_a_merge_closed_is_left_as_it_is() {
     let number = w.fake.open_issue(SCRATCH, None, "Do it", "");
     w.fake.change_issue(SCRATCH, number, None, Change::Close);
 
-    assert!(!w.app.close_issue(&scratch(), number).await.unwrap());
+    assert!(!w.app.close_issue(SCOPE, &scratch(), number).await.unwrap());
 
     assert!(writes(&w).is_empty());
 }
@@ -102,12 +105,22 @@ async fn an_issue_that_a_merge_closed_is_left_as_it_is() {
 async fn the_work_branch_is_deleted_once() {
     let w = world();
 
-    assert!(w.app.delete_branch(&scratch(), BRANCH).await.unwrap());
+    assert!(
+        w.app
+            .delete_branch(SCOPE, &scratch(), BRANCH)
+            .await
+            .unwrap()
+    );
 
     assert_eq!(w.fake.branch(SCRATCH, BRANCH), None);
     // A branch that is gone, as GitHub may delete the head branch of a
     // merged pull request itself, is not deleted again.
-    assert!(!w.app.delete_branch(&scratch(), BRANCH).await.unwrap());
+    assert!(
+        !w.app
+            .delete_branch(SCOPE, &scratch(), BRANCH)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         writes(&w),
         [(
@@ -127,11 +140,16 @@ async fn a_branch_gone_before_its_delete_is_none_and_another_refusal_fails() {
     let gone = Refusal::new(422, &[], "Reference does not exist");
     w.fake.refuse_once("DELETE", &path, &gone);
 
-    assert!(!w.app.delete_branch(&scratch(), BRANCH).await.unwrap());
+    assert!(
+        !w.app
+            .delete_branch(SCOPE, &scratch(), BRANCH)
+            .await
+            .unwrap()
+    );
 
     let ruled = Refusal::new(422, &[], "Cannot delete this protected ref.");
     w.fake.refuse_once("DELETE", &path, &ruled);
-    let refused = w.app.delete_branch(&scratch(), BRANCH).await;
+    let refused = w.app.delete_branch(SCOPE, &scratch(), BRANCH).await;
     assert!(
         matches!(
             &refused,
@@ -142,5 +160,10 @@ async fn a_branch_gone_before_its_delete_is_none_and_another_refusal_fails() {
     );
     let missing = Refusal::new(404, &[], "Reference does not exist");
     w.fake.refuse_once("DELETE", &path, &missing);
-    assert!(w.app.delete_branch(&scratch(), BRANCH).await.is_err());
+    assert!(
+        w.app
+            .delete_branch(SCOPE, &scratch(), BRANCH)
+            .await
+            .is_err()
+    );
 }

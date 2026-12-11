@@ -27,7 +27,7 @@
 
 use factory_core::engine::{self, Effect, Rest, RunStatus, State, Stop, Write, WriteOutcome};
 use factory_core::status::{self, CANCELLED, DONE, Marker, Rounds};
-use factory_github::gateway::Error as GitHubError;
+use factory_github::gateway::{Error as GitHubError, Scope};
 use factory_github::text::Text;
 use factory_store::RunRow;
 use serde_json::{Map, Value, json};
@@ -184,6 +184,7 @@ pub(super) async fn write_comment(
     row: &mut RunRow,
     run: &engine::Run,
     write: &Write,
+    scope: Scope,
     (last_error, replay, foreign_merge): (Option<&str>, bool, bool),
 ) -> Result<Written, String> {
     let number = row.issue.number;
@@ -222,7 +223,10 @@ pub(super) async fn write_comment(
                     json!({ "comment": found.id, "found": true }),
                 ));
             }
-            match app.create_status_comment(repository, number, &text).await {
+            match app
+                .create_status_comment(scope, repository, number, &text)
+                .await
+            {
                 Ok(id) => {
                     failpoint::hit("create-status-comment");
                     row.status_comment = Some(id);
@@ -239,7 +243,7 @@ pub(super) async fn write_comment(
         }
     };
     match app
-        .update_status_comment(repository, number, id, &text)
+        .update_status_comment(scope, repository, number, id, &text)
         .await
     {
         Ok(()) => {

@@ -49,6 +49,7 @@ use factory_core::labels::{HOLD, IN_PROGRESS, IN_REVIEW, NEEDS_HUMAN, READY, RES
 use factory_core::readiness::is_class;
 use factory_core::snapshot::title_body_sha256;
 use factory_github::app::{App, Repository};
+use factory_github::gateway::Scope;
 use factory_github::issue::IssueFields;
 use factory_github::pulls::{PullRequestRead, Review};
 use factory_github::reads::work_branch;
@@ -428,6 +429,8 @@ impl Settling<'_> {
 pub(super) struct Writing<'a> {
     pub(super) app: &'a App,
     pub(super) repository: &'a Repository,
+    /// The run of the writes and their priority (GH-15).
+    pub(super) scope: Scope,
 }
 
 impl Writing<'_> {
@@ -457,7 +460,11 @@ impl Writing<'_> {
             if !carried.iter().any(|carried| carried == label) {
                 continue;
             }
-            if let Err(error) = self.app.remove_label(self.repository, number, label).await {
+            if let Err(error) = self
+                .app
+                .remove_label(self.scope, self.repository, number, label)
+                .await
+            {
                 return deterministic(&format!("the removal of `{label}`"), row.stage, &error);
             }
             failpoint::hit("remove-state-label");
@@ -469,7 +476,11 @@ impl Writing<'_> {
     /// Closes the issue as completed where it is open (12.3, step 4).
     pub(super) async fn close_issue(&self, row: &RunRow) -> Result<Written, String> {
         let number = row.issue.number;
-        match self.app.close_issue(self.repository, number).await {
+        match self
+            .app
+            .close_issue(self.scope, self.repository, number)
+            .await
+        {
             Ok(closed) => {
                 failpoint::hit("close-issue");
                 Ok(Written::succeeded(json!({ "closed": closed })))
@@ -481,7 +492,11 @@ impl Writing<'_> {
     /// Deletes the work branch where it is there (12.3, step 4, 18.2).
     pub(super) async fn delete_branch(&self, row: &RunRow) -> Result<Written, String> {
         let branch = work_branch(row.issue.number);
-        match self.app.delete_branch(self.repository, &branch).await {
+        match self
+            .app
+            .delete_branch(self.scope, self.repository, &branch)
+            .await
+        {
             Ok(deleted) => {
                 failpoint::hit("delete-branch");
                 Ok(Written::succeeded(
@@ -497,7 +512,11 @@ impl Writing<'_> {
         let number = row
             .pull_request
             .ok_or("the engine asked to close a pull request that the row does not hold")?;
-        if let Err(error) = self.app.close_pull_request(self.repository, number).await {
+        if let Err(error) = self
+            .app
+            .close_pull_request(self.scope, self.repository, number)
+            .await
+        {
             return deterministic("the close of the pull request", row.stage, &error);
         }
         failpoint::hit("close-pull-request");

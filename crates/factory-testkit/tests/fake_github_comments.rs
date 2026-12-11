@@ -10,16 +10,20 @@
 
 use std::sync::Arc;
 
+use factory_core::engine::RunId;
 use factory_core::literal_scan::Scan;
 use factory_core::readiness::AccountKind;
 use factory_github::app::{App, Repository};
-use factory_github::gateway::{Backoff, Gateway};
+use factory_github::gateway::{Backoff, Gateway, Priority, Scope};
 use factory_github::key::AppKey;
 use factory_github::text::Text;
 use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_github::{Actor, FakeGitHub, links};
 use factory_testkit::timer::FakeTimer;
 use http::Method;
+
+/// The run and the priority of the writes of these tests (GH-15).
+const SCOPE: Scope = Scope::of(RunId(1), Priority::Transition);
 
 const SCRATCH: &str = "sapientpants/sf-scratch";
 
@@ -58,7 +62,7 @@ impl World {
         let scratch = Repository::parse(SCRATCH).unwrap();
         let comment = self
             .app
-            .comment(&scratch, self.issue, &Text::new(body))
+            .comment(SCOPE, &scratch, self.issue, &Text::new(body))
             .await
             .unwrap();
         self.app.comment_html(&scratch, &comment).await.unwrap()

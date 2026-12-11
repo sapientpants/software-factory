@@ -55,6 +55,7 @@ use factory_core::engine::{self, CiConclusion, Event, Rest, Return, RunId, Stage
 use factory_core::implementer::{CheckFeedback, Feedback};
 use factory_core::labels::{IN_PROGRESS, IN_REVIEW};
 use factory_git::Oid;
+use factory_github::gateway::Scope;
 use factory_store::{NewEvent, RunRow, RunWrite, Store as _, Transition};
 use serde_json::{Value, json};
 
@@ -424,8 +425,12 @@ async fn returned(
 ///
 /// The failpoint after it is named by the wait that returned the run, `ci`
 /// or the review (19.4).
-pub(super) async fn leave_review(context: &Context<'_>, row: &RunRow) -> Result<Written, String> {
-    let written = leave(context, row).await;
+pub(super) async fn leave_review(
+    context: &Context<'_>,
+    row: &RunRow,
+    scope: Scope,
+) -> Result<Written, String> {
+    let written = leave(context, row, scope).await;
     failpoint::hit(if row.stage == Stage::Ci {
         "ci-return-label"
     } else {
@@ -435,7 +440,7 @@ pub(super) async fn leave_review(context: &Context<'_>, row: &RunRow) -> Result<
 }
 
 /// [`leave_review`], without its failpoint.
-async fn leave(context: &Context<'_>, row: &RunRow) -> Result<Written, String> {
+async fn leave(context: &Context<'_>, row: &RunRow, scope: Scope) -> Result<Written, String> {
     let number = row.issue.number;
     let app = context.app;
     let carried = match app.issue_labels(context.repository, number).await {
@@ -449,7 +454,7 @@ async fn leave(context: &Context<'_>, row: &RunRow) -> Result<Written, String> {
     let mut added = Vec::new();
     if !carries(IN_PROGRESS) {
         if let Err(error) = app
-            .add_labels(context.repository, number, &[IN_PROGRESS])
+            .add_labels(scope, context.repository, number, &[IN_PROGRESS])
             .await
         {
             return deterministic("the add of `state:in-progress`", row.stage, &error);
@@ -457,7 +462,7 @@ async fn leave(context: &Context<'_>, row: &RunRow) -> Result<Written, String> {
         added.push(IN_PROGRESS);
     }
     if let Err(error) = app
-        .remove_label(context.repository, number, IN_REVIEW)
+        .remove_label(scope, context.repository, number, IN_REVIEW)
         .await
     {
         return deterministic("the removal of `state:in-review`", row.stage, &error);

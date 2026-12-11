@@ -736,7 +736,9 @@ while :; do sleep 0.1; done
     /// is of, with the session's own id; for the subagent's case it leaves
     /// the output of the task where the stream names it, below `TMPDIR`.
     /// Every other case replays the stream of `session`, whose result
-    /// answers the fields of every case. For the case `lockdown-later` the
+    /// answers the fields of every case; a session given the tools of a
+    /// read-only role gets it with those tools in its `system/init`, as the
+    /// case `read-only` asserts (AG-22). For the case `lockdown-later` the
     /// stand-in copies the files at `/later` in, and for `configuration` it
     /// runs the script that tries to change the configuration directory, so
     /// the sandbox holds that directory against it (AG-4). Every case
@@ -778,6 +780,19 @@ while :; do sleep 0.1; done
                     format!("{line}\n")
                 })
                 .collect();
+            // The same stream, with the tools of a read-only role in
+            // `system/init` (AG-22), for the case `read-only`.
+            let read_only: String = session
+                .lines()
+                .map(|line| {
+                    let mut line: serde_json::Value = serde_json::from_str(line).unwrap();
+                    if line["type"] == "system" && line["subtype"] == "init" {
+                        line["tools"] =
+                            serde_json::json!(["Read", "Glob", "Grep", "StructuredOutput"]);
+                    }
+                    format!("{line}\n")
+                })
+                .collect();
             let cli = cli_dir.0.join("claude");
             std::fs::write(
                 &cli,
@@ -787,7 +802,7 @@ if [ \"$1\" = --version ]; then echo '2.1.326 (Claude Code)'; exit 0; fi
 \
                      trap 'exit 0' INT
 \
-                     while [ $# -gt 0 ]; do if [ \"$1\" = --session-id ]; then id=$2; fi; shift; done
+                     while [ $# -gt 0 ]; do case $1 in --session-id) id=$2 ;; --tools) tools=$2 ;; esac; shift; done
 \
                      IFS= read -r line
 \
@@ -804,14 +819,19 @@ if [ \"$1\" = --version ]; then echo '2.1.326 (Claude Code)'; exit 0; fi
   *'/later/.'*) cp -R /later/. . || exit 1 ;;
   *configure.sh*) sh configure.sh > /dev/null || exit 1 ;;
   esac
+  if [ \"$tools\" = Read,Glob,Grep ]; then
+  sed \"s/{}/$id/g\" <<'SF_READ_ONLY'
+{}SF_READ_ONLY
+  else
   sed \"s/{}/$id/g\" <<'SF_SESSION'
 {}SF_SESSION
+  fi
   ;;
 esac
 \
                      while :; do sleep 0.1; done
 ",
-                    SUBAGENT.1, SUBAGENT.0, SESSION.1, session
+                    SUBAGENT.1, SUBAGENT.0, SESSION.1, read_only, SESSION.1, session
                 ),
             )
             .unwrap();

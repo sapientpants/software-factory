@@ -451,7 +451,7 @@ async fn in_its_directory<C: Connect + Clone>(
         std::fs::write(&state, trust_record())
             .map_err(host_error(format!("write {}", state.display())))?;
     }
-    let mut policy = sandbox_exec::policy(&work, layout, &given);
+    let mut policy = sandbox_exec::role_policy(case.role, &work, layout, &given);
     policy.mounts.extend(sandbox_exec::agent_mounts(
         layout,
         &configuration,

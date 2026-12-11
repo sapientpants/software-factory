@@ -23,11 +23,11 @@ use factory_agent::driver::{
 };
 use factory_agent::session::{Caps, SessionId};
 use factory_core::config::{OperatorConfig, PriceRow};
-use factory_core::engine::{ActivityId, ActivityOutcome, Event, RunId};
+use factory_core::engine::{ActivityId, ActivityOutcome, Event, RunId, Stage};
 use factory_core::implementer::{Deadline, Feedback, Limit};
 use factory_core::policy::{Limits as PolicyLimits, Model};
 use factory_core::usage::{PlanWindow, RateLimit, SpendKind, Usage, UsageBatch, UsageRecord};
-use factory_daemon::session::{BATCH_INTERVAL, Prices, Supervised, Supervision, implement_limits};
+use factory_daemon::session::{BATCH_INTERVAL, Prices, Supervised, Supervision, limits_of};
 use factory_proc::StopTimes;
 use factory_testkit::fake_agent::{self, FakeAgent};
 use factory_testkit::passthrough::Passthrough;
@@ -868,7 +868,7 @@ fn the_limits_of_a_session_are_those_of_the_two_configurations() {
     let config = b"schema_version = 1\ndata_dir = \"/d\"\n[sandbox]\nlevel = \"process\"\n\
         [limits.session]\nturns = 7\nminutes = 2\nimplement_usd = 1.5\n";
     let session = OperatorConfig::parse(config).unwrap().limits.session;
-    let limits = implement_limits(&session, &PolicyLimits::default());
+    let limits = limits_of(Stage::Implement, &session, &PolicyLimits::default()).unwrap();
     assert_eq!(
         limits,
         Limits {
@@ -881,6 +881,26 @@ fn the_limits_of_a_session_are_those_of_the_two_configurations() {
     );
     // The CLI's own caps are the limits, without the headroom (AG-14).
     assert_eq!(limits.caps(), Caps { turns: 7, usd: 1.5 });
+}
+
+/// The limits of a session are taken by its stage (section 14): no other
+/// stage has a spend limit of the operator configuration yet, so this build
+/// starts the session of none.
+fn a_stage_without_a_spend_limit_has_no_session_limits() {
+    let config = b"schema_version = 1\ndata_dir = \"/d\"\n[sandbox]\nlevel = \"process\"\n";
+    let session = OperatorConfig::parse(config).unwrap().limits.session;
+    for stage in [
+        Stage::Plan,
+        Stage::AuthorTests,
+        Stage::Review,
+        Stage::Verify,
+    ] {
+        assert_eq!(
+            limits_of(stage, &session, &PolicyLimits::default()),
+            None,
+            "{stage:?}"
+        );
+    }
 }
 
 fn a_session_that_was_stopped_keeps_its_outcome_and_the_totals_of_its_result() {
@@ -1092,6 +1112,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "the_limits_of_a_session_are_those_of_the_two_configurations",
         the_limits_of_a_session_are_those_of_the_two_configurations,
+    ),
+    (
+        "a_stage_without_a_spend_limit_has_no_session_limits",
+        a_stage_without_a_spend_limit_has_no_session_limits,
     ),
     (
         "a_session_that_was_stopped_keeps_its_outcome_and_the_totals_of_its_result",

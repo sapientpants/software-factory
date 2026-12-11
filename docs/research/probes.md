@@ -5545,3 +5545,17 @@ No log that came back holds the value of the token: `run.sh` counted the lines t
 
 1. The row of P-51 in 23.2.
 2. CLI-1: each start of the flag check carries the output format of the invocation.
+
+## The case `read-only`, on 2.1.326
+
+Run on 2026-12-10 for #314, in the development VM `sf-dev`, on Claude Code 2.1.326 at `/opt/claude-code/claude`, as `xtask/dev-vm/contract.sh claude-opus-5-5 low` from the work tree of #314 after `cargo xtask check` passed. Each session ran in a sandbox instance of its own at level `process`, behind a proxy of its own. It is no probe of 23.2: it is the first run of the case `read-only` of CLI-8, whose session has the tools of a read-only role, the planner's and the reviewer's (AG-22), in a working directory that the sandbox shows read-only (10.2).
+
+**Answer.** All nine cases passed. The `system/init` of the case `read-only` listed `Glob`, `Grep`, `Read` and `StructuredOutput` and no other tool. The session read `note.txt` with the Read tool, found it with the Glob tool and returned `{"files":["note.txt"],"marker":"lantern","word":"quokka"}`, in 3.113 s, with a reported cost of $0.0486. Its stream is the fixture `crates/factory-agent/tests/fixtures/claude-2.1.326/read-only.jsonl`.
+
+The other eight cases passed as on 2026-12-03, with costs of $0.0075 to $0.1410. The proxy's denied-request log was empty for every case, and no line of the streams held the value of the token.
+
+### What changed in the spec
+
+1. CLI-8: the cases name a read-only role as well as the implementer, and the build holds nine.
+
+The change of #314 also changed 9.1, 10.4 with AG-23, and section 14 with BUD-11, for the session of any role; this run bears on CLI-8 alone.

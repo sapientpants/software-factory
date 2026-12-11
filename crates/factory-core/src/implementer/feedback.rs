@@ -11,6 +11,7 @@
 //! those of the integrity check the rules that failed (VAL-4). A review that
 //! requests changes gives its body and its line comments (PR-1).
 
+use crate::input::{CUT_SHORT, end_line};
 use crate::outbound::longest_backtick_run;
 
 /// The number of lines of a command's output that gate feedback gives:
@@ -362,10 +363,6 @@ pub struct Split {
     pub max_changed_lines: u64,
 }
 
-/// What tells the next session that the work of the last was not captured.
-pub(super) const CUT_SHORT: &str = "Nothing of that session was captured, and the workspace is as it \
-left it. This session continues work that was cut short.\n";
-
 impl Feedback {
     /// The text of the feedback file.
     #[must_use]
@@ -460,11 +457,4 @@ fn fenced(text: &str) -> String {
     block.push_str(&fence);
     block.push('\n');
     block
-}
-
-/// Ends the last line of `text` with a line feed where it has none.
-pub(super) fn end_line(text: &mut String) {
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
 }

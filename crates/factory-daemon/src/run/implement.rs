@@ -42,6 +42,7 @@ use factory_core::engine::{
 use factory_core::implementer::{
     self, Feedback, FeedbackFile, Handoff, ImplementerResult, Status, check_result,
 };
+use factory_core::input::Input;
 use factory_core::issue::{self, Criterion, SectionName};
 use factory_core::usage::{SpendKind, UsageBatch};
 use factory_git::{Branch, Git as _, GitCli, Oid, Remote};
@@ -150,6 +151,43 @@ pub const HANDOFF: &str = "/handoff";
 /// there (9.1, 10.4).
 pub const LOGS: &str = "/logs";
 
+/// The read-only view of the run's handoff and logs that the sandbox shows a
+/// session of `role` (9.1, 10.2). A view that holds the feedback is the whole
+/// of `handoff/`, whose `feedback/` gains a file with each return, with the
+/// logs that gate feedback names, as M1 showed the implementer. Another view
+/// is each file of it that the host has written, at its path below
+/// [`HANDOFF`]: the reviewer's holds neither `progress.md` nor feedback.
+/// The implementer's mount shows it more than its input gives it: a
+/// `diff.patch` of the run's own candidate lies there too (9.1).
+#[must_use]
+pub fn view_mounts(role: Role, dirs: &RunDir) -> Vec<Mount> {
+    let view = role.view();
+    let read_only = |host: PathBuf, sandbox: PathBuf| Mount {
+        host,
+        sandbox,
+        access: Access::ReadOnly,
+    };
+    let mut mounts = Vec::new();
+    if view.feedback {
+        mounts.push(read_only(dirs.handoff(), HANDOFF.into()));
+    } else {
+        for (shown, path) in [
+            (view.plan, dirs.plan()),
+            (view.progress, dirs.progress()),
+            (view.diff, dirs.diff()),
+        ] {
+            if shown && path.is_file() {
+                let name = path.file_name().map(PathBuf::from).unwrap_or_default();
+                mounts.push(read_only(path, Path::new(HANDOFF).join(name)));
+            }
+        }
+    }
+    if view.logs {
+        mounts.push(read_only(dirs.logs(), LOGS.into()));
+    }
+    mounts
+}
+
 /// The files of a run directory (9.1).
 #[derive(Debug, Clone)]
 pub struct RunDir {
@@ -185,6 +223,19 @@ impl RunDir {
     #[must_use]
     pub fn progress(&self) -> PathBuf {
         self.handoff().join("progress.md")
+    }
+
+    /// `handoff/plan.md`, from the planner's result (10.5).
+    #[must_use]
+    pub fn plan(&self) -> PathBuf {
+        self.handoff().join("plan.md")
+    }
+
+    /// `handoff/diff.patch`, the diff `base_sha..head` that the reviewer is
+    /// given (10.2).
+    #[must_use]
+    pub fn diff(&self) -> PathBuf {
+        self.handoff().join("diff.patch")
     }
 
     /// `handoff/feedback/`.
@@ -455,13 +506,21 @@ async fn prepare(
         feedback: feedback
             .as_ref()
             .map(|(name, text)| FeedbackFile { name, text }),
+        diff: None,
         cut_off: cut_off(context, row)?,
     };
-    let prompt = implementer::prompt(&snapshot, &criteria, &handoff);
-    let system_prompt = implementer::system_prompt(
-        implementer::role_prompt(role_prompt.as_deref()),
-        &instructions,
-    );
+    // The role decides what the session is given (10.2, AG-23).
+    let role = Role::Implementer;
+    let input = Input {
+        role,
+        role_prompt: implementer::role_prompt(role_prompt.as_deref()),
+        instructions: &instructions,
+        snapshot: &snapshot,
+        criteria: &criteria,
+        handoff,
+    };
+    let prompt = input.prompt();
+    let system_prompt = input.system_prompt();
 
     let seq = id.seq.to_string();
     // No row names this `<seq>` (ORCH-8), so what lies at it was left by a
@@ -479,18 +538,23 @@ async fn prepare(
             value.to_string_lossy().into_owned(),
         );
     }
-    let mut limits = supervision::implement_limits(&context.config.limits.session, &policy.limits);
+    let mut limits = supervision::limits_of(
+        Stage::Implement,
+        &context.config.limits.session,
+        &policy.limits,
+    )
+    .ok_or("this build knows no session limits of `implement` (BUD-11)")?;
     limits.idle = sessions.idle;
     let session_id =
         SessionId::random().map_err(|error| format!("cannot create a session id: {error}"))?;
     let spec = SessionSpec {
         session_id,
-        role: Role::Implementer,
+        role,
         cwd: WORK.into(),
         system_prompt,
         prompt,
         result_schema: implementer::result_schema(),
-        tools: claude::tools(Role::Implementer)
+        tools: claude::tools(role)
             .iter()
             .map(|tool| (*tool).to_owned())
             .collect(),
@@ -511,7 +575,7 @@ async fn prepare(
         .map_err(created("the host's files of the session in", &layout.agent))?;
     let configuration = session::create_config_dir(&layout.home)
         .map_err(created("the configuration directory in", &layout.home))?;
-    let mut policy_mounts = sandbox_exec::policy(&dirs.workspace(), &layout, &given);
+    let mut policy_mounts = sandbox_exec::role_policy(role, &dirs.workspace(), &layout, &given);
     // VAL-1a: the check command may run the check tool that reads the
     // advisory database here (DEV-7).
     policy_mounts.mounts.extend(advisory::mount(
@@ -536,18 +600,9 @@ async fn prepare(
         sandbox: AGENT.into(),
         access: Access::ReadOnly,
     });
-    // The implementer's handoff view (9.1): the handoff, and the logs that
-    // gate feedback names (10.4, AG-10).
-    policy_mounts.mounts.push(Mount {
-        host: dirs.handoff(),
-        sandbox: HANDOFF.into(),
-        access: Access::ReadOnly,
-    });
-    policy_mounts.mounts.push(Mount {
-        host: dirs.logs(),
-        sandbox: LOGS.into(),
-        access: Access::ReadOnly,
-    });
+    // The role's handoff view (9.1): for the implementer the handoff, and
+    // the logs that gate feedback names (10.4, AG-10).
+    policy_mounts.mounts.extend(view_mounts(role, dirs));
     policy_mounts.mounts.extend(cli_mounts);
     let list =
         sandbox_exec::allowlist(ecosystem, context.config).map_err(|error| error.to_string())?;

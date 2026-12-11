@@ -21,7 +21,7 @@
 
 use factory_core::engine::{FactoryCheck, Sha, Stage};
 use factory_github::checks::CheckReport;
-use factory_github::gateway::Error as GitHubError;
+use factory_github::gateway::{Error as GitHubError, Scope};
 use factory_github::text::Text;
 use factory_store::{Candidate, RunRow};
 use serde_json::{Value, json};
@@ -56,6 +56,7 @@ pub(super) async fn report(
     row: &mut RunRow,
     check: FactoryCheck,
     head: &Sha,
+    scope: Scope,
 ) -> Result<Written, String> {
     let candidate = row
         .candidate
@@ -87,6 +88,7 @@ pub(super) async fn report(
     let reported = context
         .app
         .report_check(
+            scope,
             context.repository,
             &CheckReport {
                 check,

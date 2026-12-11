@@ -11,13 +11,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use factory_github::gateway::{
-    self, API_VERSION, Auth, Backoff, Error, Failure, Gateway, Request, SECONDARY_WAIT,
+    self, API_VERSION, Auth, Backoff, Class, Content, Error, Failure, Gateway, Priority, Request,
+    SECONDARY_WAIT, Scope,
 };
 use factory_testkit::timer::FakeTimer;
 use http::StatusCode;
 use serde_json::json;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// The class of a mutation that these tests send through the gateway
+/// themselves; nothing in M1 reads it (GH-15, GH-16).
+const CLASS: Class = Scope::none(Priority::Transition).class(Content::None);
 
 /// A gateway to `server`, with a timer whose jitter is always `jitter`.
 fn gateway(server: &MockServer, jitter: f64) -> (Gateway, Arc<FakeTimer>) {
@@ -31,7 +36,7 @@ fn read(path: &str) -> Request {
 }
 
 fn write(path: &str) -> Request {
-    Request::post(path, Auth::Bearer("t".to_owned()), json!({ "a": 1 }))
+    Request::post(path, Auth::Bearer("t".to_owned()), json!({ "a": 1 }), CLASS)
 }
 
 /// A response that answers the first `times` requests, and then gives way
@@ -597,8 +602,8 @@ async fn a_patch_and_a_delete_are_mutations_with_their_methods() {
         .await;
     let (gateway, timer) = gateway(&server, 0.5);
     let auth = || Auth::Bearer("t".to_owned());
-    let patch = Request::patch("/x", auth(), json!({ "force": true }));
-    let delete = Request::delete("/x", auth());
+    let patch = Request::patch("/x", auth(), json!({ "force": true }), CLASS);
+    let delete = Request::delete("/x", auth(), CLASS);
     assert!(patch.is_mutation() && delete.is_mutation());
     assert_eq!(gateway.send(&patch).await.unwrap().status, 200);
     assert_eq!(gateway.send(&delete).await.unwrap().status, 200);
@@ -618,7 +623,7 @@ async fn a_patch_and_a_delete_are_mutations_with_their_methods() {
 fn a_graphql_mutation_goes_through_the_queue_and_a_query_does_not() {
     let auth = || Auth::Bearer("t".to_owned());
     assert!(!Request::query("query { x }", json!({}), auth()).is_mutation());
-    assert!(Request::mutation("mutation { x }", json!({}), auth()).is_mutation());
+    assert!(Request::mutation("mutation { x }", json!({}), auth(), CLASS).is_mutation());
     assert!(write("/x").is_mutation());
     assert!(!read("/x").is_mutation());
 }

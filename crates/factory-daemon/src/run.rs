@@ -149,7 +149,7 @@ use factory_core::readiness::{
 use factory_core::snapshot::{Content, Removed, Sanitised, Snapshot, SnapshotComment, snapshot};
 use factory_github::app::{App, Repository};
 use factory_github::commit::PolicyFault;
-use factory_github::gateway::{Backoff, Failure, Gateway};
+use factory_github::gateway::{Backoff, Failure, Gateway, Scope};
 use factory_github::key::AppKey;
 use factory_github::reads::{BranchRule, work_branch};
 use factory_github::timer::{SystemTimer, Timer};
@@ -3053,6 +3053,7 @@ impl Executor<'_> {
         row: &mut RunRow,
         base_sha: &Sha,
         replay: bool,
+        scope: Scope,
     ) -> Result<Written, String> {
         let branch = work_branch(row.issue.number);
         if !row.ref_attempted {
@@ -3072,7 +3073,7 @@ impl Executor<'_> {
         }
         let created = self
             .app
-            .create_ref(self.repository, &branch, base_sha)
+            .create_ref(scope, self.repository, &branch, base_sha)
             .await;
         failpoint::hit("create-ref");
         let created = match created {
@@ -3115,7 +3116,11 @@ impl Executor<'_> {
             ));
         }
         if self.left_by_a_cancelled_run(row.issue)? {
-            if let Err(error) = self.app.force_ref(self.repository, &branch, base_sha).await {
+            if let Err(error) = self
+                .app
+                .force_ref(scope, self.repository, &branch, base_sha)
+                .await
+            {
                 return deterministic_claim("the force-update of the ref", &error);
             }
             failpoint::hit("force-ref");
@@ -3148,7 +3153,7 @@ impl Executor<'_> {
     /// read, `state:in-progress` is added where the issue lacks it, and each
     /// label that the step removes is removed where the issue carries it, so
     /// that a replay changes no label twice (INV-7).
-    async fn set_in_progress(&self, row: &RunRow) -> Result<Written, String> {
+    async fn set_in_progress(&self, row: &RunRow, scope: Scope) -> Result<Written, String> {
         let number = row.issue.number;
         let labels = match self.app.issue_labels(self.repository, number).await {
             Ok(labels) => labels,
@@ -3158,7 +3163,7 @@ impl Executor<'_> {
         if !labels.iter().any(|label| label == IN_PROGRESS) {
             if let Err(error) = self
                 .app
-                .add_labels(self.repository, number, &[IN_PROGRESS])
+                .add_labels(scope, self.repository, number, &[IN_PROGRESS])
                 .await
             {
                 return deterministic_claim("the add of `state:in-progress`", &error);
@@ -3168,7 +3173,11 @@ impl Executor<'_> {
         }
         let removed = removed_at_claim(&labels);
         for label in &removed {
-            if let Err(error) = self.app.remove_label(self.repository, number, label).await {
+            if let Err(error) = self
+                .app
+                .remove_label(scope, self.repository, number, label)
+                .await
+            {
                 return deterministic_claim(&format!("the removal of `{label}`"), &error);
             }
             failpoint::hit("remove-label");

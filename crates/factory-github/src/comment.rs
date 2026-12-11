@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::app::{App, Repository};
-use crate::gateway::{Error, Request};
+use crate::gateway::{Content, Error, Request, Scope};
 use crate::text::{Surface, Text};
 
 /// A comment that the App wrote: its id in REST and its node id in GraphQL.
@@ -43,6 +43,7 @@ impl App {
     /// [`Error::Status`] for a status that is no success.
     pub async fn comment(
         &self,
+        scope: Scope,
         repository: &Repository,
         number: u64,
         text: &Text,
@@ -55,7 +56,12 @@ impl App {
         let body = text.written(self.scan(), Surface::IssueComment { number })?;
         let auth = self.token(repository).await?.auth();
         let path = format!("{}/issues/{number}/comments", repository.path());
-        let request = Request::post(path, auth, json!({ "body": body }));
+        let request = Request::post(
+            path,
+            auth,
+            json!({ "body": body }),
+            scope.class(Content::Creates),
+        );
         let written: Written = self.gateway().send(&request).await?.json()?;
         Ok(Comment {
             id: written.id,

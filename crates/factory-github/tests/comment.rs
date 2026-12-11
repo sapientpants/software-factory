@@ -10,11 +10,12 @@
 
 use std::sync::Arc;
 
+use factory_core::engine::RunId;
 use factory_core::literal_scan::Scan;
 use factory_core::outbound::ZERO_WIDTH_SPACE;
 use factory_github::app::{App, Repository};
 use factory_github::comment::Comment;
-use factory_github::gateway::{Backoff, Error, Failure, Gateway};
+use factory_github::gateway::{Backoff, Error, Failure, Gateway, Priority, Scope};
 use factory_github::key::AppKey;
 use factory_github::permissions::TABLE;
 use factory_github::text::{Surface, Text};
@@ -22,6 +23,9 @@ use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_github::{Actor, FakeGitHub, links};
 use factory_testkit::timer::FakeTimer;
 use http::{Method, StatusCode};
+
+/// The run and the priority of the writes of these tests (GH-15).
+const SCOPE: Scope = Scope::of(RunId(1), Priority::Transition);
 
 const APP: u64 = 5_926_866;
 const SCRATCH: &str = "sapientpants/sf-scratch";
@@ -90,7 +94,7 @@ async fn a_comment_holds_the_hosts_part_as_it_is_and_the_agents_fenced_and_neutr
     let text = Text::new("The host's line.\n\n").fenced("@octocat fixed #12.", 1024);
     let comment = world
         .app
-        .comment(&scratch(), world.issue, &text)
+        .comment(SCOPE, &scratch(), world.issue, &text)
         .await
         .unwrap();
     let sent = world
@@ -118,7 +122,7 @@ async fn a_part_that_is_neutralised_alone_takes_no_fence() {
     let text = Text::new("Host: ").neutralised("@octocat and GH-13");
     let comment = world
         .app
-        .comment(&scratch(), world.issue, &text)
+        .comment(SCOPE, &scratch(), world.issue, &text)
         .await
         .unwrap();
     let html = world.app.comment_html(&scratch(), &comment).await.unwrap();
@@ -136,7 +140,7 @@ async fn what_the_host_writes_is_not_encoded_and_a_live_mention_renders_as_one()
     let text = Text::new("cc @sapientpants on #1");
     let comment = world
         .app
-        .comment(&scratch(), world.issue, &text)
+        .comment(SCOPE, &scratch(), world.issue, &text)
         .await
         .unwrap();
     let html = world.app.comment_html(&scratch(), &comment).await.unwrap();
@@ -153,7 +157,7 @@ async fn a_value_that_the_encoder_would_change_is_found_as_it_was_before() {
     ] {
         let error = world
             .app
-            .comment(&scratch(), world.issue, &text)
+            .comment(SCOPE, &scratch(), world.issue, &text)
             .await
             .unwrap_err();
         let surface = Surface::IssueComment {
@@ -182,7 +186,7 @@ async fn a_value_that_a_cap_would_cut_is_found_before_the_cap() {
     let text = Text::new("Host.\n").fenced(&agent, 40);
     let error = world
         .app
-        .comment(&scratch(), world.issue, &text)
+        .comment(SCOPE, &scratch(), world.issue, &text)
         .await
         .unwrap_err();
     assert!(matches!(error, Error::Credential { .. }), "{error:?}");
@@ -195,7 +199,7 @@ async fn a_text_that_agent_text_would_start_is_not_written() {
     let text = Text::new("").fenced("agent", 1024);
     let error = world
         .app
-        .comment(&scratch(), world.issue, &text)
+        .comment(SCOPE, &scratch(), world.issue, &text)
         .await
         .unwrap_err();
     assert!(
@@ -210,7 +214,7 @@ async fn a_comment_on_an_issue_that_is_not_there_is_a_404() {
     let world = world();
     let error = world
         .app
-        .comment(&scratch(), world.issue + 1, &Text::new("Host."))
+        .comment(SCOPE, &scratch(), world.issue + 1, &Text::new("Host."))
         .await
         .unwrap_err();
     assert!(
@@ -226,7 +230,7 @@ async fn an_installation_without_issues_write_is_refused_the_comment() {
     let world = world_with(&[("metadata", "read"), ("issues", "read")]);
     let error = world
         .app
-        .comment(&scratch(), world.issue, &Text::new("Host."))
+        .comment(SCOPE, &scratch(), world.issue, &Text::new("Host."))
         .await
         .unwrap_err();
     assert!(
@@ -242,7 +246,7 @@ async fn a_comment_that_is_not_there_reads_back_as_an_error() {
     let world = world();
     let comment = world
         .app
-        .comment(&scratch(), world.issue, &Text::new("Host."))
+        .comment(SCOPE, &scratch(), world.issue, &Text::new("Host."))
         .await
         .unwrap();
     let other = Comment {

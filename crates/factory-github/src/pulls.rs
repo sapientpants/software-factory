@@ -38,7 +38,7 @@ use factory_core::engine::Sha;
 use factory_core::readiness::{Account, AccountKind};
 
 use crate::app::{App, Repository};
-use crate::gateway::{Error, Request};
+use crate::gateway::{Content, Error, Request, Scope};
 use crate::text::{Surface, Text};
 
 /// A pull request, as the factory reads it.
@@ -228,7 +228,12 @@ impl App {
     ///
     /// As [`App::pull_request`], and [`Error::Query`] where GitHub refuses
     /// the mutation.
-    pub async fn mark_ready(&self, repository: &Repository, number: u64) -> Result<bool, Error> {
+    pub async fn mark_ready(
+        &self,
+        scope: Scope,
+        repository: &Repository,
+        number: u64,
+    ) -> Result<bool, Error> {
         #[derive(Deserialize)]
         struct Data {
             #[serde(rename = "markPullRequestReadyForReview")]
@@ -240,7 +245,7 @@ impl App {
         }
         let auth = self.token(repository).await?.auth();
         let variables = json!({ "input": { "pullRequestId": pull.node_id } });
-        let request = Request::mutation(MARK_READY, variables, auth);
+        let request = Request::mutation(MARK_READY, variables, auth, scope.class(Content::None));
         let data: Data = self.gateway().send(&request).await?.data()?;
         data.marked.map(|_| true).ok_or_else(|| {
             Error::Query(format!(
@@ -261,6 +266,7 @@ impl App {
     /// request: a `422` for an account that is no collaborator.
     pub async fn request_review(
         &self,
+        scope: Scope,
         repository: &Repository,
         number: u64,
         login: &str,
@@ -279,7 +285,12 @@ impl App {
             return Ok(false);
         }
         let auth = self.token(repository).await?.auth();
-        let request = Request::post(path, auth, json!({ "reviewers": [login] }));
+        let request = Request::post(
+            path,
+            auth,
+            json!({ "reviewers": [login] }),
+            scope.class(Content::None),
+        );
         self.gateway()
             .send(&request)
             .await?
@@ -354,6 +365,7 @@ impl App {
     /// the close.
     pub async fn close_pull_request(
         &self,
+        scope: Scope,
         repository: &Repository,
         number: u64,
     ) -> Result<(), Error> {
@@ -362,7 +374,12 @@ impl App {
         }
         let auth = self.token(repository).await?.auth();
         let path = format!("{}/pulls/{number}", repository.path());
-        let request = Request::patch(path, auth, json!({ "state": "closed" }));
+        let request = Request::patch(
+            path,
+            auth,
+            json!({ "state": "closed" }),
+            scope.class(Content::None),
+        );
         self.gateway()
             .send(&request)
             .await?
@@ -401,6 +418,7 @@ impl App {
     /// [`Error::Status`] for a status that is no success.
     pub async fn create_pull_request(
         &self,
+        scope: Scope,
         repository: &Repository,
         branch: &str,
         base: &str,
@@ -421,6 +439,7 @@ impl App {
                 "base": base,
                 "draft": true,
             }),
+            scope.class(Content::Creates),
         );
         self.gateway().send(&request).await?.json()
     }
@@ -432,6 +451,7 @@ impl App {
     /// As [`App::create_pull_request`].
     pub async fn update_pull_request_body(
         &self,
+        scope: Scope,
         repository: &Repository,
         number: u64,
         body: &Text,
@@ -439,7 +459,12 @@ impl App {
         let body = body.written(self.scan(), Surface::PullRequestBody)?;
         let auth = self.token(repository).await?.auth();
         let path = format!("{}/pulls/{number}", repository.path());
-        let request = Request::patch(path, auth, json!({ "body": body }));
+        let request = Request::patch(
+            path,
+            auth,
+            json!({ "body": body }),
+            scope.class(Content::Creates),
+        );
         self.gateway().send(&request).await?.json()
     }
 }

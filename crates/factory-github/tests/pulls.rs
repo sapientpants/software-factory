@@ -13,11 +13,11 @@
 
 use std::sync::Arc;
 
-use factory_core::engine::Sha;
+use factory_core::engine::{RunId, Sha};
 use factory_core::literal_scan::Scan;
 use factory_core::readiness::{Account, AccountKind};
 use factory_github::app::{App, Repository};
-use factory_github::gateway::{Backoff, Error, Gateway};
+use factory_github::gateway::{Backoff, Error, Gateway, Priority, Scope};
 use factory_github::key::AppKey;
 use factory_github::permissions::TABLE;
 use factory_github::text::{Surface, Text};
@@ -27,6 +27,9 @@ use factory_testkit::fake_github::{
 };
 use factory_testkit::timer::FakeTimer;
 use http::StatusCode;
+
+/// The run and the priority of the writes of these tests (GH-15).
+const SCOPE: Scope = Scope::of(RunId(1), Priority::Transition);
 
 const APP: u64 = 5_926_866;
 const SCRATCH: &str = "sapientpants/sf-scratch";
@@ -82,6 +85,7 @@ async fn a_draft_is_created_once_and_found_by_its_head_branch() {
     let created = w
         .app
         .create_pull_request(
+            SCOPE,
             &scratch(),
             BRANCH,
             "main",
@@ -128,6 +132,7 @@ async fn a_draft_is_created_once_and_found_by_its_head_branch() {
     let again = w
         .app
         .create_pull_request(
+            SCOPE,
             &scratch(),
             BRANCH,
             "main",
@@ -150,6 +155,7 @@ async fn the_body_of_an_open_pull_request_is_written_again() {
     let created = w
         .app
         .create_pull_request(
+            SCOPE,
             &scratch(),
             BRANCH,
             "main",
@@ -160,7 +166,7 @@ async fn the_body_of_an_open_pull_request_is_written_again() {
         .unwrap();
 
     w.app
-        .update_pull_request_body(&scratch(), created.number, &body("second"))
+        .update_pull_request_body(SCOPE, &scratch(), created.number, &body("second"))
         .await
         .unwrap();
 
@@ -175,7 +181,7 @@ async fn a_value_of_the_scan_in_the_title_or_the_body_writes_nothing() {
     let title = Text::new(format!("Do {TOKEN}"));
     let error = w
         .app
-        .create_pull_request(&scratch(), BRANCH, "main", &title, &body("x"))
+        .create_pull_request(SCOPE, &scratch(), BRANCH, "main", &title, &body("x"))
         .await
         .unwrap_err();
     assert!(
@@ -190,6 +196,7 @@ async fn a_value_of_the_scan_in_the_title_or_the_body_writes_nothing() {
     let error = w
         .app
         .create_pull_request(
+            SCOPE,
             &scratch(),
             BRANCH,
             "main",
@@ -224,6 +231,7 @@ async fn a_pull_request_carries_labels_as_its_issue_does() {
     let created = w
         .app
         .create_pull_request(
+            SCOPE,
             &scratch(),
             BRANCH,
             "main",
@@ -234,7 +242,7 @@ async fn a_pull_request_carries_labels_as_its_issue_does() {
         .unwrap();
 
     w.app
-        .add_labels(&scratch(), created.number, &["factory:origin"])
+        .add_labels(SCOPE, &scratch(), created.number, &["factory:origin"])
         .await
         .unwrap();
 
@@ -254,6 +262,7 @@ async fn a_draft_of_a_branch_that_is_not_there_is_refused() {
     let error = w
         .app
         .create_pull_request(
+            SCOPE,
             &scratch(),
             "factory/issue-8",
             "main",
@@ -272,7 +281,7 @@ async fn a_draft_of_a_branch_that_is_not_there_is_refused() {
 async fn draft(w: &World, issue: u64) -> u64 {
     let body = Text::new(format!("Closes #{issue}\n"));
     w.app
-        .create_pull_request(&scratch(), BRANCH, "main", &Text::new("T"), &body)
+        .create_pull_request(SCOPE, &scratch(), BRANCH, "main", &Text::new("T"), &body)
         .await
         .unwrap()
         .number
@@ -382,13 +391,19 @@ async fn a_close_closes_the_pull_request_once_and_finds_it_closed_after() {
     let w = world();
     let number = draft(&w, 1).await;
 
-    w.app.close_pull_request(&scratch(), number).await.unwrap();
+    w.app
+        .close_pull_request(SCOPE, &scratch(), number)
+        .await
+        .unwrap();
 
     let read = w.app.pull_request(&scratch(), number).await.unwrap();
     assert!(!read.open && !read.merged, "{read:?}");
     // 8.5: the pull request is read before the close, and a closed one is
     // not closed again.
-    w.app.close_pull_request(&scratch(), number).await.unwrap();
+    w.app
+        .close_pull_request(SCOPE, &scratch(), number)
+        .await
+        .unwrap();
     let patches = w
         .fake
         .requests()
@@ -467,9 +482,9 @@ async fn a_draft_is_marked_ready_once() {
     let number = draft(&w, 1).await;
     assert!(w.fake.pull_requests(SCRATCH)[0].draft);
 
-    assert!(w.app.mark_ready(&scratch(), number).await.unwrap());
+    assert!(w.app.mark_ready(SCOPE, &scratch(), number).await.unwrap());
     assert!(!w.fake.pull_requests(SCRATCH)[0].draft);
-    assert!(!w.app.mark_ready(&scratch(), number).await.unwrap());
+    assert!(!w.app.mark_ready(SCOPE, &scratch(), number).await.unwrap());
 
     let mutations = w
         .fake
@@ -490,7 +505,7 @@ async fn a_draft_is_marked_ready_once() {
 #[tokio::test]
 async fn a_mark_of_ready_of_a_pull_request_that_is_not_there_is_an_error() {
     let w = world();
-    let marked = w.app.mark_ready(&scratch(), 99).await;
+    let marked = w.app.mark_ready(SCOPE, &scratch(), 99).await;
     assert!(
         matches!(marked, Err(Error::Status { status, .. }) if status == StatusCode::NOT_FOUND),
         "{marked:?}"
@@ -509,14 +524,14 @@ async fn a_review_is_requested_once_from_the_approver() {
 
     assert!(
         w.app
-            .request_review(&scratch(), number, "sapientpants")
+            .request_review(SCOPE, &scratch(), number, "sapientpants")
             .await
             .unwrap()
     );
     assert_eq!(w.fake.pull_requests(SCRATCH)[0].requested, ["sapientpants"]);
     assert!(
         !w.app
-            .request_review(&scratch(), number, "sapientpants")
+            .request_review(SCOPE, &scratch(), number, "sapientpants")
             .await
             .unwrap()
     );
@@ -526,7 +541,7 @@ async fn a_review_is_requested_once_from_the_approver() {
     assert!(w.fake.pull_requests(SCRATCH)[0].requested.is_empty());
     assert!(
         !w.app
-            .request_review(&scratch(), number, "sapientpants")
+            .request_review(SCOPE, &scratch(), number, "sapientpants")
             .await
             .unwrap()
     );
@@ -543,7 +558,10 @@ async fn a_review_is_requested_once_from_the_approver() {
 async fn a_review_of_an_account_that_is_no_collaborator_is_refused() {
     let w = world();
     let number = draft(&w, 1).await;
-    let requested = w.app.request_review(&scratch(), number, "stranger").await;
+    let requested = w
+        .app
+        .request_review(SCOPE, &scratch(), number, "stranger")
+        .await;
     assert!(
         matches!(requested, Err(Error::Status { status, .. })
             if status == StatusCode::UNPROCESSABLE_ENTITY),
@@ -577,7 +595,7 @@ async fn a_review_of_another_account_or_of_an_older_head_requests_one() {
 
         assert!(
             w.app
-                .request_review(&scratch(), number, "sapientpants")
+                .request_review(SCOPE, &scratch(), number, "sapientpants")
                 .await
                 .unwrap(),
             "{older}"

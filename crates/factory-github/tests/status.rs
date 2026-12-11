@@ -10,10 +10,11 @@
 
 use std::sync::Arc;
 
+use factory_core::engine::RunId;
 use factory_core::literal_scan::Scan;
 use factory_core::status::{Marker, Rounds};
 use factory_github::app::{App, Repository};
-use factory_github::gateway::{Backoff, Error, Gateway};
+use factory_github::gateway::{Backoff, Error, Gateway, Priority, Scope};
 use factory_github::key::AppKey;
 use factory_github::permissions::TABLE;
 use factory_github::text::{Surface, Text};
@@ -21,6 +22,9 @@ use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_github::{Actor, Change, FakeGitHub};
 use factory_testkit::timer::FakeTimer;
 use http::Method;
+
+/// The run and the priority of the writes of these tests (GH-15).
+const SCOPE: Scope = Scope::of(RunId(1), Priority::Transition);
 
 const APP: u64 = 5_926_866;
 const SCRATCH: &str = "sapientpants/sf-scratch";
@@ -101,7 +105,7 @@ async fn the_comment_is_created_found_and_edited_in_place() {
     let created = marker("run-1", "claim");
     let id = world
         .app
-        .create_status_comment(&scratch(), world.issue, &text(&created))
+        .create_status_comment(SCOPE, &scratch(), world.issue, &text(&created))
         .await
         .unwrap();
     let found = world
@@ -115,7 +119,7 @@ async fn the_comment_is_created_found_and_edited_in_place() {
     let edited = marker("run-1", "implement");
     world
         .app
-        .update_status_comment(&scratch(), world.issue, id, &text(&edited))
+        .update_status_comment(SCOPE, &scratch(), world.issue, id, &text(&edited))
         .await
         .unwrap();
     let comments = world.fake.comments(SCRATCH, world.issue);
@@ -153,6 +157,7 @@ async fn the_lookup_takes_the_newest_comment_of_the_app_that_starts_with_the_mar
     let older = world
         .app
         .create_status_comment(
+            SCOPE,
             &scratch(),
             world.issue,
             &text(&marker("run-1", "cancelled")),
@@ -161,7 +166,12 @@ async fn the_lookup_takes_the_newest_comment_of_the_app_that_starts_with_the_mar
         .unwrap();
     let newer = world
         .app
-        .create_status_comment(&scratch(), world.issue, &text(&marker("run-2", "claim")))
+        .create_status_comment(
+            SCOPE,
+            &scratch(),
+            world.issue,
+            &text(&marker("run-2", "claim")),
+        )
         .await
         .unwrap();
     assert!(newer > older);
@@ -177,6 +187,7 @@ async fn the_lookup_takes_the_newest_comment_of_the_app_that_starts_with_the_mar
     world
         .app
         .comment(
+            SCOPE,
             &scratch(),
             world.issue,
             &Text::new("A comment of the App's.\n").host(forged.clone()),
@@ -206,7 +217,12 @@ async fn the_lookup_reads_every_page_of_the_comments() {
     }
     let id = world
         .app
-        .create_status_comment(&scratch(), world.issue, &text(&marker("run-1", "claim")))
+        .create_status_comment(
+            SCOPE,
+            &scratch(),
+            world.issue,
+            &text(&marker("run-1", "claim")),
+        )
         .await
         .unwrap();
     let found = world
@@ -232,6 +248,7 @@ async fn the_human_readable_part_passes_through_the_scan_and_the_encoder() {
     let id = world
         .app
         .create_status_comment(
+            SCOPE,
             &scratch(),
             world.issue,
             &text(&created).fenced("cc @octocat on #12 -->", 1024),
@@ -247,13 +264,13 @@ async fn the_human_readable_part_passes_through_the_scan_and_the_encoder() {
         let error = if write {
             world
                 .app
-                .create_status_comment(&scratch(), world.issue, &leaking)
+                .create_status_comment(SCOPE, &scratch(), world.issue, &leaking)
                 .await
                 .unwrap_err()
         } else {
             world
                 .app
-                .update_status_comment(&scratch(), world.issue, id, &leaking)
+                .update_status_comment(SCOPE, &scratch(), world.issue, id, &leaking)
                 .await
                 .unwrap_err()
         };

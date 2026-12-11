@@ -37,7 +37,7 @@ use factory_core::ci::{CheckState, states};
 use factory_core::config::RequiredCheck;
 use factory_core::engine::{FactoryCheck, Sha, Stage};
 use factory_core::labels::{IN_PROGRESS, IN_REVIEW};
-use factory_github::gateway::Error as GitHubError;
+use factory_github::gateway::{Error as GitHubError, Scope};
 use factory_store::{RunRow, Store as _};
 use serde_json::json;
 
@@ -76,12 +76,13 @@ fn manifest(context: &Context<'_>, row: &RunRow, head: &Sha) -> Result<Manifest,
 pub(super) async fn write_manifest(
     context: &Context<'_>,
     row: &mut RunRow,
+    scope: Scope,
 ) -> Result<Written, String> {
     let (head, number) = head(row)?;
     let text = manifest(context, row, &head)?.text(row)?;
     match context
         .app
-        .update_pull_request_body(context.repository, number, &text)
+        .update_pull_request_body(scope, context.repository, number, &text)
         .await
     {
         Ok(_) => {
@@ -101,7 +102,11 @@ pub(super) async fn write_manifest(
 ///
 /// A head that VAL-14 does not let be marked ready, a read of its check
 /// runs that fails, or what failed on the host: the run keeps `ready`.
-pub(super) async fn mark_ready(context: &Context<'_>, row: &RunRow) -> Result<Written, String> {
+pub(super) async fn mark_ready(
+    context: &Context<'_>,
+    row: &RunRow,
+    scope: Scope,
+) -> Result<Written, String> {
     let (head, number) = head(row)?;
     let refused = |why: String| {
         format!(
@@ -144,7 +149,11 @@ pub(super) async fn mark_ready(context: &Context<'_>, row: &RunRow) -> Result<Wr
             unsatisfied.join(", ")
         )));
     }
-    match context.app.mark_ready(context.repository, number).await {
+    match context
+        .app
+        .mark_ready(scope, context.repository, number)
+        .await
+    {
         Ok(marked) => {
             failpoint::hit("ready-mark");
             Ok(Written::succeeded(
@@ -158,7 +167,11 @@ pub(super) async fn mark_ready(context: &Context<'_>, row: &RunRow) -> Result<Wr
 /// The label of 7.2: `state:in-review` added where the issue lacks it, and
 /// `state:in-progress` removed where it carries it, after a read of its
 /// labels (8.5).
-pub(super) async fn in_review(context: &Context<'_>, row: &RunRow) -> Result<Written, String> {
+pub(super) async fn in_review(
+    context: &Context<'_>,
+    row: &RunRow,
+    scope: Scope,
+) -> Result<Written, String> {
     let number = row.issue.number;
     let app = context.app;
     let carried = match app.issue_labels(context.repository, number).await {
@@ -169,7 +182,7 @@ pub(super) async fn in_review(context: &Context<'_>, row: &RunRow) -> Result<Wri
     let mut added = Vec::new();
     if !carries(IN_REVIEW) {
         if let Err(error) = app
-            .add_labels(context.repository, number, &[IN_REVIEW])
+            .add_labels(scope, context.repository, number, &[IN_REVIEW])
             .await
         {
             return deterministic("the add of `state:in-review`", Stage::Ready, &error);
@@ -180,7 +193,7 @@ pub(super) async fn in_review(context: &Context<'_>, row: &RunRow) -> Result<Wri
     let mut removed = Vec::new();
     if carries(IN_PROGRESS) {
         if let Err(error) = app
-            .remove_label(context.repository, number, IN_PROGRESS)
+            .remove_label(scope, context.repository, number, IN_PROGRESS)
             .await
         {
             return deterministic("the removal of `state:in-progress`", Stage::Ready, &error);
@@ -194,14 +207,18 @@ pub(super) async fn in_review(context: &Context<'_>, row: &RunRow) -> Result<Wri
 }
 
 /// The review request of 4.2, from the approver of the issue.
-pub(super) async fn request_review(context: &Context<'_>, row: &RunRow) -> Result<Written, String> {
+pub(super) async fn request_review(
+    context: &Context<'_>,
+    row: &RunRow,
+    scope: Scope,
+) -> Result<Written, String> {
     let number = row
         .pull_request
         .ok_or("the run stands at `ready` with no pull request on its row (ORCH-6)")?;
     let login = approver(&row.snapshot)?.login;
     match context
         .app
-        .request_review(context.repository, number, &login)
+        .request_review(scope, context.repository, number, &login)
         .await
     {
         Ok(requested) => {

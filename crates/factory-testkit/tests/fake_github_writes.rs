@@ -14,7 +14,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use factory_github::gateway::{Auth, Backoff, Gateway, Request, Response};
+use factory_github::gateway::{
+    Auth, Backoff, Class, Content, Gateway, Priority, Request, Response, Scope,
+};
 use factory_github::key::AppKey;
 use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_github::{
@@ -24,6 +26,10 @@ use factory_testkit::fake_github::{
 use factory_testkit::timer::FakeTimer;
 use http::StatusCode;
 use serde_json::{Value, json};
+
+/// The class of a mutation that these tests send through the gateway
+/// themselves; nothing in M1 reads it (GH-15, GH-16).
+const CLASS: Class = Scope::none(Priority::Transition).class(Content::None);
 
 const APP: u64 = 1;
 const SCRATCH: &str = "sapientpants/sf-scratch";
@@ -98,7 +104,7 @@ impl World {
         let installation = self.fake.install(APP, &[repository], permissions);
         let jwt = Auth::Bearer(self.key.jwt(APP, self.fake.now()).unwrap());
         let path = format!("/app/installations/{installation}/access_tokens");
-        let minted = body(&self.send(Request::post(path, jwt, json!({}))).await);
+        let minted = body(&self.send(Request::post(path, jwt, json!({}), CLASS)).await);
         Auth::Bearer(minted["token"].as_str().unwrap().to_owned())
     }
 
@@ -109,7 +115,7 @@ impl World {
 
     async fn create(&self, auth: Auth, body: Value) -> Response {
         let path = format!("/repos/{SCRATCH}/git/refs");
-        self.send(Request::post(path, auth, body)).await
+        self.send(Request::post(path, auth, body, CLASS)).await
     }
 
     async fn create_at(&self, sha: &str) -> Response {
@@ -120,7 +126,7 @@ impl World {
     async fn update(&self, sha: &str, force: bool) -> Response {
         let path = format!("/repos/{SCRATCH}/git/refs/heads/{BRANCH}");
         let body = json!({ "sha": sha, "force": force });
-        self.send(Request::patch(path, self.writer().await, body))
+        self.send(Request::patch(path, self.writer().await, body, CLASS))
             .await
     }
 
@@ -312,7 +318,12 @@ async fn a_write_is_refused_without_a_credential_or_its_permission() {
     let contents = world
         .token(&[("contents", "write"), ("issues", "read")])
         .await;
-    let add = Request::post(world.labels_path(), contents, json!({ "labels": ["x"] }));
+    let add = Request::post(
+        world.labels_path(),
+        contents,
+        json!({ "labels": ["x"] }),
+        CLASS,
+    );
     assert_eq!(world.send(add).await.status, StatusCode::FORBIDDEN);
     let read = world
         .send(Request::get(world.labels_path(), elsewhere))
@@ -370,6 +381,7 @@ async fn a_force_update_moves_the_ref_and_a_rule_refuses_it_by_name() {
         format!("/repos/{SCRATCH}/git/refs/heads/{BRANCH}"),
         world.writer().await,
         json!({ "force": true }),
+        CLASS,
     );
     assert_eq!(
         refused(&world.send(unsupplied).await),
@@ -389,6 +401,7 @@ async fn labels_are_added_and_removed_as_the_apps_bot_and_listed() {
         world.labels_path(),
         auth.clone(),
         json!({ "labels": ["state:in-progress", "state:ready"] }),
+        CLASS,
     );
     let added = world.send(add).await;
     assert_eq!(added.status, StatusCode::OK);
@@ -404,11 +417,11 @@ async fn labels_are_added_and_removed_as_the_apps_bot_and_listed() {
     assert_eq!(names(&labels), ["state:in-progress", "state:ready"]);
     let path = format!("{}/state%3Aready", world.labels_path());
     let removed = world
-        .send(Request::delete(path.clone(), auth.clone()))
+        .send(Request::delete(path.clone(), auth.clone(), CLASS))
         .await;
     assert_eq!(removed.status, StatusCode::OK);
     assert_eq!(names(&removed), ["state:in-progress"]);
-    let again = world.send(Request::delete(path, auth.clone())).await;
+    let again = world.send(Request::delete(path, auth.clone(), CLASS)).await;
     assert_eq!(
         refused(&again),
         (StatusCode::NOT_FOUND, "Label does not exist".to_owned())
@@ -449,12 +462,17 @@ async fn a_label_name_is_read_with_its_escapes_decoded() {
             world.labels_path(),
             auth.clone(),
             json!({ "labels": [name] }),
+            CLASS,
         );
         assert_eq!(world.send(add).await.status, StatusCode::OK);
     }
     // `%25` is `%`; an escape that is not two hex digits is taken as it is.
     for path in ["50%25", "a%25zz", "b%252"] {
-        let delete = Request::delete(format!("{}/{path}", world.labels_path()), auth.clone());
+        let delete = Request::delete(
+            format!("{}/{path}", world.labels_path()),
+            auth.clone(),
+            CLASS,
+        );
         assert_eq!(world.send(delete).await.status, StatusCode::OK, "{path}");
     }
     assert_eq!(
@@ -471,20 +489,25 @@ async fn the_labels_of_an_issue_that_is_not_there_are_not_found() {
         let path = format!("/repos/{SCRATCH}/issues/{number}/labels");
         let read = world.send(Request::get(path.clone(), auth.clone())).await;
         assert_eq!(read.status, StatusCode::NOT_FOUND, "{number}");
-        let add = Request::post(path.clone(), auth.clone(), json!({ "labels": ["x"] }));
+        let add = Request::post(
+            path.clone(),
+            auth.clone(),
+            json!({ "labels": ["x"] }),
+            CLASS,
+        );
         assert_eq!(
             world.send(add).await.status,
             StatusCode::NOT_FOUND,
             "{number}"
         );
-        let delete = Request::delete(format!("{path}/x"), auth.clone());
+        let delete = Request::delete(format!("{path}/x"), auth.clone(), CLASS);
         assert_eq!(
             world.send(delete).await.status,
             StatusCode::NOT_FOUND,
             "{number}"
         );
     }
-    let unsupplied = Request::post(world.labels_path(), auth, json!({}));
+    let unsupplied = Request::post(world.labels_path(), auth, json!({}), CLASS);
     assert_eq!(
         refused(&world.send(unsupplied).await),
         unprocessable("Invalid request.\n\n\"labels\" wasn't supplied.")
@@ -515,6 +538,7 @@ async fn a_refusal_for_one_call_answers_that_call_once_and_no_other() {
             world.labels_path(),
             auth.clone(),
             json!({ "labels": ["x"] }),
+            CLASS,
         )
     };
     let first = world.send(add()).await;
@@ -541,7 +565,7 @@ async fn a_pull_request_needs_its_permission_and_is_listed_by_its_head() {
 
     let reader = world.token(&[("pull_requests", "read")]).await;
     let refused_create = world
-        .send(Request::post(path.clone(), reader, draft.clone()))
+        .send(Request::post(path.clone(), reader, draft.clone(), CLASS))
         .await;
     assert_eq!(
         refused(&refused_create),
@@ -553,7 +577,12 @@ async fn a_pull_request_needs_its_permission_and_is_listed_by_its_head() {
 
     let writer = world.token(&[("pull_requests", "write")]).await;
     let made = world
-        .send(Request::post(path.clone(), writer.clone(), draft.clone()))
+        .send(Request::post(
+            path.clone(),
+            writer.clone(),
+            draft.clone(),
+            CLASS,
+        ))
         .await;
     assert_eq!(made.status, StatusCode::CREATED);
     let made = body(&made);
@@ -563,7 +592,7 @@ async fn a_pull_request_needs_its_permission_and_is_listed_by_its_head() {
     assert_eq!(made["head"]["ref"], BRANCH);
     assert_eq!(made["head"]["sha"], world.head.as_str());
     let again = world
-        .send(Request::post(path.clone(), writer.clone(), draft))
+        .send(Request::post(path.clone(), writer.clone(), draft, CLASS))
         .await;
     assert_eq!(again.status, StatusCode::UNPROCESSABLE_ENTITY);
 
@@ -586,7 +615,7 @@ async fn a_pull_request_needs_its_permission_and_is_listed_by_its_head() {
     for (head, base) in [("gone", "main"), (BRANCH, "gone")] {
         let draft = json!({ "title": "T", "head": head, "base": base });
         let refused_draft = world
-            .send(Request::post(path.clone(), writer.clone(), draft))
+            .send(Request::post(path.clone(), writer.clone(), draft, CLASS))
             .await;
         assert_eq!(
             refused_draft.status,
@@ -602,6 +631,7 @@ async fn a_pull_request_needs_its_permission_and_is_listed_by_its_head() {
             format!("{path}/{number}"),
             writer,
             json!({ "body": "Another body." }),
+            CLASS,
         ))
         .await;
     assert_eq!(patched.status, StatusCode::OK);
@@ -704,6 +734,7 @@ async fn draft(world: &World, text: &str) -> u64 {
             format!("/repos/{SCRATCH}/pulls"),
             writer,
             draft,
+            CLASS,
         ))
         .await;
     body(&made)["number"].as_u64().unwrap()
@@ -724,6 +755,7 @@ async fn a_review_is_listed_with_its_body_and_its_line_comments() {
             format!("/repos/{SCRATCH}/pulls/{number}/requested_reviewers"),
             writer,
             json!({ "reviewers": ["sapientpants"] }),
+            CLASS,
         ))
         .await;
     assert_eq!(asked.status, StatusCode::CREATED);
@@ -856,12 +888,17 @@ async fn a_pull_request_is_read_with_its_reviews_and_closed_by_a_patch() {
     // A close needs the permission to write.
     let close = json!({ "state": "closed" });
     let refused_close = world
-        .send(Request::patch(path.clone(), reader.clone(), close.clone()))
+        .send(Request::patch(
+            path.clone(),
+            reader.clone(),
+            close.clone(),
+            CLASS,
+        ))
         .await;
     assert_eq!(refused_close.status, StatusCode::FORBIDDEN);
     let writer = world.token(&[("pull_requests", "write")]).await;
     let closed = world
-        .send(Request::patch(path.clone(), writer, close))
+        .send(Request::patch(path.clone(), writer, close, CLASS))
         .await;
     assert_eq!(closed.status, StatusCode::OK);
     let read = body(&world.send(Request::get(path, reader.clone())).await);
@@ -920,7 +957,7 @@ async fn a_merge_into_the_default_branch_closes_the_issue_that_the_body_closes()
     // A merged pull request is not opened again.
     let writer = world.token(&[("pull_requests", "write")]).await;
     let open = json!({ "state": "open" });
-    world.send(Request::patch(path, writer, open)).await;
+    world.send(Request::patch(path, writer, open, CLASS)).await;
     assert_eq!(
         world.fake.pull_requests(SCRATCH)[0].state,
         PullState::Merged
@@ -933,8 +970,14 @@ async fn a_closed_pull_request_closes_nothing_when_merged_and_opens_again() {
     let number = draft(&world, &format!("Closes #{}\n", world.issue)).await;
     let writer = world.token(&[("pull_requests", "write")]).await;
     let path = format!("/repos/{SCRATCH}/pulls/{number}");
-    let patch =
-        |state: &str| Request::patch(path.clone(), writer.clone(), json!({ "state": state }));
+    let patch = |state: &str| {
+        Request::patch(
+            path.clone(),
+            writer.clone(),
+            json!({ "state": state }),
+            CLASS,
+        )
+    };
     world.send(patch("closed")).await;
     // A merge of a closed pull request merges nothing and closes nothing.
     world
@@ -950,7 +993,7 @@ async fn a_closed_pull_request_closes_nothing_when_merged_and_opens_again() {
     let pulls = format!("/repos/{SCRATCH}/pulls");
     let again = json!({ "title": "T", "head": BRANCH, "base": "main" });
     let made = world
-        .send(Request::post(pulls.clone(), writer.clone(), again))
+        .send(Request::post(pulls.clone(), writer.clone(), again, CLASS))
         .await;
     assert_eq!(made.status, StatusCode::CREATED);
     let all = format!("{pulls}?state=all");
@@ -971,6 +1014,7 @@ async fn a_comment_is_listed_and_edited_in_place_as_its_table_says() {
             comments.clone(),
             writer.clone(),
             json!({ "body": "first" }),
+            CLASS,
         ))
         .await;
     assert_eq!(written.status, StatusCode::CREATED);
@@ -981,6 +1025,7 @@ async fn a_comment_is_listed_and_edited_in_place_as_its_table_says() {
             edit.clone(),
             writer.clone(),
             json!({ "body": "second" }),
+            CLASS,
         ))
         .await;
     assert_eq!(edited.status, StatusCode::OK);
@@ -999,16 +1044,17 @@ async fn a_comment_is_listed_and_edited_in_place_as_its_table_says() {
             missing,
             writer.clone(),
             json!({ "body": "x" }),
+            CLASS,
         ))
         .await;
     assert_eq!(response.status, StatusCode::NOT_FOUND);
     let response = world
-        .send(Request::patch(edit.clone(), writer, json!({})))
+        .send(Request::patch(edit.clone(), writer, json!({}), CLASS))
         .await;
     assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
     let reader = world.token(&[("issues", "read")]).await;
     let response = world
-        .send(Request::patch(edit, reader, json!({ "body": "x" })))
+        .send(Request::patch(edit, reader, json!({ "body": "x" }), CLASS))
         .await;
     assert_eq!(
         refused(&response),
@@ -1035,6 +1081,7 @@ async fn a_refusal_after_a_count_lets_that_many_requests_pass_first() {
                 comments.clone(),
                 writer.clone(),
                 json!({ "body": "x" }),
+                CLASS,
             ))
             .await;
         statuses.push(response.status);
@@ -1077,6 +1124,7 @@ async fn a_review_is_requested_once_from_a_collaborator_and_a_review_takes_it_of
             path.clone(),
             reader.clone(),
             request(json!(["sapientpants"])),
+            CLASS,
         ))
         .await;
     assert_eq!(refused_read.status, StatusCode::FORBIDDEN);
@@ -1090,6 +1138,7 @@ async fn a_review_is_requested_once_from_a_collaborator_and_a_review_takes_it_of
                 path.clone(),
                 writer.clone(),
                 request(logins.clone()),
+                CLASS,
             ))
             .await;
         assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY, "{logins}");
@@ -1101,6 +1150,7 @@ async fn a_review_is_requested_once_from_a_collaborator_and_a_review_takes_it_of
             gone,
             writer.clone(),
             request(json!(["sapientpants"])),
+            CLASS,
         ))
         .await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
@@ -1111,6 +1161,7 @@ async fn a_review_is_requested_once_from_a_collaborator_and_a_review_takes_it_of
                 path.clone(),
                 writer.clone(),
                 request(json!(["sapientpants", "someone"])),
+                CLASS,
             ))
             .await;
         assert_eq!(made.status, StatusCode::CREATED);
@@ -1152,7 +1203,12 @@ async fn a_draft_is_marked_ready_by_its_node_id() {
       markPullRequestReadyForReview(input: $input) { pullRequest { number isDraft } }
     }";
     let mark = |id: &str, auth: Auth| {
-        Request::mutation(document, json!({ "input": { "pullRequestId": id } }), auth)
+        Request::mutation(
+            document,
+            json!({ "input": { "pullRequestId": id } }),
+            auth,
+            CLASS,
+        )
     };
 
     let refused = body(&world.send(mark(&node, reader)).await);
@@ -1183,18 +1239,20 @@ async fn a_branch_is_deleted_once_and_then_refused_as_it_is_not_there() {
     let reader = world
         .token(&[("contents", "read"), ("issues", "write")])
         .await;
-    let forbidden = world.send(Request::delete(path.clone(), reader)).await;
+    let forbidden = world
+        .send(Request::delete(path.clone(), reader, CLASS))
+        .await;
     assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
     assert!(world.fake.branch(SCRATCH, BRANCH).is_some());
 
     let deleted = world
-        .send(Request::delete(path.clone(), world.writer().await))
+        .send(Request::delete(path.clone(), world.writer().await, CLASS))
         .await;
 
     assert_eq!(deleted.status, StatusCode::NO_CONTENT);
     assert_eq!(world.fake.branch(SCRATCH, BRANCH), None);
     let again = world
-        .send(Request::delete(path, world.writer().await))
+        .send(Request::delete(path, world.writer().await, CLASS))
         .await;
     assert_eq!(refused(&again), unprocessable("Reference does not exist"));
 }
@@ -1210,13 +1268,13 @@ async fn an_issue_is_closed_with_its_state_reason() {
         .token(&[("contents", "write"), ("issues", "read")])
         .await;
     let forbidden = world
-        .send(Request::patch(path.clone(), reader, close.clone()))
+        .send(Request::patch(path.clone(), reader, close.clone(), CLASS))
         .await;
     assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
     assert_eq!(world.fake.issue_open(SCRATCH, world.issue), Some(true));
 
     let closed = world
-        .send(Request::patch(path, world.writer().await, close))
+        .send(Request::patch(path, world.writer().await, close, CLASS))
         .await;
 
     assert_eq!(closed.status, StatusCode::OK);
@@ -1234,7 +1292,12 @@ async fn an_issue_is_closed_with_its_state_reason() {
     );
     let missing = format!("/repos/{SCRATCH}/issues/999");
     let none = world
-        .send(Request::patch(missing, world.writer().await, json!({})))
+        .send(Request::patch(
+            missing,
+            world.writer().await,
+            json!({}),
+            CLASS,
+        ))
         .await;
     assert_eq!(none.status, StatusCode::NOT_FOUND);
 }

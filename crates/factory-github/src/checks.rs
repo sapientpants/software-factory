@@ -39,7 +39,7 @@ use factory_core::ci::{JobStep, Seen};
 use factory_core::engine::{FactoryCheck, Sha};
 
 use crate::app::{App, Repository};
-use crate::gateway::{Auth, Error, Request};
+use crate::gateway::{Auth, Content, Error, Request, Scope};
 use crate::pulls::query_value;
 use crate::text::{Surface, Text};
 
@@ -147,6 +147,7 @@ impl App {
     /// [`Error::Status`] for a status that is no success.
     pub async fn report_check(
         &self,
+        scope: Scope,
         repository: &Repository,
         report: &CheckReport<'_>,
     ) -> Result<Reported, Error> {
@@ -183,6 +184,7 @@ impl App {
                         "conclusion": report.conclusion,
                         "output": output,
                     }),
+                    scope.class(Content::None),
                 ),
                 false,
             ),
@@ -198,6 +200,7 @@ impl App {
                         "conclusion": report.conclusion,
                         "output": output,
                     }),
+                    scope.class(Content::None),
                 ),
                 true,
             ),

@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::app::{App, Repository};
-use crate::gateway::{Error, Request};
+use crate::gateway::{Content, Error, Request, Scope};
 use crate::text::{Surface, Text};
 
 /// A status comment that the lookup of GH-5 found: its id and its marker.
@@ -53,6 +53,7 @@ impl App {
     /// [`Error::Status`] for a status that is no success.
     pub async fn create_status_comment(
         &self,
+        scope: Scope,
         repository: &Repository,
         number: u64,
         text: &Text,
@@ -64,7 +65,12 @@ impl App {
         let body = text.written(self.scan(), Surface::StatusComment { number })?;
         let auth = self.token(repository).await?.auth();
         let path = format!("{}/issues/{number}/comments", repository.path());
-        let request = Request::post(path, auth, json!({ "body": body }));
+        let request = Request::post(
+            path,
+            auth,
+            json!({ "body": body }),
+            scope.class(Content::Creates),
+        );
         let written: Written = self.gateway().send(&request).await?.json()?;
         Ok(written.id)
     }
@@ -77,6 +83,7 @@ impl App {
     /// As [`App::create_status_comment`].
     pub async fn update_status_comment(
         &self,
+        scope: Scope,
         repository: &Repository,
         number: u64,
         id: u64,
@@ -85,7 +92,12 @@ impl App {
         let body = text.written(self.scan(), Surface::StatusComment { number })?;
         let auth = self.token(repository).await?.auth();
         let path = format!("{}/issues/comments/{id}", repository.path());
-        let request = Request::patch(path, auth, json!({ "body": body }));
+        let request = Request::patch(
+            path,
+            auth,
+            json!({ "body": body }),
+            scope.class(Content::Creates),
+        );
         self.gateway()
             .send(&request)
             .await?

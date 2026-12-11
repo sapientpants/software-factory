@@ -21,12 +21,17 @@ use http::StatusCode;
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
-use crate::gateway::{Auth, Error, Gateway, Request};
+use crate::gateway::{Auth, Class, Content, Error, Gateway, Priority, Request, Scope};
 use crate::key::AppKey;
 use crate::permissions::Permissions;
 
 /// How long before it expires a cached token is minted again *(tunable)*.
 pub const TOKEN_MARGIN: Duration = Duration::from_secs(300);
+
+/// The class of the mint of an installation token: it belongs to no run, as
+/// every run of the repository uses the token, and it goes first, as every
+/// write waits for it (GH-15). It creates no content (GH-16).
+pub const MINT: Class = Scope::none(Priority::ClaimMerge).class(Content::None);
 
 /// A repository, `owner/repo`, as `[[repository]] name` writes it (16.4).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -269,7 +274,7 @@ impl App {
         let body = serde_json::json!({ "repositories": [repository.name] });
         let minted: Minted = self
             .gateway
-            .send(&Request::post(path, self.jwt()?, body))
+            .send(&Request::post(path, self.jwt()?, body, MINT))
             .await?
             .json()?;
         let expires_at = timestamp(&minted.expires_at).ok_or_else(|| {

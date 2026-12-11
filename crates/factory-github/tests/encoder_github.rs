@@ -38,13 +38,17 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use factory_core::config::OperatorConfig;
+use factory_core::engine::RunId;
 use factory_core::literal_scan::Scan;
 use factory_github::app::{App, Repository};
-use factory_github::gateway::{API, Backoff, Gateway};
+use factory_github::gateway::{API, Backoff, Gateway, Priority, Scope};
 use factory_github::key::AppKey;
 use factory_github::text::Text;
 use factory_github::timer::SystemTimer;
 use factory_testkit::fake_github::links;
+
+/// The run and the priority of the writes of these tests (GH-15).
+const SCOPE: Scope = Scope::of(RunId(1), Priority::Transition);
 
 /// The scratch repository, the only one that a development build writes to
 /// (BOOT-2).
@@ -148,7 +152,7 @@ async fn no_mention_or_reference_that_the_encoder_wrote_is_live_on_github() {
         "The control of the test of the encoder against GitHub (19.4), run {run}: \
          #12 and https://github.com/sapientpants/sf-scratch/pull/47 are live."
     ));
-    let comment = app.comment(&scratch, issue, &control).await.unwrap();
+    let comment = app.comment(SCOPE, &scratch, issue, &control).await.unwrap();
     let html = app.comment_html(&scratch, &comment).await.unwrap();
     println!(
         "control, comment {} on {SCRATCH}#{issue}:\n{html}\n",
@@ -156,7 +160,7 @@ async fn no_mention_or_reference_that_the_encoder_wrote_is_live_on_github() {
     );
     assert_eq!(links(&html), ["issue-link", "issue-link"], "{html}");
 
-    let comment = app.comment(&scratch, issue, &text).await.unwrap();
+    let comment = app.comment(SCOPE, &scratch, issue, &text).await.unwrap();
     let html = app.comment_html(&scratch, &comment).await.unwrap();
     println!(
         "comment {} on {SCRATCH}#{issue}, as App {id}:\n{html}",

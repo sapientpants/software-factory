@@ -10,10 +10,10 @@
 
 use std::sync::Arc;
 
-use factory_core::engine::Sha;
+use factory_core::engine::{RunId, Sha};
 use factory_core::literal_scan::Scan;
 use factory_github::app::{App, Repository};
-use factory_github::gateway::{Backoff, Error, Gateway};
+use factory_github::gateway::{Backoff, Error, Gateway, Priority, Scope};
 use factory_github::key::AppKey;
 use factory_github::permissions::TABLE;
 use factory_github::writes::RefCreate;
@@ -22,6 +22,9 @@ use factory_testkit::fake_github::{Actor, Change, Entry, FakeGitHub};
 use factory_testkit::timer::FakeTimer;
 use http::{Method, StatusCode};
 use serde_json::json;
+
+/// The run and the priority of the writes of these tests (GH-15).
+const SCOPE: Scope = Scope::of(RunId(1), Priority::Transition);
 
 const APP: u64 = 5_926_866;
 const SCRATCH: &str = "sapientpants/sf-scratch";
@@ -73,7 +76,11 @@ fn refused(message: &str) -> RefCreate {
 #[tokio::test]
 async fn a_ref_is_created_once_and_a_second_create_gets_a_422() {
     let w = world();
-    let created = w.app.create_ref(&scratch(), BRANCH, &w.head).await.unwrap();
+    let created = w
+        .app
+        .create_ref(SCOPE, &scratch(), BRANCH, &w.head)
+        .await
+        .unwrap();
     assert_eq!(
         created,
         RefCreate {
@@ -83,7 +90,11 @@ async fn a_ref_is_created_once_and_a_second_create_gets_a_422() {
     );
     assert_eq!(w.fake.branch(SCRATCH, BRANCH), Some(w.head.0.clone()));
     // P-1: the same ref again, at the base, is refused with this message.
-    let again = w.app.create_ref(&scratch(), BRANCH, &w.head).await.unwrap();
+    let again = w
+        .app
+        .create_ref(SCOPE, &scratch(), BRANCH, &w.head)
+        .await
+        .unwrap();
     assert_eq!(again, refused("Reference already exists"));
     // The read by the exact name finds it, and not a name it is a prefix of.
     assert_eq!(
@@ -117,14 +128,22 @@ async fn a_rule_on_creation_and_a_colliding_branch_both_answer_reference_update_
         BRANCH,
         json!({ "type": "creation", "ruleset_id": 1 }),
     );
-    let create = w.app.create_ref(&scratch(), BRANCH, &w.head).await.unwrap();
+    let create = w
+        .app
+        .create_ref(SCOPE, &scratch(), BRANCH, &w.head)
+        .await
+        .unwrap();
     assert_eq!(create, refused("Reference update failed"));
     assert_eq!(w.app.branch_head(&scratch(), BRANCH).await.unwrap(), None);
 
     // P-1: a branch `factory` is in the way of every work branch.
     let w = world();
     w.fake.set_branch(SCRATCH, "factory", &w.head.0);
-    let create = w.app.create_ref(&scratch(), BRANCH, &w.head).await.unwrap();
+    let create = w
+        .app
+        .create_ref(SCOPE, &scratch(), BRANCH, &w.head)
+        .await
+        .unwrap();
     assert_eq!(create, refused("Reference update failed"));
     assert_eq!(w.app.branch_head(&scratch(), BRANCH).await.unwrap(), None);
 
@@ -137,18 +156,25 @@ async fn a_rule_on_creation_and_a_colliding_branch_both_answer_reference_update_
         json!({ "type": "required_status_checks",
                 "parameters": { "do_not_enforce_on_create": true } }),
     );
-    let create = w.app.create_ref(&scratch(), BRANCH, &w.head).await.unwrap();
+    let create = w
+        .app
+        .create_ref(SCOPE, &scratch(), BRANCH, &w.head)
+        .await
+        .unwrap();
     assert_eq!(create.refused, None);
 }
 
 #[tokio::test]
 async fn a_sha_of_no_object_is_reported_before_an_existing_ref() {
     let w = world();
-    w.app.create_ref(&scratch(), BRANCH, &w.head).await.unwrap();
+    w.app
+        .create_ref(SCOPE, &scratch(), BRANCH, &w.head)
+        .await
+        .unwrap();
     let nothing = Sha("0123456789abcdef0123456789abcdef01234567".to_owned());
     let create = w
         .app
-        .create_ref(&scratch(), BRANCH, &nothing)
+        .create_ref(SCOPE, &scratch(), BRANCH, &nothing)
         .await
         .unwrap();
     assert_eq!(create, refused("Object does not exist"));
@@ -159,7 +185,10 @@ async fn a_force_update_moves_the_ref_unless_a_rule_refuses_it_by_name() {
     let w = world();
     let other = Sha(w.fake.commit(SCRATCH, &[("b.md", Entry::File(b"b\n"))]));
     w.fake.set_branch(SCRATCH, BRANCH, &other.0);
-    w.app.force_ref(&scratch(), BRANCH, &w.head).await.unwrap();
+    w.app
+        .force_ref(SCOPE, &scratch(), BRANCH, &w.head)
+        .await
+        .unwrap();
     assert_eq!(w.fake.branch(SCRATCH, BRANCH), Some(w.head.0.clone()));
 
     w.fake.set_branch(SCRATCH, BRANCH, &other.0);
@@ -167,7 +196,7 @@ async fn a_force_update_moves_the_ref_unless_a_rule_refuses_it_by_name() {
         .add_rule(SCRATCH, BRANCH, json!({ "type": "non_fast_forward" }));
     let error = w
         .app
-        .force_ref(&scratch(), BRANCH, &w.head)
+        .force_ref(SCOPE, &scratch(), BRANCH, &w.head)
         .await
         .unwrap_err();
     let Error::Status {
@@ -193,11 +222,11 @@ async fn the_labels_change_one_at_a_time_as_the_apps_bot() {
         Change::Label("state:ready"),
     );
     w.app
-        .add_labels(&scratch(), number, &["state:in-progress"])
+        .add_labels(SCOPE, &scratch(), number, &["state:in-progress"])
         .await
         .unwrap();
     w.app
-        .remove_label(&scratch(), number, "state:ready")
+        .remove_label(SCOPE, &scratch(), number, "state:ready")
         .await
         .unwrap();
     assert_eq!(
@@ -223,7 +252,7 @@ async fn the_labels_change_one_at_a_time_as_the_apps_bot() {
     );
     // A label that the issue does not carry is removed already.
     w.app
-        .remove_label(&scratch(), number, "state:triage")
+        .remove_label(SCOPE, &scratch(), number, "state:triage")
         .await
         .unwrap();
     assert_eq!(w.fake.label_changes(SCRATCH, number).len(), 3);
@@ -252,19 +281,19 @@ async fn a_token_without_the_permission_is_refused_each_write() {
     let forbidden = |error: Error| matches!(error, Error::Status { status, .. } if status == StatusCode::FORBIDDEN);
     assert!(forbidden(
         w.app
-            .create_ref(&scratch(), BRANCH, &w.head)
+            .create_ref(SCOPE, &scratch(), BRANCH, &w.head)
             .await
             .unwrap_err()
     ));
     assert!(forbidden(
         w.app
-            .add_labels(&scratch(), number, &["state:in-progress"])
+            .add_labels(SCOPE, &scratch(), number, &["state:in-progress"])
             .await
             .unwrap_err()
     ));
     assert!(forbidden(
         w.app
-            .remove_label(&scratch(), number, "state:ready")
+            .remove_label(SCOPE, &scratch(), number, "state:ready")
             .await
             .unwrap_err()
     ));

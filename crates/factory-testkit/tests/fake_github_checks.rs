@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use factory_core::literal_scan::Scan;
 use factory_github::app::{App, Repository};
-use factory_github::gateway::{Auth, Backoff, Gateway, Request};
+use factory_github::gateway::{Auth, Backoff, Class, Content, Gateway, Priority, Request, Scope};
 use factory_github::key::AppKey;
 use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_github::{CheckRun, FakeGitHub, JobStep};
@@ -24,6 +24,10 @@ use factory_testkit::timer::FakeTimer;
 use http::StatusCode;
 use http::header::LINK;
 use serde_json::{Value, json};
+
+/// The class of a mutation that these tests send through the gateway
+/// themselves; nothing in M1 reads it (GH-15, GH-16).
+const CLASS: Class = Scope::none(Priority::Transition).class(Content::None);
 
 const SCRATCH: &str = "sapientpants/sf-scratch";
 const ACTIONS: u64 = 15_368;
@@ -118,13 +122,15 @@ impl World {
     /// The create of a check run with `body`, with `auth`.
     async fn create(&self, auth: &Auth, body: Value) -> (StatusCode, Value) {
         let path = format!("/repos/{SCRATCH}/check-runs");
-        self.send(Request::post(path, auth.clone(), body)).await
+        self.send(Request::post(path, auth.clone(), body, CLASS))
+            .await
     }
 
     /// The update of the check run `id` with `body`, with `auth`.
     async fn update(&self, auth: &Auth, id: u64, body: Value) -> (StatusCode, Value) {
         let path = format!("/repos/{SCRATCH}/check-runs/{id}");
-        self.send(Request::patch(path, auth.clone(), body)).await
+        self.send(Request::patch(path, auth.clone(), body, CLASS))
+            .await
     }
 }
 

@@ -14,7 +14,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use factory_github::gateway::{API_VERSION, Auth, Backoff, Gateway, Request, Response};
+use factory_github::gateway::{
+    API_VERSION, Auth, Backoff, Class, Content, Gateway, Priority, Request, Response, Scope,
+};
 use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_github::{Credential, FakeGitHub, Refusal, TOKEN_LIFETIME, iso};
 use factory_testkit::timer::FakeTimer;
@@ -22,6 +24,10 @@ use http::{Method, StatusCode};
 use ring::rand::SystemRandom;
 use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde_json::{Value, json};
+
+/// The class of a mutation that these tests send through the gateway
+/// themselves; nothing in M1 reads it (GH-15, GH-16).
+const CLASS: Class = Scope::none(Priority::Transition).class(Content::None);
 
 const A: u64 = 1;
 const B: u64 = 2;
@@ -84,7 +90,7 @@ impl World {
 
     async fn mint(&self, installation: u64, body: Value) -> Response {
         let path = format!("/app/installations/{installation}/access_tokens");
-        self.send(Request::post(path, self.jwt(A, &self.a), body))
+        self.send(Request::post(path, self.jwt(A, &self.a), body, CLASS))
             .await
     }
 }
@@ -382,10 +388,13 @@ async fn a_token_is_refused_for_what_the_installation_does_not_hold() {
             path.clone(),
             world.jwt(B, &world.b),
             json!({}),
+            CLASS,
         ))
         .await;
     assert_eq!(of_another_app.status, StatusCode::NOT_FOUND);
-    let unsigned = world.send(Request::post(path, Auth::None, json!({}))).await;
+    let unsigned = world
+        .send(Request::post(path, Auth::None, json!({}), CLASS))
+        .await;
     assert_eq!(unsigned.status, StatusCode::UNAUTHORIZED);
     assert!(world.fake.issued().is_empty());
 }
@@ -431,7 +440,7 @@ async fn a_call_the_fake_does_not_know_is_not_found() {
             "/repos/sapientpants/sf-scratch/hooks",
             world.jwt(A, &world.a),
         ),
-        Request::post("/app", world.jwt(A, &world.a), json!({})),
+        Request::post("/app", world.jwt(A, &world.a), json!({}), CLASS),
     ] {
         let response = world.send(request).await;
         assert_eq!(response.status, StatusCode::NOT_FOUND);

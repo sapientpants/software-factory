@@ -6,15 +6,16 @@
 //! `runs`, `events`, `activities` and `spend` (ORCH-6), and M1b gives `runs`
 //! the enforcement mode (DEP-1), the count of the size budget (11.3) and
 //! the id of the review that last started a round (ORCH-10). Milestone M2
-//! gives it what the engine keeps of a run beyond those columns (ORCH-6).
-//! `outbox`, `etags` and `probes` arrive each with a migration of its own.
+//! gives it what the engine keeps of a run beyond those columns (ORCH-6),
+//! and adds `outbox` (ORCH-3). `etags` and `probes` arrive each with a
+//! migration of its own.
 
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::StoreError;
 
 /// The migrations, in order; the store's version is the count it has run.
-const MIGRATIONS: &[&str] = &[M1, M2, M3, M4, M5];
+const MIGRATIONS: &[&str] = &[M1, M2, M3, M4, M5, M6];
 
 /// The four tables of M1a (ORCH-6).
 ///
@@ -147,6 +148,35 @@ const M4: &str = "ALTER TABLE runs ADD COLUMN review_id INTEGER CHECK (review_id
 /// row of an earlier build has none: it is of version 1, and is converted
 /// when it is read.
 const M5: &str = "ALTER TABLE runs ADD COLUMN engine TEXT;";
+
+/// The outbox (18.1, ORCH-3): one row for each external write that a
+/// transition recorded, by its effect id, the run and the run's sequence
+/// number of the request. `id` is the order in which the rows were
+/// recorded, which orders the pending writes of a run. The write is the
+/// JSON of the engine's `Write`. A row is `pending` until its completion
+/// marks it `done`, and holds its retry state: the count of the Transient
+/// failures and the time before which it is not sent again (8.6). The
+/// result event of a completion carries the effect id: its run is the
+/// event's, and `effect_seq` is the run's sequence number of the request,
+/// which no other event holds.
+const M6: &str = "
+CREATE TABLE outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id BLOB NOT NULL REFERENCES runs (run_id),
+    seq INTEGER NOT NULL CHECK (seq >= 0),
+    repo_id INTEGER NOT NULL,
+    write TEXT NOT NULL,
+    recorded_at INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'done')),
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    not_before INTEGER,
+    UNIQUE (run_id, seq)
+) STRICT;
+
+CREATE INDEX outbox_pending ON outbox (run_id, id) WHERE state = 'pending';
+
+ALTER TABLE events ADD COLUMN effect_seq INTEGER CHECK (effect_seq >= 0);
+";
 
 /// Sets the connection up and runs every migration the store has not run.
 ///

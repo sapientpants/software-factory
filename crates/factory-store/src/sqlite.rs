@@ -6,7 +6,9 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 
 use factory_core::enforcement::Mode;
-use factory_core::engine::{ActivityId, IssueKey, RepoId, ReviewId, Rounds, RunId, Sha, Timestamp};
+use factory_core::engine::{
+    ActivityId, EffectId, IssueKey, RepoId, ReviewId, Rounds, RunId, Sha, Timestamp,
+};
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Row, ToSql, Transaction, TransactionBehavior,
     named_params,
@@ -16,9 +18,9 @@ use crate::codec;
 use crate::lock::DataDirLock;
 use crate::schema;
 use crate::{
-    ActivityEnd, ActivityRow, ActivityState, ActivityWrite, Candidate, EngineRun, NewActivity,
-    NewEvent, ProcessRecord, RunRow, RunWrite, STATE_VERSION, SpendRecord, Store, StoreError,
-    StoredSnapshot, Transition, UnknownRun, Usage,
+    ActivityEnd, ActivityRow, ActivityState, ActivityWrite, Candidate, Completion, EngineRun,
+    NewActivity, NewEvent, OutboxWrite, PendingWrite, ProcessRecord, Retry, RunRow, RunWrite,
+    STATE_VERSION, SpendRecord, Store, StoreError, StoredSnapshot, Transition, UnknownRun, Usage,
 };
 
 /// The columns of a `runs` row as it is read, with `next_seq`: the
@@ -134,9 +136,45 @@ impl Store for SqliteStore {
     fn commit(&self, transition: Transition) -> Result<(), StoreError> {
         self.call(move |db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            commit(&tx, &transition)?;
+            commit(&tx, &transition, None)?;
             tx.commit()?;
             Ok(())
+        })
+    }
+
+    fn complete(&self, effect: EffectId, transition: Transition) -> Result<Completion, StoreError> {
+        self.call(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let completion = complete(&tx, effect, &transition)?;
+            if completion == Completion::Completed {
+                tx.commit()?;
+            }
+            Ok(completion)
+        })
+    }
+
+    fn retry(&self, effect: EffectId, retry: Retry) -> Result<(), StoreError> {
+        self.call(move |db| {
+            let (run, seq) = codec::effect(effect);
+            let kept = db.execute(
+                "UPDATE outbox SET attempts = ?3, not_before = ?4
+                 WHERE run_id = ?1 AND seq = ?2 AND state = 'pending'",
+                (run, seq, retry.attempts, retry.not_before.map(|at| at.0)),
+            )?;
+            if kept == 0 {
+                return Err(StoreError::WriteMissing(effect));
+            }
+            Ok(())
+        })
+    }
+
+    fn pending_writes(&self, run: RunId) -> Result<Vec<PendingWrite>, StoreError> {
+        self.call(move |db| {
+            let mut statement = db.prepare(
+                "SELECT * FROM outbox WHERE run_id = ?1 AND state = 'pending' ORDER BY id",
+            )?;
+            let rows = statement.query_map([codec::run_id(run)], read_pending)?;
+            rows.map(|row| row?).collect()
         })
     }
 
@@ -254,15 +292,21 @@ impl Store for SqliteStore {
 }
 
 /// Writes a transition in the open transaction: the run row first, so that
-/// the event and the other records find it.
-fn commit(tx: &Transaction<'_>, transition: &Transition) -> Result<(), StoreError> {
+/// the event and the other records find it. The event carries `effect`, the
+/// sequence number of the effect that it completes, where it is a result
+/// event (ORCH-3).
+fn commit(
+    tx: &Transaction<'_>,
+    transition: &Transition,
+    effect: Option<u64>,
+) -> Result<(), StoreError> {
     let run = transition.event.run;
     match &transition.run {
         Some(RunWrite::Insert(row)) => insert_run(tx, run, row)?,
         Some(RunWrite::Update(row)) => update_run(tx, run, row)?,
         None => {}
     }
-    append_event(tx, &transition.event)?;
+    append_event(tx, &transition.event, effect)?;
     match &transition.activity {
         Some(ActivityWrite::Start(activity)) => start_activity(tx, run, activity)?,
         Some(ActivityWrite::End { id, end }) => end_activity(tx, run, *id, end)?,
@@ -273,6 +317,67 @@ fn commit(tx: &Transaction<'_>, transition: &Transition) -> Result<(), StoreErro
     for record in &transition.spend {
         record_spend(tx, run, record)?;
     }
+    for write in &transition.writes {
+        record_write(tx, &transition.event, write)?;
+    }
+    Ok(())
+}
+
+/// Marks the write `effect` done and writes the transition of its result,
+/// in the open transaction, where the write is pending (ORCH-3).
+fn complete(
+    tx: &Transaction<'_>,
+    effect: EffectId,
+    transition: &Transition,
+) -> Result<Completion, StoreError> {
+    same_run(transition.event.run, effect.run)?;
+    let state: Option<String> = tx
+        .query_row(
+            "SELECT state FROM outbox WHERE run_id = ?1 AND seq = ?2",
+            codec::effect(effect),
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(state) = state else {
+        return Err(StoreError::WriteMissing(effect));
+    };
+    if codec::read_write_done(&state)? {
+        return Ok(Completion::AlreadyDone);
+    }
+    tx.execute(
+        "UPDATE outbox SET state = 'done' WHERE run_id = ?1 AND seq = ?2",
+        codec::effect(effect),
+    )?;
+    commit(tx, transition, Some(effect.seq))?;
+    Ok(Completion::Completed)
+}
+
+/// Records an external write in the outbox as pending, at the time of the
+/// event of its transition (ORCH-3).
+fn record_write(
+    tx: &Transaction<'_>,
+    event: &NewEvent,
+    write: &OutboxWrite,
+) -> Result<(), StoreError> {
+    same_run(event.run, write.id.run)?;
+    let recorded: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM outbox WHERE run_id = ?1 AND seq = ?2)",
+        codec::effect(write.id),
+        |row| row.get(0),
+    )?;
+    if recorded {
+        return Err(StoreError::WriteRecorded(write.id));
+    }
+    tx.execute(
+        "INSERT INTO outbox (run_id, seq, repo_id, write, recorded_at, state)
+         SELECT run_id, ?2, repo_id, ?3, ?4, 'pending' FROM runs WHERE run_id = ?1",
+        (
+            codec::run_id(event.run),
+            write.id.seq,
+            codec::write(&write.write)?,
+            event.at.0,
+        ),
+    )?;
     Ok(())
 }
 
@@ -429,16 +534,22 @@ fn update_run(tx: &Transaction<'_>, run: RunId, row: &RunRow) -> Result<(), Stor
     Ok(())
 }
 
-/// Appends the event, with the repository of its run, which has to exist.
-fn append_event(tx: &Transaction<'_>, event: &NewEvent) -> Result<(), StoreError> {
+/// Appends the event, with the repository of its run, which has to exist,
+/// and the sequence number of the effect that it completes, if any.
+fn append_event(
+    tx: &Transaction<'_>,
+    event: &NewEvent,
+    effect: Option<u64>,
+) -> Result<(), StoreError> {
     let appended = tx.execute(
-        "INSERT INTO events (run_id, repo_id, at, kind, detail)
-         SELECT run_id, repo_id, ?2, ?3, ?4 FROM runs WHERE run_id = ?1",
+        "INSERT INTO events (run_id, repo_id, at, kind, detail, effect_seq)
+         SELECT run_id, repo_id, ?2, ?3, ?4, ?5 FROM runs WHERE run_id = ?1",
         (
             codec::run_id(event.run),
             event.at.0,
             &event.kind,
             &event.detail,
+            effect,
         ),
     )?;
     if appended == 0 {
@@ -799,6 +910,28 @@ fn read_spend(row: &Row<'_>) -> rusqlite::Result<Result<SpendRecord, StoreError>
             model,
             kind: codec::read_spend_kind(&kind)?,
             usage,
+        })
+    })())
+}
+
+fn read_pending(row: &Row<'_>) -> rusqlite::Result<Result<PendingWrite, StoreError>> {
+    let run = row.get_ref("run_id")?.as_blob()?.to_vec();
+    let seq = row.get("seq")?;
+    let write: String = row.get("write")?;
+    let recorded_at = Timestamp(row.get("recorded_at")?);
+    let retry = Retry {
+        attempts: row.get("attempts")?,
+        not_before: row.get::<_, Option<u64>>("not_before")?.map(Timestamp),
+    };
+    Ok((|| {
+        Ok(PendingWrite {
+            id: EffectId {
+                run: codec::read_run_id(&run)?,
+                seq,
+            },
+            write: codec::read_write(&write)?,
+            recorded_at,
+            retry,
         })
     })())
 }

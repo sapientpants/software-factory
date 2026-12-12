@@ -5,14 +5,15 @@ use std::path::{Path, PathBuf};
 
 use factory_core::enforcement::Mode;
 use factory_core::engine::{
-    ActivityId, ActivityOutcome, Effect, EngineConfig, Event, IssueKey, MergeStrategy,
+    ActivityId, ActivityOutcome, Effect, EffectId, EngineConfig, Event, IssueKey, MergeStrategy,
     Mode as EngineMode, RepoId, ReviewId, RoundCaps, Rounds, RunId, RunStatus, Sha, Stage, State,
     Timestamp, Write, step,
 };
 use factory_store::{
-    ActivityEnd, ActivityState, ActivityWrite, Candidate, EngineRun, NewActivity, NewEvent,
-    ProcessRecord, RunRow, RunWrite, STORE_FILE, SpendKind, SpendRecord, SqliteStore, Store,
-    StoreError, StoredSnapshot, Transition, UnknownRun, Usage,
+    ActivityEnd, ActivityState, ActivityWrite, Candidate, Completion, EngineRun, NewActivity,
+    NewEvent, OutboxWrite, PendingWrite, ProcessRecord, Retry, RunRow, RunWrite, STORE_FILE,
+    SpendKind, SpendRecord, SqliteStore, Store, StoreError, StoredSnapshot, Transition, UnknownRun,
+    Usage,
 };
 
 /// A fresh directory for one test, removed when the value is dropped.
@@ -48,14 +49,14 @@ fn tables(dir: &Path) -> rusqlite::Result<Vec<String>> {
 }
 
 #[test]
-fn opening_creates_the_four_tables_of_m1a_in_wal_mode() {
+fn opening_creates_the_tables_of_the_store_in_wal_mode() {
     let scratch = Scratch::new("tables");
     let store = SqliteStore::open(scratch.path()).unwrap();
     drop(store);
 
     assert_eq!(
         tables(scratch.path()).unwrap(),
-        ["activities", "events", "runs", "spend"]
+        ["activities", "events", "outbox", "runs", "spend"]
     );
     let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
     let mode: String = db
@@ -65,7 +66,7 @@ fn opening_creates_the_four_tables_of_m1a_in_wal_mode() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
 }
 
 #[test]
@@ -76,7 +77,7 @@ fn opening_again_keeps_the_schema() {
 
     assert_eq!(
         tables(scratch.path()).unwrap(),
-        ["activities", "events", "runs", "spend"]
+        ["activities", "events", "outbox", "runs", "spend"]
     );
 }
 
@@ -771,7 +772,9 @@ fn a_store_of_version_2_gains_the_size_strikes_at_0() {
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
         db.execute_batch(
-            "ALTER TABLE runs DROP COLUMN engine; UPDATE runs SET state_version = 1; \
+            "DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
+             ALTER TABLE runs DROP COLUMN engine; \
+             UPDATE runs SET state_version = 1; \
              ALTER TABLE runs DROP COLUMN review_id; ALTER TABLE runs DROP COLUMN size_strikes; \
              PRAGMA user_version = 2;",
         )
@@ -810,7 +813,9 @@ fn a_store_of_version_3_gains_the_review_as_none() {
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
         db.execute_batch(
-            "ALTER TABLE runs DROP COLUMN engine; UPDATE runs SET state_version = 1; \
+            "DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
+             ALTER TABLE runs DROP COLUMN engine; \
+             UPDATE runs SET state_version = 1; \
              ALTER TABLE runs DROP COLUMN review_id; PRAGMA user_version = 3;",
         )
         .unwrap();
@@ -861,7 +866,9 @@ fn a_store_of_m1b_opens_and_its_runs_go_on_at_their_recorded_stage() {
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
         db.execute_batch(
-            "ALTER TABLE runs DROP COLUMN engine; UPDATE runs SET state_version = 1; \
+            "DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
+             ALTER TABLE runs DROP COLUMN engine; \
+             UPDATE runs SET state_version = 1; \
              PRAGMA user_version = 4;",
         )
         .unwrap();
@@ -892,6 +899,8 @@ fn a_store_of_m1b_opens_and_its_runs_go_on_at_their_recorded_stage() {
         }
     );
     assert_eq!(store.active_runs().unwrap(), [row.clone(), hit]);
+    // The outbox that the migration adds holds nothing of them (ORCH-7).
+    assert_eq!(store.pending_writes(RunId(1)).unwrap(), []);
 
     // The run goes on at `verify`: the status comment shows the stage, and
     // the stage execution that follows takes the next number.
@@ -959,12 +968,12 @@ fn a_store_migrated_by_a_newer_release_is_refused() {
     drop(SqliteStore::open(scratch.path()).unwrap());
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
-        db.pragma_update(None, "user_version", 6).unwrap();
+        db.pragma_update(None, "user_version", 7).unwrap();
     }
 
     let error = SqliteStore::open(scratch.path()).unwrap_err();
     assert!(
-        matches!(error, StoreError::NewerSchema { found: 6, known: 5 }),
+        matches!(error, StoreError::NewerSchema { found: 7, known: 6 }),
         "{error:?}"
     );
 }
@@ -1086,4 +1095,377 @@ fn a_row_committed_live_without_a_process_takes_its_first_process_once() {
         )
         .unwrap_err();
     assert!(matches!(error, StoreError::ActivityNotLive(_)), "{error:?}");
+}
+
+/// The external write of effect `seq` of run `run`, as `step` returns it.
+fn write(run: u128, seq: u64, write: Write) -> OutboxWrite {
+    OutboxWrite {
+        id: EffectId {
+            run: RunId(run),
+            seq,
+        },
+        write,
+    }
+}
+
+fn pending_seqs(store: &SqliteStore, run: u128) -> Result<Vec<u64>, StoreError> {
+    Ok(store
+        .pending_writes(RunId(run))?
+        .iter()
+        .map(|pending| pending.id.seq)
+        .collect())
+}
+
+/// A transition records its external writes with its event and its run row
+/// (ORCH-3), and the pending writes of a run read back in the order in
+/// which they were recorded, whatever their effect ids.
+#[test]
+fn the_writes_of_a_transition_are_pending_in_the_order_recorded() {
+    let scratch = Scratch::new("outbox-order");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    store
+        .commit(Transition::event(event(1, "claimed")).with_writes(vec![
+            write(
+                1,
+                4,
+                Write::CreateBranch {
+                    base_sha: Sha("1".repeat(40)),
+                },
+            ),
+            write(1, 2, Write::CreateStatusComment),
+        ]))
+        .unwrap();
+    store
+        .commit(Transition::event(event(1, "next")).with_writes(vec![write(
+            1,
+            3,
+            Write::UpdateStatusComment,
+        )]))
+        .unwrap();
+
+    let pending = store.pending_writes(RunId(1)).unwrap();
+    assert_eq!(
+        pending,
+        [
+            PendingWrite {
+                id: effect(1, 4),
+                write: Write::CreateBranch {
+                    base_sha: Sha("1".repeat(40)),
+                },
+                recorded_at: Timestamp(2_000),
+                retry: Retry::default(),
+            },
+            PendingWrite {
+                id: effect(1, 2),
+                write: Write::CreateStatusComment,
+                recorded_at: Timestamp(2_000),
+                retry: Retry::default(),
+            },
+            PendingWrite {
+                id: effect(1, 3),
+                write: Write::UpdateStatusComment,
+                recorded_at: Timestamp(2_000),
+                retry: Retry::default(),
+            },
+        ]
+    );
+    drop(store);
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    assert_eq!(pending_seqs(&store, 1).unwrap(), [4, 2, 3]);
+    assert_eq!(pending_seqs(&store, 2).unwrap(), Vec::<u64>::new());
+}
+
+/// The event, the run row and the external writes of one transition are in
+/// the store together or not at all (ORCH-3).
+#[test]
+fn the_writes_of_a_transition_are_committed_with_it_or_not_at_all() {
+    let scratch = Scratch::new("outbox-atomic");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    let before = store.run(RunId(1)).unwrap();
+
+    // The writes are recorded, and the activity that the transition also
+    // carries fails: neither the row, the event nor any write is kept.
+    let error = store
+        .commit(
+            Transition::event(event(1, "advance"))
+                .with_run(RunWrite::Update(RunRow {
+                    stage: Stage::Publish,
+                    ..claimed(1)
+                }))
+                .with_writes(vec![write(1, 1, Write::UpsertPullRequest)])
+                .with_activity(ActivityWrite::Abandon {
+                    id: session(1, 9).id,
+                    at: Timestamp(5_000),
+                }),
+        )
+        .unwrap_err();
+    assert!(matches!(error, StoreError::ActivityNotLive(_)), "{error:?}");
+
+    // A write of another run is refused, with the write before it.
+    let error = store
+        .commit(Transition::event(event(1, "stray")).with_writes(vec![
+            write(1, 2, Write::MarkReady),
+            write(2, 3, Write::MarkReady),
+        ]))
+        .unwrap_err();
+    assert!(matches!(error, StoreError::OtherRun(RunId(1))), "{error:?}");
+
+    assert_eq!(store.run(RunId(1)).unwrap(), before);
+    assert_eq!(pending_seqs(&store, 1).unwrap(), Vec::<u64>::new());
+    drop(store);
+    assert_eq!(event_count(scratch.path()).unwrap(), 1);
+}
+
+/// A completion is one transaction that marks the row done and appends the
+/// result event with the effect id (ORCH-3): the write is pending no more,
+/// and the rest of the run's writes keep their order.
+#[test]
+fn a_completion_marks_its_write_done_and_appends_the_result_event() {
+    let scratch = Scratch::new("outbox-complete");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    store
+        .commit(Transition::event(event(1, "published")).with_writes(vec![
+            write(1, 1, Write::UpsertPullRequest),
+            write(1, 2, Write::UpdateStatusComment),
+        ]))
+        .unwrap();
+
+    let effect = effect(1, 1);
+    let opened = RunRow {
+        pull_request: Some(12),
+        ..store.run(RunId(1)).unwrap().unwrap()
+    };
+    let completion = store
+        .complete(
+            effect,
+            Transition::event(event(1, "write_completed"))
+                .with_run(RunWrite::Update(opened.clone())),
+        )
+        .unwrap();
+
+    assert_eq!(completion, Completion::Completed);
+    assert_eq!(pending_seqs(&store, 1).unwrap(), [2]);
+    assert_eq!(store.run(RunId(1)).unwrap(), Some(opened));
+    drop(store);
+    assert_eq!(event_count(scratch.path()).unwrap(), 3);
+}
+
+/// A second completion of the same effect changes nothing and appends no
+/// event (ORCH-3): delivery is at least once (INV-7).
+#[test]
+fn a_second_completion_of_an_effect_changes_nothing() {
+    let scratch = Scratch::new("outbox-twice");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    store
+        .commit(
+            Transition::event(event(1, "published")).with_writes(vec![write(
+                1,
+                1,
+                Write::UpsertPullRequest,
+            )]),
+        )
+        .unwrap();
+    let effect = effect(1, 1);
+    store
+        .complete(effect, Transition::event(event(1, "write_completed")))
+        .unwrap();
+    let before = store.run(RunId(1)).unwrap();
+
+    let completion = store
+        .complete(
+            effect,
+            Transition::event(event(1, "write_completed")).with_run(RunWrite::Update(RunRow {
+                stage: Stage::Ci,
+                ..claimed(1)
+            })),
+        )
+        .unwrap();
+
+    assert_eq!(completion, Completion::AlreadyDone);
+    assert_eq!(store.run(RunId(1)).unwrap(), before);
+    drop(store);
+    // The claim, the transition that recorded the write and the first
+    // completion.
+    assert_eq!(event_count(scratch.path()).unwrap(), 3);
+}
+
+/// A completion of an effect that the outbox does not hold, or of another
+/// run than its event, is refused, and its transition is not committed.
+#[test]
+fn a_completion_of_a_write_that_the_outbox_does_not_hold_is_refused() {
+    let scratch = Scratch::new("outbox-missing");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    store
+        .commit(
+            Transition::event(event(1, "published")).with_writes(vec![write(
+                1,
+                1,
+                Write::UpsertPullRequest,
+            )]),
+        )
+        .unwrap();
+
+    let missing = effect(1, 7);
+    let error = store
+        .complete(missing, Transition::event(event(1, "write_completed")))
+        .unwrap_err();
+    assert!(
+        matches!(error, StoreError::WriteMissing(id) if id == missing),
+        "{error:?}"
+    );
+
+    let mut other = claimed(2);
+    other.issue.number = 194;
+    claim(&store, other).unwrap();
+    let error = store
+        .complete(effect(1, 1), Transition::event(event(2, "write_completed")))
+        .unwrap_err();
+    assert!(matches!(error, StoreError::OtherRun(RunId(2))), "{error:?}");
+
+    // A transition that fails leaves the write pending.
+    let error = store
+        .complete(
+            effect(1, 1),
+            Transition::event(event(1, "write_completed")).with_activity(ActivityWrite::Abandon {
+                id: session(1, 9).id,
+                at: Timestamp(5_000),
+            }),
+        )
+        .unwrap_err();
+    assert!(matches!(error, StoreError::ActivityNotLive(_)), "{error:?}");
+    assert_eq!(pending_seqs(&store, 1).unwrap(), [1]);
+    drop(store);
+    assert_eq!(event_count(scratch.path()).unwrap(), 3);
+}
+
+/// A pending write holds its retry state (18.1), the backoff of 8.6, and a
+/// write that is done takes none.
+#[test]
+fn a_pending_write_holds_its_retry_state() {
+    let scratch = Scratch::new("outbox-retry");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    store
+        .commit(Transition::event(event(1, "published")).with_writes(vec![
+            write(1, 1, Write::UpsertPullRequest),
+            write(1, 2, Write::MarkReady),
+        ]))
+        .unwrap();
+    let first = effect(1, 1);
+    let backoff = Retry {
+        attempts: 3,
+        not_before: Some(Timestamp(2_240)),
+    };
+
+    store.retry(first, backoff).unwrap();
+    drop(store);
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    let retries: Vec<Retry> = store
+        .pending_writes(RunId(1))
+        .unwrap()
+        .iter()
+        .map(|pending| pending.retry)
+        .collect();
+    assert_eq!(retries, [backoff, Retry::default()]);
+
+    store
+        .complete(first, Transition::event(event(1, "write_completed")))
+        .unwrap();
+    let error = store.retry(first, backoff).unwrap_err();
+    assert!(
+        matches!(error, StoreError::WriteMissing(id) if id == first),
+        "{error:?}"
+    );
+    let missing = effect(1, 9);
+    let error = store.retry(missing, backoff).unwrap_err();
+    assert!(
+        matches!(error, StoreError::WriteMissing(id) if id == missing),
+        "{error:?}"
+    );
+}
+
+/// The id of effect `seq` of run `run`.
+const fn effect(run: u128, seq: u64) -> EffectId {
+    EffectId {
+        run: RunId(run),
+        seq,
+    }
+}
+
+/// The effect that each event of the store names, in the order appended,
+/// read with SQLite itself: the store has no call that reads an event back
+/// (ORCH-2).
+fn event_effects(dir: &Path) -> rusqlite::Result<Vec<(String, Option<u64>)>> {
+    let db = rusqlite::Connection::open(dir.join(STORE_FILE))?;
+    let mut statement = db.prepare("SELECT kind, effect_seq FROM events ORDER BY seq")?;
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect()
+}
+
+/// The result event that a completion appends carries the effect id
+/// (ORCH-3), and no other event carries one.
+#[test]
+fn the_result_event_of_a_completion_carries_its_effect_id() {
+    let scratch = Scratch::new("outbox-event");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    store
+        .commit(
+            Transition::event(event(1, "published")).with_writes(vec![write(
+                1,
+                6,
+                Write::UpsertPullRequest,
+            )]),
+        )
+        .unwrap();
+    store
+        .complete(effect(1, 6), Transition::event(event(1, "write_completed")))
+        .unwrap();
+    drop(store);
+
+    assert_eq!(
+        event_effects(scratch.path()).unwrap(),
+        [
+            ("claim".to_owned(), None),
+            ("published".to_owned(), None),
+            ("write_completed".to_owned(), Some(6)),
+        ]
+    );
+}
+
+/// An effect id is recorded once: a transition that records it again is
+/// refused, and nothing of it is committed.
+#[test]
+fn an_effect_recorded_twice_is_refused() {
+    let scratch = Scratch::new("outbox-dup");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    store
+        .commit(
+            Transition::event(event(1, "published")).with_writes(vec![write(
+                1,
+                1,
+                Write::UpsertPullRequest,
+            )]),
+        )
+        .unwrap();
+
+    let error = store
+        .commit(Transition::event(event(1, "again")).with_writes(vec![
+            write(1, 2, Write::MarkReady),
+            write(1, 1, Write::MarkReady),
+        ]))
+        .unwrap_err();
+
+    assert!(
+        matches!(error, StoreError::WriteRecorded(id) if id == effect(1, 1)),
+        "{error:?}"
+    );
+    assert_eq!(pending_seqs(&store, 1).unwrap(), [1]);
 }

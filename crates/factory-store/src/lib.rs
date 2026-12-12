@@ -1,16 +1,20 @@
 //! The Store trait, SQLite journal, outbox and migrations (SPEC 19.1).
 //!
 //! The store is SQLite in WAL mode, which one writer thread reads and writes
-//! (18.1). Through M1 it holds four tables of 18.1, in the form that they
-//! have there (ORCH-6): `runs`, `events`, `activities` and `spend`. The
-//! outbox arrives with M2.
+//! (18.1). M1a created four tables of 18.1, in the form that they have
+//! there (ORCH-6): `runs`, `events`, `activities` and `spend`, and M2 adds
+//! `outbox`, the external writes that a transition records (ORCH-3).
 //!
 //! The `runs` row is the authoritative run state (ORCH-2), and `events` is an
 //! audit record: the [`Store`] has no call that reads an event back. One
 //! [`Transition`] is committed in one transaction: its event is appended,
 //! the run row is inserted or updated, and the activity and spend records
-//! that it carries are written (ORCH-3). Either all of it is in the store or
-//! none of it is.
+//! that it carries are written, and so are its external writes, each with
+//! its effect id (ORCH-3). Either all of it is in the store or none of it
+//! is. A write is completed by [`Store::complete`], one transaction that
+//! marks its row done and commits the transition of its result event, which
+//! carries the effect id. Until the writes are delivered from the table
+//! (ORCH-3), `sf run` records none there and makes each itself (ORCH-7).
 //!
 //! [`SqliteStore::open`] takes the store lock first, an exclusive lock on the
 //! data directory, so a second process that opens the same store fails with
@@ -356,6 +360,9 @@ pub struct Transition {
     pub run: Option<RunWrite>,
     pub activity: Option<ActivityWrite>,
     pub spend: Vec<SpendRecord>,
+    /// The external writes that the transition requests, in the order in
+    /// which `step` returned them (ORCH-3).
+    pub writes: Vec<OutboxWrite>,
 }
 
 impl Transition {
@@ -367,6 +374,7 @@ impl Transition {
             run: None,
             activity: None,
             spend: Vec::new(),
+            writes: Vec::new(),
         }
     }
 
@@ -390,6 +398,52 @@ impl Transition {
         self.spend = spend;
         self
     }
+
+    /// With these external writes, recorded in the outbox (ORCH-3).
+    #[must_use]
+    pub fn with_writes(mut self, writes: Vec<OutboxWrite>) -> Self {
+        self.writes = writes;
+        self
+    }
+}
+
+/// An external write that a transition records in the outbox, with the
+/// effect id that its result event carries (ORCH-3, 8.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxWrite {
+    pub id: EffectId,
+    pub write: Write,
+}
+
+/// The retry state of a write of the outbox (18.1): the backoff of 8.6 for
+/// a Transient failure, kept on the row once the writes are delivered from
+/// the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Retry {
+    /// How many times the write was sent and failed Transiently.
+    pub attempts: u32,
+    /// The time before which it is not sent again.
+    pub not_before: Option<Timestamp>,
+}
+
+/// A write of the outbox that has no result yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingWrite {
+    pub id: EffectId,
+    pub write: Write,
+    /// The time of the event of the transition that recorded it.
+    pub recorded_at: Timestamp,
+    pub retry: Retry,
+}
+
+/// What [`Store::complete`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Completion {
+    /// The row is marked done, and the transition is committed with it.
+    Completed,
+    /// The row was done already: nothing is changed and no event is
+    /// appended (ORCH-3).
+    AlreadyDone,
 }
 
 /// Where a stage execution is.
@@ -458,6 +512,14 @@ pub enum StoreError {
     /// An end or an abandon names an activity that is not live.
     #[error("the activity {0:?} is not live")]
     ActivityNotLive(ActivityId),
+    /// A completion or a retry names an effect that the outbox does not
+    /// hold, or, for a retry, holds as done.
+    #[error("the outbox holds no pending write {0:?}")]
+    WriteMissing(EffectId),
+    /// A transition records a write under an effect id that the outbox
+    /// holds already.
+    #[error("the outbox holds the write {0:?} already")]
+    WriteRecorded(EffectId),
     /// A record of a transition is of another run than its event.
     #[error("a record of the transition of run {0:?} is of another run")]
     OtherRun(RunId),
@@ -496,6 +558,39 @@ pub trait Store {
     /// than the event, and [`StoreError::Sqlite`] otherwise. Nothing of the
     /// transition is then in the store.
     fn commit(&self, transition: Transition) -> Result<(), StoreError>;
+
+    /// Completes the write `effect` of the outbox: one transaction marks its
+    /// row done and commits `transition`, which appends the result event
+    /// carrying the effect id (ORCH-3). A write that is done already changes
+    /// nothing, and the transition is not committed.
+    ///
+    /// The result event is that of `transition`, and the store records the
+    /// effect id with it.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::WriteMissing`] where the outbox has no row of
+    /// `effect`, [`StoreError::OtherRun`] where it is of another run than
+    /// the event, and the errors of [`Store::commit`]. Nothing is then
+    /// changed.
+    fn complete(&self, effect: EffectId, transition: Transition) -> Result<Completion, StoreError>;
+
+    /// Keeps `retry` as the retry state of the pending write `effect`
+    /// (18.1).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::WriteMissing`] where the outbox holds no pending write
+    /// of `effect`.
+    fn retry(&self, effect: EffectId, retry: Retry) -> Result<(), StoreError>;
+
+    /// The writes of a run that the outbox holds with no result, in the
+    /// order in which they were recorded (ORCH-3).
+    ///
+    /// # Errors
+    ///
+    /// Where SQLite fails or a row cannot be read.
+    fn pending_writes(&self, run: RunId) -> Result<Vec<PendingWrite>, StoreError>;
 
     /// The run row of this id.
     ///

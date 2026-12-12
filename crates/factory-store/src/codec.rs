@@ -1,6 +1,6 @@
 //! The forms in which the store writes the values of `factory-core`.
 
-use factory_core::engine::{ActivityOutcome, RunId, RunStatus, Sha, Stage};
+use factory_core::engine::{ActivityOutcome, EffectId, RunId, RunStatus, Sha, Stage, Write};
 
 use crate::{SpendKind, StoreError};
 
@@ -15,6 +15,32 @@ pub(crate) fn read_run_id(bytes: &[u8]) -> Result<RunId, StoreError> {
         .try_into()
         .map_err(|_| StoreError::Corrupt(format!("a run id of {} bytes", bytes.len())))?;
     Ok(RunId(u128::from_be_bytes(bytes)))
+}
+
+/// The key of an effect in the outbox: its run and its sequence number.
+pub(crate) fn effect(id: EffectId) -> ([u8; 16], u64) {
+    (run_id(id.run), id.seq)
+}
+
+/// A write of the outbox as the JSON of the engine's [`Write`].
+pub(crate) fn write(write: &Write) -> Result<String, StoreError> {
+    serde_json::to_string(write)
+        .map_err(|error| StoreError::Corrupt(format!("a write of the outbox: {error}")))
+}
+
+pub(crate) fn read_write(json: &str) -> Result<Write, StoreError> {
+    serde_json::from_str(json)
+        .map_err(|error| StoreError::Corrupt(format!("a write of the outbox: {error}")))
+}
+
+/// Whether the state of a row of the outbox is `done`, where it is not
+/// `pending`.
+pub(crate) fn read_write_done(state: &str) -> Result<bool, StoreError> {
+    match state {
+        "pending" => Ok(false),
+        "done" => Ok(true),
+        other => Err(StoreError::Corrupt(format!("the outbox state `{other}`"))),
+    }
 }
 
 /// Every stage, in the order of [`Stage`].

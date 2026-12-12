@@ -1,22 +1,30 @@
-//! The executor of `sf run` (ORCH-7): the one place where an external write
-//! that [`engine::step`] returned is made, and where its result is committed
-//! with the `runs` row (ORCH-3).
+//! The executor of `sf run` and `sf daemon` (ORCH-7, CLI-3): the one place
+//! where an external write that [`engine::step`] returned is made, from the
+//! outbox, and where its result is committed with the `runs` row (ORCH-3).
 //!
-//! - **The order.** The writes are made in the order in which `step`
-//!   returned them, one after another. The result of each goes to the
+//! - **The record.** Each write is recorded in the outbox before it is
+//!   made, with the transition that asks for it where that transition is
+//!   committed first, and otherwise in a transaction `writes_recorded` of
+//!   its own, with the row ([`deliver`]).
+//! - **The order.** The writes of a run are made in the order in which they
+//!   were recorded, one after another. The result of each goes to the
 //!   engine as an [`Event::WriteCompleted`] before the next is made, and the
-//!   writes that the engine then asks for join the end of the line.
+//!   writes that the engine then asks for are recorded behind them.
 //! - **The key.** Each write is made under its key of 8.5, as the module of
-//!   its stage says, so that a write which an earlier `sf run` made is found
+//!   its stage says, so that a write which an earlier advance made is found
 //!   and not made again (INV-7). Every call of a write goes through the
 //!   gateway of the App, whose one serial queue takes each mutation
 //!   (GH-13); the push goes through git, and its key reads the remote ref
 //!   first.
 //! - **The result.** The result of each write is one event
 //!   `write_completed`, which holds its effect id, committed with the row in
-//!   one transaction before the next write is made. The row takes from the
-//!   engine where the run stands after the result, so it leaves a stage that
-//!   writes only when every write of that stage has its result (ORCH-7).
+//!   the transaction that marks the write done in the outbox, before the
+//!   next write is made. The row takes from the engine where the run stands
+//!   after the result, so it leaves a stage that writes only when every
+//!   write of that stage has its result.
+//! - **The recovery.** An advance first delivers what the outbox holds
+//!   pending for its run, which an earlier one left (8.4,
+//!   [`Executor::recover`]).
 //! - **The end of a stage execution.** The writes of a return and of a stop
 //!   come before the transaction that ends the stage execution (ORCH-10,
 //!   ORCH-11). Their results are committed with the row as the store holds
@@ -34,10 +42,9 @@
 //!   order above.
 //!
 //! A Transient failure that the retries of GH-14 did not end reaches no
-//! engine (8.6): it ends the command with no result, and the next `sf run`
-//! starts the stage over.
-
-use std::collections::VecDeque;
+//! engine (8.6): it ends the advance with no result, the write stays pending
+//! in the outbox, and the next advance delivers it and starts the stage over
+//! (8.4, ORCH-8).
 
 use factory_core::engine::{
     self, Clock, Effect, EffectId, Event, PublicState, RunId, Stage, State, Write, WriteOutcome,
@@ -45,11 +52,16 @@ use factory_core::engine::{
 use factory_github::app::{App, Repository};
 use factory_github::gateway::{Priority, Scope};
 use factory_github::reads::work_branch;
-use factory_store::{NewEvent, RunRow, RunWrite, SqliteStore, Store as _, Transition};
+use factory_store::{
+    Completion, NewEvent, OutboxWrite, RunRow, RunWrite, SqliteStore, Store as _, Transition,
+};
 use serde_json::{Value, json};
 
 use super::implement::Context;
-use super::{WriteStop, Written, checks, ci, observe, publish, ready, run_id_text, status};
+use super::{
+    WriteStop, Written, checks, ci, claiming, engine_config, engine_run, observe, publish, ready,
+    run_id_text, status, stored_run,
+};
 use crate::failpoint;
 
 /// What makes the external writes of one `sf run`, and commits their
@@ -162,107 +174,59 @@ impl<'a> Executor<'a> {
         }
     }
 
-    /// Makes each write of `effects` for the run of `row`, whose engine is
-    /// `state`, in its order, and commits the result of each with the row
-    /// (ORCH-3, ORCH-7), until the engine asks for none.
+    /// Has each write of `effects` for the run of `row`, whose engine is
+    /// `state`, recorded in the outbox, and delivers from there what the
+    /// outbox holds pending for the run, in the order recorded, until the
+    /// engine asks for no more (ORCH-3): see [`deliver`].
     ///
     /// # Errors
     ///
     /// What failed on the host or in the store, or a failure of GitHub or
     /// of the push that is no Deterministic one (8.6). The row then keeps
-    /// its stage, which the next `sf run` starts over.
+    /// its stage, and the write that was being made stays pending.
     pub(super) async fn execute(
         &self,
         row: &mut RunRow,
-        mut state: State,
+        state: State,
         effects: Vec<Effect>,
         pass: Pass<'_>,
     ) -> Result<Made, String> {
-        let lost = || "the engine lost the run of a write".to_owned();
-        // ORCH-10: the row as the store holds it, which the writes that end
-        // a stage execution leave at its stage.
-        let held = if pass.held {
-            Some(
-                self.store
-                    .run(row.id)
-                    .map_err(|error| error.to_string())?
-                    .ok_or_else(|| format!("the store has no run {}", run_id_text(row.id)))?,
-            )
-        } else {
-            None
+        let making = Making {
+            executor: self,
+            pass: &pass,
         };
-        let mut pending: VecDeque<Effect> = effects.into();
-        let mut stop = None;
-        let mut entries = Vec::new();
-        let mut others = Vec::new();
-        while let Some(effect) = pending.pop_front() {
-            let Effect::Write { id, write } = effect else {
-                others.push(effect);
-                continue;
-            };
-            let run = state.runs.get(&row.id).cloned().ok_or_else(lost)?;
-            if let Some(makes) = pass.makes
-                && !makes(&run, &write)
-            {
-                others.push(Effect::Write { id, write });
-                others.extend(pending);
-                break;
-            }
-            let written = self
-                .make(row, &run, &write, &pass, (stop.as_ref(), &entries))
-                .await?;
-            let (next, more) = engine::step(
-                state,
-                Event::WriteCompleted {
-                    effect: id,
-                    outcome: written.outcome,
-                },
-            );
-            state = next;
-            pending.extend(more);
-            if matches!(write, Write::CreateBranch { .. })
-                && written.outcome == WriteOutcome::Succeeded
-            {
-                // The row records the work branch once the run holds its
-                // ref, so that a cancel of the run is known to leave it
-                // (8.2).
-                row.branch = Some(work_branch(row.issue.number));
-            }
-            let run = state.runs.get(&row.id).ok_or_else(lost)?;
-            row.stage = run.stage;
-            row.status = run.status;
-            row.engine = factory_store::EngineRun::of(run);
-            row.attempt = run.attempt;
-            row.rounds = run.rounds;
-            let entry = Entry {
-                effect: id,
-                write,
-                outcome: written.outcome,
-                detail: written.detail,
-            };
-            self.commit(
-                held.as_ref().unwrap_or(row),
-                "write_completed",
-                &entry.json(),
-            )?;
-            // Each result is committed before the next write is made: after
-            // the last of `ready` the row is at `human_review`, and its
-            // status comment follows (GH-4).
-            // The result of a write that ends a stage execution has a
-            // failpoint of its own (19.4).
-            let end = if held.is_some() { "at-end-" } else { "" };
-            failpoint::hit(&format!("committed-{end}{}", entry.write.name()));
-            if stop.is_none() {
-                stop = written.stop;
-            }
-            entries.push(entry);
+        deliver(self.store, self.clock, &making, row, state, effects, &pass).await
+    }
+
+    /// Delivers what the outbox holds pending for the run `run` (8.4): the
+    /// writes that an earlier advance recorded and did not complete, made
+    /// again under their keys of 8.5, so that a write is made at least once
+    /// and the replay rule of its key finds what GitHub holds already
+    /// (INV-7). The engine is the run of the row, which awaits none of them,
+    /// so their results move no run: the advance that follows starts the
+    /// recorded stage over and asks for its writes again (ORCH-8). A run
+    /// at `claim` is the claim's to complete (8.2).
+    ///
+    /// # Errors
+    ///
+    /// As [`Executor::execute`].
+    pub(super) async fn recover(&self, run: RunId) -> Result<(), String> {
+        let pending = self
+            .store
+            .pending_writes(run)
+            .map_err(|error| error.to_string())?;
+        if pending.is_empty() {
+            return Ok(());
         }
-        Ok(Made {
-            state,
-            stop,
-            written: entries,
-            others,
-        })
+        let (mut row, next_seq) = stored_run(self.store, run)?;
+        // 8.2: the writes of a claim are the claim's to complete.
+        if row.stage == Stage::Claim {
+            return Ok(());
+        }
+        let state = recovering(&row, next_seq);
+        self.execute(&mut row, state, Vec::new(), Pass::default())
+            .await?;
+        Ok(())
     }
 
     /// Makes `write` under its key of 8.5, for the run of `row` whose engine
@@ -347,21 +311,286 @@ impl<'a> Executor<'a> {
             "the engine asked for a write of a stage, and this `sf run` runs none".to_owned()
         })
     }
+}
 
-    /// Commits an event of `kind` with `detail`, and the row, in one
-    /// transaction (ORCH-3).
-    fn commit(&self, row: &RunRow, kind: &str, detail: &Value) -> Result<(), String> {
-        self.store
+/// The engine that delivers what the outbox holds pending for the run of
+/// `row`, at a stage after `claim`, whose next stage execution takes
+/// `next_seq` (8.4): the run of the row, which awaits none of the writes,
+/// so that their results move no run and the stage starts over (ORCH-8).
+pub(super) fn recovering(row: &RunRow, next_seq: u64) -> State {
+    let mut state = State::new(engine_config());
+    state.runs.insert(row.id, engine_run(row, next_seq));
+    state
+}
+
+/// The engine of the claim of `row`, whose writes an earlier advance left
+/// (8.2), with the writes that it asks for. Where the outbox holds one of
+/// them pending, the claim goes on from the engine's run on the row, which
+/// awaits it, and its writes are delivered from there (8.4); otherwise the
+/// engine asks for them again.
+///
+/// # Errors
+///
+/// Where the store fails.
+pub(super) fn resumed_claim(
+    store: &SqliteStore,
+    row: &RunRow,
+) -> Result<(State, Vec<Effect>), String> {
+    let pending = store
+        .pending_writes(row.id)
+        .map_err(|error| error.to_string())?;
+    let mut state = State::new(engine_config());
+    if pending.is_empty() {
+        state.runs.insert(row.id, claiming(row));
+        Ok(engine::step(
+            state,
+            Event::Resume {
+                run: row.id,
+                observed: Vec::new(),
+            },
+        ))
+    } else {
+        state.runs.insert(row.id, row.engine_run());
+        Ok((state, Vec::new()))
+    }
+}
+
+/// What makes one write that [`deliver`] takes from the outbox: the
+/// executor of a pass, or a scripted one in the recovery simulation (19.4).
+pub(super) trait Maker {
+    /// Makes `write` under its key of 8.5, for the run of `row` whose engine
+    /// is `run`. `made` is what the writes of the delivery before it came
+    /// to: the first failure among them, and each result.
+    async fn make(
+        &self,
+        row: &mut RunRow,
+        run: &engine::Run,
+        write: &Write,
+        made: (Option<&WriteStop>, &[Entry]),
+    ) -> Result<Written, String>;
+}
+
+/// The executor of one pass, which makes each write as the pass says.
+struct Making<'x, 'a, 'p> {
+    executor: &'x Executor<'a>,
+    pass: &'x Pass<'p>,
+}
+
+impl Maker for Making<'_, '_, '_> {
+    async fn make(
+        &self,
+        row: &mut RunRow,
+        run: &engine::Run,
+        write: &Write,
+        made: (Option<&WriteStop>, &[Entry]),
+    ) -> Result<Written, String> {
+        self.executor.make(row, run, write, self.pass, made).await
+    }
+}
+
+/// The delivery of the outbox for the run of `row`, whose engine is
+/// `state`, with `maker` (ORCH-3).
+///
+/// - **The record.** The writes of `effects` that the pass makes are
+///   recorded in the outbox before any is made, in one transaction with the
+///   row, where the caller's transition did not record them already. The
+///   writes that the engine asks for on a result are recorded in the
+///   transaction of that result.
+/// - **The delivery.** Every write that the outbox holds pending for the
+///   run is made, the first recorded first, a write that an earlier process
+///   left among them (8.4): at least once, and in order for the run. Its
+///   result goes to the engine as an [`Event::WriteCompleted`], and the
+///   completion marks its row done and commits the event `write_completed`,
+///   which holds its effect id, with the `runs` row, in one transaction. The
+///   engine ignores a result whose effect it does not await, so a result
+///   that it has applied changes nothing when it comes again.
+/// - **What the pass leaves.** A write that the pass does not make is not
+///   recorded: it joins [`Made::others`] with every effect after it, and
+///   the stage that goes on asks for it again (ORCH-8).
+///
+/// # Errors
+///
+/// As [`Executor::execute`].
+pub(super) async fn deliver(
+    store: &SqliteStore,
+    clock: &dyn Clock,
+    maker: &impl Maker,
+    row: &mut RunRow,
+    mut state: State,
+    effects: Vec<Effect>,
+    pass: &Pass<'_>,
+) -> Result<Made, String> {
+    let lost = || "the engine lost the run of a write".to_owned();
+    let stored = |error: factory_store::StoreError| error.to_string();
+    // ORCH-10: the row as the store holds it, which the writes that end a
+    // stage execution leave at its stage.
+    let held = if pass.held {
+        Some(
+            store
+                .run(row.id)
+                .map_err(stored)?
+                .ok_or_else(|| format!("the store has no run {}", run_id_text(row.id)))?,
+        )
+    } else {
+        None
+    };
+    let mut others = Vec::new();
+    let run = state.runs.get(&row.id).ok_or_else(lost)?;
+    let first = asked(pass, run, effects, &mut others);
+    // The writes that the caller's transition recorded already.
+    let recorded: Vec<OutboxWrite> = store
+        .pending_writes(row.id)
+        .map_err(stored)?
+        .into_iter()
+        .map(|pending| OutboxWrite {
+            id: pending.id,
+            write: pending.write,
+        })
+        .collect();
+    let unrecorded: Vec<OutboxWrite> = first
+        .into_iter()
+        .filter(|write| !recorded.contains(write))
+        .collect();
+    if !unrecorded.is_empty() {
+        let detail = json!({
+            "writes": unrecorded
+                .iter()
+                .map(|write| json!({ "effect": write.id.seq, "write": write.write.name() }))
+                .collect::<Vec<_>>(),
+        });
+        store
             .commit(
-                Transition::event(NewEvent {
-                    run: row.id,
-                    at: self.clock.now(),
-                    kind: kind.to_owned(),
-                    detail: detail.to_string(),
-                })
-                .with_run(RunWrite::Update(row.clone())),
+                Transition::event(event(row.id, clock, "writes_recorded", &detail))
+                    .with_run(RunWrite::Update(held.as_ref().unwrap_or(row).clone()))
+                    .with_writes(unrecorded),
             )
-            .map_err(|error| error.to_string())
+            .map_err(stored)?;
+    }
+    let mut stop = None;
+    let mut entries = Vec::new();
+    while let Some(pending) = store
+        .pending_writes(row.id)
+        .map_err(stored)?
+        .into_iter()
+        .next()
+    {
+        let run = state.runs.get(&row.id).cloned().ok_or_else(lost)?;
+        let written = maker
+            .make(row, &run, &pending.write, (stop.as_ref(), &entries))
+            .await?;
+        let (next, more) = engine::step(
+            state,
+            Event::WriteCompleted {
+                effect: pending.id,
+                outcome: written.outcome,
+            },
+        );
+        state = next;
+        if matches!(pending.write, Write::CreateBranch { .. })
+            && written.outcome == WriteOutcome::Succeeded
+        {
+            // The row records the work branch once the run holds its ref,
+            // so that a cancel of the run is known to leave it (8.2).
+            row.branch = Some(work_branch(row.issue.number));
+        }
+        let run = state.runs.get(&row.id).ok_or_else(lost)?;
+        row.stage = run.stage;
+        row.status = run.status;
+        row.engine = factory_store::EngineRun::of(run);
+        row.attempt = run.attempt;
+        row.rounds = run.rounds;
+        let writes = asked(pass, run, more, &mut others);
+        let entry = Entry {
+            effect: pending.id,
+            write: pending.write,
+            outcome: written.outcome,
+            detail: written.detail,
+        };
+        let completion = store
+            .complete(
+                entry.effect,
+                Transition::event(event(row.id, clock, "write_completed", &entry.json()))
+                    .with_run(RunWrite::Update(held.as_ref().unwrap_or(row).clone()))
+                    .with_writes(writes),
+            )
+            .map_err(stored)?;
+        if completion == Completion::AlreadyDone {
+            return Err(format!(
+                "the write {} of run {} was completed by another process",
+                entry.effect.seq,
+                run_id_text(row.id)
+            ));
+        }
+        // Each result is committed before the next write is made: after
+        // the last of `ready` the row is at `human_review`, and its status
+        // comment follows (GH-4). The result of a write that ends a stage
+        // execution has a failpoint of its own (19.4).
+        let end = if held.is_some() { "at-end-" } else { "" };
+        failpoint::hit(&format!("committed-{end}{}", entry.write.name()));
+        if stop.is_none() {
+            stop = written.stop;
+        }
+        entries.push(entry);
+    }
+    Ok(Made {
+        state,
+        stop,
+        written: entries,
+        others,
+    })
+}
+
+/// The writes among `effects` that the pass makes for the run whose engine
+/// is `run`, in their order, each with its effect id. Every other effect
+/// joins `others`, and so does the first write that the pass does not
+/// make, with every effect after it (ORCH-8).
+fn asked(
+    pass: &Pass<'_>,
+    run: &engine::Run,
+    effects: impl IntoIterator<Item = Effect>,
+    others: &mut Vec<Effect>,
+) -> Vec<OutboxWrite> {
+    let mut writes = Vec::new();
+    let mut effects = effects.into_iter();
+    while let Some(effect) = effects.next() {
+        match effect {
+            Effect::Write { id, write } if pass.makes.is_none_or(|makes| makes(run, &write)) => {
+                writes.push(OutboxWrite { id, write });
+            }
+            Effect::Write { .. } => {
+                others.push(effect);
+                others.extend(effects);
+                break;
+            }
+            other => others.push(other),
+        }
+    }
+    writes
+}
+
+/// The writes among `effects`, each with its effect id, in their order: what
+/// a transition that asks for them records in the outbox (ORCH-3).
+pub(super) fn outbox_writes(effects: &[Effect]) -> Vec<OutboxWrite> {
+    effects
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Write { id, write } => Some(OutboxWrite {
+                id: *id,
+                write: write.clone(),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The event of `kind` with `detail` of the run `run`, at the time of
+/// `clock`.
+fn event(run: RunId, clock: &dyn Clock, kind: &str, detail: &Value) -> NewEvent {
+    NewEvent {
+        run,
+        at: clock.now(),
+        kind: kind.to_owned(),
+        detail: detail.to_string(),
     }
 }
 
@@ -386,6 +615,9 @@ pub(super) fn scope(run: RunId, stage: Stage, write: &Write) -> Scope {
     };
     Scope::of(run, priority)
 }
+
+#[cfg(test)]
+mod recovery;
 
 #[cfg(test)]
 mod tests {

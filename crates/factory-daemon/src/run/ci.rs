@@ -222,7 +222,8 @@ async fn concluded(
                     kind: "checks_concluded".to_owned(),
                     detail: detail.to_string(),
                 })
-                .with_run(RunWrite::Update(row.clone())),
+                .with_run(RunWrite::Update(row.clone()))
+                .with_writes(super::execute::outbox_writes(&effects)),
             )
             .map_err(|error| error.to_string())?;
         failpoint::hit("checks-concluded");

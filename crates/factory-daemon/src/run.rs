@@ -2828,8 +2828,13 @@ pub(crate) async fn claim(
         })
         .to_string(),
     };
+    // ORCH-3: the writes that the claim asks for are recorded with it.
     store
-        .commit(Transition::event(event).with_run(RunWrite::Insert(row.clone())))
+        .commit(
+            Transition::event(event)
+                .with_run(RunWrite::Insert(row.clone()))
+                .with_writes(execute::outbox_writes(&writes)),
+        )
         .map_err(stored)?;
     // Steps 3 to 5.
     complete(&executor, false, row, state, writes).await
@@ -2866,9 +2871,9 @@ fn engine_config() -> EngineConfig {
 
 /// The engine's run of a row whose recorded stage is `claim`: what the
 /// claim holds, and nothing of a later stage, which such a row has none of.
-/// The sequence numbers start again at 0: through M1 an effect id lives
-/// within one `sf run` (ORCH-7), and a run in `claim` has no activity whose
-/// id a number could repeat.
+/// The sequence numbers start again at 0: an effect id lives within one
+/// advance (ORCH-3), and a run in `claim` has no activity whose id a number
+/// could repeat.
 fn claiming(row: &RunRow) -> engine::Run {
     engine_run(row, 0)
 }

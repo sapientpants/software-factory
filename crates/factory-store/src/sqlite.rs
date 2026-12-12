@@ -360,13 +360,23 @@ fn record_write(
     write: &OutboxWrite,
 ) -> Result<(), StoreError> {
     same_run(event.run, write.id.run)?;
-    let recorded: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM outbox WHERE run_id = ?1 AND seq = ?2)",
-        codec::effect(write.id),
-        |row| row.get(0),
-    )?;
-    if recorded {
-        return Err(StoreError::WriteRecorded(write.id));
+    let state: Option<String> = tx
+        .query_row(
+            "SELECT state FROM outbox WHERE run_id = ?1 AND seq = ?2",
+            codec::effect(write.id),
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(state) = state {
+        if !codec::read_write_done(&state)? {
+            return Err(StoreError::WriteRecorded(write.id));
+        }
+        // A done write whose id a later advance takes again: the new write
+        // takes its place at the end of the order (ORCH-3, ORCH-8).
+        tx.execute(
+            "DELETE FROM outbox WHERE run_id = ?1 AND seq = ?2",
+            codec::effect(write.id),
+        )?;
     }
     tx.execute(
         "INSERT INTO outbox (run_id, seq, repo_id, write, recorded_at, state)

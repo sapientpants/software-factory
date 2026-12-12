@@ -218,6 +218,7 @@ async fn the_issues_are_listed_by_state_and_by_label_the_newest_first() {
                 { "name": "priority:p1", "color": "ededed", "default": false, "description": null },
             ],
             "created_at": opened,
+            "updated_at": opened,
         })
     );
     assert_eq!(numbers(&listed("?state=open").await), [both, ready, plain]);
@@ -238,6 +239,126 @@ async fn the_issues_are_listed_by_state_and_by_label_the_newest_first() {
     assert_eq!(
         numbers(&listed("?state=all&labels=state:ready").await),
         [closed, both, ready]
+    );
+}
+
+/// GH-18: with `sort=updated` the issues come the latest change first, and
+/// with `since` only those whose `updated_at` is at or after it are listed,
+/// a closed one among them under `state=all`. A label, a comment and a close
+/// move `updated_at`; a change that changes nothing does not, and a change
+/// made at a time behind the fake's moves it no further than that time.
+/// Every answer carries the fake's clock in `Date`.
+#[tokio::test]
+async fn the_issues_that_changed_since_a_time_are_listed_the_latest_change_first() {
+    let world = world().await;
+    let start = world.fake.now();
+    let second = |seconds: u64| start + Duration::from_secs(seconds);
+    let first = world.open();
+    let middle = world.open();
+    let last = world.open();
+    world.fake.advance(Duration::from_secs(10));
+    world.change(first, Change::Label("state:ready"));
+    world.fake.advance(Duration::from_secs(10));
+    world.change(last, Change::Comment("A comment."));
+    world.change(middle, Change::Unlabel("bug"));
+    world.fake.advance(Duration::from_secs(10));
+    world.change(middle, Change::Close);
+    world.fake.change_issue_at(
+        SCRATCH,
+        last,
+        Some(&world.operator),
+        Change::Label("state:triage"),
+        second(5),
+    );
+    let listed = |query: String| {
+        let world = &world;
+        async move { world.get(&format!("/repos/{SCRATCH}/issues{query}")).await }
+    };
+    let changes = |answer: &Value| {
+        answer
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|issue| {
+                (
+                    issue["number"].as_u64().unwrap(),
+                    issue["updated_at"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let all = listed("?state=all&sort=updated".to_owned()).await;
+    assert_eq!(
+        changes(&body(&all)),
+        [
+            (middle, iso(second(30))),
+            (last, iso(second(20))),
+            (first, iso(second(10))),
+        ]
+    );
+    let since = listed(format!("?state=all&sort=updated&since={}", iso(second(20)))).await;
+    assert_eq!(
+        changes(&body(&since)),
+        [(middle, iso(second(30))), (last, iso(second(20)))]
+    );
+    let open = listed(format!("?sort=updated&since={}", iso(second(11)))).await;
+    assert_eq!(changes(&body(&open)), [(last, iso(second(20)))]);
+    assert_eq!(
+        world.fake.issue_labels(SCRATCH, last),
+        ["state:triage".to_owned()]
+    );
+}
+
+/// The `Date` of an answer, in the form of RFC 9110, with the day of the
+/// week; and the delete of the oldest comment moves `updated_at` where
+/// there is one to delete, and not where there is none.
+#[tokio::test]
+async fn an_answer_is_dated_and_a_delete_of_a_comment_moves_the_time_of_a_change() {
+    use factory_testkit::fake_github::http_date;
+    let at = |seconds: u64| std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+    assert_eq!(
+        http_date(at(1_797_088_924)),
+        "Sat, 12 Dec 2026 15:22:04 GMT"
+    );
+    assert_eq!(http_date(at(0)), "Thu, 01 Jan 1970 00:00:00 GMT");
+    assert_eq!(
+        http_date(at(1_709_164_800)),
+        "Thu, 29 Feb 2024 00:00:00 GMT"
+    );
+
+    let world = world().await;
+    let start = world.fake.now();
+    let bare = world.open();
+    let commented = world.open();
+    world.change(commented, Change::Comment("A comment."));
+    world.fake.advance(Duration::from_secs(10));
+    world.change(bare, Change::DeleteOldestComment);
+    world.change(commented, Change::DeleteOldestComment);
+    let answer = world
+        .get(&format!("/repos/{SCRATCH}/issues?sort=updated"))
+        .await;
+    assert_eq!(
+        answer.headers.get("date").unwrap(),
+        &http_date(world.fake.now())
+    );
+    let times: Vec<(u64, String)> = body(&answer)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|issue| {
+            (
+                issue["number"].as_u64().unwrap(),
+                issue["updated_at"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        times,
+        [
+            (commented, iso(start + Duration::from_secs(10))),
+            (bare, iso(start)),
+        ]
     );
 }
 

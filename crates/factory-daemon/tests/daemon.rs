@@ -306,6 +306,16 @@ impl World {
             .count()
     }
 
+    /// How many polls of GH-18 the daemon sent.
+    fn polls(&self) -> usize {
+        let path = format!("/repos/{SCRATCH}/issues?state=all&sort=updated&since=");
+        self.fake
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "GET" && request.path.starts_with(&path))
+            .count()
+    }
+
     /// The daemon on this world with `sandbox`, the gateway's timer
     /// `timer` and `log`, until `shutdown` is cancelled.
     async fn daemon(
@@ -597,7 +607,8 @@ async fn a_closed_issue_and_triage_cancel_their_runs_with_no_command() {
 /// SEC-7, 8.3: at a level below `hardened` the daemon says so once, claims
 /// no issue that carries `state:ready` and starts no stage execution of a
 /// run at `implement`; the reconcile goes on and cancels a run whose issue
-/// was closed.
+/// was closed. The run at `implement`, whose issue the polls do not list,
+/// is read by the resync of the first tick alone (GH-18).
 #[tokio::test]
 async fn below_hardened_nothing_is_dispatched_and_the_reconcile_goes_on() {
     within(async {
@@ -611,18 +622,20 @@ async fn below_hardened_nothing_is_dispatched_and_the_reconcile_goes_on() {
             .open_issue(SCRATCH, Some(&world.operator), "Approved", BODY);
         world.change(approved, Change::Label("state:ready"));
         let written = world.writes();
+        let reads = world.reads(number);
         let log = Log::default();
 
         let (ended, ()) = world
             .beside(&log, async |_| {
                 until("the cancel", || !log.holding("cancelled").is_empty()).await;
                 // A few more ticks, which dispatch nothing.
-                let reads = world.reads(number);
-                until("more ticks", || world.reads(number) > reads + 2).await;
+                let polls = world.polls();
+                until("more ticks", || world.polls() > polls + 2).await;
             })
             .await;
 
         assert_eq!(ended, Ended::ShutDown);
+        assert_eq!(world.reads(number), reads + 1, "{:#?}", log.lines());
         let refusals = log.holding("SEC-7");
         assert_eq!(refusals.len(), 1, "{:#?}", log.lines());
         assert!(
@@ -659,13 +672,17 @@ async fn below_hardened_nothing_is_dispatched_and_the_reconcile_goes_on() {
             .cloned()
             .collect();
         assert!(issue_writes.is_empty(), "{issue_writes:?}");
+        // The polls list it, and nothing reads it for a claim.
         assert!(
-            world
-                .fake
-                .requests()
-                .iter()
-                .all(|request| !request.path.contains("/issues?")),
-            "no issue was listed for a dispatch"
+            world.fake.requests().iter().all(|request| {
+                request.path != "/graphql"
+                    || request
+                        .body
+                        .as_ref()
+                        .and_then(|body| body.pointer("/variables/number"))
+                        != Some(&json!(approved))
+            }),
+            "the approved issue was read for a claim"
         );
     })
     .await;
@@ -736,14 +753,18 @@ async fn at_none_with_the_claude_agent_nothing_is_dispatched() {
     .await;
 }
 
-/// ORCH-9: a read that fails leaves the run as it was and writes nothing;
-/// the next tick reads again and answers what it finds.
+/// ORCH-9, GH-18: a read that fails leaves the run as it was and writes
+/// nothing; the next tick reads again and answers what it finds, also where
+/// the poll no longer lists the issue.
 #[tokio::test]
 async fn a_read_that_fails_writes_nothing_and_the_next_tick_reads_again() {
     within(async {
         let world = World::new("read");
         let (number, row) = world.claimed("Title", &mut Rising(0)).await;
         world.change(number, Change::Label("state:triage"));
+        // The change is final, and behind the watermark of the first tick.
+        world.fake.advance(Duration::from_secs(2));
+        world.timer.advance(Duration::from_secs(2));
         let written = world.writes();
         world.fake.refuse_once(
             "GET",
@@ -888,6 +909,123 @@ async fn a_run_at_claim_is_logged_once_and_not_read() {
 
 /// The variable that has this test binary run [`daemon::main`].
 const MAIN: &str = "SF_TEST_DAEMON_MAIN";
+
+/// Every request that the daemon sent after the first `from`.
+fn sent_after(world: &World, from: usize) -> Vec<String> {
+    world.fake.requests()[from..]
+        .iter()
+        .map(|request| format!("{} {}", request.method, request.path))
+        .collect()
+}
+
+/// GH-18, GH-19: the first tick resyncs, and reads every run. Once a second
+/// has passed, so that what the claim wrote is final, `fake-github` receives
+/// the poll and nothing else across the ticks on which nothing changed: no
+/// issue, no run and no token is read. Each poll asks `since` the `Date` of
+/// the last answer, set back by a second.
+#[tokio::test]
+async fn across_ticks_on_which_nothing_changed_only_the_poll_is_sent() {
+    within(async {
+        let world = World::new("quiet");
+        let (number, _) = world.claimed("Waits at implement", &mut Rising(0)).await;
+        world
+            .fake
+            .open_issue(SCRATCH, Some(&world.operator), "Not approved", BODY);
+        let log = Log::default();
+
+        let (ended, ()) = world
+            .beside(&log, async |_| {
+                until("the resync", || !log.holding("is resynced").is_empty()).await;
+                // A second passes: what the claim wrote is final.
+                world.fake.advance(Duration::from_secs(1));
+                world.timer.advance(Duration::from_secs(1));
+                let polls = world.polls();
+                until("three polls", || world.polls() >= polls + 3).await;
+                let from = world.fake.requests().len();
+                let reads = world.reads(number);
+                let polls = world.polls();
+                until("three more polls", || world.polls() >= polls + 3).await;
+                assert_eq!(world.reads(number), reads);
+                let since = format!(
+                    "since={}",
+                    factory_testkit::fake_github::iso(world.fake.now() - daemon::SETBACK)
+                );
+                let sent = sent_after(&world, from);
+                assert!(!sent.is_empty());
+                for request in &sent {
+                    assert!(
+                        request.starts_with(&format!(
+                            "GET /repos/{SCRATCH}/issues?state=all&sort=updated&{since}&"
+                        )),
+                        "{sent:#?}"
+                    );
+                }
+            })
+            .await;
+
+        assert_eq!(ended, Ended::ShutDown);
+        let resynced = log.holding("is resynced");
+        assert_eq!(resynced.len(), 1, "{:#?}", log.lines());
+        assert!(
+            resynced[0].contains("2 open issues, of which 0 carry `state:ready`"),
+            "{resynced:?}"
+        );
+    })
+    .await;
+}
+
+/// GH-19: a change that the poll does not list, made in `fake-github`
+/// behind the watermark, is found by the next resync, an hour by the
+/// daemon's clock after the last: `state:triage` on the issue of a run then
+/// cancels it, which no poll before did.
+#[tokio::test]
+async fn a_change_behind_the_watermark_is_found_by_the_next_resync() {
+    within(async {
+        let world = World::new("resync");
+        let (number, row) = world.claimed("Triaged unseen", &mut Rising(0)).await;
+        let log = Log::default();
+
+        let (ended, ()) = world
+            .beside(&log, async |_| {
+                until("the resync", || !log.holding("is resynced").is_empty()).await;
+                world.fake.advance(Duration::from_secs(5));
+                world.timer.advance(Duration::from_secs(5));
+                let polls = world.polls();
+                until("two polls", || world.polls() >= polls + 2).await;
+                let behind = world.fake.now() - Duration::from_secs(3);
+                world.fake.change_issue_at(
+                    SCRATCH,
+                    number,
+                    Some(&world.operator),
+                    Change::Label("state:triage"),
+                    behind,
+                );
+                let polls = world.polls();
+                until("three polls", || world.polls() >= polls + 3).await;
+                assert!(log.holding("cancelled").is_empty(), "{:#?}", log.lines());
+
+                world.fake.advance(daemon::RESYNC);
+                world.timer.advance(daemon::RESYNC);
+                until("the cancel", || !log.holding("cancelled").is_empty()).await;
+            })
+            .await;
+
+        assert_eq!(ended, Ended::ShutDown);
+        assert_eq!(log.holding("is resynced").len(), 2, "{:#?}", log.lines());
+        let lines = log.lines();
+        let second = lines
+            .iter()
+            .rposition(|line| line.contains("is resynced"))
+            .unwrap();
+        let cancelled = lines
+            .iter()
+            .position(|line| line.contains("cancelled"))
+            .unwrap();
+        assert!(second < cancelled, "{lines:#?}");
+        assert_eq!(world.row(row.id).status, RunStatus::Cancelled);
+    })
+    .await;
+}
 
 /// `sf daemon` exits with a failure where it cannot read the operator
 /// configuration: the test binary runs [`daemon::main`] again as a process

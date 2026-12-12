@@ -144,6 +144,9 @@ pub(super) struct Issue {
     /// The `state_reason` of a close that named one.
     state_reason: Option<String>,
     created: SystemTime,
+    /// When it last changed: its creation, or the latest change that
+    /// changed something, as GitHub's `updated_at` moves.
+    updated: SystemTime,
     author: Option<Actor>,
     title: String,
     body: String,
@@ -161,6 +164,7 @@ impl Issue {
             open: true,
             state_reason: None,
             created,
+            updated: created,
             author,
             title: title.to_owned(),
             body: body.to_owned(),
@@ -180,6 +184,8 @@ impl Issue {
         change: Change<'_>,
     ) {
         let carries = |label: &str| self.labels.iter().any(|name| name == label);
+        // Whether the change changes something, which moves `updated_at`.
+        let mut changes = true;
         let event = match change {
             Change::Body(body) if body != self.body => {
                 body.clone_into(&mut self.body);
@@ -221,6 +227,7 @@ impl Issue {
                 None
             }
             Change::DeleteOldestComment => {
+                changes = !self.comments.is_empty();
                 self.comments.drain(..self.comments.len().min(1));
                 None
             }
@@ -233,8 +240,14 @@ impl Issue {
                 self.state_reason = Some(reason.to_owned());
                 None
             }
-            Change::Body(_) | Change::Title(_) | Change::Label(_) | Change::Unlabel(_) => None,
+            Change::Body(_) | Change::Title(_) | Change::Label(_) | Change::Unlabel(_) => {
+                changes = false;
+                None
+            }
         };
+        if changes {
+            self.updated = self.updated.max(at);
+        }
         if let Some((kind, label)) = event {
             self.events.push(Event {
                 id: id(),
@@ -255,6 +268,7 @@ impl Issue {
         author: Actor,
         body: &str,
     ) -> &Comment {
+        self.updated = self.updated.max(at);
         self.comments.push(Comment {
             id,
             at,
@@ -269,6 +283,11 @@ impl Issue {
     /// When it was opened.
     pub(super) fn created(&self) -> SystemTime {
         self.created
+    }
+
+    /// When it last changed.
+    pub(super) fn updated(&self) -> SystemTime {
+        self.updated
     }
 
     /// Whether it is open.

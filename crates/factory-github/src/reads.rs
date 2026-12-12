@@ -3,19 +3,21 @@
 //! on the default branch, for the enforcement mode (4.1), the
 //! permission of an account (SEC-1), the bot account of the App (SEC-2), and
 //! for the writes of the claim the head of a branch by its exact name and the
-//! labels of an issue (8.2); and the open issues that carry a label, which
-//! the daemon dispatches from (8.3).
+//! labels of an issue (8.2); and the issues that the daemon reads its work
+//! from: those changed since a watermark (GH-18) and every open one (GH-19).
+
+use std::time::SystemTime;
 
 use factory_core::config::RequiredCheck;
 use factory_core::enforcement::{self, Detection, Rule};
 use factory_core::engine::Sha;
 use factory_core::readiness::{Account, Authority, Timestamp};
 use http::StatusCode;
-use http::header::LINK;
+use http::header::{DATE, LINK};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use crate::app::{App, Repository};
+use crate::app::{App, Repository, http_date, iso};
 use crate::commit::escape;
 use crate::gateway::{Error, Request, Response};
 
@@ -41,14 +43,30 @@ pub struct BranchRule {
     pub parameters: serde_json::Value,
 }
 
-/// An open issue as the list of a repository's issues gives it (8.3).
+/// An issue as the list of a repository's issues gives it (GH-18, GH-19).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedIssue {
     pub number: u64,
+    /// Whether it is open.
+    pub open: bool,
     /// When it was opened.
     pub created_at: Timestamp,
+    /// When it last changed, as GitHub's list compares it with `since`.
+    pub updated_at: Timestamp,
     /// The names of the labels that it carries.
     pub labels: Vec<String>,
+}
+
+/// A list of a repository's issues, and the time at which GitHub answered
+/// its first page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    /// The issues, in GitHub's order. A pull request, which GitHub lists
+    /// among them, is left out.
+    pub issues: Vec<ListedIssue>,
+    /// The `Date` of the answer to the first page, GitHub's clock to the
+    /// second; `None` where it gave none that reads as a date.
+    pub date: Option<SystemTime>,
 }
 
 /// An account as REST gives it.
@@ -245,20 +263,41 @@ impl App {
         Ok(labels.into_iter().map(|label| label.name).collect())
     }
 
-    /// The open issues of `repository` that carry `label`, read to the last
-    /// page, which the daemon dispatches from (8.3): `GET
-    /// /repos/{o}/{r}/issues` with `state=open` and `labels`. GitHub lists a
-    /// pull request among the issues, with a `pull_request` key, and such an
-    /// entry is left out. The order is GitHub's: the caller sorts (5.3).
+    /// The issues of `repository` that changed since `since`, of every
+    /// state, read to the last page: the poll of GH-18, `GET
+    /// /repos/{o}/{r}/issues` with `state=all`, `sort=updated` and `since`,
+    /// sent without the ETag that GH-14 has a read send from M2 (22). GitHub's order is the newest change
+    /// first, so that an issue that changes during the read moves onto a
+    /// page that was read already and pushes none off one that is not.
     ///
     /// # Errors
     ///
     /// As [`App::token`].
-    pub async fn open_issues_labelled(
+    pub async fn issues_changed_since(
         &self,
         repository: &Repository,
-        label: &str,
-    ) -> Result<Vec<ListedIssue>, Error> {
+        since: SystemTime,
+    ) -> Result<Listing, Error> {
+        self.issues(
+            repository,
+            &format!("issues?state=all&sort=updated&since={}", iso(since)),
+        )
+        .await
+    }
+
+    /// Every open issue of `repository`, read to the last page: the read of
+    /// the resync of GH-19, `GET /repos/{o}/{r}/issues` with `state=open`.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::token`].
+    pub async fn open_issues(&self, repository: &Repository) -> Result<Listing, Error> {
+        self.issues(repository, "issues?state=open").await
+    }
+
+    /// The list of issues at `path` of `repository`, with the pull requests
+    /// left out.
+    async fn issues(&self, repository: &Repository, path: &str) -> Result<Listing, Error> {
         #[derive(Deserialize)]
         struct Label {
             name: String,
@@ -266,25 +305,25 @@ impl App {
         #[derive(Deserialize)]
         struct Listed {
             number: u64,
+            state: String,
             created_at: Timestamp,
+            updated_at: Timestamp,
             labels: Vec<Label>,
             pull_request: Option<serde_json::Value>,
         }
-        let listed: Vec<Listed> = self
-            .list(
-                repository,
-                &format!("issues?state=open&labels={}", escape(label)),
-            )
-            .await?;
-        Ok(listed
+        let (listed, date) = self.list_dated::<Listed>(repository, path).await?;
+        let issues = listed
             .into_iter()
             .filter(|issue| issue.pull_request.is_none())
             .map(|issue| ListedIssue {
                 number: issue.number,
+                open: issue.state == "open",
                 created_at: issue.created_at,
+                updated_at: issue.updated_at,
                 labels: issue.labels.into_iter().map(|label| label.name).collect(),
             })
-            .collect())
+            .collect();
+        Ok(Listing { issues, date })
     }
 
     /// Sends a `GET` of `path` with a token of `repository`.
@@ -304,7 +343,17 @@ impl App {
         repository: &Repository,
         path: &str,
     ) -> Result<Vec<T>, Error> {
+        Ok(self.list_dated(repository, path).await?.0)
+    }
+
+    /// As [`App::list`], with the `Date` of the answer to the first page.
+    async fn list_dated<T: DeserializeOwned>(
+        &self,
+        repository: &Repository,
+        path: &str,
+    ) -> Result<(Vec<T>, Option<SystemTime>), Error> {
         let mut list = Vec::new();
+        let mut date = None;
         for page in 1_u32.. {
             let joint = if path.contains('?') { '&' } else { '?' };
             let path = format!(
@@ -312,6 +361,13 @@ impl App {
                 repository.path()
             );
             let response = self.get(repository, path).await?;
+            if page == 1 {
+                date = response
+                    .headers
+                    .get(DATE)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(http_date);
+            }
             list.extend(response.json::<Vec<T>>()?);
             let last = response
                 .headers
@@ -322,6 +378,6 @@ impl App {
                 break;
             }
         }
-        Ok(list)
+        Ok((list, date))
     }
 }

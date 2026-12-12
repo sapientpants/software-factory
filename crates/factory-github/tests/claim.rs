@@ -186,45 +186,128 @@ async fn a_list_of_one_full_page_is_one_request() {
     assert_eq!(world.sent("/labels").len(), 1);
 }
 
-/// 8.3: the open issues that carry `state:ready`, of every page, with their
-/// labels and the time each was opened; a closed issue and one without the
-/// label are not listed.
+/// GH-19: every open issue, of every page, with its labels, the time it
+/// was opened and the time it last changed, and the `Date` of the answer;
+/// a closed issue is not listed.
 #[tokio::test]
-async fn the_open_issues_that_carry_a_label_are_listed_to_the_last_page() {
+async fn every_open_issue_is_listed_to_the_last_page_with_the_date_of_the_answer() {
     let world = world();
-    let mut ready = Vec::new();
+    let mut open = Vec::new();
     for at in 0..101 {
         let number = world.issue();
-        world.approve(number);
         if at == 3 {
             world.change(number, &world.operator, Change::Label("priority:p1"));
         }
-        ready.push(number);
+        open.push(number);
     }
-    let unlabelled = world.issue();
     let closed = world.issue();
-    world.approve(closed);
     world.change(closed, &world.operator, Change::CloseAs("completed"));
 
-    let listed = world
+    let listing = world.app.open_issues(&scratch()).await.unwrap();
+
+    let mut numbers: Vec<u64> = listing.issues.iter().map(|issue| issue.number).collect();
+    numbers.sort_unstable();
+    assert_eq!(numbers, open);
+    assert!(listing.issues.iter().all(|issue| issue.open));
+    let fourth = listing
+        .issues
+        .iter()
+        .find(|issue| issue.number == open[3])
+        .unwrap();
+    assert_eq!(fourth.labels, ["priority:p1"]);
+    assert!(fourth.updated_at > fourth.created_at, "{fourth:?}");
+    assert_eq!(listing.date, Some(world.fake.now()));
+    let sent = world.sent("/issues");
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].path.contains("state=open"), "{sent:?}");
+}
+
+/// GH-18: the poll asks for every state, by the latest change, since the
+/// time it is given, to the whole second; it lists a closed issue, and
+/// leaves out one that has not changed since.
+#[tokio::test]
+async fn the_issues_that_changed_since_a_time_are_listed_with_the_parameters_of_gh_18() {
+    let world = world();
+    let quiet = world.issue();
+    world.tick();
+    let since = world.fake.now() + Duration::from_millis(400);
+    let labelled = world.issue();
+    world.change(labelled, &world.operator, Change::Label("state:ready"));
+    let closed = world.issue();
+    world.change(closed, &world.operator, Change::Close);
+
+    let listing = world
         .app
-        .open_issues_labelled(&scratch(), labels::READY)
+        .issues_changed_since(&scratch(), since)
         .await
         .unwrap();
 
-    let mut numbers: Vec<u64> = listed.iter().map(|issue| issue.number).collect();
-    numbers.sort_unstable();
-    assert_eq!(numbers, ready);
-    assert!(!numbers.contains(&unlabelled));
-    let fourth = listed
+    let listed: Vec<(u64, bool)> = listing
+        .issues
         .iter()
-        .find(|issue| issue.number == ready[3])
-        .unwrap();
-    assert_eq!(fourth.labels, ["state:ready", "priority:p1"]);
-    assert_eq!(world.sent("/issues").len(), 2);
-    let first = &listed[listed.len() - 1];
-    assert_eq!(first.number, ready[0]);
-    assert!(first.created_at.as_str().ends_with('Z'), "{first:?}");
+        .map(|issue| (issue.number, issue.open))
+        .collect();
+    assert_eq!(listed, [(closed, false), (labelled, true)]);
+    assert!(!listed.iter().any(|(number, _)| *number == quiet));
+    assert_eq!(listing.date, Some(world.fake.now()));
+    let sent = world.sent("/issues");
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0].path.contains(&format!(
+            "issues?state=all&sort=updated&since={}&",
+            factory_testkit::fake_github::iso(since)
+        )),
+        "{sent:?}"
+    );
+}
+
+/// The forms of a time: GitHub's, which `iso` writes and `timestamp` reads
+/// back, and the HTTP date of `Date`, which `http_date` reads; a text of
+/// neither form is no time.
+#[test]
+fn a_time_is_written_and_read_in_the_forms_that_github_gives() {
+    use factory_github::app::{http_date, iso, timestamp};
+    let time = timestamp("2026-12-12T15:22:04Z").unwrap();
+    assert_eq!(
+        iso(time + Duration::from_millis(999)),
+        "2026-12-12T15:22:04Z"
+    );
+    assert_eq!(http_date("Sat, 12 Dec 2026 15:22:04 GMT"), Some(time));
+    assert_eq!(
+        http_date("Thu, 29 Feb 2024 00:00:00 GMT")
+            .map(iso)
+            .as_deref(),
+        Some("2024-02-29T00:00:00Z")
+    );
+    // Each side of the turns of `civil_from_days`: a month, a year, a leap
+    // day, a century and an era.
+    for text in [
+        "1970-01-01T00:00:00Z",
+        "1999-12-31T23:59:59Z",
+        "2000-01-01T00:00:00Z",
+        "2000-02-29T12:00:00Z",
+        "2000-03-01T00:00:00Z",
+        "2026-01-31T08:00:00Z",
+        "2026-02-01T00:00:00Z",
+        "2026-10-31T00:00:00Z",
+        "2026-11-01T00:00:00Z",
+        "2100-02-28T00:00:00Z",
+        "2100-03-01T00:00:00Z",
+        "2399-12-31T23:59:59Z",
+        "2400-02-29T00:00:00Z",
+    ] {
+        assert_eq!(iso(timestamp(text).unwrap()), text);
+    }
+    for text in [
+        "Sat, 12 Dec 2026 15:22:04 UTC",
+        "Sat, 12 Dek 2026 15:22:04 GMT",
+        "Sat, 1 Dec 2026 15:22:04 GMT",
+        "Sat 12 Dec 2026 15:22:04 GMT",
+        "Sat, 12 Dec 2026 15:22:04 GMT extra",
+        "2026-12-12T15:22:04Z",
+    ] {
+        assert_eq!(http_date(text), None, "{text}");
+    }
 }
 
 #[tokio::test]
@@ -725,6 +808,52 @@ async fn read_of(issue: serde_json::Value) -> Result<IssueRead, Error> {
     App::new(APP, key, Arc::new(gateway), Scan::default())
         .read_issue(&scratch(), 1)
         .await
+}
+
+/// GH-18: a list whose first answer gives a `Date` that does not read as
+/// an HTTP date has none, and its issues are read all the same. (A server
+/// of `wiremock` gives a `Date` of its own where a test sets none.)
+#[tokio::test]
+async fn a_list_whose_date_does_not_read_has_none() {
+    for date in ["yesterday", "2026-12-12T15:22:04Z"] {
+        let server = MockServer::start().await;
+        let issue = json!({
+            "number": 7, "state": "open", "labels": [],
+            "created_at": "2026-12-12T15:22:04Z", "updated_at": "2026-12-12T15:22:04Z",
+        });
+        let list = ResponseTemplate::new(200)
+            .set_body_json(json!([issue]))
+            .insert_header("date", date);
+        let answers = [
+            (
+                "/repos/sapientpants/sf-scratch/installation",
+                json!({ "id": 1, "permissions": {} }),
+            ),
+            (
+                "/app/installations/1/access_tokens",
+                json!({ "token": "t", "expires_at": "2099-01-01T00:00:00Z" }),
+            ),
+        ];
+        for (at, answer) in answers {
+            Mock::given(path(at))
+                .respond_with(ResponseTemplate::new(200).set_body_json(answer))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(path("/repos/sapientpants/sf-scratch/issues"))
+            .respond_with(list)
+            .mount(&server)
+            .await;
+        let timer = Arc::new(FakeTimer::new(0.5));
+        let gateway = Gateway::new(&server.uri(), timer, Backoff::DEFAULT).unwrap();
+        let key = AppKey::from_pem(MadeUpKey::generate().private_pem.as_bytes()).unwrap();
+        let listing = App::new(APP, key, Arc::new(gateway), Scan::default())
+            .open_issues(&scratch())
+            .await
+            .unwrap();
+        assert_eq!(listing.date, None, "{date:?}");
+        assert_eq!(listing.issues.len(), 1);
+    }
 }
 
 #[tokio::test]

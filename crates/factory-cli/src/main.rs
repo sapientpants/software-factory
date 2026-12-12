@@ -63,6 +63,15 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Runs the daemon in the foreground until SIGINT or SIGTERM (CLI-3):
+    /// takes the store lock, reaps every activity that the store records as
+    /// live (8.4), and then every 30 s reads GitHub for each non-terminal
+    /// run of the store and answers what it finds as ORCH-9 says: a merged
+    /// pull request finishes the run, a closed issue or `state:triage`
+    /// cancels it, and a run that a row stops keeps its stage. It claims
+    /// nothing and starts no stage. Its log goes to stderr. It exits with 0
+    /// after a shutdown and with a failure where it cannot start.
+    Daemon,
     /// Sandbox instances outside any run (CLI-6).
     Sandbox {
         #[command(subcommand)]
@@ -179,6 +188,7 @@ fn main() -> ExitCode {
             json,
         }) => factory_daemon::contract::main(&model, &effort, json),
         Some(Command::Run { issue, json }) => factory_daemon::run::main(&issue, json),
+        Some(Command::Daemon) => factory_daemon::daemon::main(),
         Some(Command::Sandbox {
             command: SandboxCommand::Exec(exec),
         }) => {
@@ -297,6 +307,18 @@ mod tests {
             &["sf", "run"][..],
             &["sf", "run", "o/r#1", "o/r#2"],
             &["sf", "run", "o/r#1", "--", "true"],
+        ] {
+            assert!(parsed(refused).is_none(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn daemon_takes_no_argument() {
+        assert!(matches!(parsed(&["sf", "daemon"]), Some(Command::Daemon)));
+        for refused in [
+            &["sf", "daemon", "o/r#1"][..],
+            &["sf", "daemon", "--json"],
+            &["sf", "daemon", "--", "true"],
         ] {
             assert!(parsed(refused).is_none(), "{refused:?}");
         }

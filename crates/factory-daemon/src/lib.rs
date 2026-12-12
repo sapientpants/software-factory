@@ -3,6 +3,7 @@
 pub mod advisory;
 pub mod contract;
 pub mod credential;
+pub mod daemon;
 pub mod doctor;
 pub mod failpoint;
 pub mod host;

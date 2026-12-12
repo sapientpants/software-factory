@@ -1,0 +1,767 @@
+//! `sf daemon` against `fake-github` (CLI-3, 8.4, 7.7, ORCH-9, 19.3): the
+//! store lock that admits one process, the reap before the first tick, and
+//! on every tick the read of each non-terminal run with the answer that
+//! ORCH-9 gives what it found, a stop logged and written once, a cancel with
+//! nobody running a command, a read that fails and is made again, and the
+//! shutdown on SIGTERM during a tick. The finish of a run whose pull request
+//! is merged is in `run_implement`, which can bring a run to `human_review`.
+
+#![expect(
+    clippy::unwrap_used,
+    reason = "the helpers of the tests, which clippy does not see as test code (19.3)"
+)]
+
+use std::future::Future;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use factory_core::config::OperatorConfig;
+use factory_core::ecosystem::{Ecosystem as _, HostTriple, Rust};
+use factory_core::engine::{ActivityId, Clock, IdGen, RunId, RunStatus, Stage, Timestamp};
+use factory_core::labels::LABELS;
+use factory_daemon::daemon::{self, Ended};
+use factory_daemon::run::{self, Inputs, Outcome, Target};
+use factory_github::permissions::TABLE;
+use factory_github::timer::{SystemTimer, Timer};
+use factory_sandbox::{
+    BoxFuture, Sandbox, SandboxCaps, SandboxInstance, SandboxPolicy, SandboxRecord,
+};
+use factory_store::{
+    ActivityWrite, NewActivity, NewEvent, RunRow, SqliteStore, Store as _, StoreError, Transition,
+};
+use factory_testkit::app_key::MadeUpKey;
+use factory_testkit::fake_github::{Actor, Change, Entry, FakeGitHub, Refusal};
+use factory_testkit::timer::FakeTimer;
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+const APP: u64 = 5_926_866;
+const SCRATCH: &str = "sapientpants/sf-scratch";
+const HOST: HostTriple = HostTriple::X86_64UnknownLinuxGnu;
+const CLAIMED_AT: Timestamp = Timestamp(1_764_000_000_000);
+
+const POLICY: &str = "schema_version = 1\necosystem = \"rust\"\n\
+    [models]\nimplement = { id = \"claude-opus-5-5\", effort = \"medium\" }\n\
+    [verify]\ncommands = [\"make test\"]\n\
+    [tools]\nnextest = \"0.9.105\"\n";
+
+const TOOLCHAIN: &str = "[toolchain]\nchannel = \"1.100.0\"\n";
+
+const PRICE: &str = "[prices.\"claude-opus-5-5\"]\ninput = 4.0\noutput = 20.0\n\
+    cache_read = 0.2\ncache_write_5m = 5.0\ncache_write_1h = 8.0\n";
+
+const BODY: &str = "### Outcome\n\nIt works.\n\n### Acceptance criteria\n\n\
+    - AC-1 (test): WHEN x THE SYSTEM SHALL y.\n";
+
+/// A token value as long as the scan asks, and made up.
+const TOKEN: &str = "sk-made-up-token-value-0123456789abcdef";
+
+/// The interval of the tick in these tests.
+const INTERVAL: Duration = Duration::from_millis(10);
+
+/// The longest that a condition of a test is waited for.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+struct FixedClock;
+
+impl Clock for FixedClock {
+    fn now(&self) -> Timestamp {
+        CLAIMED_AT
+    }
+}
+
+/// Run ids that rise from the one given.
+struct Rising(u128);
+
+impl IdGen for Rising {
+    fn run_id(&mut self) -> RunId {
+        self.0 += 1;
+        RunId(self.0)
+    }
+}
+
+/// A backend whose reap destroys nothing and succeeds; no test of this file
+/// creates an instance of it.
+struct Reaps;
+
+impl Sandbox for Reaps {
+    fn capabilities(&self) -> SandboxCaps {
+        SandboxCaps::default()
+    }
+
+    fn create<'a>(
+        &'a self,
+        _run: RunId,
+        _policy: &'a SandboxPolicy,
+    ) -> BoxFuture<'a, Result<Box<dyn SandboxInstance>, factory_sandbox::Error>> {
+        panic!("the daemon of this build starts no stage execution")
+    }
+
+    fn reap<'a>(
+        &'a self,
+        _record: &'a SandboxRecord,
+    ) -> BoxFuture<'a, Result<(), factory_sandbox::Error>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// A scratch directory, `fake-github` with the scratch repository fit for
+/// the factory, and the operator.
+struct World {
+    dir: PathBuf,
+    fake: FakeGitHub,
+    timer: Arc<FakeTimer>,
+    operator: Actor,
+    key: PathBuf,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn executable(path: &Path) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn committed() -> Vec<(&'static str, Entry<'static>)> {
+    vec![
+        (".factory/policy.toml", Entry::File(POLICY.as_bytes())),
+        (Rust.toolchain_file(), Entry::File(TOOLCHAIN.as_bytes())),
+        ("src/lib.rs", Entry::File(b"")),
+    ]
+}
+
+/// The lines of a daemon's log.
+#[derive(Default)]
+struct Log(Mutex<Vec<String>>);
+
+impl Log {
+    fn push(&self, line: &str) {
+        self.0.lock().unwrap().push(line.to_owned());
+    }
+
+    fn lines(&self) -> Vec<String> {
+        self.0.lock().unwrap().clone()
+    }
+
+    /// The lines that hold `text`.
+    fn holding(&self, text: &str) -> Vec<String> {
+        self.lines()
+            .into_iter()
+            .filter(|line| line.contains(text))
+            .collect()
+    }
+}
+
+impl World {
+    fn new(test: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("sf-daemon-{}-{test}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = MadeUpKey::generate();
+        let file = dir.join("app-key.pem");
+        std::fs::write(&file, &key.private_pem).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let fake = FakeGitHub::start().unwrap();
+        let table: Vec<_> = TABLE
+            .iter()
+            .map(|(key, level)| (*key, level.as_str()))
+            .collect();
+        fake.add_app(APP, "sf-scratch-app", &key, &table);
+        fake.install(APP, &[SCRATCH], &table);
+        for label in LABELS {
+            fake.add_label(SCRATCH, label);
+        }
+        fake.commit(SCRATCH, &committed());
+        let operator = Actor::user("sapientpants", 305_936);
+        fake.set_role(SCRATCH, &operator, "admin");
+        Self {
+            dir,
+            fake,
+            timer: Arc::new(FakeTimer::new(0.5)),
+            operator,
+            key: file,
+        }
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.dir.join("data")
+    }
+
+    fn config(&self) -> OperatorConfig {
+        let toolchains = self.dir.join("toolchains");
+        let tools = self.dir.join("tools");
+        let directory = toolchains.join("1.100.0-x86_64-unknown-linux-gnu");
+        let lookup = Rust.toolchain(TOOLCHAIN.as_bytes(), HOST).unwrap();
+        for program in &lookup.programs {
+            executable(&directory.join(program));
+        }
+        std::fs::create_dir_all(directory.join("lib/rustlib")).unwrap();
+        std::fs::write(
+            directory.join("lib/rustlib/components"),
+            "rust-std-x86_64-unknown-linux-gnu\n",
+        )
+        .unwrap();
+        executable(&tools.join("nextest/0.9.105/bin/nextest"));
+        let token_file = self.dir.join("token");
+        std::fs::write(&token_file, format!("{TOKEN}\n")).unwrap();
+        std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let text = format!(
+            "schema_version = 1\ndata_dir = {:?}\ntools_dir = {tools:?}\n\
+             [credentials]\nsubscription_token_file = {token_file:?}\n\
+             [sandbox]\nlevel = \"process\"\n\
+             [github]\napp_id = {APP}\nprivate_key_file = {:?}\n\
+             [ecosystem.rust]\ntoolchains_dir = {toolchains:?}\n{PRICE}\
+             [[repository]]\nname = \"{SCRATCH}\"\n",
+            self.data_dir(),
+            self.key,
+        );
+        OperatorConfig::parse(text.as_bytes()).unwrap()
+    }
+
+    fn change(&self, number: u64, change: Change<'_>) {
+        self.fake.advance(Duration::from_secs(1));
+        self.timer.advance(Duration::from_secs(1));
+        self.fake
+            .change_issue(SCRATCH, number, Some(&self.operator), change);
+    }
+
+    /// `sf run` on the issue `number`, with run ids from `ids`.
+    async fn sf_run(&self, number: u64, ids: &mut dyn IdGen) -> run::Report {
+        let target = Target::parse(&format!("{SCRATCH}#{number}")).unwrap();
+        run::run(
+            &self.config(),
+            &target,
+            Inputs {
+                api: self.fake.url(),
+                timer: self.timer.clone(),
+                triple: Some(HOST),
+                clock: &FixedClock,
+                ids,
+                sessions: None,
+                shutdown: CancellationToken::new(),
+            },
+        )
+        .await
+    }
+
+    /// An issue of the operator's, approved and claimed by `sf run`, whose
+    /// run then stands at `implement`: its row.
+    async fn claimed(&self, title: &str, ids: &mut dyn IdGen) -> (u64, RunRow) {
+        let number = self
+            .fake
+            .open_issue(SCRATCH, Some(&self.operator), title, BODY);
+        self.change(number, Change::Label("state:ready"));
+        let report = self.sf_run(number, ids).await;
+        let Outcome::Claimed { run, .. } = report.outcome else {
+            panic!("{}", report.text());
+        };
+        let row = self.row(run);
+        assert_eq!(row.stage, Stage::Implement);
+        (number, row)
+    }
+
+    fn store(&self) -> SqliteStore {
+        SqliteStore::open(&self.data_dir()).unwrap()
+    }
+
+    fn row(&self, run: RunId) -> RunRow {
+        self.store().run(run).unwrap().unwrap()
+    }
+
+    /// Every request that writes to GitHub: neither a read, nor the mint of
+    /// a token, nor a GraphQL query.
+    fn writes(&self) -> Vec<String> {
+        self.fake
+            .requests()
+            .into_iter()
+            .filter(|request| {
+                request.method != "GET"
+                    && !request.path.ends_with("/access_tokens")
+                    && request.path != "/graphql"
+            })
+            .map(|request| format!("{} {}", request.method, request.path))
+            .collect()
+    }
+
+    /// How many times the head of the work branch of `number` was read:
+    /// once by each read of ORCH-9.
+    fn reads(&self, number: u64) -> usize {
+        let path = format!("/repos/{SCRATCH}/git/ref/heads/factory/issue-{number}");
+        self.fake
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "GET" && request.path == path)
+            .count()
+    }
+
+    /// The daemon on this world with `sandbox`, the gateway's timer
+    /// `timer` and `log`, until `shutdown` is cancelled.
+    async fn daemon(
+        &self,
+        sandbox: Result<&dyn Sandbox, &str>,
+        timer: Arc<dyn Timer>,
+        shutdown: CancellationToken,
+        log: &Log,
+    ) -> Ended {
+        let push = |line: &str| log.push(line);
+        daemon::daemon(
+            &self.config(),
+            daemon::Inputs {
+                api: self.fake.url(),
+                timer,
+                clock: &FixedClock,
+                sandbox,
+                interval: INTERVAL,
+                shutdown,
+                log: &push,
+            },
+        )
+        .await
+    }
+
+    /// The daemon on this world beside `test`, which is given the token that
+    /// shuts it down and cancels it when it is done: how the daemon ended,
+    /// and what `test` came to.
+    async fn beside<T>(
+        &self,
+        log: &Log,
+        test: impl AsyncFnOnce(CancellationToken) -> T,
+    ) -> (Ended, T) {
+        let shutdown = CancellationToken::new();
+        let daemon = self.daemon(Ok(&Reaps), self.timer.clone(), shutdown.clone(), log);
+        let test = async {
+            let came = test(shutdown.clone()).await;
+            shutdown.cancel();
+            came
+        };
+        tokio::join!(daemon, test)
+    }
+}
+
+/// Waits until `holds`, for no longer than [`PATIENCE`].
+async fn until(what: &str, holds: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !holds() {
+        assert!(start.elapsed() < PATIENCE, "{what} never came to hold");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Bounds `test` by [`PATIENCE`].
+async fn within<T>(test: impl Future<Output = T>) -> T {
+    tokio::time::timeout(PATIENCE * 2, test).await.unwrap()
+}
+
+/// 8.2, CLI-3: the daemon is refused while another process holds the store
+/// lock, and while it runs a `sf run` and a second daemon on the same store
+/// are refused. It releases the lock when it shuts down.
+#[tokio::test]
+async fn the_store_lock_admits_one_process() {
+    within(async {
+        let world = World::new("lock");
+        std::fs::create_dir_all(world.data_dir()).unwrap();
+        let held = world.store();
+        let log = Log::default();
+        let ended = world
+            .daemon(
+                Ok(&Reaps),
+                world.timer.clone(),
+                CancellationToken::new(),
+                &log,
+            )
+            .await;
+        let Ended::Refused(error) = &ended else {
+            panic!("{ended:?}");
+        };
+        assert!(error.contains("lock"), "{error}");
+        assert_eq!(ended.exit_code(), std::process::ExitCode::FAILURE);
+        assert!(world.fake.requests().is_empty());
+        drop(held);
+
+        let (ended, ()) = world
+            .beside(&log, async |_| {
+                until("the first tick", || {
+                    !log.holding("sf daemon: started").is_empty()
+                })
+                .await;
+                assert!(matches!(
+                    SqliteStore::open(&world.data_dir()),
+                    Err(StoreError::Locked { .. })
+                ));
+                let report = world.sf_run(1, &mut Rising(0)).await;
+                assert!(report.text().contains("lock"), "{}", report.text());
+                let second = Log::default();
+                let ended = world
+                    .daemon(
+                        Ok(&Reaps),
+                        world.timer.clone(),
+                        CancellationToken::new(),
+                        &second,
+                    )
+                    .await;
+                assert!(
+                    matches!(&ended, Ended::Refused(error) if error.contains("lock")),
+                    "{ended:?}"
+                );
+            })
+            .await;
+        assert_eq!(ended, Ended::ShutDown);
+        assert_eq!(ended.exit_code(), std::process::ExitCode::SUCCESS);
+        // 19.3: the lock is released.
+        drop(world.store());
+    })
+    .await;
+}
+
+/// Commits a live activity of `run`, the `seq`-th, as a `sf run` that was
+/// killed leaves it (ORCH-8).
+fn left_live(world: &World, run: RunId, seq: u64) {
+    let tmp = world.dir.join(format!("tmp-{seq}"));
+    world
+        .store()
+        .commit(
+            Transition::event(NewEvent {
+                run,
+                at: CLAIMED_AT,
+                kind: "activity_started".to_owned(),
+                detail: "{}".to_owned(),
+            })
+            .with_activity(ActivityWrite::Start(NewActivity {
+                id: ActivityId { run, seq },
+                kind: Stage::Implement,
+                sandbox: json!({ "level": "none", "tmp": tmp }).to_string(),
+                process: None,
+                model: None,
+                started_at: CLAIMED_AT,
+            })),
+        )
+        .unwrap();
+}
+
+/// 8.4, step 2, AG-18: before its first tick the daemon reaps every
+/// activity that the store records as live and logs it; one that cannot be
+/// reaped ends the daemon before any tick, and its row stays live.
+#[tokio::test]
+async fn every_live_activity_is_reaped_and_logged_before_the_first_tick() {
+    within(async {
+        let world = World::new("reap");
+        let (number, row) = world.claimed("Title", &mut Rising(0)).await;
+        left_live(&world, row.id, 4);
+        let reads = world.reads(number);
+
+        let log = Log::default();
+        let ended = world
+            .daemon(
+                Err("no backend here"),
+                world.timer.clone(),
+                CancellationToken::new(),
+                &log,
+            )
+            .await;
+        let Ended::Refused(error) = &ended else {
+            panic!("{ended:?}");
+        };
+        assert!(error.contains("no backend here"), "{error}");
+        assert_eq!(world.store().live_activities().unwrap().len(), 1);
+        assert_eq!(world.reads(number), reads);
+
+        let (ended, ()) = world
+            .beside(&log, async |_| {
+                until("a read", || world.reads(number) > reads).await;
+            })
+            .await;
+        assert_eq!(ended, Ended::ShutDown);
+        assert!(world.store().live_activities().unwrap().is_empty());
+        let lines = log.lines();
+        let reaped = lines
+            .iter()
+            .position(|line| line.contains("sf daemon: reaped stage execution 4"))
+            .unwrap_or_else(|| panic!("{lines:#?}"));
+        let started = lines
+            .iter()
+            .position(|line| line.contains("sf daemon: started"))
+            .unwrap();
+        assert!(reaped < started, "{lines:#?}");
+    })
+    .await;
+}
+
+/// 7.7, ORCH-9, ORCH-11: a run that a row stops keeps its stage and is
+/// named in the log; its report goes into the status comment once, and the
+/// ticks that find the same stop again write nothing and log nothing. Once
+/// the cause is gone, the log says so, and the run waits at its stage.
+#[tokio::test]
+async fn a_stop_is_logged_and_written_once_and_the_run_keeps_its_stage() {
+    within(async {
+        let world = World::new("stop");
+        let (number, row) = world.claimed("Title", &mut Rising(0)).await;
+        world.change(number, Change::Label("factory:hold"));
+        let written = world.writes();
+        let reads = world.reads(number);
+        let log = Log::default();
+
+        let (ended, ()) = world
+            .beside(&log, async |_| {
+                until("three reads", || world.reads(number) >= reads + 3).await;
+                world.change(number, Change::Unlabel("factory:hold"));
+                until("the end of the stop", || {
+                    !log.holding("is no longer stopped").is_empty()
+                })
+                .await;
+            })
+            .await;
+
+        assert_eq!(ended, Ended::ShutDown);
+        let held = log.holding("factory:hold");
+        assert_eq!(held.len(), 1, "{:#?}", log.lines());
+        assert!(held[0].contains(&format!("{SCRATCH}#{number}")), "{held:?}");
+        assert!(held[0].contains("keeps its stage"), "{held:?}");
+        // One edit of the status comment, with the report as its last error.
+        let edits: Vec<_> = world.writes()[written.len()..].to_vec();
+        assert_eq!(edits.len(), 1, "{edits:?}");
+        assert!(edits[0].starts_with("PATCH "), "{edits:?}");
+        let row = world.row(row.id);
+        assert_eq!(
+            (row.stage, row.status),
+            (Stage::Implement, RunStatus::Active)
+        );
+    })
+    .await;
+}
+
+/// 7.7, ORCH-9: a closed issue and `state:triage` each cancel their run on
+/// a tick, with nobody running a command, and the log names each.
+#[tokio::test]
+async fn a_closed_issue_and_triage_cancel_their_runs_with_no_command() {
+    within(async {
+        let world = World::new("cancel");
+        let mut ids = Rising(0);
+        let (closed, first) = world.claimed("First", &mut ids).await;
+        let (triaged, second) = world.claimed("Second", &mut ids).await;
+        world.change(closed, Change::Close);
+        world.change(triaged, Change::Label("state:triage"));
+        let log = Log::default();
+
+        let (ended, ()) = world
+            .beside(&log, async |_| {
+                // The daemon holds the store lock: the log is read.
+                until("both cancels", || log.holding("cancelled").len() >= 2).await;
+            })
+            .await;
+
+        assert_eq!(ended, Ended::ShutDown);
+        for (run, number) in [(first.id, closed), (second.id, triaged)] {
+            let row = world.row(run);
+            assert_eq!(
+                (row.stage, row.status),
+                (Stage::Implement, RunStatus::Cancelled)
+            );
+            assert_eq!(
+                log.holding(&format!("{SCRATCH}#{number}"))
+                    .iter()
+                    .filter(|line| line.contains("cancelled"))
+                    .count(),
+                1,
+                "{:#?}",
+                log.lines()
+            );
+            assert_eq!(
+                world.fake.issue_labels(SCRATCH, number),
+                if number == triaged {
+                    vec!["state:triage".to_owned()]
+                } else {
+                    Vec::new()
+                }
+            );
+        }
+        assert_eq!(world.fake.issue_open(SCRATCH, triaged), Some(true));
+    })
+    .await;
+}
+
+/// ORCH-9: a read that fails leaves the run as it was and writes nothing;
+/// the next tick reads again and answers what it finds.
+#[tokio::test]
+async fn a_read_that_fails_writes_nothing_and_the_next_tick_reads_again() {
+    within(async {
+        let world = World::new("read");
+        let (number, row) = world.claimed("Title", &mut Rising(0)).await;
+        world.change(number, Change::Label("state:triage"));
+        let written = world.writes();
+        world.fake.refuse_once(
+            "GET",
+            &format!("/repos/{SCRATCH}/git/ref/heads/factory/issue-{number}"),
+            &Refusal::new(403, &[], "Resource not accessible by integration"),
+        );
+        let log = Log::default();
+
+        let (ended, ()) = world
+            .beside(&log, async |_| {
+                // The daemon holds the store lock: the log is read.
+                until("the cancel", || !log.holding("cancelled").is_empty()).await;
+            })
+            .await;
+
+        assert_eq!(ended, Ended::ShutDown);
+        assert_eq!(world.row(row.id).status, RunStatus::Cancelled);
+        let lines = log.lines();
+        let failed = lines
+            .iter()
+            .position(|line| line.contains("The next tick reads again"))
+            .unwrap_or_else(|| panic!("{lines:#?}"));
+        assert!(lines[failed].contains("403"), "{}", lines[failed]);
+        assert!(lines[failed].contains("keeps the stage `implement`"));
+        let cancelled = lines
+            .iter()
+            .position(|line| line.contains("cancelled"))
+            .unwrap_or_else(|| panic!("{lines:#?}"));
+        assert!(failed < cancelled, "{lines:#?}");
+        // The cancel's writes alone, the final status comment the last:
+        // the failed read wrote nothing.
+        let writes = world.writes()[written.len()..].to_vec();
+        assert_eq!(writes.len(), 2, "{writes:?}");
+        assert_eq!(
+            writes[0],
+            format!("DELETE /repos/{SCRATCH}/issues/{number}/labels/state%3Ain-progress")
+        );
+        assert!(writes[1].starts_with("PATCH "), "{writes:?}");
+    })
+    .await;
+}
+
+/// 19.3, the row "End to end" of 19.4: a daemon that is sent SIGTERM during
+/// a tick, whose read waits in the backoff of a Transient failure, shuts
+/// down within 30 s and releases the lock, and exits with 0.
+#[tokio::test]
+async fn sigterm_during_a_tick_ends_the_daemon_in_time() {
+    within(async {
+        let world = World::new("sigterm");
+        let (_, row) = world.claimed("Title", &mut Rising(0)).await;
+        let written = world.writes();
+        // The gateway's own timer: each retry waits for real (GH-14).
+        world
+            .fake
+            .refuse_next(6, &Refusal::new(502, &[], "Bad Gateway"));
+        let reads = world.fake.requests().len();
+        let log = Log::default();
+        let push = |line: &str| log.push(line);
+        let config = world.config();
+        let daemon = daemon::signalled(
+            &config,
+            daemon::Inputs {
+                api: world.fake.url(),
+                timer: Arc::new(SystemTimer::default()),
+                clock: &FixedClock,
+                sandbox: Ok(&Reaps),
+                interval: INTERVAL,
+                shutdown: CancellationToken::new(),
+                log: &push,
+            },
+        );
+        let signal = async {
+            until("a request of the tick", || {
+                world.fake.requests().len() > reads
+            })
+            .await;
+            let sent = Instant::now();
+            factory_testkit::kill::sigterm(std::process::id()).unwrap();
+            sent
+        };
+        let (ended, sent) = tokio::join!(daemon, signal);
+        assert_eq!(ended, Ended::ShutDown);
+        assert!(
+            sent.elapsed() < Duration::from_secs(30),
+            "{:?}",
+            sent.elapsed()
+        );
+        assert!(!log.holding("released").is_empty(), "{:#?}", log.lines());
+        // The tick in flight was dropped: nothing was written, and the run
+        // keeps its stage.
+        assert_eq!(world.writes(), written);
+        assert_eq!(world.row(row.id).stage, Stage::Implement);
+    })
+    .await;
+}
+
+/// 8.2: a run at the stage `claim`, whose writes a refused label left, is
+/// not read, and the log names it once however many ticks pass.
+#[tokio::test]
+async fn a_run_at_claim_is_logged_once_and_not_read() {
+    within(async {
+        let world = World::new("claim");
+        let number = world
+            .fake
+            .open_issue(SCRATCH, Some(&world.operator), "Title", BODY);
+        world.change(number, Change::Label("state:ready"));
+        world.fake.refuse_once(
+            "POST",
+            &format!("/repos/{SCRATCH}/issues/{number}/labels"),
+            &Refusal::new(403, &[], "Resource not accessible by integration"),
+        );
+        let report = world.sf_run(number, &mut Rising(0)).await;
+        let run = world.store().active_runs().unwrap()[0].id;
+        assert_eq!(world.row(run).stage, Stage::Claim, "{}", report.text());
+        let requests = world.fake.requests().len();
+        let log = Log::default();
+
+        let (ended, ()) = world
+            .beside(&log, async |_| {
+                // Ticks pass: the interval is 10 ms.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            })
+            .await;
+
+        assert_eq!(ended, Ended::ShutDown);
+        assert_eq!(log.holding("`claim`").len(), 1, "{:#?}", log.lines());
+        // Nothing of the run is read: the requests are the start's alone.
+        assert_eq!(world.reads(number), 0);
+        assert!(
+            world.fake.requests()[requests..]
+                .iter()
+                .all(|request| !request.path.contains(&format!("issues/{number}"))),
+        );
+        assert_eq!(world.row(run).stage, Stage::Claim);
+    })
+    .await;
+}
+
+/// The variable that has this test binary run [`daemon::main`].
+const MAIN: &str = "SF_TEST_DAEMON_MAIN";
+
+/// `sf daemon` exits with a failure where it cannot read the operator
+/// configuration: the test binary runs [`daemon::main`] again as a process
+/// of its own, with an empty `HOME`.
+#[test]
+fn main_fails_where_there_is_no_operator_configuration() {
+    if std::env::var_os(MAIN).is_some() {
+        let code = daemon::main();
+        std::process::exit(i32::from(code != std::process::ExitCode::SUCCESS));
+    }
+    let home = std::env::temp_dir().join(format!("sf-daemon-{}-main", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let code = runtime.block_on(async {
+        let mut command = factory_daemon::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "main_fails_where_there_is_no_operator_configuration",
+                "--exact",
+            ])
+            .env("HOME", &home)
+            .env(MAIN, "1")
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        let mut process = command.spawn(tokio::io::sink()).await.unwrap();
+        while process.next_line().await.unwrap().is_some() {}
+        process.wait().await.unwrap().code()
+    });
+    let _ = std::fs::remove_dir_all(&home);
+    assert_eq!(code, Some(1));
+}

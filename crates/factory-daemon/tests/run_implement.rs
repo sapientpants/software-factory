@@ -6329,6 +6329,85 @@ fn a_test_merge_that_conflicts_stops_the_run_in_human_review() {
     }
 }
 
+/// 7.7, ORCH-9, 12.3, the row "End to end" of 19.4: a run at rest in
+/// `human_review` whose pull request the operator merges is finished by
+/// `sf daemon` on a tick, with nobody running a command: the work branch
+/// deleted and the final status comment as the last write, the row `done`,
+/// and the log naming the finish once.
+fn the_daemon_finishes_a_run_whose_pull_request_is_merged() {
+    within(async {
+        let (world, number, pull, head) = in_review("daemon-done").await;
+        world.fake.change_pull_request(
+            SCRATCH,
+            pull,
+            PullChange::Review(&world.operator, "APPROVED"),
+        );
+        // The merge closes the issue by its body's `Closes #n`.
+        world
+            .fake
+            .change_pull_request(SCRATCH, pull, PullChange::Merge);
+        let written = writes(&world);
+        let edits = status_edits(&world);
+        let lines = std::sync::Mutex::new(Vec::<String>::new());
+        let log = |line: &str| lines.lock().unwrap().push(line.to_owned());
+        let shutdown = CancellationToken::new();
+        let config = world.config("");
+
+        let daemon = factory_daemon::daemon::daemon(
+            &config,
+            factory_daemon::daemon::Inputs {
+                api: world.fake.url(),
+                timer: world.timer.clone(),
+                clock: &FixedClock,
+                sandbox: Ok(&Unisolated),
+                interval: Duration::from_millis(10),
+                shutdown: shutdown.clone(),
+                log: &log,
+            },
+        );
+        let finished = async {
+            // The daemon holds the store lock: GitHub is read.
+            while status_comment(&world, number).1.stage != "done" {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // A few more ticks, which find nothing to do.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            shutdown.cancel();
+        };
+        let (ended, ()) = tokio::join!(daemon, finished);
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let branch = work_branch(number);
+        assert_eq!(
+            writes(&world),
+            [
+                written,
+                vec![format!("DELETE /repos/{SCRATCH}/git/refs/heads/{branch}")]
+            ]
+            .concat()
+        );
+        assert_eq!(world.fake.branch(SCRATCH, &branch), None);
+        assert_eq!(status_edits(&world), edits + 1);
+        assert_eq!(world.fake.issue_open(SCRATCH, number), Some(false));
+        let row = run_row(&world);
+        assert_eq!(
+            (row.stage, row.status),
+            (Stage::Done, factory_core::engine::RunStatus::Done)
+        );
+        assert_eq!(row.pushed_head, Some(head));
+        let lines = lines.into_inner().unwrap();
+        let done: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("the run is done"))
+            .collect();
+        assert_eq!(done.len(), 1, "{lines:#?}");
+        assert!(
+            done[0].starts_with("sf daemon: ") && done[0].contains(&format!("#{pull}")),
+            "{done:?}"
+        );
+    });
+}
+
 /// A run at rest in `human_review` whose sessions each append a line, so
 /// that a round has a tree of its own: the world, the issue, the pull
 /// request and the head that the factory pushed.
@@ -7601,6 +7680,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_merged_pull_request_finishes_the_run_with_its_final_status_comment",
         a_merged_pull_request_finishes_the_run_with_its_final_status_comment,
+    ),
+    (
+        "the_daemon_finishes_a_run_whose_pull_request_is_merged",
+        the_daemon_finishes_a_run_whose_pull_request_is_merged,
     ),
     (
         "a_run_in_human_review_waits_after_a_clean_test_merge",

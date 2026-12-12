@@ -205,7 +205,7 @@ async fn read(app: &App, repository: &Repository, row: &RunRow) -> Result<Read, 
 
 /// What the read of ORCH-9 came to.
 #[derive(Debug)]
-pub(super) enum Settled {
+pub(crate) enum Settled {
     /// The run ended or stopped.
     Ended(Box<Outcome>),
     /// The run goes on at the start of its recorded stage, or reports its
@@ -226,6 +226,12 @@ pub(super) struct Settling<'a> {
     pub(super) store: &'a SqliteStore,
     pub(super) repository: &'a Repository,
     pub(super) clock: &'a dyn Clock,
+    /// The stop that the caller's last read of this run came to, whose
+    /// report the status comment holds already as its last error. A read
+    /// that comes to the same stop writes it no second time, so that the
+    /// tick of `sf daemon` edits no comment every 30 s (GH-16). `sf run`
+    /// reads once and gives none.
+    pub(super) reported: Option<&'a Outcome>,
 }
 
 impl Settling<'_> {
@@ -265,6 +271,16 @@ impl Settling<'_> {
             CancelCause::TriageApplied
         };
         let cancelling = engine_run(&state)?.cancelling;
+        // The stop that the caller reported already, found again.
+        let reported = self.reported.is_some()
+            && stopped_outcome(
+                &row,
+                &engine_run(&state)?,
+                None,
+                (&read, &observed, &claimed),
+            )
+            .as_ref()
+                == self.reported;
         if let Some(unreadable) = &read.unreadable
             && !cancelling
         {
@@ -311,6 +327,9 @@ impl Settling<'_> {
         // The writes of the stage that goes on are its own (ORCH-8), its
         // status comment among them, as is the report of a hit (SEC-13).
         let makes = |now: &engine::Run, write: &Write| {
+            if reported && *write == Write::UpdateStatusComment {
+                return false;
+            }
             *write == Write::RemoveReady
                 || matches!(now.rest, Some(Rest::Stopped(_)))
                 || now.cancelling

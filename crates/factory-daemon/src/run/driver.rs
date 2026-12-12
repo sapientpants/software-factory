@@ -164,6 +164,11 @@ impl<'a> Driver<'a> {
         Ok(id)
     }
 
+    /// The repository of the id `repo`, where the driver has read it.
+    pub(crate) fn known(&self, repo: RepoId) -> Option<Repository> {
+        self.lock().get(&repo).cloned()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<RepoId, Repository>> {
         self.known
             .lock()
@@ -219,8 +224,21 @@ impl<'a> Driver<'a> {
         Err(error)
     }
 
-    /// The read of ORCH-9 for the run `run`, in its repository.
-    pub(super) async fn settle(&self, run: RunId) -> Result<observe::Settled, String> {
+    /// The read of ORCH-9 for the run `run`, in its repository, and the
+    /// answer of what it found. Where `reported` is the stop that the
+    /// caller's last read of the run came to, the same stop is not written
+    /// into the status comment again.
+    ///
+    /// # Errors
+    ///
+    /// A run whose repository no `[[repository]]` names, and as
+    /// [`observe::Settling::settle`]: the run then keeps its stage, and the
+    /// next read is made anew.
+    pub(crate) async fn settle(
+        &self,
+        run: RunId,
+        reported: Option<&Outcome>,
+    ) -> Result<observe::Settled, String> {
         let (row, _) = stored_run(self.parts.store, run)?;
         let (repository, _) = self.repository_of(&row).await?;
         observe::Settling {
@@ -228,6 +246,7 @@ impl<'a> Driver<'a> {
             store: self.parts.store,
             repository: &repository,
             clock: self.parts.clock,
+            reported,
         }
         .settle(run)
         .await

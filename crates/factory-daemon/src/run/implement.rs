@@ -336,6 +336,7 @@ impl Context<'_> {
             store: self.store,
             repository: self.repository,
             clock: self.clock,
+            reported: None,
         }
     }
 }

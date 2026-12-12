@@ -176,6 +176,7 @@ pub mod implement;
 mod integrity;
 mod manifest;
 mod observe;
+pub(crate) use observe::Settled;
 mod publish;
 mod ready;
 pub mod reap;
@@ -2505,7 +2506,7 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
             // read before any stage starts (ORCH-9).
             match outcome {
                 Ok(Outcome::Claimed { run, .. } | Outcome::Exists { run, .. }) if existed => {
-                    match driver.settle(run).await {
+                    match driver.settle(run, None).await {
                         Ok(observe::Settled::Ended(ended)) => Ok(*ended),
                         Ok(observe::Settled::GoesOn { edited, reviews }) => {
                             going.edited = edited;

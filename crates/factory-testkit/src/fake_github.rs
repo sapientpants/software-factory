@@ -29,6 +29,7 @@
 //! | `PATCH /repos/{o}/{r}/git/refs/heads/{branch}` | | the ref at `sha`, with `force`; a rule of type `update`, or of type `non_fast_forward` for a forced update, refuses it with a `422` that names the rule, as in P-45. Without `force` an update to another commit is refused, since the fake keeps no history to tell a fast-forward by, which was not observed |
 //! | `PATCH /repos/{o}/{r}/issues/{n}` | `issues: write` | `200` with the issue; a `state` of `closed` closes it as the App's bot with the `state_reason` that the request names, as GitHub documents it, which was not observed; `404 Not Found` for an issue that is not there |
 //! | `DELETE /repos/{o}/{r}/git/refs/heads/{branch}` | `contents: write` | `204`, and the branch is gone; `422 Reference does not exist` for a branch that is not there, as GitHub documents it, which was not observed |
+//! | `GET /repos/{o}/{r}/issues` | | the issues in the `state` that `state` names, `open` where it names none, that carry every label that `labels` names, the newest first, in pages, each with its `number`, `state`, `title`, `labels` and `created_at`, as GitHub documents it, which was not observed. No pull request is listed: the fake keeps them apart from the issues, and none that a test makes carries the label that the daemon asks for |
 //! | `GET /repos/{o}/{r}/issues/{n}/labels` | | the labels that the issue carries, as GitHub documents it, which was not observed |
 //! | `POST /repos/{o}/{r}/issues/{n}/labels` | `issues: write` | adds each label that the issue lacks, as the App's bot, and creates a label that the repository lacks, as in P-25; `200` with the issue's labels |
 //! | `DELETE /repos/{o}/{r}/issues/{n}/labels/{name}` | `issues: write` | removes the label as the App's bot, `200` with the labels left; `404 Label does not exist` for a label that the issue does not carry, as GitHub documents it, which was not observed |
@@ -1330,6 +1331,7 @@ fn read(
                 repository.labels.iter().map(label).collect(),
             )
         }
+        ["issues"] => (StatusCode::OK, issues(repository, query)),
         ["issues", number, "comments"] => {
             let issue = number
                 .parse::<u64>()
@@ -1393,6 +1395,49 @@ fn read(
         _ => return not_found(),
     };
     read_as(token, name, (status, value))
+}
+
+/// `GET /repos/{o}/{r}/issues`: the issues of `repository` in the `state`
+/// that `query` names, `open` where it names none, that carry every label
+/// of `labels`, a list of names joined by commas, the newest first, as
+/// GitHub documents it, which was not observed. A pull request, which
+/// GitHub lists among the issues, is not listed.
+fn issues(repository: &Repository, query: &str) -> Value {
+    let parameter = |name: &str| {
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| percent_decoded(value))
+    };
+    let state = parameter("state").unwrap_or_else(|| "open".to_owned());
+    let labels = parameter("labels").unwrap_or_default();
+    let wanted: Vec<&str> = labels.split(',').filter(|name| !name.is_empty()).collect();
+    let label = |name: &String| json!({ "name": name, "color": "ededed", "default": false, "description": null });
+    repository
+        .issues
+        .iter()
+        .rev()
+        .filter(|(_, issue)| match state.as_str() {
+            "all" => true,
+            "closed" => !issue.is_open(),
+            _ => issue.is_open(),
+        })
+        .filter(|(_, issue)| {
+            wanted
+                .iter()
+                .all(|wanted| issue.labels().iter().any(|name| name == wanted))
+        })
+        .map(|(number, issue)| {
+            json!({
+                "number": number,
+                "state": if issue.is_open() { "open" } else { "closed" },
+                "title": issue.title(),
+                "labels": issue.labels().iter().map(label).collect::<Vec<_>>(),
+                "created_at": iso(issue.created()),
+            })
+        })
+        .collect()
 }
 
 /// `answer` to a read of the repository `name` with `token`: there is no

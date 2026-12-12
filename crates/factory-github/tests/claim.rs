@@ -186,6 +186,47 @@ async fn a_list_of_one_full_page_is_one_request() {
     assert_eq!(world.sent("/labels").len(), 1);
 }
 
+/// 8.3: the open issues that carry `state:ready`, of every page, with their
+/// labels and the time each was opened; a closed issue and one without the
+/// label are not listed.
+#[tokio::test]
+async fn the_open_issues_that_carry_a_label_are_listed_to_the_last_page() {
+    let world = world();
+    let mut ready = Vec::new();
+    for at in 0..101 {
+        let number = world.issue();
+        world.approve(number);
+        if at == 3 {
+            world.change(number, &world.operator, Change::Label("priority:p1"));
+        }
+        ready.push(number);
+    }
+    let unlabelled = world.issue();
+    let closed = world.issue();
+    world.approve(closed);
+    world.change(closed, &world.operator, Change::CloseAs("completed"));
+
+    let listed = world
+        .app
+        .open_issues_labelled(&scratch(), labels::READY)
+        .await
+        .unwrap();
+
+    let mut numbers: Vec<u64> = listed.iter().map(|issue| issue.number).collect();
+    numbers.sort_unstable();
+    assert_eq!(numbers, ready);
+    assert!(!numbers.contains(&unlabelled));
+    let fourth = listed
+        .iter()
+        .find(|issue| issue.number == ready[3])
+        .unwrap();
+    assert_eq!(fourth.labels, ["state:ready", "priority:p1"]);
+    assert_eq!(world.sent("/issues").len(), 2);
+    let first = &listed[listed.len() - 1];
+    assert_eq!(first.number, ready[0]);
+    assert!(first.created_at.as_str().ends_with('Z'), "{first:?}");
+}
+
 #[tokio::test]
 async fn every_rule_on_the_work_branch_is_read_of_whatever_type_and_on_whatever_page() {
     let world = world();

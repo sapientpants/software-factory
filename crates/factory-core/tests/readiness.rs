@@ -7,8 +7,8 @@
 )]
 
 use factory_core::readiness::{
-    Account, AccountKind, Authority, Change, Comments, Edit, Event, Issue, IssueComment, Place,
-    Refusal, Risk, Tier, Timestamp, accounts, approval, classes,
+    Account, AccountKind, Authority, Change, Comments, DispatchKey, Edit, Event, Issue,
+    IssueComment, Place, Refusal, Risk, Tier, Timestamp, accounts, approval, classes,
 };
 
 const BOT: u64 = 361_295_021;
@@ -641,4 +641,46 @@ fn a_time_is_read_as_github_writes_it_and_in_no_other_form() {
     ] {
         assert_eq!(Timestamp::parse(bad), None, "{bad:?}");
     }
+}
+
+/// The key of an issue that carries `labels` and was opened at `created`.
+fn key(labels: &[&str], created: &str) -> DispatchKey {
+    let labels: Vec<String> = labels.iter().map(|label| (*label).to_owned()).collect();
+    DispatchKey::of(&labels, Timestamp::parse(created).expect("a time"))
+}
+
+/// 5.3: dispatch order is priority, `priority:p0` first, then creation
+/// date, the oldest first. An issue without a priority label comes after
+/// `priority:p3`, and one with several takes the highest.
+#[test]
+fn dispatch_order_is_priority_then_the_oldest_first() {
+    let early = "2026-12-01T10:00:00Z";
+    let late = "2026-12-02T10:00:00Z";
+    let mut keys = vec![
+        ("none, early", key(&["state:ready"], early)),
+        ("p3, late", key(&["priority:p3"], late)),
+        ("p1, late", key(&["state:ready", "priority:p1"], late)),
+        ("p1, early", key(&["priority:p1"], early)),
+        (
+            "p2 and p0, late",
+            key(&["priority:p2", "priority:p0"], late),
+        ),
+        (
+            "unknown, early",
+            key(&["priority:p9", "priority:high"], early),
+        ),
+    ];
+    keys.sort_by(|(_, a), (_, b)| a.cmp(b));
+    let order: Vec<_> = keys.into_iter().map(|(name, _)| name).collect();
+    assert_eq!(
+        order,
+        [
+            "p2 and p0, late",
+            "p1, early",
+            "p1, late",
+            "p3, late",
+            "none, early",
+            "unknown, early",
+        ]
+    );
 }

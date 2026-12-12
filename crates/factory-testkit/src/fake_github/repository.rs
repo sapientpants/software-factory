@@ -266,6 +266,11 @@ impl Issue {
         &self.comments[self.comments.len() - 1]
     }
 
+    /// When it was opened.
+    pub(super) fn created(&self) -> SystemTime {
+        self.created
+    }
+
     /// Whether it is open.
     pub(super) fn is_open(&self) -> bool {
         self.open

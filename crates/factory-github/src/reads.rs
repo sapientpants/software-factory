@@ -3,12 +3,13 @@
 //! on the default branch, for the enforcement mode (4.1), the
 //! permission of an account (SEC-1), the bot account of the App (SEC-2), and
 //! for the writes of the claim the head of a branch by its exact name and the
-//! labels of an issue (8.2).
+//! labels of an issue (8.2); and the open issues that carry a label, which
+//! the daemon dispatches from (8.3).
 
 use factory_core::config::RequiredCheck;
 use factory_core::enforcement::{self, Detection, Rule};
 use factory_core::engine::Sha;
-use factory_core::readiness::{Account, Authority};
+use factory_core::readiness::{Account, Authority, Timestamp};
 use http::StatusCode;
 use http::header::LINK;
 use serde::Deserialize;
@@ -38,6 +39,16 @@ pub struct BranchRule {
     /// Its parameters, `null` where GitHub gives none.
     #[serde(default)]
     pub parameters: serde_json::Value,
+}
+
+/// An open issue as the list of a repository's issues gives it (8.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedIssue {
+    pub number: u64,
+    /// When it was opened.
+    pub created_at: Timestamp,
+    /// The names of the labels that it carries.
+    pub labels: Vec<String>,
 }
 
 /// An account as REST gives it.
@@ -232,6 +243,48 @@ impl App {
             .list(repository, &format!("issues/{number}/labels"))
             .await?;
         Ok(labels.into_iter().map(|label| label.name).collect())
+    }
+
+    /// The open issues of `repository` that carry `label`, read to the last
+    /// page, which the daemon dispatches from (8.3): `GET
+    /// /repos/{o}/{r}/issues` with `state=open` and `labels`. GitHub lists a
+    /// pull request among the issues, with a `pull_request` key, and such an
+    /// entry is left out. The order is GitHub's: the caller sorts (5.3).
+    ///
+    /// # Errors
+    ///
+    /// As [`App::token`].
+    pub async fn open_issues_labelled(
+        &self,
+        repository: &Repository,
+        label: &str,
+    ) -> Result<Vec<ListedIssue>, Error> {
+        #[derive(Deserialize)]
+        struct Label {
+            name: String,
+        }
+        #[derive(Deserialize)]
+        struct Listed {
+            number: u64,
+            created_at: Timestamp,
+            labels: Vec<Label>,
+            pull_request: Option<serde_json::Value>,
+        }
+        let listed: Vec<Listed> = self
+            .list(
+                repository,
+                &format!("issues?state=open&labels={}", escape(label)),
+            )
+            .await?;
+        Ok(listed
+            .into_iter()
+            .filter(|issue| issue.pull_request.is_none())
+            .map(|issue| ListedIssue {
+                number: issue.number,
+                created_at: issue.created_at,
+                labels: issue.labels.into_iter().map(|label| label.name).collect(),
+            })
+            .collect())
     }
 
     /// Sends a `GET` of `path` with a token of `repository`.

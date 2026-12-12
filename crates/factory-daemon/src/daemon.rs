@@ -1,7 +1,6 @@
 //! `sf daemon` (CLI-3, 8.3, 8.4), as far as this build has made it: the
-//! start of 8.4 and the reconcile of 7.7 on every tick, with the actions
-//! that ORCH-9 gives each row. It claims nothing and starts no stage
-//! execution.
+//! start of 8.4, the reconcile of 7.7 on every tick, with the actions that
+//! ORCH-9 gives each row, and then the dispatch of one run at a time.
 //!
 //! - **The start** (8.4, steps 1 and 2). Before anything else the value of
 //!   the subscription token is read, and a value that is too short ends the
@@ -13,7 +12,12 @@
 //!   that cannot be reaped ends the daemon, since no stage may start until
 //!   the sweep is empty. A run whose row is of a version that the build
 //!   does not know is logged and not driven (18.1).
-//! - **The tick** (8.3, its first step). At once and then every
+//! - **The level** (SEC-7). The daemon dispatches only at `hardened`, or at
+//!   `none` with the fake agent, which only a test sets. At a level below
+//!   `hardened`, or where the backend cannot provide the level, it says so
+//!   once at its start, claims no issue and starts no stage execution; the
+//!   reconcile goes on.
+//! - **The reconcile** (8.3, its first step). At once and then every
 //!   [`INTERVAL`] (GH-18), each non-terminal run of the store is read as
 //!   ORCH-9 says, and the rows of 7.7 that the read finds are answered in
 //!   the order of that table, as the driver's read answers them for
@@ -24,16 +28,35 @@
 //!   error, once: a tick that finds the same stop again writes nothing and
 //!   logs nothing (GH-16). A read that fails leaves the run as it was and
 //!   writes nothing, and the next tick reads again (ORCH-9). A run at the
-//!   stage `claim` is not read: the claim is completed by the dispatch that
-//!   claims, which this build does not have, and the run is logged once.
-//! - **What it leaves.** The test-merge of 12.3 on every tick, the review
-//!   that starts a round, and every stage execution are not made: a run
-//!   that goes on stays at the start of its stage.
+//!   stage `claim` is not read: the dispatch completes its claim.
+//! - **The dispatch** (8.3, its last steps, 5.3, 7.3). After the reconcile,
+//!   where a non-terminal run of the store holds a slot (7.3), that run is
+//!   driven, and no issue is claimed: the limits above one run are M2's (8.3, 22).
+//!   A run that ORCH-10 returned to `implement` or that ORCH-11 stopped
+//!   keeps its slot and is not driven: it stays there, and is logged once,
+//!   until a person takes it on with `sf run`. A run that the reconcile
+//!   found on hold or in `needs-human` releases its slot (7.3). Where no run holds a slot,
+//!   the open issues that carry `state:ready` are read in each repository
+//!   of `[[repository]]` (16.4), sorted as 5.3 orders dispatch, and claimed
+//!   as 8.2 says, in that order, until one claim is complete. An issue that
+//!   step 1 of the claim refuses leaves no run row and nothing on GitHub,
+//!   and the next issue is tried in the same tick; the refusal is logged,
+//!   once for as long as it reads the same. A read or a claim that fails
+//!   ends the dispatch of the tick, and the next tick tries again.
+//! - **The drive.** The run is driven by the driver of `sf run` as 8.8 has
+//!   it, a stage that leaves the run at the next followed by it in the same
+//!   tick, as far as `human_review`, a return or a stop, each logged as
+//!   `sf run` reports it. The advisory database is fetched first (VAL-1a).
+//!   The `ci` wait is made in the tick, as `sf run` makes it (ORCH-12), and
+//!   no other run is read until it ends. A drive that fails leaves the run at
+//!   its stage, which the next tick starts over (ORCH-8).
 //! - **The shutdown** (19.3). SIGINT and SIGTERM cancel
-//!   [`Inputs::shutdown`]. No activity is live during a tick, so the tick
-//!   in flight is dropped as a kill would end it, and the next start reads
-//!   again (ORCH-7). The store, and with it the lock, is released before
-//!   [`daemon`] returns.
+//!   [`Inputs::shutdown`]. No activity is live during the reconcile or the
+//!   claim, so either is dropped as a kill would end it, and the next start
+//!   reads again (ORCH-7). A live activity is stopped by the stop sequence
+//!   (AG-12) and recorded as ended, as in `sf run`, and the run keeps its
+//!   stage. The store, and with it the lock, is released before [`daemon`]
+//!   returns.
 
 use std::collections::{HashMap, HashSet};
 use std::process::ExitCode;
@@ -42,15 +65,21 @@ use std::time::Duration;
 
 use factory_agent::session::Token;
 use factory_core::config::OperatorConfig;
-use factory_core::engine::{Clock, RunId, Stage};
+use factory_core::ecosystem::HostTriple;
+use factory_core::engine::{Clock, IdGen, Rest, RunId, Stage};
+use factory_core::labels::READY;
 use factory_core::literal_scan::Scan;
+use factory_core::readiness::DispatchKey;
+use factory_github::app::{App, Repository};
 use factory_github::timer::{SystemTimer, Timer};
-use factory_sandbox::Sandbox;
-use factory_store::{SqliteStore, Store as _};
+use factory_sandbox::{Level, Sandbox};
+use factory_store::{RunRow, SqliteStore, Store as _};
 use tokio_util::sync::CancellationToken;
 
-use crate::run::driver::{Driver, Parts};
-use crate::run::{self, Outcome, Settled, SystemClock, reap, run_id_text};
+use crate::advisory;
+use crate::run::driver::{Driver, Going, Parts};
+use crate::run::implement::{self, Agent, Sessions};
+use crate::run::{self, Found, Outcome, Settled, SystemClock, Target, Uuid7, reap, run_id_text};
 use crate::sandbox_exec;
 
 /// The interval of the tick: that of the poll of GH-18, 30 s *(tunable)*.
@@ -66,8 +95,15 @@ pub struct Inputs<'a> {
     pub timer: Arc<dyn Timer>,
     /// The time of the events that the daemon commits.
     pub clock: &'a dyn Clock,
+    /// The triple of this host (4.4).
+    pub triple: Option<HostTriple>,
+    /// The ids of the runs that the daemon claims.
+    pub ids: &'a mut dyn IdGen,
     /// The backend that reaps a live activity (8.4, step 2).
     pub sandbox: Result<&'a dyn Sandbox, &'a str>,
+    /// What a stage execution runs with. Without it the daemon dispatches
+    /// nothing, as below `hardened` (SEC-7).
+    pub sessions: Option<Sessions<'a>>,
     /// The time from the end of one tick to the start of the next.
     pub interval: Duration,
     /// Cancelled when SIGINT or SIGTERM reaches `sf daemon` (19.3).
@@ -102,7 +138,10 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         api,
         timer,
         clock,
+        triple,
+        ids,
         sandbox,
+        sessions,
         interval,
         shutdown,
         log,
@@ -182,16 +221,18 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         Ok(app) => app,
         Err(error) => return Ended::Refused(error),
     };
-    // The driver is given nothing to run a stage with: the daemon of this
-    // build reads and answers, and starts no stage execution.
+    // SEC-7: below `hardened` the driver is given nothing to run a stage
+    // with, and the daemon reads and answers alone.
+    let refused = dispatch_refused(config, sessions.as_ref());
+    let sessions = sessions.filter(|_| refused.is_none());
     let driver = Driver::new(Parts {
         app: &app,
         store: &store,
         config,
         clock,
-        triple: None,
+        triple,
         token: token.as_ref(),
-        sessions: None,
+        sessions: sessions.as_ref(),
         shutdown: &shutdown,
         timer: timer.as_ref(),
     });
@@ -201,12 +242,50 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         data_dir.display(),
         interval.as_secs_f64(),
     ));
+    if let Some(why) = &refused {
+        log(&format!(
+            "sf daemon: {why}, so it claims no issue and starts no stage execution; it reads \
+             the runs of the store on every tick (SEC-7)"
+        ));
+    }
+    let dispatch = Dispatch {
+        driver: &driver,
+        app: &app,
+        store: &store,
+        config,
+        triple,
+        clock,
+        log,
+    };
     let mut ticks = Ticks::default();
     loop {
         tokio::select! {
             biased;
             () = shutdown.cancelled() => break,
             () = ticks.tick(&driver, &store, log) => {}
+        }
+        if let Some(sessions) = &sessions {
+            // No activity is live during the claim, so a shutdown drops it.
+            let next = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                next = ticks.next(&dispatch, &mut *ids) => next,
+            };
+            // A live activity is stopped by the stop sequence: the drive is
+            // not dropped, and ends where the shutdown cut it off.
+            if let Some((run, target)) = next
+                && dispatch
+                    .drive(
+                        run,
+                        &target,
+                        sessions,
+                        (data_dir, timer.as_ref()),
+                        &shutdown,
+                    )
+                    .await
+            {
+                break;
+            }
         }
         tokio::select! {
             biased;
@@ -222,7 +301,7 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
 
 /// The line that the daemon logs of an activity that it reaped.
 fn reaped_line(reaped: &reap::Reaped) -> String {
-    reaped.text().replacen("sf run: ", "sf daemon: ", 1)
+    daemon_text(&reaped.text())
 }
 
 /// What the ticks of one daemon remember of the runs that they read.
@@ -233,6 +312,12 @@ struct Ticks {
     reported: HashMap<RunId, Outcome>,
     /// The runs at `claim` that were logged as not read.
     left: HashSet<RunId>,
+    /// The runs that hold a slot and stay where ORCH-10 or ORCH-11 left
+    /// them, which were logged as not driven.
+    parked: HashSet<RunId>,
+    /// The line last logged of each issue that step 1 of the claim refused,
+    /// by its repository and number.
+    refused: HashMap<(String, u64), String>,
 }
 
 impl Ticks {
@@ -310,10 +395,289 @@ impl Ticks {
     }
 }
 
+/// Why the daemon dispatches nothing under `config` with `sessions`, or
+/// `None` where it dispatches: at `hardened`, or at `none` with the fake
+/// agent, with a backend that provides the level (SEC-7).
+fn dispatch_refused(config: &OperatorConfig, sessions: Option<&Sessions<'_>>) -> Option<String> {
+    let level = sandbox_exec::level(config);
+    let fake = sessions.is_some_and(|sessions| matches!(sessions.agent, Agent::Driver { .. }));
+    match level {
+        Level::Hardened => {}
+        Level::None if fake => {}
+        Level::None => {
+            return Some(
+                "the sandbox level `none` is for the fake agent alone, which this daemon does \
+                 not run"
+                    .to_owned(),
+            );
+        }
+        Level::Process => {
+            return Some(format!(
+                "the sandbox level `{}` of the operator configuration is below `hardened`, the \
+                 one level at which `sf daemon` dispatches",
+                level.as_str()
+            ));
+        }
+    }
+    let Some(sessions) = sessions else {
+        return Some("the daemon was given nothing to run a stage with".to_owned());
+    };
+    implement::level_refused(sessions.sandbox, config)
+}
+
+/// What the dispatch of every tick of one daemon shares.
+struct Dispatch<'a, 'b> {
+    driver: &'b Driver<'a>,
+    app: &'b App,
+    store: &'b SqliteStore,
+    config: &'b OperatorConfig,
+    triple: Option<HostTriple>,
+    clock: &'b dyn Clock,
+    log: &'b dyn Fn(&str),
+}
+
+/// Whether the run `run` released its slot although its stage holds one:
+/// the reconcile found it on hold or in `needs-human` (7.3).
+fn released(run: RunId, reported: &HashMap<RunId, Outcome>) -> bool {
+    matches!(
+        reported.get(&run),
+        Some(Outcome::Found {
+            found: Found::Hold | Found::NeedsHuman,
+            ..
+        })
+    )
+}
+
+/// Whether the run of `row` stays where ORCH-10 returned it or ORCH-11
+/// stopped it, or where `reported`, the stops that the reconcile found,
+/// holds it: it is not driven until a person takes it on.
+fn parked(row: &RunRow, reported: &HashMap<RunId, Outcome>) -> bool {
+    matches!(row.engine.rest, Some(Rest::Returned | Rest::Stopped(_)))
+        || reported.contains_key(&row.id)
+}
+
+impl Ticks {
+    /// The dispatch of one tick, after its reconcile (8.3): the run that
+    /// holds a slot, where it is to be driven, or else the run that the
+    /// first issue of the dispatch order that is claimed makes, with the
+    /// issue as its log names it. `None` where nothing is to be driven.
+    async fn next(
+        &mut self,
+        dispatch: &Dispatch<'_, '_>,
+        ids: &mut dyn IdGen,
+    ) -> Option<(RunId, String)> {
+        let log = dispatch.log;
+        let runs = match dispatch.store.active_runs() {
+            Ok(runs) => runs,
+            Err(error) => {
+                log(&format!(
+                    "sf daemon: the store cannot be read, so nothing is dispatched on this \
+                     tick: {error}"
+                ));
+                return None;
+            }
+        };
+        self.parked
+            .retain(|run| runs.iter().any(|row| row.id == *run));
+        // 7.3: one run at a time.
+        let holding: Vec<&RunRow> = runs
+            .iter()
+            .filter(|row| row.stage.holds_slot() && !released(row.id, &self.reported))
+            .collect();
+        if let Some(row) = holding.iter().find(|row| !parked(row, &self.reported)) {
+            return Some((row.id, dispatch.target(row)));
+        }
+        for row in &holding {
+            if self.parked.insert(row.id) {
+                log(&format!(
+                    "sf daemon: run {} of {} stays at the stage `{}`, where ORCH-10 or ORCH-11 \
+                     left it, until a person takes it on, and holds its slot, so no issue is \
+                     claimed (7.3)",
+                    run_id_text(row.id),
+                    dispatch.target(row),
+                    row.stage.name(),
+                ));
+            }
+        }
+        if !holding.is_empty() {
+            return None;
+        }
+        for target in dispatch.ready_issues().await? {
+            let issue = target.to_string();
+            let key = (target.repository.to_string(), target.number);
+            let mut others = Vec::new();
+            let mut existed = false;
+            let claimed = run::claim(
+                dispatch.driver,
+                dispatch.app,
+                dispatch.store,
+                dispatch.config,
+                &target,
+                (dispatch.triple, dispatch.clock, &mut *ids),
+                (&mut others, &mut existed),
+            )
+            .await;
+            match claimed {
+                // 8.2, step 1: no run row and nothing on GitHub, and the
+                // next issue is tried.
+                Ok(outcome @ Outcome::Ended(_)) => {
+                    let line = outcome_line(&issue, &outcome);
+                    if self.refused.get(&key) != Some(&line) {
+                        log(&line);
+                        self.refused.insert(key, line);
+                    }
+                }
+                // A run of the issue that holds no slot, which the
+                // reconcile reads.
+                Ok(Outcome::Exists { .. }) => {}
+                Ok(Outcome::Claimed { run, stage, branch }) => {
+                    self.refused.remove(&key);
+                    log(&claimed_line(&issue, run, stage, &branch));
+                    return Some((run, issue));
+                }
+                // A write of the claim stopped the run (ORCH-11).
+                Ok(outcome) => {
+                    log(&outcome_line(&issue, &outcome));
+                    return None;
+                }
+                Err(error) => {
+                    log(&format!(
+                        "sf daemon: the claim of {issue} failed, and the next tick tries again: \
+                         {error}"
+                    ));
+                    return None;
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Dispatch<'_, '_> {
+    /// The issue of the run of `row`, as the log names it: by its
+    /// repository where the driver has read it.
+    fn target(&self, row: &RunRow) -> String {
+        self.driver.known(row.issue.repo).map_or_else(
+            || {
+                format!(
+                    "issue #{} of repository {}",
+                    row.issue.number, row.issue.repo.0
+                )
+            },
+            |repository| format!("{repository}#{}", row.issue.number),
+        )
+    }
+
+    /// The open issues that carry `state:ready` in each repository of
+    /// `[[repository]]` (16.4), in the dispatch order of 5.3; issues of one
+    /// key in the order of the entries, and then of their numbers. `None`
+    /// where a list cannot be read, which is logged.
+    async fn ready_issues(&self) -> Option<Vec<Target>> {
+        let mut listed = Vec::new();
+        for (entry, configured) in self.config.repositories.iter().enumerate() {
+            let Some(repository) = Repository::parse(&configured.name) else {
+                continue;
+            };
+            match self.app.open_issues_labelled(&repository, READY).await {
+                Ok(issues) => listed.extend(issues.into_iter().map(|issue| {
+                    let key = DispatchKey::of(&issue.labels, issue.created_at);
+                    (key, entry, issue.number, repository.clone())
+                })),
+                Err(error) => {
+                    (self.log)(&format!(
+                        "sf daemon: the issues of {repository} that carry `{READY}` cannot be \
+                         read, so no issue is claimed on this tick: {error}"
+                    ));
+                    return None;
+                }
+            }
+        }
+        listed.sort_by(|a, b| (&a.0, a.1, a.2).cmp(&(&b.0, b.1, b.2)));
+        Some(
+            listed
+                .into_iter()
+                .map(|(_, _, number, repository)| Target { repository, number })
+                .collect(),
+        )
+    }
+
+    /// Drives the run `run` of the issue `target` as far as it goes in one
+    /// tick, after the fetch of the advisory database into `data_dir`
+    /// (VAL-1a), and logs where it came to. Whether a shutdown cut it off.
+    async fn drive(
+        &self,
+        run: RunId,
+        target: &str,
+        sessions: &Sessions<'_>,
+        (data_dir, timer): (&std::path::Path, &dyn Timer),
+        shutdown: &CancellationToken,
+    ) -> bool {
+        let log = self.log;
+        match run::fetch_advisory(sessions, data_dir, timer.wall(), shutdown).await {
+            advisory::Fetched::Interrupted => return true,
+            advisory::Fetched::Failed(failure) => {
+                log(&daemon_text(&failure.text()));
+            }
+            advisory::Fetched::Recent | advisory::Fetched::Updated => {}
+        }
+        let mut going = Going::new(timer.wall());
+        let mut went = run::go_on(self.driver, run, &mut going).await;
+        // 8.2: a claim that the drive completed goes on at `implement`.
+        if let Ok(Outcome::Claimed { stage, branch, .. }) = &went {
+            log(&claimed_line(target, run, *stage, branch));
+            if shutdown.is_cancelled() {
+                return true;
+            }
+            went = run::go_on(self.driver, run, &mut going).await;
+        }
+        match went {
+            Ok(outcome) => {
+                log(&outcome_line(target, &outcome));
+                matches!(outcome, Outcome::Interrupted { .. })
+            }
+            Err(error) => {
+                log(&format!(
+                    "sf daemon: run {} of {target} keeps its stage, which the next tick starts \
+                     over (ORCH-8): {error}",
+                    run_id_text(run),
+                ));
+                shutdown.is_cancelled()
+            }
+        }
+    }
+}
+
+/// The line that the daemon logs of a complete claim of the issue
+/// `target` (8.2), whose run goes on at `stage`.
+fn claimed_line(target: &str, run: RunId, stage: Stage, branch: &str) -> String {
+    format!(
+        "sf daemon: {target} is claimed as run {}: the ref `{branch}` is created and the issue \
+         carries `state:in-progress`, and the run goes on at the stage `{}`",
+        run_id_text(run),
+        stage.name(),
+    )
+}
+
 /// The line that the daemon logs of `outcome`, for the issue `target`.
 fn outcome_line(target: &str, outcome: &Outcome) -> String {
-    let text = run::outcome_text(target, outcome);
-    text.trim_end().replacen("sf run: ", "sf daemon: ", 1)
+    let text = run::outcome_text(target, outcome).replace(
+        run::NO_REVIEW_WAIT,
+        "The daemon reads the run on every tick, and the run holds no slot there (ORCH-9, 7.3).",
+    );
+    daemon_text(&text)
+}
+
+/// `text` of `sf run`, each of its lines that names `sf run` as the one
+/// that says it named as `sf daemon`.
+fn daemon_text(text: &str) -> String {
+    text.trim_end()
+        .lines()
+        .map(|line| {
+            line.strip_prefix("sf run: ")
+                .map_or_else(|| line.to_owned(), |rest| format!("sf daemon: {rest}"))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// [`daemon`], with the handlers of SIGINT and SIGTERM installed before
@@ -358,12 +722,32 @@ pub fn main() -> ExitCode {
     };
     let backend =
         sandbox_exec::backend(sandbox_exec::level(&config)).map_err(|error| error.to_string());
+    let sandbox = backend.as_ref().map(AsRef::as_ref).map_err(String::as_str);
+    let git = match run::host_git() {
+        Ok(git) => git,
+        Err(error) => return fail(&error),
+    };
     let log = |line: &str| eprintln!("{line}");
+    let mut ids = Uuid7::new(SystemClock);
     let inputs = Inputs {
         api: factory_github::gateway::API,
         timer: Arc::new(SystemTimer::default()),
         clock: &SystemClock,
-        sandbox: backend.as_ref().map(AsRef::as_ref).map_err(String::as_str),
+        triple: HostTriple::THIS,
+        ids: &mut ids,
+        sandbox,
+        sessions: Some(Sessions {
+            sandbox,
+            connect: implement::resolve,
+            git: &git,
+            remote: &implement::github_remote,
+            agent: Agent::Claude {
+                tested: factory_agent::claude::TESTED_RANGE,
+            },
+            idle: crate::session::IDLE,
+            batch_interval: crate::session::BATCH_INTERVAL,
+            advisory: Some(&implement::advisory_remote),
+        }),
         interval: INTERVAL,
         shutdown: CancellationToken::new(),
         log: &log,

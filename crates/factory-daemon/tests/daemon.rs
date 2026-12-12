@@ -17,12 +17,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use factory_core::config::OperatorConfig;
+use factory_core::config::{OperatorConfig, SandboxLevel};
 use factory_core::ecosystem::{Ecosystem as _, HostTriple, Rust};
-use factory_core::engine::{ActivityId, Clock, IdGen, RunId, RunStatus, Stage, Timestamp};
+use factory_core::engine::{
+    ActivityId, Clock, IdGen, IssueKey, RunId, RunStatus, Stage, Timestamp,
+};
 use factory_core::labels::LABELS;
 use factory_daemon::daemon::{self, Ended};
+use factory_daemon::run::implement::{self, Agent, Sessions};
 use factory_daemon::run::{self, Inputs, Outcome, Target};
+use factory_git::GitCli;
+use factory_github::app::Repository;
 use factory_github::permissions::TABLE;
 use factory_github::timer::{SystemTimer, Timer};
 use factory_sandbox::{
@@ -317,7 +322,10 @@ impl World {
                 api: self.fake.url(),
                 timer,
                 clock: &FixedClock,
+                triple: Some(HOST),
+                ids: &mut Rising(0x0190_0000_0000_7000_8000_0000_0000_9000),
                 sandbox,
+                sessions: None,
                 interval: INTERVAL,
                 shutdown,
                 log: &push,
@@ -586,6 +594,148 @@ async fn a_closed_issue_and_triage_cancel_their_runs_with_no_command() {
     .await;
 }
 
+/// SEC-7, 8.3: at a level below `hardened` the daemon says so once, claims
+/// no issue that carries `state:ready` and starts no stage execution of a
+/// run at `implement`; the reconcile goes on and cancels a run whose issue
+/// was closed.
+#[tokio::test]
+async fn below_hardened_nothing_is_dispatched_and_the_reconcile_goes_on() {
+    within(async {
+        let world = World::new("level");
+        let mut ids = Rising(0);
+        let (number, waiting) = world.claimed("Waits at implement", &mut ids).await;
+        let (closed, cancelled) = world.claimed("Closed", &mut ids).await;
+        world.change(closed, Change::Close);
+        let approved = world
+            .fake
+            .open_issue(SCRATCH, Some(&world.operator), "Approved", BODY);
+        world.change(approved, Change::Label("state:ready"));
+        let written = world.writes();
+        let log = Log::default();
+
+        let (ended, ()) = world
+            .beside(&log, async |_| {
+                until("the cancel", || !log.holding("cancelled").is_empty()).await;
+                // A few more ticks, which dispatch nothing.
+                let reads = world.reads(number);
+                until("more ticks", || world.reads(number) > reads + 2).await;
+            })
+            .await;
+
+        assert_eq!(ended, Ended::ShutDown);
+        let refusals = log.holding("SEC-7");
+        assert_eq!(refusals.len(), 1, "{:#?}", log.lines());
+        assert!(
+            refusals[0].contains("`process`") && refusals[0].contains("below `hardened`"),
+            "{refusals:?}"
+        );
+        assert_eq!(
+            world.row(cancelled.id).status,
+            RunStatus::Cancelled,
+            "the reconcile went on"
+        );
+        let row = world.row(waiting.id);
+        assert_eq!(
+            (row.stage, row.status),
+            (Stage::Implement, RunStatus::Active)
+        );
+        assert_eq!(world.store().active_runs().unwrap().len(), 1);
+        let issue = IssueKey {
+            repo: waiting.issue.repo,
+            number: approved,
+        };
+        assert!(
+            world.store().issue_runs(issue).unwrap().is_empty(),
+            "no run of the approved issue"
+        );
+        assert_eq!(world.fake.issue_labels(SCRATCH, approved), ["state:ready"]);
+        // The cancel's writes alone; no claim's ref, label or comment.
+        let issue_writes: Vec<_> = world.writes()[written.len()..]
+            .iter()
+            .filter(|write| {
+                write.contains(&format!("issue-{approved}"))
+                    || write.contains(&format!("issues/{approved}/"))
+            })
+            .cloned()
+            .collect();
+        assert!(issue_writes.is_empty(), "{issue_writes:?}");
+        assert!(
+            world
+                .fake
+                .requests()
+                .iter()
+                .all(|request| !request.path.contains("/issues?")),
+            "no issue was listed for a dispatch"
+        );
+    })
+    .await;
+}
+
+/// SEC-7: the level `none` is for the fake agent alone. A daemon given it
+/// with the Claude agent says so once and claims no issue that carries
+/// `state:ready`.
+#[tokio::test]
+async fn at_none_with_the_claude_agent_nothing_is_dispatched() {
+    within(async {
+        let world = World::new("none");
+        let approved = world
+            .fake
+            .open_issue(SCRATCH, Some(&world.operator), "Approved", BODY);
+        world.change(approved, Change::Label("state:ready"));
+        let mut config = world.config();
+        config.sandbox.level = SandboxLevel::None;
+        let git = GitCli::new("/usr/bin/git");
+        let remote = |_: &Repository| Err("no test fetches".to_owned());
+        let log = Log::default();
+        let push = |line: &str| log.push(line);
+        let shutdown = CancellationToken::new();
+        let mut ids = Rising(0);
+        let daemon = daemon::daemon(
+            &config,
+            daemon::Inputs {
+                api: world.fake.url(),
+                timer: world.timer.clone(),
+                clock: &FixedClock,
+                triple: Some(HOST),
+                ids: &mut ids,
+                sandbox: Ok(&Reaps),
+                sessions: Some(Sessions {
+                    sandbox: Ok(&Reaps),
+                    connect: implement::resolve,
+                    git: &git,
+                    remote: &remote,
+                    agent: Agent::Claude { tested: &[] },
+                    idle: Duration::from_secs(3_600),
+                    batch_interval: Duration::ZERO,
+                    advisory: None,
+                }),
+                interval: INTERVAL,
+                shutdown: shutdown.clone(),
+                log: &push,
+            },
+        );
+        let watch = async {
+            until("the refusal", || !log.holding("SEC-7").is_empty()).await;
+            // A few ticks.
+            tokio::time::sleep(INTERVAL * 10).await;
+            shutdown.cancel();
+        };
+        let (ended, ()) = tokio::join!(daemon, watch);
+
+        assert_eq!(ended, Ended::ShutDown);
+        let refusals = log.holding("SEC-7");
+        assert_eq!(refusals.len(), 1, "{:#?}", log.lines());
+        assert!(
+            refusals[0].contains("`none` is for the fake agent alone"),
+            "{refusals:?}"
+        );
+        assert!(world.store().active_runs().unwrap().is_empty());
+        assert_eq!(world.fake.issue_labels(SCRATCH, approved), ["state:ready"]);
+        assert!(world.writes().is_empty(), "{:?}", world.writes());
+    })
+    .await;
+}
+
 /// ORCH-9: a read that fails leaves the run as it was and writes nothing;
 /// the next tick reads again and answers what it finds.
 #[tokio::test]
@@ -653,13 +803,17 @@ async fn sigterm_during_a_tick_ends_the_daemon_in_time() {
         let log = Log::default();
         let push = |line: &str| log.push(line);
         let config = world.config();
+        let mut ids = Rising(0x0190_0000_0000_7000_8000_0000_0000_9000);
         let daemon = daemon::signalled(
             &config,
             daemon::Inputs {
                 api: world.fake.url(),
                 timer: Arc::new(SystemTimer::default()),
                 clock: &FixedClock,
+                triple: Some(HOST),
+                ids: &mut ids,
                 sandbox: Ok(&Reaps),
+                sessions: None,
                 interval: INTERVAL,
                 shutdown: CancellationToken::new(),
                 log: &push,

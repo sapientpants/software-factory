@@ -1038,6 +1038,7 @@ pub struct Host<'a, C> {
 /// `none` (SEC-7).
 pub(crate) fn level(config: &OperatorConfig) -> Level {
     match config.sandbox.level {
+        SandboxLevel::None => Level::None,
         SandboxLevel::Process => Level::Process,
         SandboxLevel::Hardened => Level::Hardened,
     }

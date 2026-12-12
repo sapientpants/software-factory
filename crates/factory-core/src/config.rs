@@ -140,6 +140,11 @@ pub struct Sandbox {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxLevel {
+    /// The passthrough, with the fake agent alone: no value of the file,
+    /// which a test sets in code (SEC-7).
+    #[serde(skip)]
+    #[schemars(skip)]
+    None,
     /// The bubblewrap backend.
     Process,
     /// The microVM backend (M2).

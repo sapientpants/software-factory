@@ -29,7 +29,7 @@
 //! | `PATCH /repos/{o}/{r}/git/refs/heads/{branch}` | | the ref at `sha`, with `force`; a rule of type `update`, or of type `non_fast_forward` for a forced update, refuses it with a `422` that names the rule, as in P-45. Without `force` an update to another commit is refused, since the fake keeps no history to tell a fast-forward by, which was not observed |
 //! | `PATCH /repos/{o}/{r}/issues/{n}` | `issues: write` | `200` with the issue; a `state` of `closed` closes it as the App's bot with the `state_reason` that the request names, as GitHub documents it, which was not observed; `404 Not Found` for an issue that is not there |
 //! | `DELETE /repos/{o}/{r}/git/refs/heads/{branch}` | `contents: write` | `204`, and the branch is gone; `422 Reference does not exist` for a branch that is not there, as GitHub documents it, which was not observed |
-//! | `GET /repos/{o}/{r}/issues` | | the issues in the `state` that `state` names, `open` where it names none, that carry every label that `labels` names, the newest first, in pages, each with its `number`, `state`, `title`, `labels` and `created_at`, as GitHub documents it, which was not observed. No pull request is listed: the fake keeps them apart from the issues, and none that a test makes carries the label that the daemon asks for |
+//! | `GET /repos/{o}/{r}/issues` | | the issues in the `state` that `state` names, `open` where it names none, that carry every label that `labels` names and whose `updated_at` is at or after `since`, where it names one, the newest first, by `updated_at` where `sort` is `updated` and by creation otherwise, in pages, each with its `number`, `state`, `title`, `labels`, `created_at` and `updated_at`, as GitHub documents it, which was not observed (GH-18, GH-19). An issue's `updated_at` is its creation or its latest change, a comment that the App writes among them. No pull request is listed: the fake keeps them apart from the issues, and the daemon reads the run of one on every tick |
 //! | `GET /repos/{o}/{r}/issues/{n}/labels` | | the labels that the issue carries, as GitHub documents it, which was not observed |
 //! | `POST /repos/{o}/{r}/issues/{n}/labels` | `issues: write` | adds each label that the issue lacks, as the App's bot, and creates a label that the repository lacks, as in P-25; `200` with the issue's labels |
 //! | `DELETE /repos/{o}/{r}/issues/{n}/labels/{name}` | `issues: write` | removes the label as the App's bot, `200` with the labels left; `404 Label does not exist` for a label that the issue does not carry, as GitHub documents it, which was not observed |
@@ -57,7 +57,9 @@
 //! of the App it names, and that it is no longer valid than the ten
 //! minutes GitHub accepts. Every response names the API version that the
 //! request named, in `X-GitHub-Api-Version-Selected`, as GitHub did in P-5.
-//! Every request is recorded, credentials as their kind alone. A test may
+//! Every answer carries a `Date`, the fake's clock to the second, as
+//! GitHub's carries its own. Every request is recorded, credentials as their
+//! kind alone. A test may
 //! give one request of a method and a path an answer in place of its own
 //! ([`FakeGitHub::refuse_once`]), also one that follows a number of such
 //! requests ([`FakeGitHub::refuse_after`]), or the next requests whatever
@@ -724,6 +726,26 @@ impl FakeGitHub {
         change_issue(&mut state, repository, number, actor, change);
     }
 
+    /// Makes `change` to the issue `number` as `actor` at `at`, a time that
+    /// may lie behind the fake's: its events carry `at`, and the issue's
+    /// `updated_at` moves to `at` where that is later. So a test makes a
+    /// change that GitHub records but that a list since a later time leaves
+    /// out, as one that the watermark of GH-18 missed.
+    pub fn change_issue_at(
+        &self,
+        repository: &str,
+        number: u64,
+        actor: Option<&Actor>,
+        change: Change<'_>,
+        at: SystemTime,
+    ) {
+        let mut state = lock(&self.state);
+        if let Some(actor) = actor {
+            state.know(actor);
+        }
+        change_issue_at(&mut state, repository, number, actor, change, at);
+    }
+
     /// Gives each of the next `times` requests `refusal` in place of its own
     /// answer, after it was recorded: a 5xx or a rate limit, for a test of
     /// what the adapter does with one.
@@ -896,6 +918,8 @@ async fn answer(request: Request<Incoming>, state: &Mutex<State>) -> Answer {
             body.as_ref(),
         ),
     };
+    // GitHub's clock, which the watermark of GH-18 is read from.
+    let date = http_date(state.now);
     let (value, link) = match value {
         // The one list that GitHub gives in an object (`checks`).
         Value::Array(items) if bare.ends_with("/check-runs") => {
@@ -943,6 +967,9 @@ async fn answer(request: Request<Incoming>, state: &Mutex<State>) -> Answer {
         hyper::header::CONTENT_TYPE,
         hyper::header::HeaderValue::from_static("application/json; charset=utf-8"),
     );
+    if let Ok(date) = hyper::header::HeaderValue::from_str(&date) {
+        headers.insert(hyper::header::DATE, date);
+    }
     if let Ok(selected) =
         hyper::header::HeaderValue::from_str(version.as_deref().unwrap_or(DEFAULT_VERSION))
     {
@@ -1399,8 +1426,10 @@ fn read(
 
 /// `GET /repos/{o}/{r}/issues`: the issues of `repository` in the `state`
 /// that `query` names, `open` where it names none, that carry every label
-/// of `labels`, a list of names joined by commas, the newest first, as
-/// GitHub documents it, which was not observed. A pull request, which
+/// of `labels`, a list of names joined by commas, and that changed at or
+/// after `since` where it names one, as GitHub documents them, which was
+/// not observed. They come the newest first: by `updated_at` where `sort`
+/// is `updated`, and by their creation otherwise. A pull request, which
 /// GitHub lists among the issues, is not listed.
 fn issues(repository: &Repository, query: &str) -> Value {
     let parameter = |name: &str| {
@@ -1412,12 +1441,14 @@ fn issues(repository: &Repository, query: &str) -> Value {
     };
     let state = parameter("state").unwrap_or_else(|| "open".to_owned());
     let labels = parameter("labels").unwrap_or_default();
+    // GitHub's times have one form, so their text orders as they do.
+    let since = parameter("since");
+    let by_update = parameter("sort").as_deref() == Some("updated");
     let wanted: Vec<&str> = labels.split(',').filter(|name| !name.is_empty()).collect();
     let label = |name: &String| json!({ "name": name, "color": "ededed", "default": false, "description": null });
-    repository
+    let mut listed: Vec<_> = repository
         .issues
         .iter()
-        .rev()
         .filter(|(_, issue)| match state.as_str() {
             "all" => true,
             "closed" => !issue.is_open(),
@@ -1428,6 +1459,18 @@ fn issues(repository: &Repository, query: &str) -> Value {
                 .iter()
                 .all(|wanted| issue.labels().iter().any(|name| name == wanted))
         })
+        .filter(|(_, issue)| {
+            since
+                .as_ref()
+                .is_none_or(|since| iso(issue.updated()) >= *since)
+        })
+        .collect();
+    if by_update {
+        listed.sort_by_key(|(number, issue)| (issue.updated(), **number));
+    }
+    listed
+        .into_iter()
+        .rev()
         .map(|(number, issue)| {
             json!({
                 "number": number,
@@ -1435,6 +1478,7 @@ fn issues(repository: &Repository, query: &str) -> Value {
                 "title": issue.title(),
                 "labels": issue.labels().iter().map(label).collect::<Vec<_>>(),
                 "created_at": iso(issue.created()),
+                "updated_at": iso(issue.updated()),
             })
         })
         .collect()
@@ -1773,7 +1817,20 @@ fn change_issue(
     actor: Option<&Actor>,
     change: Change<'_>,
 ) {
-    let (now, next) = (state.now, &mut state.next_id);
+    let now = state.now;
+    change_issue_at(state, name, number, actor, change, now);
+}
+
+/// Makes `change` to the issue `number` of `name` as `actor`, at `now`.
+fn change_issue_at(
+    state: &mut State,
+    name: &str,
+    number: u64,
+    actor: Option<&Actor>,
+    change: Change<'_>,
+    now: SystemTime,
+) {
+    let next = &mut state.next_id;
     if let Some(issue) = state
         .repositories
         .get_mut(name)
@@ -2292,6 +2349,32 @@ pub fn iso(time: SystemTime) -> String {
         rest / 3_600,
         rest % 3_600 / 60,
         rest % 60
+    )
+}
+
+/// A time as an HTTP date, `Sat, 12 Dec 2026 15:22:04 GMT`, to the second:
+/// the form that RFC 9110 has a server send in `Date`.
+#[must_use]
+pub fn http_date(time: SystemTime) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let text = iso(time);
+    let days = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / 86_400;
+    let field = |range: std::ops::Range<usize>| text.get(range).unwrap_or_default();
+    let month = field(5..7).parse::<usize>().unwrap_or(1);
+    format!(
+        "{}, {} {} {} {} GMT",
+        DAYS[usize::try_from(days % 7).unwrap_or(0)],
+        field(8..10),
+        MONTHS[month - 1],
+        field(0..4),
+        field(11..19),
     )
 }
 

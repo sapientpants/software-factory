@@ -391,8 +391,8 @@ All GitHub traffic passes through one in-process gateway. The roadmap says which
 
 ### 5.9 Event intake
 
-- **GH-18.** The source of truth for change detection is a level-triggered poll: `GET /repos/{o}/{r}/issues?state=all&sort=updated&since=<watermark>` with an ETag, every 30 s *(tunable)*, refreshing only the items that changed. Open pull requests of active runs are polled for reviews and check results on the same tick. The default-branch commit produced by a factory merge is polled for its check results as well (12.3).
-- **GH-19.** A full resync of all open work items runs every hour to catch anything the watermark missed.
+- **GH-18.** The source of truth for change detection is a level-triggered poll: `GET /repos/{o}/{r}/issues?state=all&sort=updated&since=<watermark>` with an ETag from M2 on (GH-14, 22), every 30 s *(tunable)*, refreshing only the items that changed. Open pull requests of active runs are polled for reviews and check results on the same tick. The default-branch commit produced by a factory merge is polled for its check results as well (12.3). The watermark is the `Date` of GitHub's answer to the first page of the last list that the daemon read whole, poll or resync: GitHub's clock, so that no skew of the host's clock moves it. It is kept in memory and in no table of the store (18.1). What the daemon has listed and not yet claimed is kept there too, so every start begins with the resync of GH-19, which sets the first watermark. The poll asks `since` the watermark set back by one second: GitHub gives `updated_at` and `Date` in whole seconds, and an item changed in the second of the answer after the answer was made is then listed by the next poll whichever side of that second `since` compares on. An item that the poll lists with an `updated_at` that it was read with already is not read again; such an `updated_at` is kept once it is older than the `Date` of the answer that gave it, since a later change in its second would carry the same time. A list that fails, or gives no `Date`, leaves the watermark where it was. The poll reads again an issue that it lists for dispatch, where it is open and carries `state:ready`, and for the reconcile, where it is the issue of an active run (7.7). An issue whose claim ended, claimed or refused, is not claimed again until the poll lists it again or a resync finds it. A pull request that the list holds is left out: the run that has one is read on every tick, and its read holds the pull request and its reviews (ORCH-9); its check results are read by the wait of the `ci` stage (ORCH-12). A run whose last read failed is read on the next tick (ORCH-9). A push to the work branch of a run that has no pull request changes no issue, so the poll does not list it: the resync finds it, and before then the push of the run's next stage meets it (7.7).
+- **GH-19.** A full resync of all open work items runs every hour *(tunable)* to catch anything the watermark missed. It lists every open issue of the repository, `GET /repos/{o}/{r}/issues?state=open`, whose open issues that carry `state:ready` are then those that the dispatch may claim, and reads every active run. It runs on the daemon's first tick and then once an hour by the host's clock has passed since the last resync that was read whole; one that fails is made again on the next tick. An issue closed while its pages are read moves each later issue up by one place, and one of those can be left out until the next resync.
 - **GH-20.** The factory needs no inbound network endpoint. Webhooks are out of scope for v1; if added later they only enqueue "reconcile issue n now".
 
 ---
@@ -613,7 +613,7 @@ A human resumes by answering (editing the issue or commenting) and applying `sta
 
 ### 7.7 Changes during a run
 
-On every tick the reconciler compares each active run with GitHub. Rows are evaluated in this order:
+On every tick the reconciler compares with GitHub each active run that the poll calls for (GH-18), and every active run on a resync (GH-19). Rows are evaluated in this order:
 
 | Observation | Action |
 |---|---|
@@ -2086,6 +2086,7 @@ SQLite in WAL mode, accessed from one writer thread.
 
 - ORCH-6 says which of these tables M1a creates and which arrive with M2.
 - Every table that refers to a work item includes the repository id, so one daemon serves several repositories.
+- GH-18 says where the watermark is kept.
 - Migrations are forward-only, hand-rolled on `PRAGMA user_version`. `sf self-update` drains, copies `store.db` with the SQLite backup API to `store.db.pre-<version>`, then migrates. Rollback reinstalls the previous binary, restores that file and reconciles (GitHub wins).
 - Each release converts the previous `state_version` on load; an unknown version moves the run to `needs-human` with `infrastructure`. Before M2, ORCH-12 says what `sf run` does with such a run.
 

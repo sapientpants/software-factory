@@ -17,9 +17,15 @@
 //!   `hardened`, or where the backend cannot provide the level, it says so
 //!   once at its start, claims no issue and starts no stage execution; the
 //!   reconcile goes on.
-//! - **The reconcile** (8.3, its first step). At once and then every
-//!   [`INTERVAL`] (GH-18), each non-terminal run of the store is read as
-//!   ORCH-9 says, and the rows of 7.7 that the read finds are answered in
+//! - **The intake** (GH-18, GH-19). At once and then every [`INTERVAL`],
+//!   each repository of `[[repository]]` (16.4) is polled for the issues
+//!   that changed since its watermark, or resynced where one is due, as
+//!   its module `intake` says: only what they list is read again.
+//! - **The reconcile** (8.3, its first step). On each tick each non-terminal
+//!   run of the store is read as ORCH-9 says where its issue is one that
+//!   the poll listed, where its row holds a pull request, which is polled
+//!   on every tick (GH-18), where its last read failed, and on a tick that
+//!   resynced, and the rows of 7.7 that the read finds are answered in
 //!   the order of that table, as the driver's read answers them for
 //!   `sf run`: a merged pull request finishes the run with the writes of
 //!   step 4 of 12.3, a closed issue or `state:triage` cancels it, and
@@ -27,7 +33,7 @@
 //!   and is logged, and its report goes into its status comment as the last
 //!   error, once: a tick that finds the same stop again writes nothing and
 //!   logs nothing (GH-16). A read that fails leaves the run as it was and
-//!   writes nothing, and the next tick reads again (ORCH-9). A run at the
+//!   writes nothing, and the next tick reads it again (ORCH-9). A run at the
 //!   stage `claim` is not read: the dispatch completes its claim.
 //! - **The dispatch** (8.3, its last steps, 5.3, 7.3). After the reconcile,
 //!   where a non-terminal run of the store holds a slot (7.3), that run is
@@ -35,14 +41,16 @@
 //!   A run that ORCH-10 returned to `implement` or that ORCH-11 stopped
 //!   keeps its slot and is not driven: it stays there, and is logged once,
 //!   until a person takes it on with `sf run`. A run that the reconcile
-//!   found on hold or in `needs-human` releases its slot (7.3). Where no run holds a slot,
-//!   the open issues that carry `state:ready` are read in each repository
-//!   of `[[repository]]` (16.4), sorted as 5.3 orders dispatch, and claimed
-//!   as 8.2 says, in that order, until one claim is complete. An issue that
-//!   step 1 of the claim refuses leaves no run row and nothing on GitHub,
-//!   and the next issue is tried in the same tick; the refusal is logged,
-//!   once for as long as it reads the same. A read or a claim that fails
-//!   ends the dispatch of the tick, and the next tick tries again.
+//!   found on hold or in `needs-human` releases its slot (7.3). Where no
+//!   run holds a slot, the issues of the intake that the dispatch may claim,
+//!   open and carrying `state:ready`, are sorted as 5.3 orders dispatch and
+//!   claimed as 8.2 says, in that order, until one claim is complete. An
+//!   issue that step 1 of the claim refuses leaves no run row and nothing on
+//!   GitHub, and the next issue is tried in the same tick; the refusal is
+//!   logged, once for as long as it reads the same. An issue whose claim
+//!   ended either way is not claimed again until the poll lists it again or
+//!   a resync finds it. A claim that fails ends the dispatch of the tick,
+//!   and the next tick tries it again.
 //! - **The drive.** The run is driven by the driver of `sf run` as 8.8 has
 //!   it, a stage that leaves the run at the next followed by it in the same
 //!   tick, as far as `human_review`, a return or a stop, each logged as
@@ -58,6 +66,8 @@
 //!   stage. The store, and with it the lock, is released before [`daemon`]
 //!   returns.
 
+mod intake;
+
 use std::collections::{HashMap, HashSet};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -67,10 +77,8 @@ use factory_agent::session::Token;
 use factory_core::config::OperatorConfig;
 use factory_core::ecosystem::HostTriple;
 use factory_core::engine::{Clock, IdGen, Rest, RunId, Stage};
-use factory_core::labels::READY;
 use factory_core::literal_scan::Scan;
-use factory_core::readiness::DispatchKey;
-use factory_github::app::{App, Repository};
+use factory_github::app::App;
 use factory_github::timer::{SystemTimer, Timer};
 use factory_sandbox::{Level, Sandbox};
 use factory_store::{RunRow, SqliteStore, Store as _};
@@ -79,11 +87,13 @@ use tokio_util::sync::CancellationToken;
 use crate::advisory;
 use crate::run::driver::{Driver, Going, Parts};
 use crate::run::implement::{self, Agent, Sessions};
-use crate::run::{self, Found, Outcome, Settled, SystemClock, Target, Uuid7, reap, run_id_text};
+use crate::run::{self, Found, Outcome, Settled, SystemClock, Uuid7, reap, run_id_text};
 use crate::sandbox_exec;
 
 /// The interval of the tick: that of the poll of GH-18, 30 s *(tunable)*.
 pub const INTERVAL: Duration = Duration::from_secs(30);
+
+pub use intake::{RESYNC, SETBACK};
 
 /// What `sf daemon` is given besides the configuration, so that a test
 /// gives `fake-github`, a fake timer, its own clock, a short interval and a
@@ -237,15 +247,14 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         timer: timer.as_ref(),
     });
     log(&format!(
-        "sf daemon: started on the store {}, reading every non-terminal run every {} s \
-         (GH-18)",
+        "sf daemon: started on the store {}, polling every {} s (GH-18)",
         data_dir.display(),
         interval.as_secs_f64(),
     ));
     if let Some(why) = &refused {
         log(&format!(
-            "sf daemon: {why}, so it claims no issue and starts no stage execution; it reads \
-             the runs of the store on every tick (SEC-7)"
+            "sf daemon: {why}, so it claims no issue and starts no stage execution; the poll \
+             and the reconcile go on (SEC-7)"
         ));
     }
     let dispatch = Dispatch {
@@ -257,12 +266,12 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         clock,
         log,
     };
-    let mut ticks = Ticks::default();
+    let mut ticks = Ticks::new(config);
     loop {
         tokio::select! {
             biased;
             () = shutdown.cancelled() => break,
-            () = ticks.tick(&driver, &store, log) => {}
+            () = ticks.tick(&dispatch, timer.wall()) => {}
         }
         if let Some(sessions) = &sessions {
             // No activity is live during the claim, so a shutdown drops it.
@@ -305,8 +314,12 @@ fn reaped_line(reaped: &reap::Reaped) -> String {
 }
 
 /// What the ticks of one daemon remember of the runs that they read.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Ticks {
+    /// What the poll and the resync keep of each repository.
+    intake: intake::Intake,
+    /// The runs whose last read failed, which the next tick reads again.
+    unread: HashSet<RunId>,
     /// The stop that the last read of each run came to, which its status
     /// comment and the log hold already.
     reported: HashMap<RunId, Outcome>,
@@ -321,23 +334,40 @@ struct Ticks {
 }
 
 impl Ticks {
-    /// One tick: the read of ORCH-9 for each non-terminal run of `store`,
-    /// and its answer.
-    async fn tick(&mut self, driver: &Driver<'_>, store: &SqliteStore, log: &dyn Fn(&str)) {
-        let runs = match store.active_runs() {
+    /// The ticks of a daemon of `config`, which remember nothing yet.
+    fn new(config: &OperatorConfig) -> Self {
+        Self {
+            intake: intake::Intake::new(config),
+            unread: HashSet::new(),
+            reported: HashMap::new(),
+            left: HashSet::new(),
+            parked: HashSet::new(),
+            refused: HashMap::new(),
+        }
+    }
+
+    /// One tick at `now`, by the daemon's clock: the intake, and the read
+    /// of ORCH-9 for each non-terminal run of the store that it calls for,
+    /// with its answer.
+    async fn tick(&mut self, dispatch: &Dispatch<'_, '_>, now: std::time::SystemTime) {
+        let (driver, log) = (dispatch.driver, dispatch.log);
+        // The store first: a poll whose changes no run could be read for
+        // would move the watermark past them.
+        let runs = match dispatch.store.active_runs() {
             Ok(runs) => runs,
             Err(error) => {
                 log(&format!(
-                    "sf daemon: the store cannot be read, so no run is read on this tick: \
-                     {error}"
+                    "sf daemon: the store cannot be read, so nothing is polled and no run is \
+                     read on this tick: {error}"
                 ));
                 return;
             }
         };
-        self.reported
-            .retain(|run, _| runs.iter().any(|row| row.id == *run));
-        self.left
-            .retain(|run| runs.iter().any(|row| row.id == *run));
+        let polled = self.intake.read(driver, dispatch.app, now, log).await;
+        let active = |run: &RunId| runs.iter().any(|row| row.id == *run);
+        self.reported.retain(|run, _| active(run));
+        self.left.retain(active);
+        self.unread.retain(active);
         for row in runs {
             let run = row.id;
             let issue = format!(
@@ -354,7 +384,20 @@ impl Ticks {
                 }
                 continue;
             }
+            // GH-18: what changed, and the pull request of a run.
+            let read = polled.resynced
+                || polled.changed.contains(&row.issue)
+                || row.pull_request.is_some()
+                || self.unread.contains(&run);
+            if !read {
+                continue;
+            }
             let settled = driver.settle(run, self.reported.get(&run)).await;
+            if settled.is_err() {
+                self.unread.insert(run);
+            } else {
+                self.unread.remove(&run);
+            }
             // The repository is known once the read has found it.
             let target = driver.known(row.issue.repo).map_or(issue, |repository| {
                 format!("{repository}#{}", row.issue.number)
@@ -502,7 +545,7 @@ impl Ticks {
         if !holding.is_empty() {
             return None;
         }
-        for target in dispatch.ready_issues().await? {
+        for target in self.intake.ready() {
             let issue = target.to_string();
             let key = (target.repository.to_string(), target.number);
             let mut others = Vec::new();
@@ -517,6 +560,9 @@ impl Ticks {
                 (&mut others, &mut existed),
             )
             .await;
+            if claimed.is_ok() {
+                self.intake.take(&target);
+            }
             match claimed {
                 // 8.2, step 1: no run row and nothing on GitHub, and the
                 // next issue is tried.
@@ -565,39 +611,6 @@ impl Dispatch<'_, '_> {
                 )
             },
             |repository| format!("{repository}#{}", row.issue.number),
-        )
-    }
-
-    /// The open issues that carry `state:ready` in each repository of
-    /// `[[repository]]` (16.4), in the dispatch order of 5.3; issues of one
-    /// key in the order of the entries, and then of their numbers. `None`
-    /// where a list cannot be read, which is logged.
-    async fn ready_issues(&self) -> Option<Vec<Target>> {
-        let mut listed = Vec::new();
-        for (entry, configured) in self.config.repositories.iter().enumerate() {
-            let Some(repository) = Repository::parse(&configured.name) else {
-                continue;
-            };
-            match self.app.open_issues_labelled(&repository, READY).await {
-                Ok(issues) => listed.extend(issues.into_iter().map(|issue| {
-                    let key = DispatchKey::of(&issue.labels, issue.created_at);
-                    (key, entry, issue.number, repository.clone())
-                })),
-                Err(error) => {
-                    (self.log)(&format!(
-                        "sf daemon: the issues of {repository} that carry `{READY}` cannot be \
-                         read, so no issue is claimed on this tick: {error}"
-                    ));
-                    return None;
-                }
-            }
-        }
-        listed.sort_by(|a, b| (&a.0, a.1, a.2).cmp(&(&b.0, b.1, b.2)));
-        Some(
-            listed
-                .into_iter()
-                .map(|(_, _, number, repository)| Target { repository, number })
-                .collect(),
         )
     }
 

@@ -293,6 +293,58 @@ impl App {
     }
 }
 
+/// `time` as GitHub writes a time, `2026-11-25T22:16:05Z`: in UTC, to the
+/// whole second, which it is cut down to.
+#[must_use]
+pub fn iso(time: SystemTime) -> String {
+    let seconds = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = i64::try_from(seconds / 86_400).unwrap_or(0);
+    let rest = seconds % 86_400;
+    // Days to the date, by Howard Hinnant's `civil_from_days`.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
+}
+
+/// The time of an HTTP date in the form that RFC 9110 has a server send,
+/// `Sat, 12 Dec 2026 15:22:04 GMT`, as the `Date` of an answer has it.
+#[must_use]
+pub fn http_date(text: &str) -> Option<SystemTime> {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (_, rest) = text.split_once(", ")?;
+    let mut parts = rest.split(' ');
+    let (day, month, year, time, zone) = (
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+        parts.next()?,
+    );
+    // A day or a year of another length makes no time of `timestamp`.
+    if parts.next().is_some() || zone != "GMT" {
+        return None;
+    }
+    let month = MONTHS.iter().position(|name| *name == month)? + 1;
+    timestamp(&format!("{year}-{month:02}-{day}T{time}Z"))
+}
+
 /// The time of an ISO 8601 timestamp in UTC as GitHub writes it,
 /// `2026-11-25T22:16:05Z`.
 #[must_use]

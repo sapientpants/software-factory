@@ -6594,6 +6594,117 @@ fn the_daemon_claims_ready_issues_in_dispatch_order_and_runs_each_to_human_revie
     });
 }
 
+/// GH-18, 8.3: an issue given `state:ready` after the watermark is claimed
+/// on a later tick, from the poll that lists it: the resync of the first
+/// tick found no candidate, and no other resync came before the claim. The
+/// run reaches `human_review`.
+fn the_daemon_claims_an_issue_that_the_poll_lists_as_given_state_ready() {
+    within(async {
+        let world = World::new("daemon-poll", &[APPEND_LINE]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let number = world
+            .fake
+            .open_issue(SCRATCH, Some(&world.operator), "Approved later", BODY);
+        let config = at_level_none(&world);
+        let approved = std::sync::atomic::AtomicBool::new(false);
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                let resynced = lines.iter().any(|line| line.contains("is resynced"));
+                if resynced && !approved.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    world.fake.advance(Duration::from_secs(1));
+                    world.timer.advance(Duration::from_secs(1));
+                    world.fake.change_issue(
+                        SCRATCH,
+                        number,
+                        Some(&world.operator),
+                        Change::Label("state:ready"),
+                    );
+                }
+                lines
+                    .iter()
+                    .any(|line| line.contains("The run stands at the stage `human_review`"))
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let claimed = lines
+            .iter()
+            .position(|line| line.contains(&format!("{SCRATCH}#{number} is claimed as run")))
+            .unwrap_or_else(|| panic!("{lines:#?}"));
+        let resynced: Vec<_> = lines[..claimed]
+            .iter()
+            .filter(|line| line.contains("is resynced"))
+            .collect();
+        assert_eq!(resynced.len(), 1, "{lines:#?}");
+        assert!(
+            resynced[0].contains("1 open issues, of which 0 carry `state:ready`"),
+            "{resynced:?}"
+        );
+        let runs = world.store().active_runs().unwrap();
+        assert_eq!(
+            runs.iter()
+                .map(|row| (row.issue.number, row.stage))
+                .collect::<Vec<_>>(),
+            [(number, Stage::HumanReview)]
+        );
+    });
+}
+
+/// GH-18, 8.2: an issue that step 1 of the claim refused is not read for a
+/// claim again across the ticks on which it does not change.
+fn a_refused_issue_is_not_claimed_again_until_it_changes() {
+    within(async {
+        let world = World::new("daemon-refused", &[]);
+        let held = world.approved_with("Held", BODY);
+        world
+            .fake
+            .change_issue(SCRATCH, held, Some(&world.operator), Change::Label(HOLD));
+        // What the test wrote is final at the first tick.
+        world.fake.advance(Duration::from_secs(2));
+        world.timer.advance(Duration::from_secs(2));
+        let config = at_level_none(&world);
+        let polls = || {
+            let path = format!("/repos/{SCRATCH}/issues?state=all&sort=updated&since=");
+            world
+                .fake
+                .requests()
+                .iter()
+                .filter(|request| request.path.starts_with(&path))
+                .count()
+        };
+        let refused_at = std::sync::Mutex::new(None);
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                let refused = lines.iter().any(|line| line.contains("is not claimed"));
+                let mut at = refused_at.lock().unwrap();
+                if refused && at.is_none() {
+                    *at = Some(polls());
+                }
+                at.is_some_and(|at| polls() >= at + 3)
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        assert_eq!(holding(&lines, "is not claimed").len(), 1, "{lines:#?}");
+        let reads = world
+            .fake
+            .requests()
+            .iter()
+            .filter(|request| {
+                request.path == "/graphql"
+                    && request
+                        .body
+                        .as_ref()
+                        .and_then(|body| body.pointer("/variables/number"))
+                        == Some(&serde_json::json!(held))
+            })
+            .count();
+        assert_eq!(reads, 1, "{lines:#?}");
+    });
+}
+
 /// The daemon at the level `none` on a world whose sessions follow
 /// `script`, with two issues approved, until a run stays where ORCH-10 or
 /// ORCH-11 left it: the world, the two issues and the log. The first
@@ -8084,6 +8195,14 @@ const TESTS: &[(&str, fn())] = &[
     (
         "the_daemon_claims_ready_issues_in_dispatch_order_and_runs_each_to_human_review",
         the_daemon_claims_ready_issues_in_dispatch_order_and_runs_each_to_human_review,
+    ),
+    (
+        "the_daemon_claims_an_issue_that_the_poll_lists_as_given_state_ready",
+        the_daemon_claims_an_issue_that_the_poll_lists_as_given_state_ready,
+    ),
+    (
+        "a_refused_issue_is_not_claimed_again_until_it_changes",
+        a_refused_issue_is_not_claimed_again_until_it_changes,
     ),
     (
         "a_run_that_returns_holds_its_slot_and_no_other_issue_is_claimed",

@@ -40,11 +40,11 @@ use factory_github::timer::Timer;
 use factory_store::{RunRow, SqliteStore};
 use tokio_util::sync::CancellationToken;
 
-use super::execute::Executor;
+use super::execute::{Executor, resumed_claim};
 use super::implement::{self, Context, Sessions};
 use super::{
-    Flag, Halt, Outcome, SessionReport, Verified, capture, ci, claiming, complete, engine_config,
-    engine_run, integrity, observe, publish, review, run_id_text, status, stored_run, verify,
+    Flag, Halt, Outcome, SessionReport, Verified, capture, ci, complete, engine_config, engine_run,
+    integrity, observe, publish, review, run_id_text, status, stored_run, verify,
 };
 
 /// What every run that a driver advances shares.
@@ -240,7 +240,12 @@ impl<'a> Driver<'a> {
         reported: Option<&Outcome>,
     ) -> Result<observe::Settled, String> {
         let (row, _) = stored_run(self.parts.store, run)?;
-        let (repository, _) = self.repository_of(&row).await?;
+        let (repository, entry) = self.repository_of(&row).await?;
+        // 8.4: the writes that an earlier advance left, before the read.
+        let context = self.context(&repository, entry, self.parts.timer.wall());
+        self.executor(&repository, context.as_ref())
+            .recover(run)
+            .await?;
         observe::Settling {
             app: self.parts.app,
             store: self.parts.store,
@@ -252,6 +257,48 @@ impl<'a> Driver<'a> {
         .await
     }
 
+    /// What a stage execution of a run of `repository`, whose entry of
+    /// `[[repository]]` is `entry`, runs with, where the driver was given
+    /// it, with `started` as the start of the `ci` wait (ORCH-12).
+    fn context<'c>(
+        &'c self,
+        repository: &'c Repository,
+        entry: &'a config::Repository,
+        started: SystemTime,
+    ) -> Option<Context<'c>> {
+        let parts = &self.parts;
+        parts.sessions.map(|sessions| Context {
+            app: parts.app,
+            store: parts.store,
+            config: parts.config,
+            repository,
+            entry,
+            clock: parts.clock,
+            triple: parts.triple,
+            token: parts.token,
+            sessions,
+            shutdown: parts.shutdown,
+            timer: parts.timer,
+            started,
+        })
+    }
+
+    /// The executor of the writes of a run of `repository`, whose stages
+    /// read `host` where it is given (ORCH-7).
+    fn executor<'c>(
+        &'c self,
+        repository: &'c Repository,
+        host: Option<&'c Context<'c>>,
+    ) -> Executor<'c> {
+        Executor {
+            app: self.parts.app,
+            store: self.parts.store,
+            repository,
+            clock: self.parts.clock,
+            host,
+        }
+    }
+
     /// Advances the run `run` from its row, as the module says, with what
     /// `going` brings.
     ///
@@ -261,32 +308,24 @@ impl<'a> Driver<'a> {
     /// the run keeps its stage, which the next advance starts over (ORCH-8).
     pub async fn advance(&self, run: RunId, going: &mut Going) -> Result<Advanced, String> {
         let parts = &self.parts;
-        let (row, next_seq) = stored_run(parts.store, run)?;
+        let (row, _) = stored_run(parts.store, run)?;
         let (repository, entry) = self.repository_of(&row).await?;
+        let context = self.context(&repository, entry, going.since);
+        let executor = self.executor(&repository, context.as_ref());
         // 8.2: a claim whose writes an earlier advance left. The create is
         // a replay where the attempt is on the row (ORCH-7).
         if row.stage == Stage::Claim {
-            let mut state = State::new(engine_config());
-            state.runs.insert(row.id, claiming(&row));
-            let (state, writes) = engine::step(
-                state,
-                Event::Resume {
-                    run,
-                    observed: Vec::new(),
-                },
-            );
-            let executor = Executor {
-                app: parts.app,
-                store: parts.store,
-                repository: &repository,
-                clock: parts.clock,
-                host: None,
-            };
+            let (state, writes) = resumed_claim(parts.store, &row)?;
+            let executor = self.executor(&repository, None);
             let replay = row.ref_attempted;
             let outcome = complete(&executor, replay, row, state, writes).await?;
             return Ok(Advanced::Rests(Box::new(outcome)));
         }
-        let sessions = parts.sessions.ok_or_else(|| {
+        // 8.4: the writes that an earlier advance recorded and did not
+        // complete are delivered before the run goes on (ORCH-3).
+        executor.recover(run).await?;
+        let (row, next_seq) = stored_run(parts.store, run)?;
+        let context = context.ok_or_else(|| {
             format!(
                 "the run {} stands at the stage `{}`, and this driver was given nothing to run \
                  a stage with",
@@ -294,20 +333,6 @@ impl<'a> Driver<'a> {
                 row.stage.name()
             )
         })?;
-        let context = Context {
-            app: parts.app,
-            store: parts.store,
-            config: parts.config,
-            repository: &repository,
-            entry,
-            clock: parts.clock,
-            triple: parts.triple,
-            token: parts.token,
-            sessions,
-            shutdown: parts.shutdown,
-            timer: parts.timer,
-            started: going.since,
-        };
         step(&context, row, next_seq, going).await
     }
 }

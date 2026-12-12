@@ -1469,3 +1469,55 @@ fn an_effect_recorded_twice_is_refused() {
     );
     assert_eq!(pending_seqs(&store, 1).unwrap(), [1]);
 }
+
+/// An effect id that a done write holds is taken again by a later write of
+/// the run: a run's effect ids are unique among its pending writes, and an
+/// advance that starts the stage over numbers its effects anew (ORCH-3,
+/// ORCH-8). The write is pending again, with no retry state.
+#[test]
+fn the_id_of_a_done_write_is_taken_again_by_a_later_one() {
+    let scratch = Scratch::new("outbox-again");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    store
+        .commit(
+            Transition::event(event(1, "published")).with_writes(vec![write(
+                1,
+                1,
+                Write::UpsertPullRequest,
+            )]),
+        )
+        .unwrap();
+    store
+        .retry(
+            effect(1, 1),
+            Retry {
+                attempts: 2,
+                not_before: Some(Timestamp(2_100)),
+            },
+        )
+        .unwrap();
+    store
+        .complete(effect(1, 1), Transition::event(event(1, "write_completed")))
+        .unwrap();
+
+    store
+        .commit(
+            Transition::event(NewEvent {
+                at: Timestamp(4_000),
+                ..event(1, "resumed")
+            })
+            .with_writes(vec![write(1, 1, Write::MarkReady)]),
+        )
+        .unwrap();
+
+    assert_eq!(
+        store.pending_writes(RunId(1)).unwrap(),
+        [PendingWrite {
+            id: effect(1, 1),
+            write: Write::MarkReady,
+            recorded_at: Timestamp(4_000),
+            retry: Retry::default(),
+        }]
+    );
+}

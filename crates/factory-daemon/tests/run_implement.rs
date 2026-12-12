@@ -5625,9 +5625,13 @@ fn killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request() {
                 "{failpoint}"
             );
             // The body is written again at a replay, and once at `ready`.
+            // 8.4: a pull request that the kill left pending in the outbox
+            // is delivered once more at the start, and its lookup by the
+            // head branch finds it and writes the body (ORCH-3).
+            let recovered = matches!(failpoint, "create-pull-request" | "add-pull-request-labels");
             assert_eq!(
                 requests_to(&world, "PATCH", &format!("/pulls/{}", pulls[0].number)),
-                usize::from(made_before) + 1,
+                usize::from(made_before) + usize::from(recovered) + 1,
                 "{failpoint}"
             );
             // 8.5, ORCH-7: one check of each name on the head; a check that
@@ -5640,6 +5644,8 @@ fn killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request() {
                 _ => 0,
             };
             assert_eq!(requests_to(&world, "POST", "/check-runs"), 3, "{failpoint}");
+            // 8.4: the check that the kill left pending in the outbox is
+            // delivered once more at the start, and found by its key.
             assert_eq!(
                 world
                     .fake
@@ -5648,7 +5654,7 @@ fn killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request() {
                     .filter(|request| request.method == "PATCH"
                         && request.path.contains("/check-runs/"))
                     .count(),
-                reported_before,
+                reported_before + usize::from(reported_before > 0),
                 "{failpoint}"
             );
         });
@@ -5982,9 +5988,11 @@ fn killed_after_each_write_of_ready_the_next_run_requests_and_labels_once() {
             assert_eq!(stage, Stage::HumanReview, "{failpoint}");
             // At `ready` the check runs are read once, for VAL-14, and no
             // wait follows; at `human_review` they are not read (ORCH-12).
+            // 8.4: a mark of ready that the kill left pending in the outbox
+            // is delivered once more at the start, and reads them for it.
             assert_eq!(
                 requests_to(&world, "GET", "/check-runs") - reads,
-                usize::from(left == Stage::Ready),
+                usize::from(left == Stage::Ready) + usize::from(failpoint == "ready-mark"),
                 "{failpoint}"
             );
             assert_eq!(report.exit_code(), ExitCode::SUCCESS, "{failpoint}");

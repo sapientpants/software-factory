@@ -13,8 +13,10 @@
 //! its effect id (ORCH-3). Either all of it is in the store or none of it
 //! is. A write is completed by [`Store::complete`], one transaction that
 //! marks its row done and commits the transition of its result event, which
-//! carries the effect id. Until the writes are delivered from the table
-//! (ORCH-3), `sf run` records none there and makes each itself (ORCH-7).
+//! carries the effect id. The executor of `sf run` and `sf daemon` delivers
+//! the writes from the table (ORCH-7). An effect id is unique among the
+//! pending writes of its run: the id of a done write is taken again by a
+//! later advance, which numbers its effects anew (ORCH-3).
 //!
 //! [`SqliteStore::open`] takes the store lock first, an exclusive lock on the
 //! data directory, so a second process that opens the same store fails with
@@ -517,8 +519,8 @@ pub enum StoreError {
     #[error("the outbox holds no pending write {0:?}")]
     WriteMissing(EffectId),
     /// A transition records a write under an effect id that the outbox
-    /// holds already.
-    #[error("the outbox holds the write {0:?} already")]
+    /// holds pending already.
+    #[error("the outbox holds the write {0:?} pending already")]
     WriteRecorded(EffectId),
     /// A record of a transition is of another run than its event.
     #[error("a record of the transition of run {0:?} is of another run")]

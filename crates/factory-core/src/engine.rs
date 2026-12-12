@@ -192,6 +192,19 @@ impl Stage {
             Self::AwaitChildren => "await_children",
         }
     }
+
+    /// Whether a run at this stage holds a concurrency slot (7.3): from
+    /// `claim` through `review`, with `ci` and the `ready` that follows,
+    /// and not at the plan gate, in `human_review` or after it, or in
+    /// `await_children`. A run in `needs-human` or on hold releases its
+    /// slot too, which its stage does not say.
+    #[must_use]
+    pub const fn holds_slot(self) -> bool {
+        !matches!(
+            self,
+            Self::PlanGate | Self::HumanReview | Self::Merge | Self::Done | Self::AwaitChildren
+        )
+    }
 }
 
 /// Where a run is: in the pipeline, or in one of the terminal states of a

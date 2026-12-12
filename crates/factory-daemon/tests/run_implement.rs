@@ -36,14 +36,14 @@ use std::time::Duration;
 use factory_agent::driver::{AgentDriver, Capabilities, Error, SessionHandle, SessionSpec};
 use factory_agent::session::Token;
 use factory_core::ci::CheckState;
-use factory_core::config::OperatorConfig;
+use factory_core::config::{OperatorConfig, SandboxLevel};
 use factory_core::ecosystem::{AdvisoryDatabase, Ecosystem as _, HostTriple, Rust};
 use factory_core::enforcement::Mode;
 use factory_core::engine::{
     ActivityId, ActivityOutcome, CiConclusion, Clock, IdGen, IssueKey, Return, ReviewId, RunId,
     Sha, Stage, Timestamp,
 };
-use factory_core::labels::{IN_PROGRESS, IN_REVIEW, LABELS};
+use factory_core::labels::{HOLD, IN_PROGRESS, IN_REVIEW, LABELS};
 use factory_core::literal_scan::Scan;
 use factory_core::status::Marker;
 use factory_daemon::run::driver::{Driver, Going, Parts};
@@ -594,6 +594,84 @@ exec '{}' \"$@\"
         )
         .await
     }
+}
+
+impl World {
+    /// `sf daemon` on this world with `config`, the fake agent and a
+    /// backend that runs each command on the host, with run ids that rise
+    /// from [`RUN`], until `done` holds of its log; then it is shut down.
+    /// How it ended, and its log.
+    async fn daemon(
+        &self,
+        config: &OperatorConfig,
+        done: impl Fn(&[String]) -> bool,
+    ) -> (factory_daemon::daemon::Ended, Vec<String>) {
+        let fake = FakeAgent {
+            program: std::env::current_exe().unwrap(),
+            script: self.fake_dir().join("script"),
+            pids: self.fake_dir().join("pids"),
+        };
+        let backend = OnTheHost::new(&self.fake_dir());
+        let (git, remote) = self.git_and_remote();
+        let remote = move |_: &factory_github::app::Repository| Ok(remote.clone());
+        let lines = std::sync::Mutex::new(Vec::<String>::new());
+        let log = |line: &str| lines.lock().unwrap().push(line.to_owned());
+        let shutdown = CancellationToken::new();
+        let mut ids = Rising(RUN.0 - 1);
+        let daemon = factory_daemon::daemon::daemon(
+            config,
+            factory_daemon::daemon::Inputs {
+                api: self.fake.url(),
+                timer: self.timer.clone(),
+                clock: &FixedClock,
+                triple: Some(HOST),
+                ids: &mut ids,
+                sandbox: Ok(&backend),
+                sessions: Some(Sessions {
+                    sandbox: Ok(&backend),
+                    connect: nowhere,
+                    git: &git,
+                    remote: &remote,
+                    agent: Agent::Driver {
+                        driver: &fake,
+                        mounts: Vec::new(),
+                        cli: FAKE_CLI,
+                    },
+                    idle: Duration::from_secs(3_600),
+                    batch_interval: Duration::ZERO,
+                    advisory: None,
+                }),
+                interval: Duration::from_millis(10),
+                shutdown: shutdown.clone(),
+                log: &log,
+            },
+        );
+        let watch = async {
+            while !done(&lines.lock().unwrap()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // A few more ticks.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            shutdown.cancel();
+        };
+        let (ended, ()) = tokio::join!(daemon, watch);
+        (ended, lines.into_inner().unwrap())
+    }
+}
+
+/// Run ids that rise from the one given.
+struct Rising(u128);
+
+impl IdGen for Rising {
+    fn run_id(&mut self) -> RunId {
+        self.0 += 1;
+        RunId(self.0)
+    }
+}
+
+/// The lines of `lines` that hold `text`.
+fn holding<'a>(lines: &'a [String], text: &str) -> Vec<&'a String> {
+    lines.iter().filter(|line| line.contains(text)).collect()
 }
 
 /// Makes `repository` of `fake` fit for the factory, as `operator`'s, with
@@ -6352,6 +6430,7 @@ fn the_daemon_finishes_a_run_whose_pull_request_is_merged() {
         let log = |line: &str| lines.lock().unwrap().push(line.to_owned());
         let shutdown = CancellationToken::new();
         let config = world.config("");
+        let mut ids = OneId;
 
         let daemon = factory_daemon::daemon::daemon(
             &config,
@@ -6359,7 +6438,10 @@ fn the_daemon_finishes_a_run_whose_pull_request_is_merged() {
                 api: world.fake.url(),
                 timer: world.timer.clone(),
                 clock: &FixedClock,
+                triple: Some(HOST),
+                ids: &mut ids,
                 sandbox: Ok(&Unisolated),
+                sessions: None,
                 interval: Duration::from_millis(10),
                 shutdown: shutdown.clone(),
                 log: &log,
@@ -6405,6 +6487,320 @@ fn the_daemon_finishes_a_run_whose_pull_request_is_merged() {
             done[0].starts_with("sf daemon: ") && done[0].contains(&format!("#{pull}")),
             "{done:?}"
         );
+    });
+}
+
+/// The operator configuration of `world` at the level `none`, which SEC-7
+/// admits for the fake agent alone and which only a test sets (16.4).
+fn at_level_none(world: &World) -> OperatorConfig {
+    let mut config = world.config("");
+    config.sandbox.level = SandboxLevel::None;
+    config
+}
+
+/// 8.3, 5.3, 8.2, 8.8, the row "End to end" of 19.4: of three issues given
+/// `state:ready`, the daemon claims them in the dispatch order of 5.3,
+/// priority then the oldest first, one at a time. The first in that order
+/// carries `factory:hold`: step 1 of the claim refuses it, which leaves no
+/// run row and nothing on GitHub, is logged once, and does not keep the next
+/// from being claimed. Each of the other two reaches `human_review` with its
+/// pull request ready and its review requested, the one that 5.3 orders
+/// first before the other is claimed.
+fn the_daemon_claims_ready_issues_in_dispatch_order_and_runs_each_to_human_review() {
+    within(async {
+        let world = World::new("daemon-dispatch", &[APPEND_LINE]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let older = world.approved_with("Older, without a priority", BODY);
+        let held = world.approved_with("Held, of the highest priority", BODY);
+        let urgent = world.approved_with("Newer, of a higher priority", BODY);
+        for (number, label) in [(held, "priority:p0"), (held, HOLD), (urgent, "priority:p1")] {
+            world
+                .fake
+                .change_issue(SCRATCH, number, Some(&world.operator), Change::Label(label));
+        }
+        let config = at_level_none(&world);
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                lines
+                    .iter()
+                    .filter(|line| line.contains("The run stands at the stage `human_review`"))
+                    .count()
+                    >= 2
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let at = |text: &str| {
+            lines
+                .iter()
+                .position(|line| line.contains(text))
+                .unwrap_or_else(|| panic!("no line holds {text:?}: {lines:#?}"))
+        };
+        let claimed = |number: u64| at(&format!("{SCRATCH}#{number} is claimed as run"));
+        let ready = |number: u64| {
+            at(&format!(
+                "{SCRATCH}#{number} is published: the candidate is pushed to `{}`",
+                work_branch(number)
+            ))
+        };
+        assert!(claimed(urgent) < ready(urgent), "{lines:#?}");
+        assert!(ready(urgent) < claimed(older), "{lines:#?}");
+        assert!(claimed(older) < ready(older), "{lines:#?}");
+        let rested = holding(&lines, "The run stands at the stage `human_review`");
+        assert!(
+            rested.iter().all(
+                |line| line.contains("The daemon reads the run on every tick")
+                    && !line.contains("`sf run` waits")
+            ),
+            "{rested:#?}"
+        );
+        // The refusal, once, and nothing of the held issue on GitHub.
+        let refused = holding(&lines, &format!("{SCRATCH}#{held} is not claimed"));
+        assert_eq!(refused.len(), 1, "{lines:#?}");
+        assert!(refused[0].contains("factory:hold"), "{refused:?}");
+        assert!(holding(&lines, "SEC-7").is_empty(), "{lines:#?}");
+        let mut labels = world.fake.issue_labels(SCRATCH, held);
+        labels.sort();
+        assert_eq!(labels, [HOLD, "priority:p0", "state:ready"]);
+        assert!(world.fake.comments(SCRATCH, held).is_empty());
+        assert_eq!(world.fake.branch(SCRATCH, &work_branch(held)), None);
+        let store = world.store();
+        let runs = store.active_runs().unwrap();
+        assert_eq!(runs.len(), 2, "{runs:#?}");
+        // The run ids rise in the order of the claims.
+        assert_eq!(
+            runs.iter()
+                .map(|row| (row.issue.number, row.stage))
+                .collect::<Vec<_>>(),
+            [(urgent, Stage::HumanReview), (older, Stage::HumanReview)]
+        );
+        let pulls = world.fake.pull_requests(SCRATCH);
+        for number in [urgent, older] {
+            let branch = work_branch(number);
+            let pull = pulls
+                .iter()
+                .find(|pull| pull.head == branch)
+                .unwrap_or_else(|| panic!("no pull request of {branch}: {pulls:#?}"));
+            assert!(!pull.draft, "{pull:#?}");
+            assert_eq!(pull.requested, ["sapientpants".to_owned()]);
+            let labels = world.fake.issue_labels(SCRATCH, number);
+            assert!(
+                labels.iter().any(|label| label == IN_REVIEW)
+                    && !labels.iter().any(|label| label == "state:ready"),
+                "{labels:?}"
+            );
+        }
+    });
+}
+
+/// The daemon at the level `none` on a world whose sessions follow
+/// `script`, with two issues approved, until a run stays where ORCH-10 or
+/// ORCH-11 left it: the world, the two issues and the log. The first
+/// issue's run stays at `implement`, holds its slot and is logged once as
+/// staying; the second is not claimed, and no second session starts.
+async fn stays(tag: &str, script: &[String]) -> (World, u64, u64, Vec<String>) {
+    let world = World::new(tag, &[]);
+    world.script(script);
+    let first = world.approved_with("First", BODY);
+    let second = world.approved_with("Second", BODY);
+    let config = at_level_none(&world);
+
+    let (ended, lines) = world
+        .daemon(&config, |lines| {
+            lines.iter().any(|line| line.contains("stays at the stage"))
+        })
+        .await;
+
+    assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+    let stays = holding(&lines, "stays at the stage `implement`");
+    assert_eq!(stays.len(), 1, "{lines:#?}");
+    assert!(
+        stays[0].contains(&format!("{SCRATCH}#{first}")),
+        "{stays:?}"
+    );
+    assert!(
+        holding(&lines, &format!("{SCRATCH}#{second} is claimed")).is_empty(),
+        "{lines:#?}"
+    );
+    let runs = world.store().active_runs().unwrap();
+    assert_eq!(runs.len(), 1, "{runs:#?}");
+    assert_eq!(
+        (runs[0].issue.number, runs[0].stage),
+        (first, Stage::Implement)
+    );
+    assert_eq!(
+        world.fake.issue_labels(SCRATCH, second),
+        ["state:ready".to_owned()]
+    );
+    (world, first, second, lines)
+}
+
+/// 7.3, ORCH-10: a run that returns to `implement` stays there and holds
+/// its slot, and no other issue is claimed while it does.
+fn a_run_that_returns_holds_its_slot_and_no_other_issue_is_claimed() {
+    within(async {
+        // A session that ends without a result returns the run (ORCH-10).
+        let script = [echo(), turn("msg_1"), "!exit 1".to_owned()];
+        let (_world, _, _, lines) = stays("daemon-ret", &script).await;
+        assert_eq!(
+            holding(&lines, "returned to the stage `implement`").len(),
+            1,
+            "{lines:#?}"
+        );
+    });
+}
+
+/// 7.3, ORCH-11: a run that a result with the status `needs_human` stops
+/// stays at `implement` and holds its slot, and no other issue is claimed
+/// while it does.
+fn a_run_that_stops_holds_its_slot_and_no_other_issue_is_claimed() {
+    within(async {
+        let script = [
+            echo(),
+            result(&implemented("needs_human", &["Which colour?"])),
+        ];
+        let (world, first, _, _) = stays("daemon-stop", &script).await;
+        let row = world.store().active_runs().unwrap().remove(0);
+        assert_eq!(row.issue.number, first);
+        assert!(
+            matches!(
+                row.engine.rest,
+                Some(factory_core::engine::Rest::Stopped(_))
+            ),
+            "{:?}",
+            row.engine.rest
+        );
+    });
+}
+
+/// 7.3, 5.2: a run that stays where ORCH-10 left it releases its slot once
+/// its issue carries `factory:hold`, which the reconcile finds; the next
+/// issue is then claimed.
+fn a_held_run_releases_its_slot_and_the_next_issue_is_claimed() {
+    within(async {
+        let world = World::new("daemon-held", &[]);
+        world.script(&[echo(), turn("msg_1"), "!exit 1".to_owned()]);
+        let first = world.approved_with("First", BODY);
+        let second = world.approved_with("Second", BODY);
+        let config = at_level_none(&world);
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                let staying = |number: u64| {
+                    lines.iter().any(|line| {
+                        line.contains("stays at the stage")
+                            && line.contains(&format!("{SCRATCH}#{number}"))
+                    })
+                };
+                if staying(first)
+                    && !world
+                        .fake
+                        .issue_labels(SCRATCH, first)
+                        .iter()
+                        .any(|label| label == HOLD)
+                {
+                    world.fake.change_issue(
+                        SCRATCH,
+                        first,
+                        Some(&world.operator),
+                        Change::Label(HOLD),
+                    );
+                }
+                staying(second)
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let claimed = holding(&lines, &format!("{SCRATCH}#{second} is claimed"));
+        assert_eq!(claimed.len(), 1, "{lines:#?}");
+        assert!(
+            !holding(&lines, &format!("{SCRATCH}#{first}"))
+                .iter()
+                .any(|line| line.contains("stays") && line.contains("factory:hold")),
+            "{lines:#?}"
+        );
+        let runs = world.store().active_runs().unwrap();
+        assert_eq!(
+            runs.iter().map(|row| row.issue.number).collect::<Vec<_>>(),
+            [first, second]
+        );
+    });
+}
+
+/// 8.4, 7.3: a run that `sf run` claimed and left at `implement`, its rest
+/// that of a complete claim, holds its slot when the daemon starts; the
+/// daemon drives it to `human_review` on its first tick and claims nothing
+/// anew for it.
+fn the_daemon_drives_a_run_that_it_finds_holding_a_slot() {
+    within(async {
+        let world = World::new("daemon-found", &[APPEND_LINE]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let number = world.approved();
+        let config = at_level_none(&world);
+        // `sf run` with nothing to run a session with completes the claim.
+        let target = Target::parse(&format!("{SCRATCH}#{number}")).unwrap();
+        let report = run::run(
+            &config,
+            &target,
+            Inputs {
+                api: world.fake.url(),
+                timer: world.timer.clone(),
+                triple: Some(HOST),
+                clock: &FixedClock,
+                ids: &mut OneId,
+                sessions: None,
+                shutdown: CancellationToken::new(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(report.outcome, Outcome::Claimed { .. }),
+            "{}",
+            report.text()
+        );
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                lines
+                    .iter()
+                    .any(|line| line.contains("The run stands at the stage `human_review`"))
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        assert!(
+            holding(&lines, "is claimed as run").is_empty(),
+            "{lines:#?}"
+        );
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::HumanReview);
+    });
+}
+
+/// SEC-7: at the level `process`, below `hardened`, the daemon given the
+/// fake agent claims no issue and says so once.
+fn below_hardened_the_daemon_claims_nothing_with_the_fake_agent() {
+    within(async {
+        let world = World::new("daemon-process", &[]);
+        let number = world.approved();
+        let config = world.config("");
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                lines.iter().any(|line| line.contains("SEC-7"))
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        assert_eq!(holding(&lines, "SEC-7").len(), 1, "{lines:#?}");
+        assert!(holding(&lines, "claimed").is_empty(), "{lines:#?}");
+        assert!(world.store().active_runs().unwrap().is_empty());
+        assert_eq!(
+            world.fake.issue_labels(SCRATCH, number),
+            ["state:ready".to_owned()]
+        );
+        assert!(writes(&world).is_empty(), "{:?}", writes(&world));
     });
 }
 
@@ -7684,6 +8080,30 @@ const TESTS: &[(&str, fn())] = &[
     (
         "the_daemon_finishes_a_run_whose_pull_request_is_merged",
         the_daemon_finishes_a_run_whose_pull_request_is_merged,
+    ),
+    (
+        "the_daemon_claims_ready_issues_in_dispatch_order_and_runs_each_to_human_review",
+        the_daemon_claims_ready_issues_in_dispatch_order_and_runs_each_to_human_review,
+    ),
+    (
+        "a_run_that_returns_holds_its_slot_and_no_other_issue_is_claimed",
+        a_run_that_returns_holds_its_slot_and_no_other_issue_is_claimed,
+    ),
+    (
+        "a_run_that_stops_holds_its_slot_and_no_other_issue_is_claimed",
+        a_run_that_stops_holds_its_slot_and_no_other_issue_is_claimed,
+    ),
+    (
+        "a_held_run_releases_its_slot_and_the_next_issue_is_claimed",
+        a_held_run_releases_its_slot_and_the_next_issue_is_claimed,
+    ),
+    (
+        "the_daemon_drives_a_run_that_it_finds_holding_a_slot",
+        the_daemon_drives_a_run_that_it_finds_holding_a_slot,
+    ),
+    (
+        "below_hardened_the_daemon_claims_nothing_with_the_fake_agent",
+        below_hardened_the_daemon_claims_nothing_with_the_fake_agent,
     ),
     (
         "a_run_in_human_review_waits_after_a_clean_test_merge",

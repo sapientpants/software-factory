@@ -45,6 +45,36 @@ impl Timestamp {
     }
 }
 
+/// The priority labels of 5.2, the highest first.
+const PRIORITIES: [&str; 4] = ["priority:p0", "priority:p1", "priority:p2", "priority:p3"];
+
+/// Where an issue stands in the dispatch order of 5.3: priority, then
+/// creation date, the oldest first. Of the labels of 5.2 `priority:p0` is
+/// the highest; an issue that carries several has the highest of them, and
+/// one that carries none comes after `priority:p3`. A key that orders before
+/// another is dispatched first; two issues of one priority opened in the
+/// same second have equal keys, and the caller keeps them in its own order.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DispatchKey {
+    /// The index of the priority in [`PRIORITIES`], or their number for an
+    /// issue without one.
+    priority: usize,
+    created: Timestamp,
+}
+
+impl DispatchKey {
+    /// The key of an issue that carries `labels` and was opened at
+    /// `created`.
+    #[must_use]
+    pub fn of(labels: &[String], created: Timestamp) -> Self {
+        let priority = PRIORITIES
+            .iter()
+            .position(|priority| labels.iter().any(|label| label == priority))
+            .unwrap_or(PRIORITIES.len());
+        Self { priority, created }
+    }
+}
+
 impl TryFrom<String> for Timestamp {
     type Error = String;
 

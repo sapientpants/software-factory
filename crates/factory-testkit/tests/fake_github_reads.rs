@@ -175,6 +175,72 @@ async fn a_label_and_a_rule_are_those_that_a_test_added() {
     assert_eq!((main.status, body(&main)), (StatusCode::OK, json!([])));
 }
 
+/// `GET /repos/{o}/{r}/issues`: the open issues by default, the closed
+/// ones or all of them as `state` names, those that carry every label of
+/// `labels`, escaped or not, the newest first, each with its number, state,
+/// title, labels and the time it was opened.
+#[tokio::test]
+async fn the_issues_are_listed_by_state_and_by_label_the_newest_first() {
+    let world = world().await;
+    let opened = iso(world.fake.now());
+    let plain = world.open();
+    let ready = world.open();
+    world.change(ready, Change::Label("state:ready"));
+    let both = world.open();
+    world.change(both, Change::Label("state:ready"));
+    world.change(both, Change::Label("priority:p1"));
+    let closed = world.open();
+    world.change(closed, Change::Label("state:ready"));
+    world.change(closed, Change::CloseAs("completed"));
+    let numbers = |answer: &Value| {
+        answer
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|issue| issue["number"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let listed = |query: &'static str| {
+        let world = &world;
+        async move { body(&world.get(&format!("/repos/{SCRATCH}/issues{query}")).await) }
+    };
+
+    let open = listed("").await;
+    assert_eq!(numbers(&open), [both, ready, plain]);
+    assert_eq!(
+        open[0],
+        json!({
+            "number": both,
+            "state": "open",
+            "title": "Title 0",
+            "labels": [
+                { "name": "state:ready", "color": "ededed", "default": false, "description": null },
+                { "name": "priority:p1", "color": "ededed", "default": false, "description": null },
+            ],
+            "created_at": opened,
+        })
+    );
+    assert_eq!(numbers(&listed("?state=open").await), [both, ready, plain]);
+    assert_eq!(numbers(&listed("?state=closed").await), [closed]);
+    assert_eq!(listed("?state=closed").await[0]["state"], "closed");
+    assert_eq!(
+        numbers(&listed("?state=all").await),
+        [closed, both, ready, plain]
+    );
+    assert_eq!(
+        numbers(&listed("?state=open&labels=state%3Aready").await),
+        [both, ready]
+    );
+    assert_eq!(
+        numbers(&listed("?labels=state:ready,priority:p1").await),
+        [both]
+    );
+    assert_eq!(
+        numbers(&listed("?state=all&labels=state:ready").await),
+        [closed, both, ready]
+    );
+}
+
 #[tokio::test]
 async fn a_repository_without_rulesets_refuses_the_rules_read_with_a_403() {
     let world = world().await;

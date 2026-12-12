@@ -1565,6 +1565,11 @@ const WITHHELD_WAY_ON: &str = "Edit the value out of the review on GitHub, then 
 const CONFLICT_WAY_ON: &str = "Cancel the run and approve the issue again: the new run \
      starts from the default branch (ORCH-11). A base update arrives with M2 (12.4).";
 
+/// What the report of a run that entered `human_review` says of the wait
+/// for its review, which `sf daemon` says in its own words (ORCH-12).
+pub(crate) const NO_REVIEW_WAIT: &str = "`sf run` waits for no review: run it again once the \
+     pull request is reviewed or merged (ORCH-12).";
+
 /// What the report says of how the `ci` wait ended, or of a run found
 /// after it, with `reviewer`, the approver from whom review is requested
 /// once the pull request is ready (4.2).
@@ -1573,8 +1578,7 @@ fn wait_text(wait: Option<&Wait>, reviewer: Option<&str>) -> String {
         Some(reviewer) => format!(
             "{checks}, the pull request is ready for review, its issue carries \
              `state:in-review`, and review is requested from {reviewer} (VAL-14, 7.2, 4.2). \
-             `sf run` waits for no review: run it again once the pull request is reviewed or \
-             merged (ORCH-12)."
+             {NO_REVIEW_WAIT}"
         ),
         None => format!(
             "{checks}, and the writes of `ready` have not all had their results: run `sf run` \
@@ -2563,7 +2567,11 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
 /// the run at the next followed by it in the same `sf run`, started from the
 /// row as the next `sf run` would start it (ORCH-8, step 3): where the run
 /// came to, with what this `sf run` made on the way named in it.
-async fn go_on(driver: &Driver<'_>, run: RunId, going: &mut Going) -> Result<Outcome, String> {
+pub(crate) async fn go_on(
+    driver: &Driver<'_>,
+    run: RunId,
+    going: &mut Going,
+) -> Result<Outcome, String> {
     let mut made = Made::default();
     loop {
         let advanced = driver.advance(run, going).await?;
@@ -2651,7 +2659,7 @@ impl Made {
 /// Fetches the advisory database of the one ecosystem of v1 (9.5) into the
 /// data directory, where its last good fetch is a day old or there is none
 /// (VAL-1a). A test whose `sessions` name no remote fetches nothing.
-async fn fetch_advisory(
+pub(crate) async fn fetch_advisory(
     sessions: &Sessions<'_>,
     data_dir: &Path,
     now: SystemTime,
@@ -2695,7 +2703,7 @@ pub fn app(
 /// non-terminal runs go into `others` as soon as they are known, so that a
 /// later failure is reported with them, and `existed` says whether the
 /// store held a run of the issue.
-async fn claim(
+pub(crate) async fn claim(
     driver: &Driver<'_>,
     app: &App,
     store: &SqliteStore,
@@ -3558,6 +3566,21 @@ pub(crate) fn decode(stored: &StoredSnapshot) -> Result<Snapshot, String> {
     })
 }
 
+/// The host's git (WS-8), through which the installation token reaches
+/// `git push` by the credential helper of this binary alone (13.5).
+///
+/// # Errors
+///
+/// Where the binary of this process cannot be found.
+pub(crate) fn host_git() -> Result<factory_git::GitCli, String> {
+    let sf =
+        std::env::current_exe().map_err(|error| format!("cannot find the sf binary: {error}"))?;
+    Ok(factory_git::GitCli::new(
+        sandbox_exec::on_the_path("git").unwrap_or_else(|| PathBuf::from("/usr/bin/git")),
+    )
+    .with_credential_helper(sf))
+}
+
 /// [`run`], with the handlers of SIGINT and SIGTERM installed before
 /// anything is created: the first of either cancels [`Inputs::shutdown`]
 /// (19.3, ORCH-8).
@@ -3612,16 +3635,10 @@ pub fn main(target: &str, json: bool) -> ExitCode {
     // before it, so that the token is still read first (SEC-7, SEC-13).
     let backend =
         sandbox_exec::backend(sandbox_exec::level(&config)).map_err(|error| error.to_string());
-    let sf = match std::env::current_exe() {
-        Ok(sf) => sf,
-        Err(error) => return fail(format!("cannot find the sf binary: {error}")),
+    let git = match host_git() {
+        Ok(git) => git,
+        Err(error) => return fail(error),
     };
-    // 13.5: the installation token reaches `git push` through the
-    // credential helper of this binary alone.
-    let git = factory_git::GitCli::new(
-        sandbox_exec::on_the_path("git").unwrap_or_else(|| PathBuf::from("/usr/bin/git")),
-    )
-    .with_credential_helper(sf);
     let shutdown = CancellationToken::new();
     let inputs = Inputs {
         api: factory_github::gateway::API,

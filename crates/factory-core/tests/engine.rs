@@ -1191,3 +1191,37 @@ fn each_write_and_each_outcome_of_a_write_has_the_name_the_journal_records() {
         assert_eq!(outcome.name(), name);
     }
 }
+
+/// 7.3, "Slots": a run holds a slot from `claim` through `review`, `ci`
+/// and `ready` among them, and releases it at the plan gate, in
+/// `human_review` and after it, and in `await_children`.
+#[test]
+fn a_run_holds_a_slot_from_claim_through_review() {
+    let holding = [
+        Stage::Claim,
+        Stage::Plan,
+        Stage::AuthorTests,
+        Stage::Implement,
+        Stage::Capture,
+        Stage::Integrity,
+        Stage::Verify,
+        Stage::Publish,
+        Stage::Ci,
+        Stage::Review,
+        Stage::Ready,
+        Stage::Decompose,
+    ];
+    let releasing = [
+        Stage::PlanGate,
+        Stage::HumanReview,
+        Stage::Merge,
+        Stage::Done,
+        Stage::AwaitChildren,
+    ];
+    for stage in holding {
+        assert!(stage.holds_slot(), "{}", stage.name());
+    }
+    for stage in releasing {
+        assert!(!stage.holds_slot(), "{}", stage.name());
+    }
+}

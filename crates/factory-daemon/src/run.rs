@@ -2837,7 +2837,9 @@ pub(crate) async fn claim(
         )
         .map_err(stored)?;
     // Steps 3 to 5.
-    complete(&executor, false, row, state, writes).await
+    let outcome = complete(&executor, false, row, state, writes).await;
+    driver::boundary(store, run, Stage::Claim);
+    outcome
 }
 
 /// The row of the run `run`, and the sequence number that its next stage

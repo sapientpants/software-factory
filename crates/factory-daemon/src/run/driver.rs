@@ -319,6 +319,7 @@ impl<'a> Driver<'a> {
             let executor = self.executor(&repository, None);
             let replay = row.ref_attempted;
             let outcome = complete(&executor, replay, row, state, writes).await?;
+            boundary(parts.store, run, Stage::Claim);
             return Ok(Advanced::Rests(Box::new(outcome)));
         }
         // 8.4: the writes that an earlier advance recorded and did not
@@ -333,8 +334,26 @@ impl<'a> Driver<'a> {
                 row.stage.name()
             )
         })?;
-        step(&context, row, next_seq, going).await
+        let from = row.stage;
+        let advanced = step(&context, row, next_seq, going).await?;
+        boundary(parts.store, run, from);
+        Ok(advanced)
     }
+}
+
+/// The failpoint `stage-<from>-<to>` of the run `run`, where its row has
+/// left the stage `from` for `to` (19.2): the boundary between two stages,
+/// at which the test of the row "Process crash" of 19.4 kills the daemon.
+/// A build without failpoints reads nothing here.
+pub(super) fn boundary(store: &SqliteStore, run: RunId, from: Stage) {
+    #[cfg(feature = "failpoints")]
+    if let Ok(Some(row)) = factory_store::Store::run(store, run)
+        && row.stage != from
+    {
+        crate::failpoint::hit(&format!("stage-{}-{}", from.name(), row.stage.name()));
+    }
+    #[cfg(not(feature = "failpoints"))]
+    let _ = (store, run, from);
 }
 
 /// One advance of the run of `row` with `context`, whose next stage

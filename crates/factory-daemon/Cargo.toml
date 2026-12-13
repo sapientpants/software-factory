@@ -30,12 +30,12 @@ tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi
 tokio-util.workspace = true
 
 [features]
-# The failpoints of 19.2, for the test that kills `sf run` after each
-# external write of `claim` (19.4). No release has them.
+# The failpoints of 19.2, for the tests that kill `sf run` after an external
+# write and `sf daemon` at a stage boundary (19.4). No release has them.
 failpoints = []
 
 [dev-dependencies]
-# Its own failpoints, for the test `run_killed`.
+# Its own failpoints, for the tests `run_killed` and `run_implement`.
 factory-daemon = { path = ".", features = ["failpoints"] }
 factory-testkit = { path = "../factory-testkit" }
 # The journal as the audit reads it, in `run_implement` (13.8).

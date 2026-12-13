@@ -606,6 +606,16 @@ impl World {
         config: &OperatorConfig,
         done: impl Fn(&[String]) -> bool,
     ) -> (factory_daemon::daemon::Ended, Vec<String>) {
+        self.daemon_timed(config, self.timer.clone(), done).await
+    }
+
+    /// [`World::daemon`] with `timer` as the daemon's timer.
+    async fn daemon_timed(
+        &self,
+        config: &OperatorConfig,
+        timer: Arc<dyn Timer>,
+        done: impl Fn(&[String]) -> bool,
+    ) -> (factory_daemon::daemon::Ended, Vec<String>) {
         let fake = FakeAgent {
             program: std::env::current_exe().unwrap(),
             script: self.fake_dir().join("script"),
@@ -622,7 +632,7 @@ impl World {
             config,
             factory_daemon::daemon::Inputs {
                 api: self.fake.url(),
-                timer: self.timer.clone(),
+                timer,
                 clock: &FixedClock,
                 triple: Some(HOST),
                 ids: &mut ids,
@@ -5624,14 +5634,13 @@ fn killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request() {
                 1,
                 "{failpoint}"
             );
-            // The body is written again at a replay, and once at `ready`.
-            // 8.4: a pull request that the kill left pending in the outbox
-            // is delivered once more at the start, and its lookup by the
-            // head branch finds it and writes the body (ORCH-3).
-            let recovered = matches!(failpoint, "create-pull-request" | "add-pull-request-labels");
+            // 8.5: a replay finds the body written and sends none, also
+            // where the kill left the pull request pending in the outbox
+            // and the start delivers it once more (8.4, ORCH-3); `ready`
+            // writes its manifest once.
             assert_eq!(
                 requests_to(&world, "PATCH", &format!("/pulls/{}", pulls[0].number)),
-                usize::from(made_before) + usize::from(recovered) + 1,
+                1,
                 "{failpoint}"
             );
             // 8.5, ORCH-7: one check of each name on the head; a check that
@@ -7097,6 +7106,394 @@ fn the_daemon_killed_at_each_stage_boundary_comes_to_where_it_would_have() {
     }
 }
 
+/// The stage in the marker of the status comment of the issue `number`,
+/// where the issue has one.
+fn marker_stage(world: &World, number: u64) -> Option<String> {
+    world
+        .fake
+        .comments(SCRATCH, number)
+        .into_iter()
+        .find_map(|comment| Marker::read(&comment.body))
+        .map(|marker| marker.stage)
+}
+
+/// Whether the marker of the status comment of the issue `number` shows
+/// `stage`, for [`World::daemon`], whose log is not read.
+fn showing<'a>(world: &'a World, number: u64, stage: &'a str) -> impl Fn(&[String]) -> bool + 'a {
+    move |_: &[String]| marker_stage(world, number).as_deref() == Some(stage)
+}
+
+/// How a run that the daemon brought to `human_review` ends, made on
+/// `fake-github` while no daemon runs: its pull request merged with the
+/// issue left open, so that `done` closes it (12.3, step 4), or its issue
+/// closed, which cancels it (7.7).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    Merge,
+    Cancel,
+}
+
+impl End {
+    /// Makes the end on `fake-github` for the issue `number` of `world`.
+    fn make(self, world: &World, number: u64) {
+        match self {
+            End::Merge => {
+                let pull = world.fake.pull_requests(SCRATCH)[0].number;
+                world
+                    .fake
+                    .change_pull_request(SCRATCH, pull, PullChange::MergeWithoutClosing);
+            }
+            End::Cancel => {
+                world
+                    .fake
+                    .change_issue(SCRATCH, number, Some(&world.operator), Change::Close);
+            }
+        }
+    }
+
+    /// The stage in the marker of the final status comment (GH-4).
+    fn marker(self) -> &'static str {
+        match self {
+            End::Merge => "done",
+            End::Cancel => "cancelled",
+        }
+    }
+}
+
+/// The row "Process crash" of 19.4, 8.4, INV-7, beside the boundaries of
+/// the test above: `sf daemon` built with failpoints is killed with SIGKILL
+/// at the boundaries into and out of `ci`, `ready`, `human_review` and
+/// `done`, and after each external write of `ready`, of `done` and of a
+/// cancel, and started again. The pull request is merged, or the issue
+/// closed, while no daemon runs, and the daemon that starts next finishes
+/// or cancels the run with no command (7.7). `fake-github` then holds what
+/// a daemon that was never killed left: no second check run, pull request
+/// body, label change, review request or status comment, and a branch
+/// deleted once (8.5).
+fn the_daemon_killed_at_each_later_boundary_comes_to_where_it_would_have() {
+    use factory_core::engine::RunStatus::{Active, Done};
+    // A daemon that is never killed, for each end: it brings the run to
+    // `human_review`, and the next, started after the end, finishes it.
+    let baseline = |end: End| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        within(async {
+            let world = World::new(&format!("late-{}", end.marker()), &[APPEND_LINE]);
+            world.script(&[echo(), result(&implemented("success", &[]))]);
+            let number = world.approved();
+            let config = at_level_none(&world);
+            world
+                .daemon(&config, showing(&world, number, "human_review"))
+                .await;
+            end.make(&world, number);
+
+            let (ended, lines) = world
+                .daemon(&config, showing(&world, number, end.marker()))
+                .await;
+
+            assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+            let row = run_row(&world);
+            let line = match end {
+                End::Merge => {
+                    assert_eq!((row.stage, row.status), (Stage::Done, Done));
+                    "the run is done"
+                }
+                End::Cancel => {
+                    assert_eq!(row.status, factory_core::engine::RunStatus::Cancelled);
+                    "is cancelled at the stage"
+                }
+            };
+            assert_eq!(holding(&lines, line).len(), 1, "{lines:#?}");
+            let comments = world.fake.comments(SCRATCH, number).len();
+            tx.send((number, writes(&world), comments)).unwrap();
+        });
+        rx.recv().unwrap()
+    };
+    let merged = baseline(End::Merge);
+    let cancelled = baseline(End::Cancel);
+    // Each failpoint, where its run ends, whether the kill comes before
+    // the run reaches `human_review`, and the stage and the status of the
+    // row that the kill leaves.
+    for (tag, failpoint, end, early, left) in [
+        (
+            "late-0",
+            "stage-ci-ready",
+            End::Merge,
+            true,
+            (Stage::Ready, Active),
+        ),
+        (
+            "late-1",
+            "ready-manifest",
+            End::Merge,
+            true,
+            (Stage::Ready, Active),
+        ),
+        (
+            "late-2",
+            "ready-mark",
+            End::Merge,
+            true,
+            (Stage::Ready, Active),
+        ),
+        (
+            "late-3",
+            "ready-add-label",
+            End::Merge,
+            true,
+            (Stage::Ready, Active),
+        ),
+        (
+            "late-4",
+            "ready-remove-label",
+            End::Merge,
+            true,
+            (Stage::Ready, Active),
+        ),
+        (
+            "late-5",
+            "ready-request-review",
+            End::Merge,
+            true,
+            (Stage::Ready, Active),
+        ),
+        (
+            "late-6",
+            "committed-request_review",
+            End::Merge,
+            true,
+            (Stage::HumanReview, Active),
+        ),
+        (
+            "late-7",
+            "stage-ready-human_review",
+            End::Merge,
+            true,
+            (Stage::HumanReview, Active),
+        ),
+        (
+            "late-8",
+            "close-issue",
+            End::Merge,
+            false,
+            (Stage::HumanReview, Active),
+        ),
+        (
+            "late-9",
+            "committed-close_issue",
+            End::Merge,
+            false,
+            (Stage::Done, Active),
+        ),
+        (
+            "late-a",
+            "delete-branch",
+            End::Merge,
+            false,
+            (Stage::Done, Active),
+        ),
+        (
+            "late-b",
+            "update-status-comment",
+            End::Merge,
+            false,
+            (Stage::Done, Active),
+        ),
+        (
+            "late-c",
+            "stage-human_review-done",
+            End::Merge,
+            false,
+            (Stage::Done, Done),
+        ),
+        (
+            "late-d",
+            "close-pull-request",
+            End::Cancel,
+            false,
+            (Stage::HumanReview, Active),
+        ),
+        (
+            "late-e",
+            "remove-state-label",
+            End::Cancel,
+            false,
+            (Stage::HumanReview, Active),
+        ),
+        (
+            "late-f",
+            "update-status-comment",
+            End::Cancel,
+            false,
+            (Stage::HumanReview, Active),
+        ),
+    ] {
+        let baseline = match end {
+            End::Merge => &merged,
+            End::Cancel => &cancelled,
+        };
+        within(async {
+            let world = World::new(tag, &[APPEND_LINE]);
+            world.script(&[echo(), result(&implemented("success", &[]))]);
+            let number = world.approved();
+            assert_eq!(number, baseline.0, "{failpoint}");
+            world.for_sf_run(number);
+            let config = at_level_none(&world);
+            if !early {
+                world
+                    .daemon(&config, showing(&world, number, "human_review"))
+                    .await;
+                end.make(&world, number);
+            }
+
+            let status = world
+                .process(SF_DAEMON, "`sf daemon`", Some(failpoint))
+                .await;
+
+            assert_eq!(
+                std::os::unix::process::ExitStatusExt::signal(&status),
+                Some(9),
+                "{failpoint}: {status:?}"
+            );
+            let row = run_row(&world);
+            assert_eq!((row.stage, row.status), left, "{failpoint}");
+            assert!(world.store().live_activities().unwrap().is_empty());
+            if early {
+                let (ended, lines) = world
+                    .daemon(&config, showing(&world, number, "human_review"))
+                    .await;
+                assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+                assert!(
+                    holding(&lines, "are not yet compared with GitHub").is_empty(),
+                    "{failpoint}: {lines:#?}"
+                );
+                assert_ready(&world, number, failpoint);
+                end.make(&world, number);
+            }
+
+            let (ended, lines) = world
+                .daemon(&config, showing(&world, number, end.marker()))
+                .await;
+
+            assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+            assert!(
+                holding(&lines, "are not yet compared with GitHub").is_empty(),
+                "{failpoint}: {lines:#?}"
+            );
+            // INV-7: what a daemon that was never killed wrote, and no more.
+            assert_eq!(writes(&world), baseline.1, "{failpoint}");
+            assert_eq!(
+                world.fake.comments(SCRATCH, number).len(),
+                baseline.2,
+                "{failpoint}"
+            );
+            assert_eq!(
+                status_comment(&world, number).1.stage,
+                end.marker(),
+                "{failpoint}"
+            );
+            assert_eq!(requests_to(&world, "POST", "/git/refs"), 1, "{failpoint}");
+            let pulls = world.fake.pull_requests(SCRATCH);
+            assert_eq!(pulls.len(), 1, "{failpoint}: {pulls:?}");
+            let candidate = run_row(&world).candidate.unwrap().sha;
+            factory_checks(&world, &candidate);
+            assert_eq!(marks_of_ready(&world), 1, "{failpoint}");
+            let row = run_row(&world);
+            let branch = work_branch(number);
+            match end {
+                End::Merge => {
+                    assert_eq!((row.stage, row.status), (Stage::Done, Done), "{failpoint}");
+                    assert_eq!(world.fake.branch(SCRATCH, &branch), None, "{failpoint}");
+                    assert_eq!(
+                        requests_to(&world, "DELETE", &format!("/git/refs/heads/{branch}")),
+                        1,
+                        "{failpoint}"
+                    );
+                    assert_eq!(world.fake.issue_open(SCRATCH, number), Some(false));
+                    assert_eq!(
+                        requests_to(&world, "PATCH", &format!("/issues/{number}")),
+                        1,
+                        "{failpoint}"
+                    );
+                }
+                End::Cancel => {
+                    assert_eq!(
+                        row.status,
+                        factory_core::engine::RunStatus::Cancelled,
+                        "{failpoint}"
+                    );
+                    assert_eq!(pulls[0].state, PullState::Closed, "{failpoint}");
+                    assert_eq!(
+                        world.fake.issue_labels(SCRATCH, number),
+                        Vec::<String>::new(),
+                        "{failpoint}"
+                    );
+                }
+            }
+        });
+    }
+}
+
+/// The row "Process crash" of 19.4, ORCH-12, 8.4: `sf daemon` killed with
+/// SIGKILL during the wait at `ci`, between two polls, waits on after its
+/// start. The next daemon finds the required check still missing, and once
+/// it is satisfied the run goes on to `ready` and comes to `human_review`
+/// with the writes of `ready` made once.
+fn the_daemon_killed_during_the_ci_wait_waits_on_after_its_start() {
+    within(async {
+        let world = World::new("crash-ci", &[APPEND_LINE]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let number = world.approved();
+        world.for_sf_run_with(number, REQUIRED);
+
+        let status = world
+            .process(SF_DAEMON, "`sf daemon`", Some("ci-wait"))
+            .await;
+
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(9),
+            "{status:?}"
+        );
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::Ci);
+        let head = row.pushed_head.unwrap();
+        let reads = ci_reads(&world);
+        assert_eq!(reads, 1);
+        let mut config = world.config(REQUIRED);
+        config.sandbox.level = SandboxLevel::None;
+        let timer = Arc::new(Pausing::new(world.timer.clone()));
+        let (polled, resume) = (timer.polled.clone(), timer.resume.clone());
+
+        let ((ended, lines), ()) = tokio::join!(
+            world.daemon_timed(&config, timer, showing(&world, number, "human_review")),
+            async {
+                // The first poll after the start finds the check missing.
+                polled.cancelled().await;
+                assert_eq!(ci_reads(&world), reads + 1);
+                assert_eq!(marker_stage(&world, number).as_deref(), Some("ci"));
+                world.fake.add_check_run(
+                    SCRATCH,
+                    &head.0,
+                    test_check(ACTIONS, "completed", Some("success")),
+                );
+                resume.cancel();
+            }
+        );
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        assert!(
+            holding(&lines, "are not yet compared with GitHub").is_empty(),
+            "{lines:#?}"
+        );
+        // Two polls, and the read of VAL-14 at `ready`.
+        assert_eq!(ci_reads(&world), reads + 3);
+        assert_ready(&world, number, "ci-wait");
+        assert_eq!(requests_to(&world, "POST", "/pulls"), 1);
+        assert_eq!(run_row(&world).pushed_head, Some(head.clone()));
+        factory_checks(&world, &head);
+    });
+}
+
 /// SEC-7: at the level `process`, below `hardened`, the daemon given the
 /// fake agent claims no issue and says so once.
 fn below_hardened_the_daemon_claims_nothing_with_the_fake_agent() {
@@ -8520,6 +8917,14 @@ const TESTS: &[(&str, fn())] = &[
     (
         "the_daemon_killed_at_each_stage_boundary_comes_to_where_it_would_have",
         the_daemon_killed_at_each_stage_boundary_comes_to_where_it_would_have,
+    ),
+    (
+        "the_daemon_killed_at_each_later_boundary_comes_to_where_it_would_have",
+        the_daemon_killed_at_each_later_boundary_comes_to_where_it_would_have,
+    ),
+    (
+        "the_daemon_killed_during_the_ci_wait_waits_on_after_its_start",
+        the_daemon_killed_during_the_ci_wait_waits_on_after_its_start,
     ),
     (
         "below_hardened_the_daemon_claims_nothing_with_the_fake_agent",

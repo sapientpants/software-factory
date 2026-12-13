@@ -319,10 +319,12 @@ pub(super) async fn pull_request(
     };
     let created = open.is_none();
     let written = match open {
+        // 8.5: a body that the pull request holds already is not sent.
         Some(open) => {
             let updated = app
-                .update_pull_request_body(scope, repository, open.number, &text)
-                .await;
+                .write_pull_request_body(scope, repository, &open, &text)
+                .await
+                .map(|_| open);
             if updated.is_ok() {
                 failpoint::hit("update-pull-request");
             }

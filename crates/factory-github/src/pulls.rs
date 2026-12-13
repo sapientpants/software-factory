@@ -51,6 +51,9 @@ pub struct PullRequest {
     /// Whether it is a draft.
     #[serde(default)]
     pub draft: bool,
+    /// Its body, where it has one.
+    #[serde(default)]
+    pub body: Option<String>,
 }
 
 /// A pull request as the read of ORCH-9 takes it.
@@ -457,6 +460,42 @@ impl App {
         body: &Text,
     ) -> Result<PullRequest, Error> {
         let body = body.written(self.scan(), Surface::PullRequestBody)?;
+        self.patch_body(scope, repository, number, &body).await
+    }
+
+    /// Writes `body` as the body of the pull request `open`, which its
+    /// lookup by the head branch found, where `open` holds another body
+    /// (8.5): a replay that finds the body written sends nothing. Whether
+    /// the body was sent.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::update_pull_request_body`]: the text is searched first,
+    /// also where it is not sent (SEC-13).
+    pub async fn write_pull_request_body(
+        &self,
+        scope: Scope,
+        repository: &Repository,
+        open: &PullRequest,
+        body: &Text,
+    ) -> Result<bool, Error> {
+        let body = body.written(self.scan(), Surface::PullRequestBody)?;
+        if open.body.as_deref() == Some(body.as_str()) {
+            return Ok(false);
+        }
+        self.patch_body(scope, repository, open.number, &body)
+            .await
+            .map(|_| true)
+    }
+
+    /// Sends `body`, as written, as the body of the pull request `number`.
+    async fn patch_body(
+        &self,
+        scope: Scope,
+        repository: &Repository,
+        number: u64,
+        body: &str,
+    ) -> Result<PullRequest, Error> {
         let auth = self.token(repository).await?.auth();
         let path = format!("{}/pulls/{number}", repository.path());
         let request = Request::patch(

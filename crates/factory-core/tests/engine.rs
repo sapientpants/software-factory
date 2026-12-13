@@ -4,10 +4,10 @@
 //! that `sf run` drives (8.8).
 
 use factory_core::engine::{
-    ActivityId, ActivityOutcome, Actor, ActorKind, CancelCause, CiConclusion, Effect, EffectId,
-    EngineConfig, EscalationCategory, Event, FactoryCheck, IssueKey, MergeStrategy, Mode,
-    Observation, PublicState, RepoId, ReviewId, ReviewVerdict, RoundCaps, Run, RunId, RunStatus,
-    Sha, Stage, State, Timestamp, Write, WriteOutcome, step,
+    ActivityId, ActivityOutcome, Actor, ActorKind, Backoff, CancelCause, CiConclusion, Effect,
+    EffectId, EngineConfig, EscalationCategory, Event, FactoryCheck, IssueKey, Jitter,
+    MergeStrategy, Mode, Observation, PublicState, RepoId, ReviewId, ReviewVerdict, RoundCaps, Run,
+    RunId, RunStatus, Sha, Stage, State, Timestamp, Write, WriteOutcome, backoff_ms, step,
 };
 use factory_core::implementer::Limit;
 use factory_core::usage::UsageBatch;
@@ -1224,4 +1224,114 @@ fn a_run_holds_a_slot_from_claim_through_review() {
     for stage in releasing {
         assert!(!stage.holds_slot(), "{}", stage.name());
     }
+}
+
+fn transient(at: u64, jitter: u32, not_before: Option<u64>, failed_before: u32) -> Event {
+    Event::TransientFailed {
+        run: RUN,
+        at: Timestamp(at),
+        jitter: Jitter(jitter),
+        not_before: not_before.map(Timestamp),
+        failed_before,
+    }
+}
+
+/// 8.6: the wait of the backoff goes on from the gateway's own attempts,
+/// 32 s doubled and capped at 5 minutes, of which the second half is
+/// spread by the jitter.
+#[test]
+fn the_backoff_doubles_from_32_s_to_5_minutes_with_jitter() {
+    let seconds: Vec<u64> = (1..=7)
+        .map(|failures| backoff_ms(failures, Jitter(999_999)) / 1_000)
+        .collect();
+    assert_eq!(seconds, [31, 63, 127, 255, 299, 299, 299]);
+    assert_eq!(backoff_ms(1, Jitter(0)), 16_000);
+    assert_eq!(backoff_ms(1, Jitter(500_000)), 24_000);
+    assert_eq!(backoff_ms(40, Jitter(0)), 150_000);
+    assert_eq!(Jitter::of(0.5), Jitter(500_000));
+    assert_eq!(Jitter::of(1.0), Jitter(999_999));
+    assert_eq!(Jitter::of(-1.0), Jitter(0));
+}
+
+/// 8.6: a Transient failure arms the backoff and changes nothing else of
+/// the run: no round, no failure, the same stage, nothing asked for. A
+/// second one waits longer, and the time fires the backoff only once it
+/// passed, which keeps the count.
+#[test]
+fn a_transient_failure_arms_a_backoff_and_the_time_fires_it() {
+    let mut h = Harness::planning(MergeStrategy::Human);
+    let before = h.run().clone();
+    assert!(h.send(transient(10_000, 0, None, 0)).is_empty());
+    let mut expected = before.clone();
+    expected.backoff = Some(Backoff {
+        failures: 1,
+        until: Some(Timestamp(26_000)),
+    });
+    assert_eq!(h.run(), &expected);
+    h.ignored(Event::TimerFired {
+        run: RUN,
+        at: Timestamp(25_999),
+    });
+    assert!(
+        h.send(Event::TimerFired {
+            run: RUN,
+            at: Timestamp(26_000),
+        })
+        .is_empty()
+    );
+    assert_eq!(
+        h.run().backoff,
+        Some(Backoff {
+            failures: 1,
+            until: None
+        })
+    );
+    h.send(transient(30_000, 0, None, 0));
+    assert_eq!(
+        h.run().backoff,
+        Some(Backoff {
+            failures: 2,
+            until: Some(Timestamp(62_000)),
+        })
+    );
+    assert_eq!(h.run().rounds, before.rounds);
+    assert_eq!(h.run().stage, before.stage);
+}
+
+/// 8.6, 18.1: the count of a write's own failures that the outbox kept
+/// goes on, and a rate limit is waited for to its end.
+#[test]
+fn a_backoff_counts_on_from_the_write_and_waits_for_a_rate_limit() {
+    let mut h = Harness::planning(MergeStrategy::Human);
+    h.send(transient(0, 0, None, 2));
+    assert_eq!(h.run().backoff.map(|backoff| backoff.failures), Some(3));
+    assert_eq!(
+        h.run().backoff.and_then(|backoff| backoff.until),
+        Some(Timestamp(64_000))
+    );
+    h.send(transient(0, 0, Some(1_000_000), 0));
+    assert_eq!(
+        h.run().backoff.and_then(|backoff| backoff.until),
+        Some(Timestamp(1_000_000))
+    );
+}
+
+/// 8.6: the backoff is of the step that failed. A run that moves to
+/// another stage made it, and the backoff ends; a terminal run makes no
+/// call, and none is armed.
+#[test]
+fn a_run_that_moves_on_ends_its_backoff_and_a_terminal_run_arms_none() {
+    let mut h = Harness::planning(MergeStrategy::Human);
+    h.send(transient(0, 0, None, 0));
+    assert!(h.run().backoff.is_some());
+    h.end(ActivityOutcome::Succeeded);
+    assert_ne!(h.run().stage, Stage::Plan);
+    assert_eq!(h.run().backoff, None);
+    h.send(Event::CancelObserved {
+        run: RUN,
+        cause: CancelCause::IssueClosed,
+    });
+    h.complete_writes();
+    assert!(h.run().is_terminal());
+    h.ignored(transient(0, 0, None, 0));
 }

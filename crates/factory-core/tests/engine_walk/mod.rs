@@ -15,9 +15,10 @@
 //! checked against.
 
 use factory_core::engine::{
-    ActivityId, ActivityOutcome, Actor, ActorKind, CancelCause, CiConclusion, Effect, EffectId,
-    EngineConfig, Event, IssueKey, MergeStrategy, Mode, Observation, RepoId, Rest, ReviewId,
-    ReviewVerdict, RoundCaps, RunId, Sha, Stage, State, Stop, Timestamp, Write, WriteOutcome, step,
+    ActivityId, ActivityOutcome, Actor, ActorKind, BACKOFF_FIRST_MS, CancelCause, CiConclusion,
+    Effect, EffectId, EngineConfig, Event, IssueKey, Jitter, MergeStrategy, Mode, Observation,
+    RepoId, Rest, ReviewId, ReviewVerdict, RoundCaps, RunId, Sha, Stage, State, Stop, Timestamp,
+    Write, WriteOutcome, step,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -47,6 +48,12 @@ pub enum Action {
     Redeliver(Index),
     /// Start `sf run` on a run, with the rows that its read found.
     Resume(Index, Vec<Observation>),
+    /// A call of a run met a Transient failure (8.6), with the jitter, the
+    /// seconds to the end of a rate limit where it met one, and the count of
+    /// the call's earlier failures.
+    Transient(Index, u32, Option<u16>, u8),
+    /// The time moves on by the seconds, and a deadline of a run may fire.
+    Timer(Index, u16),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -166,6 +173,14 @@ pub fn action() -> impl Strategy<Value = Action> {
         1 => any::<Index>().prop_map(Action::Cancel),
         8 => any::<Index>().prop_map(Action::Redeliver),
         12 => (any::<Index>(), observed).prop_map(|(i, o)| Action::Resume(i, o)),
+        1 => (
+            any::<Index>(),
+            0u32..1_000_000,
+            prop::option::weighted(0.2, any::<u16>()),
+            0u8..4
+        )
+            .prop_map(|(i, jitter, limit, before)| Action::Transient(i, jitter, limit, before)),
+        1 => (any::<Index>(), any::<u16>()).prop_map(|(i, seconds)| Action::Timer(i, seconds)),
     ]
 }
 
@@ -191,6 +206,8 @@ pub struct Driver {
     approved: BTreeMap<RunId, BTreeSet<Sha>>,
     /// Per run, the live activity that the effects say it has.
     live: BTreeMap<RunId, ActivityId>,
+    /// The time of the walk, in milliseconds, which only a timer moves.
+    now: u64,
 }
 
 impl Driver {
@@ -210,6 +227,7 @@ impl Driver {
             pushes: BTreeMap::new(),
             approved: BTreeMap::new(),
             live: BTreeMap::new(),
+            now: 1_764_000_000_000,
         }
     }
 
@@ -343,6 +361,20 @@ impl Driver {
                 run: self.pick_run(index)?,
                 observed: observed.clone(),
             },
+            Action::Transient(index, jitter, limit, before) => Event::TransientFailed {
+                run: self.pick_run(index)?,
+                at: Timestamp(self.now),
+                jitter: Jitter(*jitter),
+                not_before: limit.map(|seconds| Timestamp(self.now + u64::from(seconds) * 1_000)),
+                failed_before: u32::from(*before),
+            },
+            Action::Timer(index, seconds) => {
+                self.now += u64::from(*seconds) * 1_000;
+                Event::TimerFired {
+                    run: self.pick_run(index)?,
+                    at: Timestamp(self.now),
+                }
+            }
         })
     }
 
@@ -368,6 +400,29 @@ impl Driver {
             (state.clone(), effects.clone())
         );
 
+        // 8.6: a Transient failure and the time change the backoff of the
+        // run alone, and ask for nothing: no round and no failure is
+        // counted, and the run keeps its stage.
+        if let Event::TransientFailed { run, at, .. } | Event::TimerFired { run, at } = &event {
+            prop_assert!(effects.is_empty());
+            let mut unchanged = state.clone();
+            if let (Some(after), Some(earlier)) =
+                (unchanged.runs.get_mut(run), before.runs.get(run))
+            {
+                after.backoff = earlier.backoff;
+            }
+            prop_assert_eq!(&unchanged, &before);
+            let backoff = state.runs[run].backoff;
+            if let Event::TransientFailed { .. } = event {
+                // Armed from the time of the failure, half the first wait
+                // at least, and the count one higher.
+                let until = backoff.and_then(|backoff| backoff.until);
+                prop_assert!(until >= Some(Timestamp(at.0 + BACKOFF_FIRST_MS / 2)));
+                prop_assert!(backoff.is_some_and(|backoff| backoff.failures >= 1));
+            } else if let Some(backoff) = backoff {
+                prop_assert!(backoff.until.is_none_or(|until| until > *at));
+            }
+        }
         // A result event that was delivered before leaves the state as it is
         // and asks for nothing.
         if matches!(action, Action::Redeliver(_)) {

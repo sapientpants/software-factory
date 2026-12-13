@@ -357,3 +357,20 @@ fn a_timestamp_reads_as_github_writes_it() {
         assert_eq!(app::timestamp(bad), None, "{bad:?}");
     }
 }
+
+/// 8.6: the App reports the calls that a Transient failure ended after the
+/// gateway's last attempt, which the daemon backs off from, and none that
+/// succeeded.
+#[tokio::test]
+async fn the_app_counts_the_calls_that_a_transient_failure_ended() {
+    let world = world();
+    world.app.info().await.unwrap();
+    assert_eq!(world.app.exhausted().count, 0);
+    world.fake.refuse_next(
+        6,
+        &factory_testkit::fake_github::Refusal::new(502, &[], "Bad Gateway"),
+    );
+    world.app.info().await.unwrap_err();
+    assert_eq!(world.app.exhausted().count, 1);
+    assert_eq!(world.app.exhausted().until, None);
+}

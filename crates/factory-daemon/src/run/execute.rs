@@ -41,10 +41,11 @@
 //!   content (GH-16). Nothing in M1 reads either: the writes are made in the
 //!   order above.
 //!
-//! A Transient failure that the retries of GH-14 did not end reaches no
-//! engine (8.6): it ends the advance with no result, the write stays pending
-//! in the outbox, and the next advance delivers it and starts the stage over
-//! (8.4, ORCH-8).
+//! A Transient failure that the retries of GH-14 did not end is no result
+//! of a write (8.6): it ends the advance with no result, the write stays
+//! pending in the outbox, and the next advance delivers it and starts the
+//! stage over (8.4, ORCH-8). The daemon arms the backoff of the run before
+//! that advance, and keeps it as the retry state of the write's row (18.1).
 
 use factory_core::engine::{
     self, Clock, Effect, EffectId, Event, PublicState, RunId, Stage, State, Write, WriteOutcome,

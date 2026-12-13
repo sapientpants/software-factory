@@ -534,6 +534,21 @@ pub struct Gateway {
     /// send to after its last, with the time of the last send.
     queue: Mutex<Option<Instant>>,
     witness: Option<Witness>,
+    /// The requests that ended in a Transient failure or a rate limit after
+    /// their last attempt, which the caller backs off from (8.6).
+    exhausted: std::sync::Mutex<Exhausted>,
+}
+
+/// The requests of a gateway that ended in a Transient failure or a rate
+/// limit after the last of their attempts (GH-14): what the daemon reads
+/// to tell such a failure of a call from any other, and backs off from
+/// (8.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Exhausted {
+    /// How many there were since the gateway was made.
+    pub count: u64,
+    /// When the rate limit that the last of them met ends, where it met one.
+    pub until: Option<SystemTime>,
 }
 
 impl fmt::Debug for Gateway {
@@ -567,7 +582,18 @@ impl Gateway {
             backoff,
             queue: Mutex::new(None),
             witness: None,
+            exhausted: std::sync::Mutex::new(Exhausted::default()),
         })
+    }
+
+    /// The requests that ended in a Transient failure or a rate limit after
+    /// their last attempt, so far.
+    #[must_use]
+    pub fn exhausted(&self) -> Exhausted {
+        *self
+            .exhausted
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// The gateway, with `witness` shown each request that it is given. It
@@ -649,6 +675,17 @@ impl Gateway {
             self.timer.sleep(wait).await;
         }
         let (attempts, failure, last) = ended;
+        {
+            let mut exhausted = self
+                .exhausted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            exhausted.count += 1;
+            exhausted.until = match failure {
+                Failure::RateLimited { until } => Some(until),
+                Failure::Transient | Failure::Permanent => None,
+            };
+        }
         Err(Error::Exhausted {
             method: request.method.clone(),
             path: request.path.clone(),

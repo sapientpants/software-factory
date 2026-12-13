@@ -11,12 +11,16 @@
 //!   then reads the check runs of the head. A row of 7.7 that ends the run or
 //!   stops it ends the wait with it.
 //! - **The end.** The wait ends `[ci] timeout_secs` after the push of the
-//!   head or after the start of this `sf run`, whichever is later: a `sf
-//!   run` that starts on a run at `ci` waits once more. A head that this `sf
-//!   run` pushed was pushed at the end of its `publish`, which follows the
-//!   push by the write of the pull request; one that an earlier `sf run`
-//!   pushed was pushed before this one started, and no time of a push is
-//!   kept on the row. A poll is made at the end too.
+//!   head (8.2): a deadline on the `runs` row, which the first poll arms
+//!   and commits (ORCH-3). A head that the caller pushed was pushed at the
+//!   end of its `publish`, which follows the push by the write of the pull
+//!   request; where the caller did not push it, the deadline is armed from
+//!   the caller's start. A daemon that starts during the wait ends it at the
+//!   deadline on the row, and one that passed while no daemon ran ends it at
+//!   the first poll. `sf run` waits to the later of that deadline and
+//!   `[ci] timeout_secs` after its own start: a `sf run` that starts on a
+//!   run at `ci` waits once more (ORCH-12). A poll is made at the end too.
+//!   The wait's deadline ends with it, at `ready` and at a return.
 //! - **The answer.** Every required check satisfied: [`engine::step`] moves
 //!   the run to `ready`, and one transaction commits the event with the row
 //!   at `ready` before any write of the stage is made. `sf run` then makes
@@ -111,7 +115,7 @@ async fn polls(context: &Context<'_>, run: RunId, published: Outcome) -> Result<
         .pushed_head
         .clone()
         .ok_or("the run stands at `ci` with no pushed head on its row (ORCH-6)")?;
-    let deadline = context.started + Duration::from_secs(timeout_secs);
+    let deadline = armed(context, row, timeout_secs)?;
     let settling = context.settling();
     let mut polls = 0;
     loop {
@@ -151,6 +155,57 @@ async fn polls(context: &Context<'_>, run: RunId, published: Outcome) -> Result<
         let left = deadline.duration_since(now).unwrap_or_default();
         context.timer.sleep(POLL.min(left)).await;
     }
+}
+
+/// The end of the wait of the run of `row`, of `timeout_secs` (8.2): the
+/// deadline on the row, which is armed from [`Context::started`] where the
+/// row holds none and committed before the first poll (ORCH-3), so that a
+/// daemon that starts during the wait ends it where it would have ended.
+/// [`Context::started`] is the push of the head where the caller made it,
+/// and the start of the caller otherwise: a row whose deadline was not yet
+/// armed when its daemon was killed, between the push and the first poll,
+/// is armed from the start of the next. `sf run` counts the wait from its
+/// own start too, and waits to the later of the two (ORCH-12).
+///
+/// # Errors
+///
+/// Where the store fails.
+fn armed(
+    context: &Context<'_>,
+    mut row: RunRow,
+    timeout_secs: u64,
+) -> Result<std::time::SystemTime, String> {
+    let from_start = context.started + Duration::from_secs(timeout_secs);
+    let deadline = match row.deadline {
+        Some(at) => super::system_time_of(at),
+        None => {
+            let at = super::timestamp_of(from_start);
+            row.deadline = Some(at);
+            context
+                .store
+                .commit(
+                    Transition::event(NewEvent {
+                        run: row.id,
+                        at: context.clock.now(),
+                        kind: "deadline_armed".to_owned(),
+                        detail: json!({
+                            "stage": Stage::Ci.name(),
+                            "deadline": at.0,
+                            "timeout_secs": timeout_secs,
+                        })
+                        .to_string(),
+                    })
+                    .with_run(RunWrite::Update(row)),
+                )
+                .map_err(|error| error.to_string())?;
+            super::system_time_of(at)
+        }
+    };
+    Ok(if context.once_more {
+        deadline.max(from_start)
+    } else {
+        deadline
+    })
 }
 
 /// The required checks of the run of `row`, and the seconds of its wait: the
@@ -198,6 +253,10 @@ async fn concluded(
         .map(|run| run.stage)
         .ok_or("the engine lost the run of the wait")?;
     row.stage = stage;
+    if stage != Stage::Ci {
+        // 8.2: the deadline of the wait ends with it.
+        row.deadline = None;
+    }
     row.engine = factory_store::EngineRun::of(
         state
             .runs
@@ -386,6 +445,9 @@ async fn returned(
     // engine's after its writes.
     row.feedback = Some(name);
     row.candidate = None;
+    // 8.2: the deadline of the wait ends with it, and the next push arms
+    // its own.
+    row.deadline = None;
     let outcome = Outcome::Returned {
         run,
         cause: Return::ChecksRed,

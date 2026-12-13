@@ -2253,16 +2253,27 @@ pub fn run_id_text(run: RunId) -> String {
     )
 }
 
+/// `time`, by the timer's wall clock, as a time that a row or an event
+/// holds: a deadline of 8.2 or of a backoff (ORCH-3).
+#[must_use]
+pub fn timestamp_of(time: SystemTime) -> Timestamp {
+    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
+    Timestamp(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// The time `at` that a row holds, by the timer's wall clock.
+#[must_use]
+pub fn system_time_of(at: Timestamp) -> SystemTime {
+    UNIX_EPOCH + std::time::Duration::from_millis(at.0)
+}
+
 /// The clock of the system (ORCH-1).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now(&self) -> Timestamp {
-        let since = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        Timestamp(u64::try_from(since.as_millis()).unwrap_or(u64::MAX))
+        timestamp_of(SystemTime::now())
     }
 }
 
@@ -2863,7 +2874,7 @@ fn stored_run(store: &SqliteStore, run: RunId) -> Result<(RunRow, u64), String> 
 }
 
 /// The engine of `sf run` (8.8).
-fn engine_config() -> EngineConfig {
+pub(crate) fn engine_config() -> EngineConfig {
     EngineConfig {
         caps: engine::RoundCaps::default(),
         merge_strategy: engine::MergeStrategy::Human,
@@ -2924,6 +2935,9 @@ fn engine_run(row: &RunRow, next_seq: u64) -> engine::Run {
         reviews: row.review.into_iter().collect(),
         edited: false,
         next_seq,
+        // 8.6: the backoff counts on until a step moves the run to another
+        // stage, whichever transaction of the stage commits in between.
+        backoff: row.engine.backoff,
     }
 }
 

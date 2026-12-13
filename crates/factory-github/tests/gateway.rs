@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use factory_github::gateway::{
-    self, API_VERSION, Auth, Backoff, Class, Content, Error, Failure, Gateway, Priority, Request,
-    SECONDARY_WAIT, Scope,
+    self, API_VERSION, Auth, Backoff, Class, Content, Error, Exhausted, Failure, Gateway, Priority,
+    Request, SECONDARY_WAIT, Scope,
 };
 use factory_testkit::timer::FakeTimer;
 use http::StatusCode;
@@ -125,6 +125,38 @@ async fn a_transient_failure_ends_after_the_last_attempt_with_its_class() {
     assert_eq!(count(&server).await, 6);
     let seconds: Vec<u64> = timer.sleeps().iter().map(Duration::as_secs).collect();
     assert_eq!(seconds, [1, 2, 4, 8, 16]);
+}
+
+/// 8.6: the gateway counts each request that a Transient failure ended
+/// after its last attempt, which the daemon backs off from, and none that
+/// succeeded after a retry or that a status ended.
+#[tokio::test]
+async fn a_request_that_a_transient_failure_ended_is_counted_as_exhausted() {
+    let server = MockServer::start().await;
+    Mock::given(path("/gone"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    Mock::given(path("/refused"))
+        .respond_with(ResponseTemplate::new(422))
+        .mount(&server)
+        .await;
+    first(&server, 1, ResponseTemplate::new(502)).await;
+    then_ok(&server).await;
+    let (gateway, _) = gateway(&server, 0.5);
+    assert_eq!(gateway.exhausted(), Exhausted::default());
+    gateway.send(&read("/x")).await.unwrap();
+    gateway.send(&read("/refused")).await.unwrap();
+    assert_eq!(gateway.exhausted().count, 0);
+    gateway.send(&read("/gone")).await.unwrap_err();
+    gateway.send(&read("/gone")).await.unwrap_err();
+    assert_eq!(
+        gateway.exhausted(),
+        Exhausted {
+            count: 2,
+            until: None
+        }
+    );
 }
 
 #[test]

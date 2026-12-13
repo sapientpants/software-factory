@@ -175,6 +175,78 @@ async fn the_body_of_an_open_pull_request_is_written_again() {
     assert_eq!(pulls[0].title, "Do the thing");
 }
 
+/// 8.5: the body of a pull request is written under the key of its
+/// lookup: a body that the open pull request holds already is not sent
+/// again, so that a replay writes it once, and another one is.
+#[tokio::test]
+async fn a_body_that_the_pull_request_holds_already_is_not_sent_again() {
+    let w = world();
+    w.app
+        .create_pull_request(
+            SCOPE,
+            &scratch(),
+            BRANCH,
+            "main",
+            &Text::new("Do the thing"),
+            &body("first"),
+        )
+        .await
+        .unwrap();
+    let patches = |w: &World| {
+        w.fake
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "PATCH")
+            .count()
+    };
+    let open = w
+        .app
+        .open_pull_request(&scratch(), BRANCH)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        open.body
+            .as_deref()
+            .is_some_and(|text| text.contains("first"))
+    );
+
+    let sent = w
+        .app
+        .write_pull_request_body(SCOPE, &scratch(), &open, &body("first"))
+        .await
+        .unwrap();
+
+    assert!(!sent);
+    assert_eq!(patches(&w), 0);
+
+    let sent = w
+        .app
+        .write_pull_request_body(SCOPE, &scratch(), &open, &body("second"))
+        .await
+        .unwrap();
+
+    assert!(sent);
+    assert_eq!(patches(&w), 1);
+    let pulls = w.fake.pull_requests(SCRATCH);
+    assert!(pulls[0].body.contains("second"), "{}", pulls[0].body);
+    // The scan searches a body that is not sent, too (SEC-13).
+    let error = w
+        .app
+        .write_pull_request_body(SCOPE, &scratch(), &open, &body(TOKEN))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::Credential {
+                surface: Surface::PullRequestBody
+            }
+        ),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn a_value_of_the_scan_in_the_title_or_the_body_writes_nothing() {
     let w = world();

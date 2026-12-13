@@ -59,6 +59,7 @@ use factory_github::gateway::Scope;
 use factory_store::{NewEvent, RunRow, RunWrite, Store as _, Transition};
 use serde_json::{Value, json};
 
+use super::driver::boundary;
 use super::implement::{Context, LOGS, RunDir};
 use super::{
     Outcome, Wait, Written, at_commit, deterministic, engine_config, engine_run, publish, status,
@@ -145,6 +146,8 @@ async fn polls(context: &Context<'_>, run: RunId, published: Outcome) -> Result<
             }
             return concluded(context, run, wait, published).await;
         }
+        // 19.4: the wait, between two polls.
+        failpoint::hit("ci-wait");
         let left = deadline.duration_since(now).unwrap_or_default();
         context.timer.sleep(POLL.min(left)).await;
     }
@@ -227,7 +230,9 @@ async fn concluded(
             )
             .map_err(|error| error.to_string())?;
         failpoint::hit("checks-concluded");
+        boundary(context.store, run, Stage::Ci);
         let outcome = publish::run(context, row, state, effects).await?;
+        boundary(context.store, run, Stage::Ready);
         return Ok(with_wait(after_publish(published, outcome), wait));
     }
     let outcome = with_wait(published, wait);

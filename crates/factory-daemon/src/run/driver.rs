@@ -246,7 +246,8 @@ impl<'a> Driver<'a> {
         self.executor(&repository, context.as_ref())
             .recover(run)
             .await?;
-        observe::Settling {
+        let from = stage_for_boundary(self.parts.store, run);
+        let settled = observe::Settling {
             app: self.parts.app,
             store: self.parts.store,
             repository: &repository,
@@ -254,7 +255,12 @@ impl<'a> Driver<'a> {
             reported,
         }
         .settle(run)
-        .await
+        .await?;
+        // The read may move the run: a merged pull request to `done` (7.7).
+        if let Some(from) = from {
+            boundary(self.parts.store, run, from);
+        }
+        Ok(settled)
     }
 
     /// What a stage execution of a run of `repository`, whose entry of
@@ -354,6 +360,24 @@ pub(super) fn boundary(store: &SqliteStore, run: RunId, from: Stage) {
     }
     #[cfg(not(feature = "failpoints"))]
     let _ = (store, run, from);
+}
+
+/// The stage of the run `run` before a step that may move it, which a
+/// build with failpoints reads for [`boundary`]. A build without them reads
+/// nothing and gives `None`.
+fn stage_for_boundary(store: &SqliteStore, run: RunId) -> Option<Stage> {
+    #[cfg(feature = "failpoints")]
+    {
+        factory_store::Store::run(store, run)
+            .ok()
+            .flatten()
+            .map(|row| row.stage)
+    }
+    #[cfg(not(feature = "failpoints"))]
+    {
+        let _ = (store, run);
+        None
+    }
 }
 
 /// One advance of the run of `row` with `context`, whose next stage

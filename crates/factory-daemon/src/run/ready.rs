@@ -12,7 +12,8 @@
 //!   evidence manifest of 11.6 for the head that the factory last pushed,
 //!   with CI among its gates. Its text takes the way of `factory-github`, so
 //!   a value of the literal-token scan stops the run with nothing written
-//!   (SEC-13).
+//!   (SEC-13). The open pull request of the work branch is read first, and
+//!   a body that it holds already is not sent again (8.5).
 //! - **The mark of ready, as VAL-14 says.** Before the mark the host holds
 //!   the head to VAL-14 again: every criterion that is not `manual` passed
 //!   in the evaluation of 11.6, and the three factory checks of this App and
@@ -38,6 +39,7 @@ use factory_core::config::RequiredCheck;
 use factory_core::engine::{FactoryCheck, Sha, Stage};
 use factory_core::labels::{IN_PROGRESS, IN_REVIEW};
 use factory_github::gateway::{Error as GitHubError, Scope};
+use factory_github::reads::work_branch;
 use factory_store::{RunRow, Store as _};
 use serde_json::json;
 
@@ -80,11 +82,32 @@ pub(super) async fn write_manifest(
 ) -> Result<Written, String> {
     let (head, number) = head(row)?;
     let text = manifest(context, row, &head)?.text(row)?;
-    match context
+    // 8.5: the body is read first, and a body that the pull request holds
+    // already is not sent again, as after a kill that followed the write.
+    let open = match context
         .app
-        .update_pull_request_body(scope, context.repository, number, &text)
+        .open_pull_request(context.repository, &work_branch(row.issue.number))
         .await
     {
+        Ok(open) => open.filter(|open| open.number == number),
+        Err(error) => return deterministic("the read of the pull request", Stage::Ready, &error),
+    };
+    let written = match &open {
+        Some(open) => {
+            context
+                .app
+                .write_pull_request_body(scope, context.repository, open, &text)
+                .await
+        }
+        // No open pull request of the work branch has the row's number:
+        // the write goes to it by its number, and GitHub answers for it.
+        None => context
+            .app
+            .update_pull_request_body(scope, context.repository, number, &text)
+            .await
+            .map(|_| true),
+    };
+    match written {
         Ok(_) => {
             failpoint::hit("ready-manifest");
             Ok(Written::succeeded(

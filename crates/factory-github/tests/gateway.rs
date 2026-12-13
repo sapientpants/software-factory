@@ -159,6 +159,40 @@ async fn a_request_that_a_transient_failure_ended_is_counted_as_exhausted() {
     );
 }
 
+/// 8.6, 8.3: a caller that [`gateway::counted`] counts apart sees the
+/// requests of its own that ended exhausted, and none of another caller's
+/// that went on beside it, while the gateway counts them all.
+#[tokio::test]
+async fn each_caller_counted_apart_sees_its_own_exhausted_requests_alone() {
+    let server = MockServer::start().await;
+    Mock::given(path("/gone"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    Mock::given(path("/x"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let (gateway, _) = gateway(&server, 0.5);
+    let failing = gateway::counted(async {
+        gateway.send(&read("/gone")).await.unwrap_err();
+        gateway.send(&read("/gone")).await.unwrap_err();
+    });
+    let succeeding = gateway::counted(async {
+        gateway.send(&read("/x")).await.unwrap();
+    });
+    let (((), failed), ((), succeeded)) = tokio::join!(failing, succeeding);
+    assert_eq!(
+        failed,
+        Exhausted {
+            count: 2,
+            until: None
+        }
+    );
+    assert_eq!(succeeded, Exhausted::default());
+    assert_eq!(gateway.exhausted().count, 2);
+}
+
 #[test]
 fn the_backoff_is_capped_at_five_minutes() {
     let backoff = Backoff::DEFAULT;

@@ -548,7 +548,7 @@ After any return to `implement`, the pipeline re-runs every later stage in order
 
 **Round caps** *(tunable)*: plan 2, verify 3, CI 2, review 2, human 3, merge-conflict 2. Exceeding a cap escalates, except the merge-conflict cap, which triggers one automatic reset (7.6) if the run has not been reset before. Through M1 the engine starts no round: the operator's next `sf run` does, the counter moves and no cap is enforced (ORCH-10).
 
-**Slots.** A run holds a concurrency slot from `claim` through `review`, including `ci` and the `ready` that follows `review`. It releases the slot in `human_review`, at the plan gate, in `await_children`, in `needs-human` and on hold, and re-acquires one before any return to a stage that runs in a sandbox (an agent stage, `capture` or `verify`), including re-entry at `integrity` after a base update (12.4). The run waits in its current stage until a slot is free. Until the escalation of 7.5 and the rounds that the engine starts exist (M2), a run that ORCH-10 returned to `implement` or that ORCH-11 stopped keeps its slot, and the daemon claims no issue while it does. A run stopped because its issue carries `factory:hold` or `state:needs-human` (ORCH-9) releases it, as above.
+**Slots.** A run holds a concurrency slot from `claim` through `review`, including `ci` and the `ready` that follows `review`. It releases the slot in `human_review`, at the plan gate, in `await_children`, in `needs-human` and on hold, and re-acquires one before any return to a stage that runs in a sandbox (an agent stage, `capture` or `verify`), including re-entry at `integrity` after a base update (12.4). The run waits in its current stage until a slot is free. Until the escalation of 7.5 and the rounds that the engine starts exist (M2), a run that ORCH-10 returned to `implement` or that ORCH-11 stopped keeps its slot, which counts toward the limits of 8.3 while it does. A run stopped because its issue carries `factory:hold` or `state:needs-human` (ORCH-9) releases it, as above.
 
 ### 7.4 Plan gate and tier 2 parents
 
@@ -697,6 +697,8 @@ Each tick, in order: reconcile active runs (7.7); validate policy (16.3) and the
 | Run directory size | Per-run quota, checked at stage boundaries and every 5 minutes; exceeding it escalates with `budget` |
 | Spend (section 14) | per stage, per issue, per day |
 | Dispatch schedule | Optional hours in which new stages may start (operator), to leave plan capacity for the operator's own interactive use |
+
+The two limits on slots are `[limits.slots]` of the operator configuration (16.4), and a policy lowers the limit of its own repository with `[limits] slots` (16.2, CFG-1). The daemon holds a repository to the policy that the last claim in it read, or that it read at the head of the default branch where no claim has yet; a policy that lowers the limit below the runs that hold a slot takes none from them, and the repository claims nothing until fewer do. Of the runs that wait for a slot (7.3), the one claimed first takes the next that is free, before an issue is claimed. The stage executions of the runs that hold a slot go on beside each other, in the one engine task of ORCH-2.
 
 When the review-queue limit is reached, no new `implement` stage starts in that repository; runs already past `implement` continue. Dispatch also pauses when the provider reports that a limit is reached (in `subscription` mode: until the plan limit's reported reset time; running sessions are interrupted and their stages restart afterwards without a round or failure being counted; the `rate_limit_event` with status `allowed` that every completed session emits is not such a report, probe P-22), on the GitHub write budget (GH-16), and when a circuit breaker is open (8.6). Before that pause exists (M2), a session that meets the plan's limit ends as BUD-9 says.
 
@@ -1869,7 +1871,7 @@ The table says what each layer holds once every milestone is built. The keys tha
 - **CFG-2.** Files are TOML, parsed with unknown fields rejected, and each has a `schema_version`. A JSON Schema is generated for editor support. That of the operator configuration of version 1 is `crates/factory-core/schema/operator-config-v1.json`, generated from the types of `factory-core` and held to them by a test of that crate, and that of a policy of version 1 is `crates/factory-core/schema/policy-v1.json`, held in the same way. A build refuses a file whose `schema_version` it does not know. A key joins a version without a new number where every file that was valid stays valid and means what it meant: the key may be left out, and a build then does what it did before the key existed. Every other change takes a new number (D-42). An older build rejects a file that holds a key it does not know, so after a rollback (BOOT-3) the operator may have to take a key out again.
 - **CFG-3.** A change to `.factory/**` is itself a protected-path change and is never auto-merged.
 - **CFG-4.** No home directory is built into the code or into the systemd unit (AG-17). `~` in the table above is the home directory of the user the process runs as, wherever that is. The factory reads and writes no other path under a home directory unless the operator configuration names it.
-- **CFG-5.** The key sets of version 1 (D-42). 16.4 holds every key of the operator configuration, and 16.2 every key of a policy. The operator configuration of version 1 holds what M0 and M1 read. What the specification gives the operator configuration beyond that has no key yet: classes and their autonomy, the dispatch schedule, disk limits, `min_free_bytes` of 8.3 among them, the budgets of section 14 other than the session limits, concurrency, acknowledged workflows, and a registry mirror (SEC-11). Each joins 16.4 in the change that specifies what reads it, by the rule of CFG-2. Naming them all now was not taken: each would be designed with nothing to read it, ahead of D-14 and D-15. A policy of version 1 likewise has no key for the budgets, the concurrency or the autonomy that CFG-1 lets a policy lower, the session limits among them, and none for the capture limits. The limits are keys of operator configuration alone, with the numbers of 9.4 and section 14 as their defaults, so that the operator tunes one without a new build. A key in both files, the policy's the lower, was not taken for version 1: M1a would build the comparison of two layers for numbers that no policy sets (BOOT-6). The keys join the policy when a second repository needs them, which is M2 (22). A number of this specification is a key only where 16.2 or 16.4 names it. Every other number is a constant of the build, a number marked *(tunable)* included. M0 builds the types of the whole operator configuration of version 1, since the operator writes one file and a key that a build does not know is an error (CFG-2); each key is read from the milestone that 16.4 names for it. The types of a policy arrive with its parser, in M1a (BOOT-6). The tested range of the agent CLI is no key: it is a constant of the build (AG-5, D-46).
+- **CFG-5.** The key sets of version 1 (D-42). 16.4 holds every key of the operator configuration, and 16.2 every key of a policy. The operator configuration of version 1 holds what M0 and M1 read. What the specification gives the operator configuration beyond that has no key yet: classes and their autonomy, the dispatch schedule, disk limits, `min_free_bytes` of 8.3 among them, the budgets of section 14 other than the session limits, acknowledged workflows, and a registry mirror (SEC-11). Each joins 16.4 in the change that specifies what reads it, by the rule of CFG-2. Naming them all now was not taken: each would be designed with nothing to read it, ahead of D-14 and D-15. A policy of version 1 likewise has no key for the budgets or the autonomy that CFG-1 lets a policy lower, the session limits among them, and none for the capture limits. The limits are keys of operator configuration alone, with the numbers of 9.4 and section 14 as their defaults, so that the operator tunes one without a new build. A key in both files, the policy's the lower, was not taken for version 1: M1a would build the comparison of two layers for numbers that no policy sets (BOOT-6). The keys join the policy when a second repository needs them, which is M2 (22). The limits on slots of 8.3 are the first: `[limits.slots]` of 16.4 and `[limits] slots` of 16.2, the policy's the lower, joined both files with the scheduler of M2 that reads them. A number of this specification is a key only where 16.2 or 16.4 names it. Every other number is a constant of the build, a number marked *(tunable)* included. M0 builds the types of the whole operator configuration of version 1, since the operator writes one file and a key that a build does not know is an error (CFG-2); each key is read from the milestone that 16.4 names for it. The types of a policy arrive with its parser, in M1a (BOOT-6). The tested range of the agent CLI is no key: it is a constant of the build (AG-5, D-46).
 
 ### 16.2 Example policy
 
@@ -1894,6 +1896,7 @@ ci_rounds = 2
 review_rounds = 2
 max_changed_lines = 600
 tool_call_timeout_secs = 1800
+slots = 2                # lowers the operator's limit for this repository (8.3, CFG-1)
 
 [setup]
 commands = ["cargo fetch --locked"]
@@ -1937,6 +1940,7 @@ Model ids and tool versions are examples; they are configuration and will change
 | `[limits] plan_rounds`, `verify_rounds`, `ci_rounds`, `review_rounds` | The round caps of 7.3 | The caps of 7.3 |
 | `[limits] max_changed_lines` | The size budget (11.3) | 600 *(tunable)*, the default of 11.3 |
 | `[limits] tool_call_timeout_secs` | The tool-call deadline of 8.2, and the shell-tool timeout of the settings file (AG-8) | 1800 *(tunable)*, the default of 8.2 |
+| `[limits] slots` | The runs of this repository that may hold a slot at once (7.3, 8.3). It lowers `[limits.slots] per_repository` of the operator configuration and never raises it: the lower of the two holds (CFG-1) | The operator's limit holds |
 | `[setup] commands` | The setup commands (WS-4) | No setup command runs |
 | `[setup] timeout_secs` | The timeout of the setup step, in seconds (WS-4) | 600 *(tunable)*, the number of the example; no other section names a default |
 | `[verify] commands` | The verify commands, at least one (11.2) | The policy is invalid |
@@ -1994,6 +1998,10 @@ file_bytes = 5242880
 candidate_bytes = 52428800
 timeout_secs = 300
 
+[limits.slots]                                           # 8.3; read from M2
+global = 4
+per_repository = 2
+
 [prices."claude-opus-5-5"]                               # BUD-3; read from M1a
 input = 4.00
 output = 20.00
@@ -2022,6 +2030,7 @@ The paths, the App id and the repository are examples. On the server the home of
 | `[egress] extra_hosts` | Names that join the list of SEC-11 for every sandbox instance, each compared as SEC-10b says | No name is added |
 | `[limits.session] turns`, `minutes`, `implement_usd` | The session limits of section 14: turns, minutes of wall clock, and dollars of an `implement` session | The defaults of section 14 |
 | `[limits.capture] file_bytes`, `candidate_bytes`, `timeout_secs` | The capture limits of 9.4: bytes of a file, bytes of a candidate, and seconds of the staging step | The defaults of 9.4 |
+| `[limits.slots] global`, `per_repository` | The limits of 8.3 on the runs that hold a slot (7.3): over every repository, and in each one. A policy may lower the second for its repository with `[limits] slots` (16.2, CFG-1) | The defaults of 8.3 |
 | `[prices."<model id>"]` with `input`, `output`, `cache_read`, `cache_write_5m`, `cache_write_1h` | One row of the price table (BUD-3) | No session starts on that model |
 | `[[repository]] name` | A repository that the factory may work on, as `owner/repo`. The entries are the repository allowlist | The factory works on no repository |
 | `[[repository]] required_checks` | The required CI checks of that repository, each with `name` and `app_id` (VAL-8) | The list is empty |

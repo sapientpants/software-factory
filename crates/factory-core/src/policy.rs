@@ -244,7 +244,8 @@ pub struct Model {
 }
 
 /// `[limits]`: the round caps of 7.3, the size budget of 11.3 and the
-/// tool-call deadline of 8.2, whose numbers are the defaults.
+/// tool-call deadline of 8.2, whose numbers are the defaults, and the limit
+/// of the runs of the repository that hold a slot (8.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
@@ -260,6 +261,10 @@ pub struct Limits {
     pub max_changed_lines: Limit,
     /// Seconds that one tool call of a session may stay outstanding (AG-8).
     pub tool_call_timeout_secs: Limit,
+    /// Runs that hold a slot in this repository (8.3, 7.3), where the policy
+    /// lowers the operator's limit (CFG-1): the lower of the two holds, and
+    /// the operator's where the policy names none.
+    pub slots: Option<Limit>,
 }
 
 impl Default for Limits {
@@ -271,6 +276,7 @@ impl Default for Limits {
             review_rounds: Limit::new(2),
             max_changed_lines: Limit::new(600),
             tool_call_timeout_secs: Limit::new(1800),
+            slots: None,
         }
     }
 }

@@ -131,7 +131,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use factory_agent::session::Token;
 use factory_core::base_tree::{self, Fault};
 use factory_core::ci::CheckState;
-use factory_core::config::{OperatorConfig, RequiredCheck};
+use factory_core::config::{Limit, OperatorConfig, RequiredCheck};
 use factory_core::ecosystem::HostTriple;
 use factory_core::enforcement::Detection;
 use factory_core::engine::{
@@ -2503,7 +2503,7 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
                 config,
                 target,
                 (triple, clock, ids),
-                (&mut others, &mut existed),
+                (&mut others, &mut existed, &mut None),
             )
             .await;
             // ORCH-8, step 3: the claim of a run at `claim` is completed
@@ -2716,8 +2716,9 @@ pub fn app(
 
 /// The run of the issue as the store holds it, or the claim. The other
 /// non-terminal runs go into `others` as soon as they are known, so that a
-/// later failure is reported with them, and `existed` says whether the
-/// store held a run of the issue.
+/// later failure is reported with them, `existed` says whether the store
+/// held a run of the issue, and `slots` takes the limit of the slots of the
+/// repository that its policy gives, where the claim read the policy (8.3).
 pub(crate) async fn claim(
     driver: &Driver<'_>,
     app: &App,
@@ -2725,7 +2726,7 @@ pub(crate) async fn claim(
     config: &OperatorConfig,
     target: &Target,
     (triple, clock, ids): (Option<HostTriple>, &dyn Clock, &mut dyn IdGen),
-    (others, existed): (&mut Vec<OtherRun>, &mut bool),
+    (others, existed, slots): (&mut Vec<OtherRun>, &mut bool, &mut Option<Option<u64>>),
 ) -> Result<Outcome, String> {
     // ORCH-12: from the store alone, so that they are named whatever GitHub
     // answers. The run of the issue is taken out once its key is known.
@@ -2776,7 +2777,9 @@ pub(crate) async fn claim(
             stage: row.stage,
         });
     }
-    let read = match read(app, config, target, triple).await? {
+    // 8.3: `slots` takes the limit of the repository's slots that its
+    // policy gives, where this claim reads it.
+    let read = match read(app, config, target, triple, slots).await? {
         Ok(read) => read,
         Err(ended) => return Ok(Outcome::Ended(ended)),
     };
@@ -3229,6 +3232,7 @@ async fn read(
     config: &OperatorConfig,
     target: &Target,
     triple: Option<HostTriple>,
+    slots: &mut Option<Option<u64>>,
 ) -> Result<Result<Claim, Ended>, String> {
     let repository = &target.repository;
     let number = target.number;
@@ -3297,6 +3301,7 @@ async fn read(
             }));
         }
     };
+    *slots = Some(governing.policy.limits.slots.map(Limit::get));
     let missing = held_to_the_host(config, &governing, triple);
     if !missing.is_empty() {
         return Ok(Err(Ended::Host {

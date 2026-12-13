@@ -197,6 +197,9 @@ pub struct Limits {
     /// `[limits.capture]` (9.4).
     #[serde(default)]
     pub capture: CaptureLimits,
+    /// `[limits.slots]` (8.3, 7.3).
+    #[serde(default)]
+    pub slots: SlotLimits,
 }
 
 /// `[limits.session]`: the session limits of section 14, whose numbers are
@@ -241,6 +244,27 @@ impl Default for CaptureLimits {
             file_bytes: Limit::new(5 * 1024 * 1024),
             candidate_bytes: Limit::new(50 * 1024 * 1024),
             timeout_secs: Limit::new(300),
+        }
+    }
+}
+
+/// `[limits.slots]`: the limits of 8.3 on the runs that hold a slot (7.3),
+/// whose numbers are the defaults. A policy may lower the limit of its own
+/// repository (CFG-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SlotLimits {
+    /// Runs that hold a slot, over every repository.
+    pub global: Limit,
+    /// Runs that hold a slot in one repository.
+    pub per_repository: Limit,
+}
+
+impl Default for SlotLimits {
+    fn default() -> Self {
+        Self {
+            global: Limit::new(4),
+            per_repository: Limit::new(2),
         }
     }
 }

@@ -276,6 +276,16 @@ struct World {
     /// The remote that `sf run` fetches the advisory database from, or none
     /// to fetch nothing ([`World::with_advisory`]).
     advisory: Option<Remote>,
+    /// The other repositories of the world, each by its name with the bare
+    /// repository that its mirror is fetched from ([`World::with_repository`]).
+    others: Vec<(String, PathBuf)>,
+    /// Whether the daemon's fake agent and backend keep a file of pids for
+    /// each run, so that the instance of one run kills no session of
+    /// another that goes on beside it.
+    per_run: bool,
+    /// The text of a prompt whose session panics as it starts, in the
+    /// daemon, in the place of a step that panics (ORCH-5).
+    panics_on: Option<&'static str>,
 }
 
 impl Drop for World {
@@ -332,7 +342,38 @@ impl World {
             head,
             http: false,
             advisory: None,
+            others: Vec::new(),
+            per_run: false,
+            panics_on: None,
         }
+    }
+
+    /// The world with `repository`, of the operator's, fit for the factory as
+    /// the scratch repository is, with `policy` at the head of its default
+    /// branch, and with a file of pids for each run of the daemon.
+    fn with_repository(mut self, repository: &str, policy: &str) -> Self {
+        let dir = self.dir.join(repository.replace('/', "-"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (upstream, _) = fit(&self.fake, repository, &dir, policy, &self.operator);
+        self.others.push((repository.to_owned(), upstream));
+        self.per_run = true;
+        self
+    }
+
+    /// An issue of the operator's in `repository` with `title`, approved.
+    fn approved_in(&self, repository: &str, title: &str) -> u64 {
+        let number = self
+            .fake
+            .open_issue(repository, Some(&self.operator), title, BODY);
+        self.fake.advance(Duration::from_secs(1));
+        self.timer.advance(Duration::from_secs(1));
+        self.fake.change_issue(
+            repository,
+            number,
+            Some(&self.operator),
+            Change::Label("state:ready"),
+        );
+        number
     }
 
     /// The world with `sf run` fetching the advisory database from a
@@ -616,14 +657,32 @@ impl World {
         timer: Arc<dyn Timer>,
         done: impl Fn(&[String]) -> bool,
     ) -> (factory_daemon::daemon::Ended, Vec<String>) {
-        let fake = FakeAgent {
-            program: std::env::current_exe().unwrap(),
-            script: self.fake_dir().join("script"),
-            pids: self.fake_dir().join("pids"),
+        let fake = DaemonAgent {
+            fake: FakeAgent {
+                program: std::env::current_exe().unwrap(),
+                script: self.fake_dir().join("script"),
+                pids: self.fake_dir().join("pids"),
+            },
+            per_run: self.per_run.then(|| self.fake_dir()),
+            panics_on: self.panics_on,
         };
-        let backend = OnTheHost::new(&self.fake_dir());
+        let backend = OnTheHost {
+            per_run: self.per_run,
+            ..OnTheHost::new(&self.fake_dir())
+        };
         let (git, remote) = self.git_and_remote();
-        let remote = move |_: &factory_github::app::Repository| Ok(remote.clone());
+        let others: Vec<(String, Remote)> = self
+            .others
+            .iter()
+            .map(|(name, upstream)| (name.clone(), Remote::path(upstream).unwrap()))
+            .collect();
+        let remote = move |repository: &factory_github::app::Repository| {
+            let name = repository.to_string();
+            Ok(others
+                .iter()
+                .find(|(other, _)| *other == name)
+                .map_or_else(|| remote.clone(), |(_, other)| other.clone()))
+        };
         let lines = std::sync::Mutex::new(Vec::<String>::new());
         let log = |line: &str| lines.lock().unwrap().push(line.to_owned());
         let shutdown = CancellationToken::new();
@@ -805,8 +864,20 @@ impl AgentDriver for FakeAgent {
         spec: &'a SessionSpec,
         sandbox: &'a dyn SandboxInstance,
     ) -> BoxFuture<'a, Result<SessionHandle<'a>, Error>> {
+        self.start_with(self.pids.clone(), spec, sandbox)
+    }
+}
+
+impl FakeAgent {
+    /// [`AgentDriver::start`], with `pids` as the file of its pids.
+    fn start_with<'a>(
+        &'a self,
+        pids: PathBuf,
+        spec: &'a SessionSpec,
+        sandbox: &'a dyn SandboxInstance,
+    ) -> BoxFuture<'a, Result<SessionHandle<'a>, Error>> {
         Box::pin(async move {
-            let mut exec = ExecSpec::new(&self.program, [&self.script, &self.pids], &spec.cwd);
+            let mut exec = ExecSpec::new(&self.program, [&self.script, &pids], &spec.cwd);
             for (key, value) in &spec.env {
                 exec = exec.with_env(key, value);
             }
@@ -821,6 +892,49 @@ impl AgentDriver for FakeAgent {
     }
 }
 
+/// The fake agent of the daemon: with a file of pids for each run where
+/// `per_run` names the directory of the fake agent's files, and panicking as
+/// a session starts whose prompt holds `panics_on`.
+struct DaemonAgent {
+    fake: FakeAgent,
+    per_run: Option<PathBuf>,
+    panics_on: Option<&'static str>,
+}
+
+impl AgentDriver for DaemonAgent {
+    fn capabilities(&self) -> Capabilities {
+        self.fake.capabilities()
+    }
+
+    fn start<'a>(
+        &'a self,
+        spec: &'a SessionSpec,
+        sandbox: &'a dyn SandboxInstance,
+    ) -> BoxFuture<'a, Result<SessionHandle<'a>, Error>> {
+        if let Some(text) = self.panics_on {
+            assert!(
+                !spec.prompt.contains(text),
+                "the made-up panic of a step (ORCH-5)"
+            );
+        }
+        let pids = self.per_run.as_ref().map_or_else(
+            || self.fake.pids.clone(),
+            |fake| run_pids(fake, &spec.logs.events),
+        );
+        self.fake.start_with(pids, spec, sandbox)
+    }
+}
+
+/// The file of pids in `fake` of the run whose directory holds `path`.
+fn run_pids(fake: &Path, path: &Path) -> PathBuf {
+    let run = path
+        .ancestors()
+        .find(|dir| dir.parent().and_then(Path::file_name) == Some("runs".as_ref()))
+        .and_then(Path::file_name)
+        .unwrap_or_else(|| panic!("{} lies in no run directory", path.display()));
+    fake.join(format!("pids-{}", run.to_string_lossy()))
+}
+
 /// A backend that runs each command on the host, in the host directory of
 /// the mount at the working directory, with the spec's environment alone,
 /// and creates the temporary directory as the bubblewrap backend does. It
@@ -830,6 +944,8 @@ impl AgentDriver for FakeAgent {
 /// it was given to reap.
 struct OnTheHost {
     pids: PathBuf,
+    /// Whether each run has a file of pids of its own ([`run_pids`]).
+    per_run: bool,
     shim: Option<PathBuf>,
     reaped: std::sync::Mutex<Vec<SandboxRecord>>,
     /// How long each command of a staging git waits before it starts, so
@@ -842,6 +958,7 @@ impl OnTheHost {
     fn new(fake: &Path) -> Self {
         Self {
             pids: fake.join("pids"),
+            per_run: false,
             shim: None,
             reaped: std::sync::Mutex::default(),
             staging_delay: None,
@@ -854,6 +971,17 @@ struct Instance {
     policy: SandboxPolicy,
     shim: Option<PathBuf>,
     staging_delay: Option<u64>,
+}
+
+impl OnTheHost {
+    /// The file of pids of the instance whose temporary directory is `tmp`.
+    fn pids_of(&self, tmp: &Path) -> PathBuf {
+        if self.per_run {
+            run_pids(self.pids.parent().unwrap(), tmp)
+        } else {
+            self.pids.clone()
+        }
+    }
 }
 
 impl Sandbox for OnTheHost {
@@ -873,7 +1001,7 @@ impl Sandbox for OnTheHost {
             );
             std::fs::create_dir(&policy.tmp).unwrap();
             let instance: Box<dyn SandboxInstance> = Box::new(Instance {
-                pids: Passthrough::new(&self.pids),
+                pids: Passthrough::new(&self.pids_of(&policy.tmp)),
                 policy: policy.clone(),
                 shim: self.shim.clone(),
                 staging_delay: self.staging_delay,
@@ -888,7 +1016,9 @@ impl Sandbox for OnTheHost {
     ) -> BoxFuture<'a, Result<(), factory_sandbox::Error>> {
         Box::pin(async move {
             self.reaped.lock().unwrap().push(record.clone());
-            Passthrough::new(&self.pids).kill_all().await?;
+            Passthrough::new(&self.pids_of(&record.tmp))
+                .kill_all()
+                .await?;
             let _ = std::fs::remove_dir_all(&record.tmp);
             Ok(())
         })
@@ -6515,9 +6645,424 @@ fn at_level_none(world: &World) -> OperatorConfig {
     config
 }
 
+/// [`at_level_none`] with one slot in the repository (8.3), so that the
+/// daemon holds one run of it at a time.
+fn with_one_slot(world: &World) -> OperatorConfig {
+    let mut config = world.config("[limits.slots]\nper_repository = 1\n");
+    config.sandbox.level = SandboxLevel::None;
+    config
+}
+
+/// The second repository of the tests of several runs (8.3).
+const SECOND: &str = "sapientpants/sf-second";
+
+/// The third repository of the tests of several runs (8.3).
+const THIRD: &str = "sapientpants/sf-third";
+
+/// The stages at which a run holds no slot (7.3), by the names that the
+/// store gives them.
+const SLOTLESS: [&str; 5] = [
+    "plan_gate",
+    "human_review",
+    "merge",
+    "done",
+    "await_children",
+];
+
+/// What the samples of the store of a running daemon found, read from its
+/// file as [`events`] reads it.
+#[derive(Debug, Default)]
+struct Sampled {
+    /// The most runs that held a slot at once.
+    holding: usize,
+    /// The most runs of each repository, by its id, that held a slot at
+    /// once.
+    in_repository: std::collections::HashMap<i64, usize>,
+    /// The most stage executions that were live at once.
+    live: usize,
+    /// The most stage executions of one run that were live at once.
+    live_in_run: usize,
+    /// How many samples there were.
+    samples: usize,
+}
+
+impl Sampled {
+    /// Takes one sample of the store of `world`.
+    fn sample(&mut self, world: &World) {
+        let Ok(db) = rusqlite::Connection::open_with_flags(
+            world.data_dir().join(factory_store::STORE_FILE),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) else {
+            return;
+        };
+        let Ok(mut runs) = db.prepare("SELECT repo_id, stage FROM runs WHERE status = 'active'")
+        else {
+            return;
+        };
+        let runs: Vec<(i64, String)> = runs
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let holding: Vec<i64> = runs
+            .iter()
+            .filter(|(_, stage)| !SLOTLESS.contains(&stage.as_str()))
+            .map(|(repo, _)| *repo)
+            .collect();
+        self.holding = self.holding.max(holding.len());
+        for repo in &holding {
+            let count = holding.iter().filter(|other| *other == repo).count();
+            let most = self.in_repository.entry(*repo).or_default();
+            *most = (*most).max(count);
+        }
+        let mut live = db
+            .prepare("SELECT run_id FROM activities WHERE state = 'live'")
+            .unwrap();
+        let live: Vec<Vec<u8>> = live
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        self.live = self.live.max(live.len());
+        for run in &live {
+            let count = live.iter().filter(|other| *other == run).count();
+            self.live_in_run = self.live_in_run.max(count);
+        }
+        self.samples += 1;
+    }
+}
+
+/// The configuration of the tests of several runs (8.3): the scratch
+/// repository and `others`, each with the required check [`GREEN`], the
+/// level `none`, and `slots` as the table `[limits.slots]`.
+fn repositories(world: &World, others: &[&str], slots: &str) -> OperatorConfig {
+    let others: String = others
+        .iter()
+        .map(|name| format!("[[repository]]\nname = \"{name}\"\n{GREEN}"))
+        .collect();
+    let mut config = world.config(&format!("{GREEN}{others}[limits.slots]\n{slots}"));
+    config.sandbox.level = SandboxLevel::None;
+    config
+}
+
+/// The row "End to end" of 19.4 from the daemon, 8.3, 7.3, ORCH-2, INV-6,
+/// CFG-1: three repositories with more issues in `state:ready` than slots,
+/// under a global limit of 4 and an operator's limit of 2 in a repository,
+/// which the policy of [`SECOND`] lowers to 1. Each limit binds on the
+/// first dispatch while the others leave room: of the issues in the order
+/// of 5.3, one of [`SECOND`] is claimed and not the next, two of the
+/// scratch repository and not the third, and one of [`THIRD`] and not the
+/// next, the global limit being reached. At no
+/// time that the test samples do more runs hold a slot than a limit allows,
+/// a run in `human_review` holding none, and no run has two live stage
+/// executions. The stage executions of different runs go on beside each
+/// other, and every issue reaches `human_review`, the later issues claimed
+/// as the earlier ones release their slots there.
+fn several_runs_go_on_beside_each_other_under_the_slot_limits() {
+    within(async {
+        let setup = policy(&[APPEND_LINE], (VERIFY, VERIFY_TIMEOUT));
+        let world = World::new("daemon-slots", &[APPEND_LINE])
+            .with_repository(SECOND, &format!("{setup}[limits]\nslots = 1\n"))
+            .with_repository(THIRD, &setup);
+        // A session that lasts, so that the sessions of runs meet.
+        world.script(&[
+            echo(),
+            "!pause 300".to_owned(),
+            result(&implemented("success", &[])),
+        ]);
+        let mut issues = Vec::new();
+        for (repository, count) in [(SECOND, 2), (SCRATCH, 3), (THIRD, 2)] {
+            for n in 0..count {
+                let title = format!("Issue {n} of {repository}");
+                issues.push((repository, world.approved_in(repository, &title)));
+            }
+        }
+        let config = repositories(&world, &[SECOND, THIRD], "global = 4\nper_repository = 2\n");
+        let sampled = std::sync::Mutex::new(Sampled::default());
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                // The writes of runs beside each other move the timer on
+                // by the spacing of GH-13, and the App's token with it.
+                world.sync_clocks();
+                sampled.lock().unwrap().sample(&world);
+                lines
+                    .iter()
+                    .filter(|line| line.contains("The run stands at the stage `human_review`"))
+                    .count()
+                    >= issues.len()
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        // The first dispatch, before any run released its slot.
+        let first = lines
+            .iter()
+            .position(|line| line.contains("The run stands at the stage `human_review`"))
+            .unwrap_or_else(|| panic!("{lines:#?}"));
+        let claimed = |(repository, number): &(&str, u64)| {
+            lines[..first]
+                .iter()
+                .any(|line| line.contains(&format!("{repository}#{number} is claimed as run ")))
+        };
+        let at_first: Vec<bool> = issues.iter().map(claimed).collect();
+        assert_eq!(
+            at_first,
+            [true, false, true, true, false, true, false],
+            "{issues:?}\n{lines:#?}"
+        );
+        let sampled = sampled.into_inner().unwrap();
+        let id = |repository: &str| i64::try_from(world.fake.repository_id(repository)).unwrap();
+        // Each limit is held to and reached: the global one, the
+        // operator's in a repository, the policy's in [`SECOND`].
+        assert_eq!(sampled.holding, 4, "{sampled:?}");
+        assert_eq!(
+            sampled.in_repository.get(&id(SCRATCH)),
+            Some(&2),
+            "{sampled:?}"
+        );
+        assert_eq!(
+            sampled.in_repository.get(&id(SECOND)),
+            Some(&1),
+            "{sampled:?}"
+        );
+        assert!(
+            sampled
+                .in_repository
+                .get(&id(THIRD))
+                .is_some_and(|most| *most <= 2),
+            "{sampled:?}"
+        );
+        // ORCH-2, INV-6: stage executions of different runs at once, and
+        // never two of one run.
+        assert!(sampled.live >= 2, "{sampled:?}");
+        assert_eq!(sampled.live_in_run, 1, "{sampled:?}");
+        // Every issue reaches `human_review`, and holds no slot there.
+        let store = world.store();
+        let runs = store.active_runs().unwrap();
+        assert_eq!(runs.len(), issues.len(), "{runs:#?}");
+        assert!(
+            runs.iter()
+                .all(|row| row.stage == Stage::HumanReview && !row.stage.holds_slot()),
+            "{runs:#?}"
+        );
+        for (repository, number) in &issues {
+            let labels = world.fake.issue_labels(repository, *number);
+            assert!(labels.iter().any(|label| label == IN_REVIEW), "{labels:?}");
+        }
+        // 7.3, 8.3: by the log, no more than 4 runs held a slot at once,
+        // each from its claim until it stood at `human_review`.
+        let mut held = 0_usize;
+        let mut most = 0;
+        for line in &lines {
+            if line.contains(" is claimed as run ") {
+                held += 1;
+            }
+            held -= line
+                .matches("The run stands at the stage `human_review`")
+                .count();
+            most = most.max(held);
+        }
+        assert_eq!(most, 4, "{lines:#?}");
+    });
+}
+
+/// The stage executions of the store of a running daemon, each by its state
+/// and its outcome, read from its file as [`events`] reads it.
+fn activities_now(world: &World) -> Vec<(String, Option<String>)> {
+    let Ok(db) = rusqlite::Connection::open_with_flags(
+        world.data_dir().join(factory_store::STORE_FILE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(mut statement) = db.prepare("SELECT state, outcome FROM activities") else {
+        return Vec::new();
+    };
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// 8.3, 8.4, CFG-1: a daemon that starts on runs that hold a slot reads the
+/// policy of each repository before it claims in it. With one run of the
+/// scratch repository and one of [`SECOND`], whose policy lowers its limit
+/// to 1, the first dispatch claims the next issue of the scratch repository,
+/// whose limit is the operator's 2, and not the next of [`SECOND`], which is
+/// claimed once the run there has released its slot.
+fn the_policy_of_a_repository_is_read_before_its_first_claim() {
+    within(async {
+        let setup = policy(&[APPEND_LINE], (VERIFY, VERIFY_TIMEOUT));
+        let world = World::new("daemon-policy", &[APPEND_LINE])
+            .with_repository(SECOND, &format!("{setup}[limits]\nslots = 1\n"));
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let config = repositories(&world, &[SECOND], "per_repository = 2\n");
+        // `sf run` with nothing to run a session with completes a claim in
+        // each repository, and the daemon then finds both holding a slot.
+        let mut ids = Rising(RUN.0 + 100);
+        for repository in [SCRATCH, SECOND] {
+            let number = world.approved_in(repository, "Claimed by `sf run`");
+            let target = Target::parse(&format!("{repository}#{number}")).unwrap();
+            let report = run::run(
+                &config,
+                &target,
+                Inputs {
+                    api: world.fake.url(),
+                    timer: world.timer.clone(),
+                    triple: Some(HOST),
+                    clock: &FixedClock,
+                    ids: &mut ids,
+                    sessions: None,
+                    shutdown: CancellationToken::new(),
+                },
+            )
+            .await;
+            assert!(
+                matches!(report.outcome, Outcome::Claimed { .. }),
+                "{}",
+                report.text()
+            );
+        }
+        let scratch = world.approved_in(SCRATCH, "Next of the scratch repository");
+        let second = world.approved_in(SECOND, "Next of the second");
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                world.sync_clocks();
+                lines
+                    .iter()
+                    .filter(|line| line.contains("The run stands at the stage `human_review`"))
+                    .count()
+                    >= 4
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let first = lines
+            .iter()
+            .position(|line| line.contains("The run stands at the stage `human_review`"))
+            .unwrap_or_else(|| panic!("{lines:#?}"));
+        let claimed = |repository: &str, number: u64| {
+            lines.iter().position(|line| {
+                line.contains(&format!("{repository}#{number} is claimed as run "))
+            })
+        };
+        assert!(
+            claimed(SCRATCH, scratch).is_some_and(|at| at < first),
+            "{lines:#?}"
+        );
+        let rested = lines
+            .iter()
+            .position(|line| {
+                line.contains(&format!("{SECOND}#1 "))
+                    && line.contains("The run stands at the stage `human_review`")
+            })
+            .unwrap_or_else(|| panic!("{lines:#?}"));
+        assert!(
+            claimed(SECOND, second).is_some_and(|at| at > rested),
+            "{lines:#?}"
+        );
+    });
+}
+
+/// 19.3, AG-12: a shutdown while the sessions of two runs are live drops
+/// neither drive: each session is stopped by the stop sequence and its
+/// stage execution recorded as interrupted, and none is left live.
+fn a_shutdown_stops_the_live_session_of_every_run() {
+    within(async {
+        let world = World::new("daemon-down", &[APPEND_LINE])
+            .with_repository(SECOND, &policy(&[APPEND_LINE], (VERIFY, VERIFY_TIMEOUT)));
+        world.script(&[echo(), "!pause 60000".to_owned()]);
+        world.approved_in(SCRATCH, "Interrupted");
+        world.approved_in(SECOND, "Interrupted too");
+        let config = repositories(&world, &[SECOND], "global = 2\n");
+
+        let (ended, lines) = world
+            .daemon(&config, |_| {
+                activities_now(&world)
+                    .iter()
+                    .filter(|(state, _)| state == "live")
+                    .count()
+                    >= 2
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let activities = activities_now(&world);
+        assert_eq!(
+            activities,
+            [
+                ("ended".to_owned(), Some("interrupted".to_owned())),
+                ("ended".to_owned(), Some("interrupted".to_owned())),
+            ],
+            "{lines:#?}"
+        );
+    });
+}
+
+/// ORCH-5, 19.3: a panic in the step of one run, here as its session
+/// starts, ends that run's drive alone. It is logged, the daemon drives the
+/// run no more and leaves it at its stage, and the other run goes on to
+/// `human_review`; the daemon shuts down as it does otherwise.
+fn a_panic_in_the_step_of_one_run_leaves_every_other_run_going() {
+    within(async {
+        let mut world = World::new("daemon-panic", &[APPEND_LINE])
+            .with_repository(SECOND, &policy(&[APPEND_LINE], (VERIFY, VERIFY_TIMEOUT)));
+        world.panics_on = Some("Panics as it starts");
+        world.script(&[
+            echo(),
+            "!pause 200".to_owned(),
+            result(&implemented("success", &[])),
+        ]);
+        let panics = world.approved_in(SCRATCH, "Panics as it starts");
+        let goes_on = world.approved_in(SECOND, "Goes on");
+        let config = repositories(&world, &[SECOND], "global = 2\n");
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                lines
+                    .iter()
+                    .any(|line| line.contains("The run stands at the stage `human_review`"))
+                    && lines.iter().any(|line| line.contains("panicked"))
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let panicked = holding(&lines, "panicked");
+        assert_eq!(panicked.len(), 1, "{lines:#?}");
+        assert!(
+            panicked[0].contains(&format!("{SCRATCH}#{panics}"))
+                && panicked[0].contains("the made-up panic of a step")
+                && panicked[0].contains("Every other run goes on")
+                && panicked[0].contains("releases its slot"),
+            "{panicked:?}"
+        );
+        let rested = holding(&lines, "The run stands at the stage `human_review`");
+        assert_eq!(rested.len(), 1, "{lines:#?}");
+        assert!(
+            rested[0].contains(&format!("{SECOND}#{goes_on}")),
+            "{rested:?}"
+        );
+        let store = world.store();
+        let mut stages: Vec<(u64, Stage)> = store
+            .active_runs()
+            .unwrap()
+            .iter()
+            .map(|row| (row.issue.number, row.stage))
+            .collect();
+        stages.sort_by_key(|(number, _)| *number);
+        let mut expected = vec![(panics, Stage::Implement), (goes_on, Stage::HumanReview)];
+        expected.sort_by_key(|(number, _)| *number);
+        assert_eq!(stages, expected);
+    });
+}
+
 /// 8.3, 5.3, 8.2, 8.8, the row "End to end" of 19.4: of three issues given
-/// `state:ready`, the daemon claims them in the dispatch order of 5.3,
-/// priority then the oldest first, one at a time. The first in that order
+/// `state:ready`, the daemon with one slot in the repository claims them in
+/// the dispatch order of 5.3, priority then the oldest first, one at a
+/// time. The first in that order
 /// carries `factory:hold`: step 1 of the claim refuses it, which leaves no
 /// run row and nothing on GitHub, is logged once, and does not keep the next
 /// from being claimed. Each of the other two reaches `human_review` with its
@@ -6535,7 +7080,7 @@ fn the_daemon_claims_ready_issues_in_dispatch_order_and_runs_each_to_human_revie
                 .fake
                 .change_issue(SCRATCH, number, Some(&world.operator), Change::Label(label));
         }
-        let config = at_level_none(&world);
+        let config = with_one_slot(&world);
 
         let (ended, lines) = world
             .daemon(&config, |lines| {
@@ -6722,8 +7267,8 @@ fn a_refused_issue_is_not_claimed_again_until_it_changes() {
     });
 }
 
-/// The daemon at the level `none` on a world whose sessions follow
-/// `script`, with two issues approved, until a run stays where ORCH-10 or
+/// The daemon at the level `none`, with one slot in the repository, on a
+/// world whose sessions follow `script`, with two issues approved, until a run stays where ORCH-10 or
 /// ORCH-11 left it: the world, the two issues and the log. The first
 /// issue's run stays at `implement`, holds its slot and is logged once as
 /// staying; the second is not claimed, and no second session starts.
@@ -6732,7 +7277,7 @@ async fn stays(tag: &str, script: &[String]) -> (World, u64, u64, Vec<String>) {
     world.script(script);
     let first = world.approved_with("First", BODY);
     let second = world.approved_with("Second", BODY);
-    let config = at_level_none(&world);
+    let config = with_one_slot(&world);
 
     let (ended, lines) = world
         .daemon(&config, |lines| {
@@ -6811,7 +7356,7 @@ fn a_held_run_releases_its_slot_and_the_next_issue_is_claimed() {
         world.script(&[echo(), turn("msg_1"), "!exit 1".to_owned()]);
         let first = world.approved_with("First", BODY);
         let second = world.approved_with("Second", BODY);
-        let config = at_level_none(&world);
+        let config = with_one_slot(&world);
 
         let (ended, lines) = world
             .daemon(&config, |lines| {
@@ -6853,6 +7398,94 @@ fn a_held_run_releases_its_slot_and_the_next_issue_is_claimed() {
             runs.iter().map(|row| row.issue.number).collect::<Vec<_>>(),
             [first, second]
         );
+    });
+}
+
+/// 7.3, 8.3: with one slot in the repository, a run that ORCH-10 returned
+/// holds its slot, releases it on hold, and the next issue is claimed into
+/// it. Its hold lifted, the first run waits at its stage while the second
+/// holds the slot, and takes a slot again once the second releases its own
+/// in `human_review`.
+fn a_run_released_by_a_hold_waits_for_a_slot_and_takes_one_again() {
+    within(async {
+        let world = World::new("daemon-again", &[APPEND_LINE]);
+        // The first session returns its run (ORCH-10).
+        world.script(&[echo(), turn("msg_1"), "!exit 1".to_owned()]);
+        let first = world.approved_with("First", BODY);
+        let second = world.approved_with("Second", BODY);
+        let config = with_one_slot(&world);
+        let step = std::sync::atomic::AtomicU8::new(0);
+        let has = |lines: &[String], text: &str, number: u64| {
+            lines
+                .iter()
+                .any(|line| line.contains(text) && line.contains(&format!("{SCRATCH}#{number}")))
+        };
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                use std::sync::atomic::Ordering::SeqCst;
+                match step.load(SeqCst) {
+                    // The first run stays, holding the slot: a hold
+                    // releases it, and the next session lasts and succeeds.
+                    0 if has(lines, "stays at the stage", first) => {
+                        world.script(&[
+                            echo(),
+                            "!pause 500".to_owned(),
+                            result(&implemented("success", &[])),
+                        ]);
+                        world.fake.change_issue(
+                            SCRATCH,
+                            first,
+                            Some(&world.operator),
+                            Change::Label(HOLD),
+                        );
+                        step.store(1, SeqCst);
+                    }
+                    // The second run holds the slot: the hold is lifted.
+                    1 if has(lines, "is claimed as run", second) => {
+                        world.fake.advance(Duration::from_secs(1));
+                        world.timer.advance(Duration::from_secs(1));
+                        world.fake.change_issue(
+                            SCRATCH,
+                            first,
+                            Some(&world.operator),
+                            Change::Unlabel(HOLD),
+                        );
+                        step.store(2, SeqCst);
+                    }
+                    _ => {}
+                }
+                has(lines, "takes a slot again", first)
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let at = |text: &str, number: u64| {
+            lines
+                .iter()
+                .position(|line| {
+                    line.contains(text) && line.contains(&format!("{SCRATCH}#{number}"))
+                })
+                .unwrap_or_else(|| panic!("no line of #{number} holds {text:?}: {lines:#?}"))
+        };
+        let claimed = at("is claimed as run", second);
+        let waits = at("waits at the stage `implement` for a slot", first);
+        let rested = at("The run stands at the stage `human_review`", second);
+        let again = at("takes a slot again, at the stage `implement`", first);
+        assert!(
+            claimed < waits && waits < rested && rested < again,
+            "{lines:#?}"
+        );
+        assert!(
+            lines[waits].contains("1 run(s) of its repository hold a slot, and its limit is 1"),
+            "{}",
+            lines[waits]
+        );
+        assert_eq!(holding(&lines, "for a slot").len(), 1, "{lines:#?}");
+        // It takes the slot back at the stage where it stayed.
+        let row = world.store().active_runs().unwrap();
+        let row = row.iter().find(|row| row.issue.number == first).unwrap();
+        assert_eq!(row.stage, Stage::Implement);
     });
 }
 
@@ -6916,7 +7549,7 @@ fn the_daemon_dispatches_nothing_until_every_run_it_found_is_compared_with_githu
         let world = World::new("daemon-recover", &[APPEND_LINE]);
         world.script(&[echo(), result(&implemented("success", &[]))]);
         let number = world.approved();
-        let config = at_level_none(&world);
+        let config = with_one_slot(&world);
         let target = Target::parse(&format!("{SCRATCH}#{number}")).unwrap();
         let report = run::run(
             &config,
@@ -9280,6 +9913,26 @@ const TESTS: &[(&str, fn())] = &[
     (
         "the_daemon_claims_ready_issues_in_dispatch_order_and_runs_each_to_human_review",
         the_daemon_claims_ready_issues_in_dispatch_order_and_runs_each_to_human_review,
+    ),
+    (
+        "several_runs_go_on_beside_each_other_under_the_slot_limits",
+        several_runs_go_on_beside_each_other_under_the_slot_limits,
+    ),
+    (
+        "a_run_released_by_a_hold_waits_for_a_slot_and_takes_one_again",
+        a_run_released_by_a_hold_waits_for_a_slot_and_takes_one_again,
+    ),
+    (
+        "the_policy_of_a_repository_is_read_before_its_first_claim",
+        the_policy_of_a_repository_is_read_before_its_first_claim,
+    ),
+    (
+        "a_shutdown_stops_the_live_session_of_every_run",
+        a_shutdown_stops_the_live_session_of_every_run,
+    ),
+    (
+        "a_panic_in_the_step_of_one_run_leaves_every_other_run_going",
+        a_panic_in_the_step_of_one_run_leaves_every_other_run_going,
     ),
     (
         "the_daemon_claims_an_issue_that_the_poll_lists_as_given_state_ready",

@@ -63,6 +63,10 @@
           "implement_usd": 20.0,
           "minutes": 90,
           "turns": 200
+        },
+        "slots": {
+          "global": 4,
+          "per_repository": 2
         }
       }
     },
@@ -274,6 +278,14 @@
             "minutes": 90,
             "turns": 200
           }
+        },
+        "slots": {
+          "description": "`[limits.slots]` (8.3, 7.3).",
+          "$ref": "#/$defs/SlotLimits",
+          "default": {
+            "global": 4,
+            "per_repository": 2
+          }
         }
       },
       "additionalProperties": false
@@ -432,6 +444,23 @@
           "description": "Turns of a session.",
           "$ref": "#/$defs/Limit",
           "default": 200
+        }
+      },
+      "additionalProperties": false
+    },
+    "SlotLimits": {
+      "description": "`[limits.slots]`: the limits of 8.3 on the runs that hold a slot (7.3),\nwhose numbers are the defaults. A policy may lower the limit of its own\nrepository (CFG-1).",
+      "type": "object",
+      "properties": {
+        "global": {
+          "description": "Runs that hold a slot, over every repository.",
+          "$ref": "#/$defs/Limit",
+          "default": 4
+        },
+        "per_repository": {
+          "description": "Runs that hold a slot in one repository.",
+          "$ref": "#/$defs/Limit",
+          "default": 2
         }
       },
       "additionalProperties": false

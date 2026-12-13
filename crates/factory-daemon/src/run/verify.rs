@@ -54,6 +54,7 @@ use super::implement::{self, Context, DeniedLog, LOGS, RunDir, remove};
 use super::{Halt, Outcome, Verified, at_commit, status};
 use crate::advisory;
 use crate::failpoint;
+use crate::logging;
 use crate::sandbox_exec::{self, Layout};
 
 /// How the verify ended for `sf run`.
@@ -261,6 +262,7 @@ async fn in_the_instance(
         .create(id.run, &prepared.policy)
         .await
         .map_err(|error| format!("the sandbox instance cannot be created: {error}"))?;
+    let instance = logging::traced(instance, logging::of_stage(id));
     let live = CancellationToken::new();
     let work = async {
         let ran = steps(context, dirs, id, prepared, instance.as_ref()).await;

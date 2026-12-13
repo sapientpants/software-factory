@@ -39,6 +39,7 @@ use factory_github::pulls::Review;
 use factory_github::timer::Timer;
 use factory_store::{RunRow, SqliteStore};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 use super::execute::{Executor, resumed_claim};
 use super::implement::{self, Context, Sessions};
@@ -158,6 +159,22 @@ pub enum Advanced {
     /// returned from a gate, the session whose work returned is the
     /// caller's to name.
     Rests(Box<Outcome>),
+}
+
+impl Advanced {
+    /// The name of what the advance came to, which the log gives (15.1).
+    #[must_use]
+    pub const fn name(&self) -> &'static str {
+        match self {
+            Self::Implemented { .. } => "implemented",
+            Self::Captured { .. } => "captured",
+            Self::Checked(_) => "checked",
+            Self::Verified(_) => "verified",
+            Self::Published { .. } => "published",
+            Self::Round => "round",
+            Self::Rests(_) => "rests",
+        }
+    }
 }
 
 impl<'a> Driver<'a> {
@@ -331,16 +348,48 @@ impl<'a> Driver<'a> {
     /// What failed on the host, in the store or of GitHub, with no outcome:
     /// the run keeps its stage, which the next advance starts over (ORCH-8).
     pub async fn advance(&self, run: RunId, going: &mut Going) -> Result<Advanced, String> {
-        let parts = &self.parts;
-        let (row, _) = stored_run(parts.store, run)?;
+        let (row, _) = stored_run(self.parts.store, run)?;
         let (repository, entry) = self.repository_of(&row).await?;
-        let context = self.context(&repository, entry, (going.since, going.once_more));
-        let executor = self.executor(&repository, context.as_ref());
+        // 15.1: every line of the advance names the run and its stage.
+        let span = tracing::info_span!(
+            "stage",
+            repository = %repository,
+            issue = row.issue.number,
+            run = %run_id_text(run),
+            attempt = row.attempt,
+            stage = row.stage.name(),
+        );
+        async {
+            tracing::info!("the stage starts");
+            let advanced = self.advance_row(row, &repository, entry, going).await;
+            match &advanced {
+                Ok(advanced) => tracing::info!(advanced = advanced.name(), "the stage ends"),
+                Err(error) => tracing::warn!(%error, "the stage ends with an error"),
+            }
+            advanced
+        }
+        .instrument(span)
+        .await
+    }
+
+    /// [`Driver::advance`] of the run of `row`, of `repository`, whose
+    /// entry of `[[repository]]` is `entry`.
+    async fn advance_row(
+        &self,
+        row: RunRow,
+        repository: &Repository,
+        entry: &'a config::Repository,
+        going: &mut Going,
+    ) -> Result<Advanced, String> {
+        let parts = &self.parts;
+        let run = row.id;
+        let context = self.context(repository, entry, (going.since, going.once_more));
+        let executor = self.executor(repository, context.as_ref());
         // 8.2: a claim whose writes an earlier advance left. The create is
         // a replay where the attempt is on the row (ORCH-7).
         if row.stage == Stage::Claim {
             let (state, writes) = resumed_claim(parts.store, &row)?;
-            let executor = self.executor(&repository, None);
+            let executor = self.executor(repository, None);
             let replay = row.ref_attempted;
             let outcome = complete(&executor, replay, row, state, writes).await?;
             boundary(parts.store, run, Stage::Claim);

@@ -358,7 +358,7 @@ mod linux {
             // The allowlist of AG-11, and what the shell sets itself.
             assert_eq!(
                 lines[7],
-                "CARGO_HOME CARGO_TARGET_DIR HOME HTTPS_PROXY HTTP_PROXY LANG NO_PROXY PATH PWD SF_SANDBOX SHLVL TMPDIR _ http_proxy https_proxy no_proxy"
+                "CARGO_HOME CARGO_TARGET_DIR HOME HTTPS_PROXY HTTP_PROXY LANG NO_PROXY PATH PWD SF_SANDBOX SHLVL TMPDIR TRACEPARENT _ http_proxy https_proxy no_proxy"
             );
             assert_eq!(report.target_bytes, 5);
             assert!(report.denials.is_empty());

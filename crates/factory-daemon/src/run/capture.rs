@@ -44,6 +44,7 @@ use tokio_util::sync::CancellationToken;
 use super::implement::{Agent, Context, DeniedLog, RunDir, remove};
 use super::{Halt, Outcome, run_id_text, status};
 use crate::failpoint;
+use crate::logging;
 use crate::sandbox_exec;
 
 /// The name of the files of a stage execution of `capture`:
@@ -322,6 +323,7 @@ async fn in_the_instance(
         .create(id.run, &policy)
         .await
         .map_err(|error| format!("the sandbox instance cannot be created: {error}"))?;
+    let instance = logging::traced(instance, logging::of_stage(id));
     let live = CancellationToken::new();
     let work = async {
         let ran = steps(context, id, prepared, capture_dirs, instance.as_ref()).await;

@@ -54,7 +54,9 @@ enum Command {
     /// exits with 0 where the run enters `human_review`, where the run waits
     /// in `human_review` for the human's merge (ORCH-12), and where it
     /// finishes or cancels the run (ORCH-9); every other outcome exits with
-    /// a failure and a report of where the run stopped.
+    /// a failure and a report of where the run stopped. The report goes to
+    /// stdout; its log goes to stderr and, as JSON lines, to
+    /// `logs/sf.jsonl` of the data directory (15.1).
     Run {
         /// The issue, `owner/repo#n`.
         #[arg(value_name = "owner/repo#n")]

@@ -2397,6 +2397,10 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
             ),
         );
     }
+    // 15.1: the lines so far, and every later one, in the log on disk.
+    if let Err(error) = crate::logging::open(data_dir) {
+        return Report::refused(target, error);
+    }
     // ORCH-8, step 1.
     let store = match SqliteStore::open(data_dir) {
         Ok(store) => store,
@@ -3616,7 +3620,13 @@ pub async fn signalled(config: &OperatorConfig, target: &Target, inputs: Inputs<
         }
     };
     let command = async {
+        tracing::info!(issue = %target, "sf run starts");
         let report = run(config, target, inputs).await;
+        tracing::info!(
+            issue = %target,
+            succeeded = report.succeeded(),
+            "sf run ends"
+        );
         done.cancel();
         report
     };
@@ -3626,6 +3636,8 @@ pub async fn signalled(config: &OperatorConfig, target: &Target, inputs: Inputs<
 /// `sf run <target>`: runs the command, writes the report to stdout, as
 /// JSON where `json` holds, and exits as CLI-3 says.
 pub fn main(target: &str, json: bool) -> ExitCode {
+    // 15.1: the log, on the standard error and on disk, never on stdout.
+    let installed = crate::logging::install();
     let fail = |error: String| {
         if json {
             println!(
@@ -3637,6 +3649,9 @@ pub fn main(target: &str, json: bool) -> ExitCode {
         }
         ExitCode::FAILURE
     };
+    if let Err(error) = installed {
+        return fail(error);
+    }
     let Some(target) = Target::parse(target) else {
         return fail(format!("`{target}` is no issue of the form `owner/repo#n`"));
     };

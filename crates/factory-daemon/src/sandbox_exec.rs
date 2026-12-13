@@ -53,6 +53,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::host::{self, Directories, FoundCheckTool, Missing, Toolchain};
+use crate::logging;
 
 /// Where the sandbox shows the directory that `--dir` names, which is the
 /// command's working directory, whatever its path on the host (CLI-6).
@@ -1208,7 +1209,10 @@ async fn in_the_instance<C: Connect>(
     let bound = proxy.bind(&layout.proxy)?;
     let live = CancellationToken::new();
     // The command has no run; the id of the run is none of the store's.
-    let instance = sandbox.create(RunId(0), policy).await?;
+    let instance = logging::traced(
+        sandbox.create(RunId(0), policy).await?,
+        logging::outside_a_run(),
+    );
     let command = async {
         let outcome = match prompt {
             None => command(instance.as_ref(), spec, stdout, stderr, stop).await,

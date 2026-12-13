@@ -28,6 +28,10 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util.workspace = true
+# The log of `sf run`: its spans and events, as JSON lines on disk and a
+# human-readable format on the terminal (15.1).
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [features]
 # The failpoints of 19.2, for the tests that kill `sf run` after an external

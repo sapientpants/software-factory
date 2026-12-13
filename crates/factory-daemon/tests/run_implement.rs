@@ -8763,6 +8763,8 @@ fn be_sf_run(dir: &Path) -> ExitCode {
     let target =
         Target::parse(std::fs::read_to_string(dir.join("target")).unwrap().trim()).unwrap();
     let remote = parts.remote();
+    // 15.1: the log of `sf run`, as `sf run` writes it.
+    factory_daemon::logging::install().unwrap();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -8819,6 +8821,103 @@ fn be_sf_daemon(dir: &Path) -> ExitCode {
         },
     ));
     ended.exit_code()
+}
+
+/// 15.1: `sf run` writes its log as JSON lines in the data directory, and
+/// each line of a stage names the repository, the issue, the run, the
+/// attempt and the stage; every command of a stage is started with
+/// `TRACEPARENT`, whose trace id is the run id and whose parent id is the
+/// stage execution's (AG-11).
+fn sf_run_logs_json_lines_and_its_commands_get_traceparent() {
+    within(async {
+        let dir = Path::new("/tmp").join(format!("sfi-{}-log", std::process::id()));
+        let traced = dir.join("traceparents");
+        let record = format!(
+            "printf '%s %s\\n' \"$0\" \"$TRACEPARENT\" >> '{}'",
+            traced.display()
+        );
+        let setup = format!("{ADD_FILE} && {}", record.replace("$0", "setup"));
+        let verify = format!("{} && {}", VERIFY[0], record.replace("$0", "verify"));
+        let world = World::verifying("log", &[&setup], &[&verify], VERIFY_TIMEOUT);
+        let number = world.approved();
+        world.script(&[echo(), turn("msg_1"), result(&implemented("success", &[]))]);
+        world.for_sf_run(number);
+
+        let status = world.sf_run_process(None).await;
+
+        assert!(status.success(), "{status:?}");
+        // AG-11: the setup of `implement`, the stage execution 0, and the
+        // setup and the command of `verify`, the stage execution 2 after
+        // `capture`, each with the run id as the trace id.
+        let traced = std::fs::read_to_string(&traced).unwrap();
+        let traced: Vec<(&str, &str)> = traced
+            .lines()
+            .map(|line| line.split_once(' ').unwrap())
+            .collect();
+        let implement = factory_daemon::logging::of_stage(activity(0));
+        let verify = factory_daemon::logging::of_stage(activity(2));
+        assert_eq!(
+            traced,
+            [
+                ("setup", implement.as_str()),
+                ("setup", verify.as_str()),
+                ("verify", verify.as_str()),
+            ],
+        );
+        assert!(
+            verify.starts_with(&format!("00-{:032x}-", RUN.0)),
+            "{verify}"
+        );
+        // 15.1: every line is one JSON object, and each line of a stage
+        // names its repository, issue, run, attempt and stage.
+        let log =
+            std::fs::read_to_string(factory_daemon::logging::path(&world.data_dir())).unwrap();
+        let lines: Vec<Value> = log
+            .lines()
+            .map(|line| {
+                serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {line}"))
+            })
+            .collect();
+        assert!(lines.iter().all(Value::is_object), "{log}");
+        assert!(
+            lines.iter().any(|line| line["message"] == "sf run starts"),
+            "{log}"
+        );
+        let (staged, unstaged): (Vec<&Value>, Vec<&Value>) = lines
+            .iter()
+            .partition(|line| line["span"]["name"] == "stage");
+        // Every line but the start and the end of `sf run` is a stage's.
+        let messages: Vec<&Value> = unstaged.iter().map(|line| &line["message"]).collect();
+        assert_eq!(messages, ["sf run starts", "sf run ends"], "{log}");
+        for line in &staged {
+            let span = &line["span"];
+            assert_eq!(span["repository"], SCRATCH, "{line}");
+            assert_eq!(span["issue"], number, "{line}");
+            assert_eq!(span["run"], run::run_id_text(RUN), "{line}");
+            assert_eq!(span["attempt"], 1, "{line}");
+            assert!(span["stage"].is_string(), "{line}");
+        }
+        let stages: std::collections::BTreeSet<&str> = staged
+            .iter()
+            .filter_map(|line| line["span"]["stage"].as_str())
+            .collect();
+        for stage in [
+            "implement",
+            "capture",
+            "integrity",
+            "verify",
+            "publish",
+            "ci",
+        ] {
+            assert!(stages.contains(stage), "{stage}: {stages:?}\n{log}");
+        }
+        assert!(
+            staged
+                .iter()
+                .any(|line| line["message"] == "the stage ends" && line["advanced"] == "verified"),
+            "{log}"
+        );
+    });
 }
 
 fn killed_during_implement_leaves_no_worker_and_the_next_run_reaps_it() {
@@ -9341,6 +9440,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_session_that_succeeds_is_captured_as_a_candidate_with_its_records",
         a_session_that_succeeds_is_captured_as_a_candidate_with_its_records,
+    ),
+    (
+        "sf_run_logs_json_lines_and_its_commands_get_traceparent",
+        sf_run_logs_json_lines_and_its_commands_get_traceparent,
     ),
     (
         "a_driver_advances_the_runs_of_two_repositories_of_one_store",

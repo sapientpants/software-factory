@@ -68,6 +68,12 @@ http-body-util = "=0.1.5"
 # that no key is in the repository; nothing outside `factory-testkit` uses it.
 wiremock = "=0.6.5"
 rsa = "=0.10.0"
+# The observability row (SPEC 19.2), both pre-1.0 and pinned exactly:
+# `tracing` without its attribute macros, and `tracing-subscriber` with the
+# human format and JSON lines alone, without `env-filter`, which reads
+# regular expressions, `ansi` and `tracing-log`.
+tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "json"] }
 # The CLI row (SPEC 19.2).
 clap = { version = "4", features = ["derive"] }
 # The testing row gives no version (SPEC 19.2). Without the default features,

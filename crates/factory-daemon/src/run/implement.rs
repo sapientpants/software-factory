@@ -66,6 +66,7 @@ use super::{Halt, Outcome, SessionReport, run_id_text};
 use crate::advisory;
 use crate::failpoint;
 use crate::host::{self, Directories};
+use crate::logging;
 use crate::sandbox_exec::{self, AGENT, Given, HOME, Layout, WORK};
 use crate::session::{self as supervision, Prices, Supervision};
 
@@ -923,7 +924,7 @@ async fn in_the_instance(
         .sandbox
         .map_err(|why| Failed::Ended(format!("this host has no sandbox: {why}")))?;
     let instance = match sandbox.create(row.id, &prepared.policy).await {
-        Ok(instance) => instance,
+        Ok(instance) => logging::traced(instance, logging::of_stage(id)),
         Err(error) => {
             let _ = prepared.layout.remove();
             return Err(Failed::Ended(format!(

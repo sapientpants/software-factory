@@ -47,6 +47,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt as _};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::logging;
 use crate::sandbox_exec::{
     self, AGENT, AgentHost, Error, Given, Host, Interrupts, Layout, Records, WORK,
 };
@@ -557,7 +558,10 @@ async fn session_in_an_instance<C: Connect>(
     let bound = proxy.bind(&layout.proxy)?;
     let live = CancellationToken::new();
     // The command has no run; the id of the run is none of the store's.
-    let instance = sandbox.create(RunId(0), policy).await?;
+    let instance = logging::traced(
+        sandbox.create(RunId(0), policy).await?,
+        logging::outside_a_run(),
+    );
     let session = async {
         let outcome = async {
             let mut session = driver

@@ -196,6 +196,13 @@ impl App {
         self.id
     }
 
+    /// The calls of the App that ended in a Transient failure or a rate
+    /// limit after the gateway's last attempt (GH-14, 8.6).
+    #[must_use]
+    pub fn exhausted(&self) -> crate::gateway::Exhausted {
+        self.gateway.exhausted()
+    }
+
     /// The gateway that every call goes through.
     pub(crate) fn gateway(&self) -> &Gateway {
         &self.gateway

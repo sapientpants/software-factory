@@ -91,6 +91,11 @@ pub struct Going {
     /// the `ci` wait that follows it reports where it stops (ORCH-11). The
     /// advance at `ci` takes it.
     pub published: Option<Box<Outcome>>,
+    /// Whether the `ci` wait is counted from `since` too, where the
+    /// deadline on the row passes earlier: `sf run`, which waits once more
+    /// (ORCH-12). The daemon keeps the deadline that the row holds, so that
+    /// a restart does not move it (8.2, ORCH-3).
+    pub once_more: bool,
 }
 
 impl Going {
@@ -103,6 +108,18 @@ impl Going {
             edited: false,
             reviews: Vec::new(),
             published: None,
+            once_more: true,
+        }
+    }
+
+    /// What the daemon brings to an advance that starts at `since`: as
+    /// [`Going::new`], and the `ci` wait ends at the deadline that the row
+    /// holds, where it holds one (8.2, ORCH-3).
+    #[must_use]
+    pub fn on_deadlines(since: SystemTime) -> Self {
+        Self {
+            once_more: false,
+            ..Self::new(since)
         }
     }
 }
@@ -242,7 +259,7 @@ impl<'a> Driver<'a> {
         let (row, _) = stored_run(self.parts.store, run)?;
         let (repository, entry) = self.repository_of(&row).await?;
         // 8.4: the writes that an earlier advance left, before the read.
-        let context = self.context(&repository, entry, self.parts.timer.wall());
+        let context = self.context(&repository, entry, (self.parts.timer.wall(), false));
         self.executor(&repository, context.as_ref())
             .recover(run)
             .await?;
@@ -270,7 +287,7 @@ impl<'a> Driver<'a> {
         &'c self,
         repository: &'c Repository,
         entry: &'a config::Repository,
-        started: SystemTime,
+        (started, once_more): (SystemTime, bool),
     ) -> Option<Context<'c>> {
         let parts = &self.parts;
         parts.sessions.map(|sessions| Context {
@@ -286,6 +303,7 @@ impl<'a> Driver<'a> {
             shutdown: parts.shutdown,
             timer: parts.timer,
             started,
+            once_more,
         })
     }
 
@@ -316,7 +334,7 @@ impl<'a> Driver<'a> {
         let parts = &self.parts;
         let (row, _) = stored_run(parts.store, run)?;
         let (repository, entry) = self.repository_of(&row).await?;
-        let context = self.context(&repository, entry, going.since);
+        let context = self.context(&repository, entry, (going.since, going.once_more));
         let executor = self.executor(&repository, context.as_ref());
         // 8.2: a claim whose writes an earlier advance left. The create is
         // a replay where the attempt is on the row (ORCH-7).

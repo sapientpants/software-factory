@@ -32,8 +32,8 @@ use std::path::PathBuf;
 
 use factory_core::enforcement::Mode;
 use factory_core::engine::{
-    self, ActivityId, ActivityOutcome, Approval, EffectId, EscalationCategory, Feedback, IssueKey,
-    Rest, Returned, ReviewId, Rounds, RunId, RunStatus, Sha, Stage, Timestamp, Write,
+    self, ActivityId, ActivityOutcome, Approval, Backoff, EffectId, EscalationCategory, Feedback,
+    IssueKey, Rest, Returned, ReviewId, Rounds, RunId, RunStatus, Sha, Stage, Timestamp, Write,
 };
 use serde::{Deserialize, Serialize};
 
@@ -84,6 +84,10 @@ pub struct EngineRun {
     pub reviews: BTreeSet<ReviewId>,
     pub edited: bool,
     pub next_seq: u64,
+    /// The backoff of 8.6, a deadline of the row (ORCH-3). A value of a
+    /// row that holds none leaves it out, as a build before it wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff: Option<Backoff>,
 }
 
 impl EngineRun {
@@ -114,6 +118,7 @@ impl EngineRun {
             reviews: run.reviews.clone(),
             edited: run.edited,
             next_seq: run.next_seq,
+            backoff: run.backoff,
         }
     }
 
@@ -176,9 +181,10 @@ pub struct RunRow {
     /// The attempt of the run (7.6).
     pub attempt: u32,
     pub rounds: Rounds,
-    /// The deadline of the current stage, where it has one (ORCH-3). One
-    /// run waits on one stage at a time, so one column holds the deadlines of
-    /// 18.1.
+    /// The deadline of the current stage, where it has one (ORCH-3): the
+    /// end of the `ci` wait (8.2). One run waits on one stage at a time, so
+    /// one column holds the stage deadlines of 18.1. The backoff of 8.6 is
+    /// the other deadline of the row, in [`EngineRun::backoff`].
     pub deadline: Option<Timestamp>,
     /// The work branch, once the run holds its ref: its create succeeded or
     /// its replay found it (8.2).
@@ -261,6 +267,7 @@ impl RunRow {
             reviews: engine.reviews,
             edited: engine.edited,
             next_seq: engine.next_seq,
+            backoff: engine.backoff,
         }
     }
 }

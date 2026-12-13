@@ -7494,6 +7494,302 @@ fn the_daemon_killed_during_the_ci_wait_waits_on_after_its_start() {
     });
 }
 
+/// The pull request's create, refused `times` times with a 502: the gateway
+/// sends a request six times (GH-14), so each six end one drive with a
+/// Transient failure (8.6).
+fn refuse_pulls(world: &World, times: usize) {
+    for _ in 0..times {
+        world.fake.refuse_once(
+            "POST",
+            &format!("/repos/{SCRATCH}/pulls"),
+            &Refusal::new(502, &[], "Bad Gateway"),
+        );
+    }
+}
+
+/// A `done` for [`World::daemon`] that moves `timer` past each backoff
+/// once the daemon has logged that the run waits in it, so that no test
+/// waits for one, and holds once `stage` shows in the log. `pulls` is the
+/// count of the creates of the pull request each time that it moved on.
+fn past_each_backoff<'a>(
+    world: &'a World,
+    stage: &'a str,
+    pulls: &'a std::sync::Mutex<Vec<usize>>,
+) -> impl Fn(&[String]) -> bool + 'a {
+    move |lines: &[String]| {
+        let waits = holding(lines, "in its backoff until").len();
+        let mut pulls = pulls.lock().unwrap();
+        if waits > pulls.len() {
+            pulls.push(requests_to(world, "POST", "/pulls"));
+            world.timer.advance(Duration::from_secs(301));
+        }
+        lines
+            .iter()
+            .any(|line| line.contains(&format!("The run stands at the stage `{stage}`")))
+    }
+}
+
+/// 8.6, ORCH-3, the row "Process crash" of 19.4: a call that meets a
+/// Transient failure after the gateway's own attempts, twice, is made again
+/// after a backoff, the second longer than the first, and the run goes on
+/// when it succeeds: no round and no failure is counted, and the run keeps
+/// its stage meanwhile and is not driven before the time on its row. The
+/// write that failed holds its retry state in the outbox (18.1). The clock
+/// is the test's, and nothing waits for real.
+fn a_transient_failure_backs_off_and_the_run_goes_on_when_the_call_succeeds() {
+    within(async {
+        let world = World::new("backoff", &[APPEND_LINE]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.approved();
+        let config = at_level_none(&world);
+        refuse_pulls(&world, 12);
+        let pulls = std::sync::Mutex::new(Vec::new());
+
+        let (ended, lines) = world
+            .daemon(&config, past_each_backoff(&world, "human_review", &pulls))
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let failed = holding(&lines, "met a Transient failure");
+        assert_eq!(failed.len(), 2, "{lines:#?}");
+        // At a jitter of 0.5: three quarters of 32 s, then of 64 s, since
+        // the write's own count goes on.
+        assert!(
+            failed[0].contains("did not end, 1 in a row"),
+            "{}",
+            failed[0]
+        );
+        assert!(failed[0].contains("backs off for 24 s"), "{}", failed[0]);
+        assert!(
+            failed[1].contains("did not end, 2 in a row"),
+            "{}",
+            failed[1]
+        );
+        assert!(failed[1].contains("backs off for 48 s"), "{}", failed[1]);
+        for line in &failed {
+            assert!(line.contains("It keeps the stage `publish`"), "{line}");
+            assert!(line.contains("no round and no failure counted"), "{line}");
+        }
+        // Not driven before the time: no create was sent in the backoff.
+        assert_eq!(*pulls.lock().unwrap(), [6, 12]);
+        assert_eq!(requests_to(&world, "POST", "/pulls"), 13);
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::HumanReview);
+        assert_eq!(row.rounds, factory_core::engine::Rounds::default());
+        assert_eq!(row.engine.backoff, None);
+        assert_eq!(row.engine.restarts, 0);
+        assert_eq!(world.fake.pull_requests(SCRATCH).len(), 1);
+        let armed: Vec<Value> = events(&world)
+            .into_iter()
+            .filter(|(kind, _)| kind == "transient_failed")
+            .map(|(_, detail)| detail)
+            .collect();
+        assert_eq!(armed.len(), 2);
+        for (detail, failures) in armed.iter().zip([1, 2]) {
+            assert_eq!(detail["write"], "upsert_pull_request");
+            assert_eq!(detail["failures"], failures);
+        }
+        assert_eq!(event_count(&world, "timer_fired"), 2);
+        assert!(world.store().pending_writes(RUN).unwrap().is_empty());
+    });
+}
+
+/// 8.6: a read that meets a Transient failure twice while the run stays at
+/// `ci`, the read of ORCH-9 of the wait each time, backs off longer the
+/// second time: the count lives on the row, and the commit of the stage in
+/// between, the edit of the status comment at the start of the drive, does
+/// not end it. The run goes on to
+/// `human_review` once the read succeeds.
+fn a_read_that_fails_twice_at_one_stage_backs_off_longer_the_second_time() {
+    within(async {
+        let world = World::new("backoff-read", &[APPEND_LINE]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.approved();
+        let config = at_level_none(&world);
+        // Six that fail the wait's read; one that the reconcile's read after
+        // the backoff gets; six that fail the wait's read again, after the
+        // drive committed the edit of the status comment at `ci`.
+        let reviews = format!("/repos/{SCRATCH}/pulls/2/reviews");
+        let refusal = Refusal::new(503, &[], "Service Unavailable");
+        for passed in [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0] {
+            world.fake.refuse_after("GET", &reviews, passed, &refusal);
+        }
+        let pulls = std::sync::Mutex::new(Vec::new());
+
+        let (ended, lines) = world
+            .daemon(&config, past_each_backoff(&world, "human_review", &pulls))
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let failed = holding(&lines, "met a Transient failure");
+        assert_eq!(failed.len(), 2, "{lines:#?}");
+        assert!(
+            failed[0].contains("did not end, 1 in a row"),
+            "{}",
+            failed[0]
+        );
+        assert!(failed[0].contains("backs off for 24 s"), "{}", failed[0]);
+        assert!(
+            failed[1].contains("did not end, 2 in a row"),
+            "{}",
+            failed[1]
+        );
+        assert!(failed[1].contains("backs off for 48 s"), "{}", failed[1]);
+        for line in &failed {
+            assert!(line.contains("It keeps the stage `ci`"), "{line}");
+        }
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::HumanReview);
+        assert_eq!(row.rounds, factory_core::engine::Rounds::default());
+        assert_eq!(row.engine.backoff, None);
+        assert_eq!(row.deadline, None);
+        assert_eq!(world.fake.pull_requests(SCRATCH).len(), 1);
+    });
+}
+
+/// 8.6, ORCH-3, the row "Process crash" of 19.4: a daemon killed with
+/// SIGKILL during a backoff leaves it on the row, and the write that failed
+/// pending with its retry state. The daemon that starts arms it again from
+/// the store, drives the run only after its time, and the run goes on to
+/// `human_review` with one pull request.
+fn the_daemon_killed_during_a_backoff_arms_it_again_at_its_start() {
+    within(async {
+        let world = World::new("backoff-killed", &[APPEND_LINE]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let number = world.approved();
+        world.for_sf_run(number);
+        refuse_pulls(&world, 6);
+
+        let status = world
+            .process(SF_DAEMON, "`sf daemon`", Some("backoff"))
+            .await;
+
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(9),
+            "{status:?}"
+        );
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::Publish);
+        let backoff = row.engine.backoff.unwrap();
+        assert_eq!(backoff.failures, 1);
+        let until = backoff.until.unwrap();
+        let pending = world.store().pending_writes(RUN).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].retry.attempts, 1);
+        assert_eq!(pending[0].retry.not_before, Some(until));
+        assert_eq!(requests_to(&world, "POST", "/pulls"), 6);
+        let config = at_level_none(&world);
+        let pulls = std::sync::Mutex::new(Vec::new());
+
+        let (ended, lines) = world
+            .daemon(&config, past_each_backoff(&world, "human_review", &pulls))
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let rearmed = holding(&lines, "which is armed again from the store");
+        assert_eq!(rearmed.len(), 1, "{lines:#?}");
+        assert!(rearmed[0].contains("backs off until"), "{}", rearmed[0]);
+        assert!(holding(&lines, "met a Transient failure").is_empty());
+        assert_eq!(*pulls.lock().unwrap(), [6]);
+        assert_eq!(requests_to(&world, "POST", "/pulls"), 7);
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::HumanReview);
+        assert_eq!(row.engine.backoff, None);
+        assert_eq!(world.fake.pull_requests(SCRATCH).len(), 1);
+        assert!(world.store().pending_writes(RUN).unwrap().is_empty());
+    });
+}
+
+/// The `ci` wait of a daemon, stopped once it has made its first poll, and
+/// a second daemon started after `later` on the test's clock: its log, and
+/// the polls of the wait that it made.
+async fn ci_wait_across_a_restart(tag: &str, later: Duration) -> (World, Vec<String>, Value) {
+    let world = World::new(tag, &[APPEND_LINE]);
+    world.script(&[echo(), result(&implemented("success", &[]))]);
+    world.approved();
+    let mut config = world.config(REQUIRED);
+    config.sandbox.level = SandboxLevel::None;
+    let timer = Arc::new(Pausing::new(world.timer.clone()));
+    let polled = timer.polled.clone();
+    let (ended, _) = world
+        .daemon_timed(&config, timer, |_| polled.is_cancelled())
+        .await;
+    assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+    let row = run_row(&world);
+    assert_eq!(row.stage, Stage::Ci);
+    // 8.2: armed on the row at the first poll, the push and the write of
+    // the pull request before it.
+    let deadline = row.deadline.unwrap();
+    let armed = event(&world, "deadline_armed");
+    assert_eq!(armed["deadline"], deadline.0);
+    assert_eq!(armed["timeout_secs"], CI_TIMEOUT);
+    // The paused sleep moved the clock 30 s on already.
+    let now = run::timestamp_of(world.timer.wall());
+    let left = deadline.0 - now.0;
+    assert!(left <= (CI_TIMEOUT - 30) * 1_000, "{deadline:?} {now:?}");
+    assert!(left >= (CI_TIMEOUT - 35) * 1_000, "{deadline:?} {now:?}");
+    world.timer.advance(later);
+    world.sync_clocks();
+
+    let (ended, lines) = world
+        .daemon(&config, |lines| {
+            lines.iter().any(|line| line.contains("still missing"))
+        })
+        .await;
+
+    assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+    assert_eq!(run_row(&world).stage, Stage::Ci);
+    let concluded = event(&world, "checks_concluded");
+    assert_eq!(concluded["conclusion"], "missing");
+    (world, lines, concluded)
+}
+
+/// 8.2, ORCH-3, ORCH-12: the daemon that starts during the `ci` wait arms
+/// its deadline again from the row, and the wait ends there: 60 s after the
+/// first poll, of a wait of 90 s, one more poll at the start and one at the
+/// end, and not three after the start, as a `sf run` would make.
+/// The first daemon's paused sleep moved the clock 30 s, and the test 30
+/// s more.
+fn the_ci_wait_ends_at_its_deadline_across_a_restart() {
+    within(async {
+        let (world, lines, concluded) =
+            ci_wait_across_a_restart("ci-deadline", Duration::from_secs(30)).await;
+
+        let rearmed = holding(&lines, "which is armed again from the store");
+        assert_eq!(rearmed.len(), 1, "{lines:#?}");
+        assert!(
+            rearmed[0].contains("the `ci` wait of run"),
+            "{}",
+            rearmed[0]
+        );
+        assert_eq!(concluded["polls"], 2);
+        let sleeps = world.timer.sleeps();
+        let polls: Vec<&Duration> = sleeps
+            .iter()
+            .filter(|sleep| **sleep > Duration::from_secs(20))
+            .collect();
+        // One sleep of the first daemon before its pause, and one of the
+        // second: the rest of the wait.
+        assert_eq!(polls.len(), 2, "{sleeps:?}");
+        assert!(*polls[1] < Duration::from_secs(30), "{sleeps:?}");
+    });
+}
+
+/// 8.2, ORCH-3: a deadline of the `ci` wait that passed while no daemon
+/// ran is due at the start: one poll, and the wait ends.
+fn a_ci_deadline_that_passed_while_no_daemon_ran_is_due_at_the_start() {
+    within(async {
+        let (_world, lines, concluded) =
+            ci_wait_across_a_restart("ci-passed", Duration::from_secs(600)).await;
+
+        let due = holding(&lines, "which passed while no daemon ran, so it is due now");
+        assert_eq!(due.len(), 1, "{lines:#?}");
+        assert!(due[0].contains("the `ci` wait of run"), "{}", due[0]);
+        assert_eq!(concluded["polls"], 1);
+    });
+}
+
 /// SEC-7: at the level `process`, below `hardened`, the daemon given the
 /// fake agent claims no issue and says so once.
 fn below_hardened_the_daemon_claims_nothing_with_the_fake_agent() {
@@ -8925,6 +9221,26 @@ const TESTS: &[(&str, fn())] = &[
     (
         "the_daemon_killed_during_the_ci_wait_waits_on_after_its_start",
         the_daemon_killed_during_the_ci_wait_waits_on_after_its_start,
+    ),
+    (
+        "a_transient_failure_backs_off_and_the_run_goes_on_when_the_call_succeeds",
+        a_transient_failure_backs_off_and_the_run_goes_on_when_the_call_succeeds,
+    ),
+    (
+        "a_read_that_fails_twice_at_one_stage_backs_off_longer_the_second_time",
+        a_read_that_fails_twice_at_one_stage_backs_off_longer_the_second_time,
+    ),
+    (
+        "the_daemon_killed_during_a_backoff_arms_it_again_at_its_start",
+        the_daemon_killed_during_a_backoff_arms_it_again_at_its_start,
+    ),
+    (
+        "the_ci_wait_ends_at_its_deadline_across_a_restart",
+        the_ci_wait_ends_at_its_deadline_across_a_restart,
+    ),
+    (
+        "a_ci_deadline_that_passed_while_no_daemon_ran_is_due_at_the_start",
+        a_ci_deadline_that_passed_while_no_daemon_ran_is_due_at_the_start,
     ),
     (
         "below_hardened_the_daemon_claims_nothing_with_the_fake_agent",

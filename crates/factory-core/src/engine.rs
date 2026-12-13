@@ -64,7 +64,7 @@ use crate::implementer::Limit;
 use crate::usage::UsageBatch;
 
 /// A point in time, in milliseconds since the Unix epoch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Timestamp(pub u64);
 
 /// The source of the time that an event carries (ORCH-1, 19.1). The engine
@@ -447,8 +447,9 @@ pub enum CiConclusion {
     Missing,
 }
 
-/// How an external write ended. A transient failure never reaches the
-/// engine: the executor retries it (8.6).
+/// How an external write ended. A Transient failure is no result of a
+/// write: the write stays pending, and the run's backoff is armed by
+/// [`Event::TransientFailed`] (8.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteOutcome {
     /// The write took effect, or its key found it done (8.5).
@@ -696,6 +697,34 @@ pub enum Event {
     MergeConflicted {
         /// The run.
         run: RunId,
+    },
+    /// A call of the run met a Transient failure, or a rate limit, after
+    /// the gateway's own attempts (GH-14, 8.6). The run keeps its stage, and
+    /// no round and no failure is counted: its backoff is armed, a deadline
+    /// on its row (ORCH-3), from `at` by [`backoff_ms`], and to `not_before`
+    /// at least, where the rate limit named when it ends.
+    TransientFailed {
+        /// The run.
+        run: RunId,
+        /// The time of the failure.
+        at: Timestamp,
+        /// The jitter that the caller drew (ORCH-1).
+        jitter: Jitter,
+        /// When the rate limit that the call met ends, where it met one.
+        not_before: Option<Timestamp>,
+        /// How often the same call failed so before, where the caller kept
+        /// it: the retry state of the row of a write in the outbox (18.1),
+        /// which a step that the write's stage commits does not end.
+        failed_before: u32,
+    },
+    /// The time is `at`, and a deadline of the run may have passed (ORCH-3).
+    /// A backoff whose time passed fires: the run goes on at the same step,
+    /// and a further failure waits longer.
+    TimerFired {
+        /// The run.
+        run: RunId,
+        /// The time now.
+        at: Timestamp,
     },
     /// The review that would start a round holds a value of the
     /// literal-token scan in its body or in a line comment (SEC-13). In
@@ -994,6 +1023,63 @@ pub struct Returned {
     pub reviews: BTreeSet<ReviewId>,
 }
 
+/// The first wait of the backoff of a run, in milliseconds *(tunable)*.
+/// The gateway sent the call six times first, after waits of 1 s doubled
+/// (GH-14), so the series goes on from there.
+pub const BACKOFF_FIRST_MS: u64 = 32_000;
+
+/// The longest wait of the backoff of a run, in milliseconds: 5 minutes
+/// (8.6).
+pub const BACKOFF_CAP_MS: u64 = 300_000;
+
+/// The jitter of a backoff, in millionths of the half of the wait that it
+/// spreads: a number in `[0, 1_000_000)` that the caller draws (ORCH-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Jitter(pub u32);
+
+impl Jitter {
+    /// The jitter of `fraction`, a number in `[0, 1)`, as a timer draws it.
+    #[must_use]
+    pub fn of(fraction: f64) -> Self {
+        // The product lies in [0, 1_000_000), which a u32 holds.
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "the product is clamped to [0, 999_999]"
+        )]
+        let millionths = (fraction.clamp(0.0, 1.0) * 1_000_000.0).min(999_999.0) as u32;
+        Self(millionths)
+    }
+}
+
+/// The backoff of a run after a Transient failure of one of its calls
+/// (8.6): a deadline on its `runs` row (ORCH-3), before which no call of
+/// the run is made again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backoff {
+    /// How many calls of the run failed so in a row.
+    pub failures: u32,
+    /// The time before which the run is not driven again, until
+    /// [`Event::TimerFired`] finds it passed.
+    pub until: Option<Timestamp>,
+}
+
+/// The wait of the backoff after the `failures`th Transient failure of a
+/// run in a row, from 1, with `jitter`: [`BACKOFF_FIRST_MS`] doubled after
+/// each further failure and capped at [`BACKOFF_CAP_MS`], of which the first
+/// half is waited for whole and the second as far as the jitter says, as
+/// the gateway's own backoff is (GH-14).
+#[must_use]
+pub fn backoff_ms(failures: u32, jitter: Jitter) -> u64 {
+    let factor = 1_u64
+        .checked_shl(failures.saturating_sub(1))
+        .unwrap_or(u64::MAX);
+    let wait = BACKOFF_FIRST_MS.saturating_mul(factor).min(BACKOFF_CAP_MS);
+    let half = wait / 2;
+    let spread = u64::from(jitter.0.min(999_999));
+    half + half * spread / 1_000_000
+}
+
 /// The state of one run: what its `runs` row holds (ORCH-2, ORCH-6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
@@ -1072,6 +1158,9 @@ pub struct Run {
     pub edited: bool,
     /// The next sequence number of the run.
     pub next_seq: u64,
+    /// The backoff after a Transient failure of a call of the run (8.6),
+    /// which a step that moves the run to another stage ends.
+    pub backoff: Option<Backoff>,
 }
 
 impl Run {
@@ -1131,7 +1220,9 @@ pub fn step(mut state: State, event: Event) -> (State, Vec<Effect>) {
         | Event::PullRequestMerged { run }
         | Event::CancelObserved { run, .. }
         | Event::MergeConflicted { run }
-        | Event::ReviewWithheld { run } => Some(*run),
+        | Event::ReviewWithheld { run }
+        | Event::TransientFailed { run, .. }
+        | Event::TimerFired { run, .. } => Some(*run),
     };
     if let Event::Claim {
         run,
@@ -1149,6 +1240,7 @@ pub fn step(mut state: State, event: Event) -> (State, Vec<Effect>) {
     let Some(run) = run_of(&event).and_then(|run| state.runs.get_mut(&run)) else {
         return (state, effects);
     };
+    let stage = run.stage;
     let mut step = Step {
         run,
         config,
@@ -1181,6 +1273,19 @@ pub fn step(mut state: State, event: Event) -> (State, Vec<Effect>) {
         Event::CancelObserved { .. } => step.cancel(),
         Event::MergeConflicted { .. } => step.stop_in_review(Stop::MergeConflict),
         Event::ReviewWithheld { .. } => step.stop_in_review(Stop::ReviewHit),
+        Event::TransientFailed {
+            at,
+            jitter,
+            not_before,
+            failed_before,
+            ..
+        } => step.transient_failed(at, jitter, not_before, failed_before),
+        Event::TimerFired { at, .. } => step.timer_fired(at),
+    }
+    // 8.6: the backoff is of the step that failed, and a run that moved on
+    // made it.
+    if step.run.stage != stage {
+        step.run.backoff = None;
     }
     (state, effects)
 }
@@ -1227,6 +1332,7 @@ fn claim(
         reviews: BTreeSet::new(),
         edited: false,
         next_seq: 0,
+        backoff: None,
     };
     Step {
         run: &mut run,
@@ -1972,6 +2078,43 @@ impl Step<'_> {
             && self.run.rest == Some(Rest::InReview)
         {
             self.stop(stop);
+        }
+    }
+
+    /// A Transient failure of a call of the run (8.6): the backoff is armed
+    /// from `at`, the next one longer than the last, and nothing else of
+    /// the run changes. A terminal run makes no call.
+    fn transient_failed(
+        &mut self,
+        at: Timestamp,
+        jitter: Jitter,
+        not_before: Option<Timestamp>,
+        failed_before: u32,
+    ) {
+        if self.run.is_terminal() {
+            return;
+        }
+        let failures = self
+            .run
+            .backoff
+            .map_or(0, |backoff| backoff.failures)
+            .max(failed_before)
+            .saturating_add(1);
+        let until = Timestamp(at.0.saturating_add(backoff_ms(failures, jitter)));
+        let until = not_before.map_or(until, |limit| until.max(limit));
+        self.run.backoff = Some(Backoff {
+            failures,
+            until: Some(until),
+        });
+    }
+
+    /// The time is `at`: a backoff whose time passed fires, and keeps the
+    /// count of the failures, which the next step that moves the run ends.
+    fn timer_fired(&mut self, at: Timestamp) {
+        if let Some(backoff) = &mut self.run.backoff
+            && backoff.until.is_some_and(|until| until <= at)
+        {
+            backoff.until = None;
         }
     }
 

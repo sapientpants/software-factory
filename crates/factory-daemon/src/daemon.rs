@@ -76,8 +76,16 @@
 //!   tick, as far as `human_review`, a return or a stop, each logged as
 //!   `sf run` reports it. The advisory database is fetched first (VAL-1a).
 //!   The `ci` wait is made in the tick, as `sf run` makes it (ORCH-12), and
-//!   no other run is read until it ends. A drive that fails leaves the run at
-//!   its stage, which the next tick starts over (ORCH-8).
+//!   no other run is read until it ends. It ends at the deadline on the row,
+//!   which its first poll arms (8.2, ORCH-3): a daemon that starts during
+//!   the wait does not wait once more, as `sf run` does. A drive that fails
+//!   leaves the run at its stage, which the next tick starts over (ORCH-8).
+//! - **The backoff** (8.6). A drive that a Transient failure ended, after
+//!   the gateway's own attempts (GH-14), arms the backoff of the run, as its
+//!   module `backoff` says: the run is not driven again before its time,
+//!   with no round and no failure counted, and holds its slot meanwhile. At
+//!   its start the daemon logs each deadline that the store holds, a
+//!   backoff and the end of a `ci` wait, which it arms again from there.
 //! - **The shutdown** (19.3). SIGINT and SIGTERM cancel
 //!   [`Inputs::shutdown`]. No activity is live during the reconcile or the
 //!   claim, so either is dropped as a kill would end it, and the next start
@@ -86,6 +94,7 @@
 //!   stage. The store, and with it the lock, is released before [`daemon`]
 //!   returns.
 
+mod backoff;
 mod intake;
 
 use std::collections::{HashMap, HashSet};
@@ -284,13 +293,21 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         config,
         triple,
         clock,
+        timer: timer.as_ref(),
         log,
     };
     let mut ticks = Ticks::new(config);
     // 8.4, step 3: every run that the store holds now, before anything is
     // dispatched.
     match store.active_runs() {
-        Ok(runs) => ticks.recover(&runs, sessions.is_some()),
+        Ok(runs) => {
+            // ORCH-3: the deadlines of the rows, armed again.
+            let now = run::timestamp_of(timer.wall());
+            for line in backoff::rearmed(&runs, now, &|row| dispatch.target(row)) {
+                log(&line);
+            }
+            ticks.recover(&runs, sessions.is_some());
+        }
         Err(error) => return Ended::Refused(error.to_string()),
     }
     loop {
@@ -365,6 +382,9 @@ struct Ticks {
     dispatches: bool,
     /// Whether the wait of the dispatch for the recovery was logged.
     waiting: bool,
+    /// The end of the backoff that each run was logged as waiting for
+    /// (8.6).
+    backing: HashMap<RunId, factory_core::engine::Timestamp>,
 }
 
 impl Ticks {
@@ -380,6 +400,7 @@ impl Ticks {
             unrecovered: HashSet::new(),
             dispatches: false,
             waiting: false,
+            backing: HashMap::new(),
         }
     }
 
@@ -413,6 +434,7 @@ impl Ticks {
         let polled = self.intake.read(driver, dispatch.app, now, log).await;
         let active = |run: &RunId| runs.iter().any(|row| row.id == *run);
         self.reported.retain(|run, _| active(run));
+        self.backing.retain(|run, _| active(run));
         self.left.retain(active);
         self.unread.retain(active);
         self.unrecovered.retain(active);
@@ -423,6 +445,11 @@ impl Ticks {
                 row.issue.number, row.issue.repo.0
             );
             let recovering = self.unrecovered.contains(&run);
+            // 8.6: a run in its backoff makes no call, its read and the
+            // delivery of its writes among them.
+            if self.backs_off(dispatch, &row, now) {
+                continue;
+            }
             if row.stage == Stage::Claim && recovering && self.dispatches {
                 // 8.4, step 3, as ORCH-8 has it: the claim first.
                 match self.complete(dispatch, &row, &issue, now).await {
@@ -452,6 +479,7 @@ impl Ticks {
             if !read {
                 continue;
             }
+            let exhausted = dispatch.app.exhausted();
             let settled = driver.settle(run, self.reported.get(&run)).await;
             if settled.is_err() {
                 self.unread.insert(run);
@@ -489,12 +517,17 @@ impl Ticks {
                         ));
                     }
                 }
-                Err(error) => log(&format!(
-                    "sf daemon: run {} of {target} keeps the stage `{}`, and nothing is \
-                     written: {error}. The next tick reads again (ORCH-9)",
-                    run_id_text(run),
-                    row.stage.name(),
-                )),
+                // 8.6: the read, or the delivery before it, met a Transient
+                // failure, and the run backs off before it is read again.
+                Err(error) => match backoff::transient(exhausted, dispatch.app.exhausted()) {
+                    Some(limit) => dispatch.back_off(run, &target, limit, &error),
+                    None => log(&format!(
+                        "sf daemon: run {} of {target} keeps the stage `{}`, and nothing is \
+                         written: {error}. The next tick reads again (ORCH-9)",
+                        run_id_text(run),
+                        row.stage.name(),
+                    )),
+                },
             }
         }
     }
@@ -523,7 +556,7 @@ impl Ticks {
     ) -> Completed {
         let log = dispatch.log;
         let run = row.id;
-        let mut going = Going::new(now);
+        let mut going = Going::on_deadlines(now);
         match dispatch.driver.advance(run, &mut going).await {
             Ok(Advanced::Rests(outcome)) => {
                 let target = dispatch.target(row);
@@ -593,6 +626,8 @@ struct Dispatch<'a, 'b> {
     config: &'b OperatorConfig,
     triple: Option<HostTriple>,
     clock: &'b dyn Clock,
+    /// The clocks of the deadlines on the rows (ORCH-3), the gateway's.
+    timer: &'b dyn Timer,
     log: &'b dyn Fn(&str),
 }
 
@@ -652,13 +687,15 @@ impl Ticks {
         };
         self.parked
             .retain(|run| runs.iter().any(|row| row.id == *run));
+        self.backing
+            .retain(|run, _| runs.iter().any(|row| row.id == *run));
         // 7.3: one run at a time.
         let holding: Vec<&RunRow> = runs
             .iter()
             .filter(|row| row.stage.holds_slot() && !released(row.id, &self.reported))
             .collect();
         if let Some(row) = holding.iter().find(|row| !parked(row, &self.reported)) {
-            return Some((row.id, dispatch.target(row)));
+            return self.due(dispatch, row);
         }
         for row in &holding {
             if self.parked.insert(row.id) {
@@ -729,6 +766,62 @@ impl Ticks {
     }
 }
 
+impl Ticks {
+    /// The run of `row`, which holds the slot, with its issue as the log
+    /// names it, where its backoff lets it be driven now (8.6): its time
+    /// has come, and the engine was told so, or it has none. `None` where it
+    /// waits, which is logged once for each time that it waits for.
+    fn due(&mut self, dispatch: &Dispatch<'_, '_>, row: &RunRow) -> Option<(RunId, String)> {
+        let now = dispatch.timer.wall();
+        (!self.backs_off(dispatch, row, now)).then(|| (row.id, dispatch.target(row)))
+    }
+
+    /// Whether the run of `row` waits in its backoff at `now` (8.6), which
+    /// is logged once for each time that it waits for. Where the time of its
+    /// backoff has come, the engine is told so first, and it waits no more.
+    fn backs_off(
+        &mut self,
+        dispatch: &Dispatch<'_, '_>,
+        row: &RunRow,
+        now: std::time::SystemTime,
+    ) -> bool {
+        let log = dispatch.log;
+        let now = run::timestamp_of(now);
+        let waits = backoff::waits_until(dispatch.store, row, now).and_then(|until| match until {
+            Some(until) => Ok(Some(until)),
+            None => backoff::fire(dispatch.store, dispatch.clock, row, now).map(|_| None),
+        });
+        match waits {
+            Ok(None) => {
+                self.backing.remove(&row.id);
+                false
+            }
+            Ok(Some(until)) => {
+                if self.backing.insert(row.id, until) != Some(until) {
+                    log(&format!(
+                        "sf daemon: run {} of {} waits at the stage `{}` in its backoff until {}, \
+                         makes no call before then, and holds its slot (8.6, 7.3)",
+                        run_id_text(row.id),
+                        dispatch.target(row),
+                        row.stage.name(),
+                        backoff::when(until),
+                    ));
+                }
+                true
+            }
+            Err(error) => {
+                log(&format!(
+                    "sf daemon: the backoff of run {} of {} cannot be read, so it makes no call \
+                     on this tick: {error}",
+                    run_id_text(row.id),
+                    dispatch.target(row),
+                ));
+                true
+            }
+        }
+    }
+}
+
 impl Dispatch<'_, '_> {
     /// The issue of the run of `row`, as the log names it: by its
     /// repository where the driver has read it.
@@ -763,7 +856,8 @@ impl Dispatch<'_, '_> {
             }
             advisory::Fetched::Recent | advisory::Fetched::Updated => {}
         }
-        let mut going = Going::new(timer.wall());
+        let mut going = Going::on_deadlines(timer.wall());
+        let exhausted = self.app.exhausted();
         let mut went = run::go_on(self.driver, run, &mut going).await;
         // 8.2: a claim that the drive completed goes on at `implement`.
         if let Ok(Outcome::Claimed { stage, branch, .. }) = &went {
@@ -779,13 +873,49 @@ impl Dispatch<'_, '_> {
                 matches!(outcome, Outcome::Interrupted { .. })
             }
             Err(error) => {
-                log(&format!(
-                    "sf daemon: run {} of {target} keeps its stage, which the next tick starts \
-                     over (ORCH-8): {error}",
-                    run_id_text(run),
-                ));
+                match backoff::transient(exhausted, self.app.exhausted()) {
+                    Some(limit) => self.back_off(run, target, limit, &error),
+                    None => log(&format!(
+                        "sf daemon: run {} of {target} keeps its stage, which the next tick \
+                         starts over (ORCH-8): {error}",
+                        run_id_text(run),
+                    )),
+                }
                 shutdown.is_cancelled()
             }
+        }
+    }
+
+    /// Arms the backoff of the run `run` of the issue `target`, whose drive
+    /// a Transient failure ended with `error`, and logs it (8.6).
+    fn back_off(
+        &self,
+        run: RunId,
+        target: &str,
+        limit: Option<std::time::SystemTime>,
+        error: &str,
+    ) {
+        let log = self.log;
+        match backoff::arm(self.store, self.clock, self.timer, run, limit, error) {
+            Ok(armed) => {
+                log(&format!(
+                    "sf daemon: run {} of {target} met a Transient failure that the retries of \
+                 GH-14 did not end, {} in a row: {error}. It keeps the stage `{}`, \
+                 with no round and no failure counted, and backs off for {} s, until {} (8.6)",
+                    run_id_text(run),
+                    armed.failures,
+                    armed.row.stage.name(),
+                    armed.wait_secs,
+                    backoff::when(armed.until),
+                ));
+                // 19.4: killed during the backoff, which the row holds.
+                crate::failpoint::hit("backoff");
+            }
+            Err(stored) => log(&format!(
+                "sf daemon: run {} of {target} met a Transient failure, and its backoff cannot \
+                 be kept, so the next tick starts its stage over (ORCH-8): {error}; {stored}",
+                run_id_text(run),
+            )),
         }
     }
 }

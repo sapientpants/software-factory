@@ -326,6 +326,10 @@ pub(super) struct Context<'a> {
     /// The earliest time from which the `ci` wait is counted, by
     /// [`Self::timer`]: what the caller brings (ORCH-12).
     pub(super) started: SystemTime,
+    /// Whether the `ci` wait is counted from [`Self::started`] where the
+    /// deadline on the row passes earlier: `sf run` waits once more
+    /// (ORCH-12), and the daemon keeps the deadline (8.2, ORCH-3).
+    pub(super) once_more: bool,
 }
 
 impl Context<'_> {

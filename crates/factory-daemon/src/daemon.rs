@@ -12,6 +12,24 @@
 //!   that cannot be reaped ends the daemon, since no stage may start until
 //!   the sweep is empty. A run whose row is of a version that the build
 //!   does not know is logged and not driven (18.1).
+//! - **The recovery** (8.4, step 3). Every non-terminal run that the store
+//!   holds when the daemon starts is compared with GitHub before anything
+//!   is dispatched: the first tick reads each as the reconcile below reads
+//!   a run, whatever the poll listed, which first delivers what the outbox
+//!   holds pending for it (ORCH-3) and then answers the rows of 7.7 that it
+//!   finds, so that GitHub wins (INV-8). A run at the stage `claim` has its
+//!   claim completed first, where the daemon dispatches, since the labels
+//!   of its issue may be in the middle of step 4 of 8.2; it is then read as
+//!   the others are. A run whose read or completion fails stays to be
+//!   recovered, and the next tick tries it again: until none is left, the
+//!   daemon claims no issue and drives no run, and it says so once. A run
+//!   that is recovered goes on at the start of its recorded stage when the
+//!   dispatch drives it, and the keys of 8.5 replay what its row journalled
+//!   (ORCH-8): the activity that the kill cut off was abandoned in step 2,
+//!   and its stage starts as a new stage execution, with a new export for
+//!   a verify (WS-14). The run directory is compared there: the stage
+//!   creates what of it is missing, and finds the workspace as the last
+//!   session left it (INV-11).
 //! - **The level** (SEC-7). The daemon dispatches only at `hardened`, or at
 //!   `none` with the fake agent, which only a test sets. At a level below
 //!   `hardened`, or where the backend cannot provide the level, it says so
@@ -34,9 +52,11 @@
 //!   error, once: a tick that finds the same stop again writes nothing and
 //!   logs nothing (GH-16). A read that fails leaves the run as it was and
 //!   writes nothing, and the next tick reads it again (ORCH-9). A run at the
-//!   stage `claim` is not read: the dispatch completes its claim.
+//!   stage `claim` is not read, but by the recovery: the dispatch completes
+//!   its claim.
 //! - **The dispatch** (8.3, its last steps, 5.3, 7.3). After the reconcile,
-//!   where a non-terminal run of the store holds a slot (7.3), that run is
+//!   once the recovery is done for every run, where a non-terminal run of
+//!   the store holds a slot (7.3), that run is
 //!   driven, and no issue is claimed: the limits above one run are M2's (8.3, 22).
 //!   A run that ORCH-10 returned to `implement` or that ORCH-11 stopped
 //!   keeps its slot and is not driven: it stays there, and is logged once,
@@ -85,7 +105,7 @@ use factory_store::{RunRow, SqliteStore, Store as _};
 use tokio_util::sync::CancellationToken;
 
 use crate::advisory;
-use crate::run::driver::{Driver, Going, Parts};
+use crate::run::driver::{Advanced, Driver, Going, Parts};
 use crate::run::implement::{self, Agent, Sessions};
 use crate::run::{self, Found, Outcome, Settled, SystemClock, Uuid7, reap, run_id_text};
 use crate::sandbox_exec;
@@ -267,6 +287,12 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         log,
     };
     let mut ticks = Ticks::new(config);
+    // 8.4, step 3: every run that the store holds now, before anything is
+    // dispatched.
+    match store.active_runs() {
+        Ok(runs) => ticks.recover(&runs, sessions.is_some()),
+        Err(error) => return Ended::Refused(error.to_string()),
+    }
     loop {
         tokio::select! {
             biased;
@@ -331,6 +357,14 @@ struct Ticks {
     /// The line last logged of each issue that step 1 of the claim refused,
     /// by its repository and number.
     refused: HashMap<(String, u64), String>,
+    /// The runs that the store held at the start, for which step 3 of 8.4
+    /// is not done yet: until none is left, nothing is dispatched.
+    unrecovered: HashSet<RunId>,
+    /// Whether the daemon dispatches (SEC-7), and so completes in the
+    /// recovery the claim of a run at `claim`.
+    dispatches: bool,
+    /// Whether the wait of the dispatch for the recovery was logged.
+    waiting: bool,
 }
 
 impl Ticks {
@@ -343,7 +377,20 @@ impl Ticks {
             left: HashSet::new(),
             parked: HashSet::new(),
             refused: HashMap::new(),
+            unrecovered: HashSet::new(),
+            dispatches: false,
+            waiting: false,
         }
+    }
+
+    /// Takes `runs`, the non-terminal runs of the store at the start, as
+    /// those that step 3 of 8.4 recovers, the claim of each at `claim`
+    /// completed first where the daemon `dispatches`. Below the level at
+    /// which it dispatches, a run at `claim` stays as it is: nothing is
+    /// dispatched there, so nothing waits for it.
+    fn recover(&mut self, runs: &[RunRow], dispatches: bool) {
+        self.dispatches = dispatches;
+        self.unrecovered = runs.iter().map(|row| row.id).collect();
     }
 
     /// One tick at `now`, by the daemon's clock: the intake, and the read
@@ -368,13 +415,25 @@ impl Ticks {
         self.reported.retain(|run, _| active(run));
         self.left.retain(active);
         self.unread.retain(active);
+        self.unrecovered.retain(active);
         for row in runs {
             let run = row.id;
             let issue = format!(
                 "issue #{} of repository {}",
                 row.issue.number, row.issue.repo.0
             );
-            if row.stage == Stage::Claim {
+            let recovering = self.unrecovered.contains(&run);
+            if row.stage == Stage::Claim && recovering && self.dispatches {
+                // 8.4, step 3, as ORCH-8 has it: the claim first.
+                match self.complete(dispatch, &row, &issue, now).await {
+                    Completed::Claimed => {}
+                    Completed::Stopped => {
+                        self.unrecovered.remove(&run);
+                        continue;
+                    }
+                    Completed::Failed => continue,
+                }
+            } else if row.stage == Stage::Claim {
                 if self.left.insert(run) {
                     log(&format!(
                         "sf daemon: run {} of {issue} stands at the stage `claim`, whose \
@@ -385,7 +444,8 @@ impl Ticks {
                 continue;
             }
             // GH-18: what changed, and the pull request of a run.
-            let read = polled.resynced
+            let read = recovering
+                || polled.resynced
                 || polled.changed.contains(&row.issue)
                 || row.pull_request.is_some()
                 || self.unread.contains(&run);
@@ -397,6 +457,8 @@ impl Ticks {
                 self.unread.insert(run);
             } else {
                 self.unread.remove(&run);
+                // 8.4, step 3: compared with GitHub, which won.
+                self.unrecovered.remove(&run);
             }
             // The repository is known once the read has found it.
             let target = driver.known(row.issue.repo).map_or(issue, |repository| {
@@ -433,6 +495,61 @@ impl Ticks {
                     run_id_text(run),
                     row.stage.name(),
                 )),
+            }
+        }
+    }
+}
+
+/// Where the recovery's completion of a claim came to.
+enum Completed {
+    /// The claim is complete, and the run is to be read.
+    Claimed,
+    /// A write of the claim stopped the run, which keeps its stage.
+    Stopped,
+    /// It failed, and the next tick tries again.
+    Failed,
+}
+
+impl Ticks {
+    /// Completes the claim of the run of `row`, at `claim` when the daemon
+    /// started, as `sf run` completes it (8.2, ORCH-8), and logs where it
+    /// came to.
+    async fn complete(
+        &self,
+        dispatch: &Dispatch<'_, '_>,
+        row: &RunRow,
+        issue: &str,
+        now: std::time::SystemTime,
+    ) -> Completed {
+        let log = dispatch.log;
+        let run = row.id;
+        let mut going = Going::new(now);
+        match dispatch.driver.advance(run, &mut going).await {
+            Ok(Advanced::Rests(outcome)) => {
+                let target = dispatch.target(row);
+                if let Outcome::Claimed { stage, branch, .. } = outcome.as_ref() {
+                    log(&claimed_line(&target, run, *stage, branch));
+                    Completed::Claimed
+                } else {
+                    log(&outcome_line(&target, &outcome));
+                    Completed::Stopped
+                }
+            }
+            Ok(_) => {
+                log(&format!(
+                    "sf daemon: the driver left the claim of run {} of {issue} incomplete, and \
+                     the next tick tries again",
+                    run_id_text(run),
+                ));
+                Completed::Failed
+            }
+            Err(error) => {
+                log(&format!(
+                    "sf daemon: the claim of run {} of {issue} cannot be completed, and the next \
+                     tick tries again (8.4): {error}",
+                    run_id_text(run),
+                ));
+                Completed::Failed
             }
         }
     }
@@ -510,6 +627,19 @@ impl Ticks {
         ids: &mut dyn IdGen,
     ) -> Option<(RunId, String)> {
         let log = dispatch.log;
+        // 8.4: nothing is dispatched before step 3 is done for every run.
+        if !self.unrecovered.is_empty() {
+            if !self.waiting {
+                self.waiting = true;
+                log(&format!(
+                    "sf daemon: {} run(s) that the store held at the start are not yet compared \
+                     with GitHub, so no issue is claimed and no run is driven until they are \
+                     (8.4, step 3)",
+                    self.unrecovered.len(),
+                ));
+            }
+            return None;
+        }
         let runs = match dispatch.store.active_runs() {
             Ok(runs) => runs,
             Err(error) => {

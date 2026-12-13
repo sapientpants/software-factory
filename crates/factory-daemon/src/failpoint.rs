@@ -1,6 +1,7 @@
-//! Failpoints, behind the feature `failpoints` of this crate (19.2), for the test of
-//! the row "One foreground run (M1)" of 19.4 that kills `sf run` with SIGKILL
-//! after each external write of `claim`.
+//! Failpoints, behind the feature `failpoints` of this crate (19.2), for the
+//! tests of the rows "One foreground run (M1)" and "Process crash" of 19.4,
+//! which kill `sf run` or `sf daemon` with SIGKILL after an external write or
+//! at the boundary between two stages, `stage-<from>-<to>`.
 //!
 //! A failpoint is a name. Where the process was started with
 //! [`VARIABLE`] set to that name, it writes `failpoint <name>` as a line to

@@ -713,6 +713,8 @@ On startup the daemon, before dispatching anything:
 
 Before the daemon exists (M2), `sf run` does at its start what ORCH-8 says. `sf rebuild` arrives with the daemon (22).
 
+The daemon makes steps 1 to 3 at its start, and claims no issue and starts no stage execution until step 3 is done for every run that the store held. Step 3 is, for each such run, the read of ORCH-9 with the answer of the rows of 7.7 that it finds, after the writes that the outbox holds pending for the run are delivered (ORCH-3). A run at `claim` first has its claim completed, as ORCH-8 has it, since the labels of its issue may stand in the middle of step 4 of 8.2. A run whose read or completion fails is tried again on the next tick, and the dispatch waits for it. The marker and the check runs are compared where the stage writes them, each found by its key (8.5), and the run directory where the stage starts, which creates what is missing of it and leaves the workspace as the last session left it (INV-11). Below `hardened` the daemon dispatches nothing (SEC-7) and completes no claim, and it waits for no run at `claim`.
+
 ### 8.5 Idempotency keys
 
 | Side effect | Key and replay rule |

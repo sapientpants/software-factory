@@ -6897,6 +6897,206 @@ fn the_daemon_drives_a_run_that_it_finds_holding_a_slot() {
     });
 }
 
+/// 8.4, step 3: a run that the store holds at the start is compared with
+/// GitHub before anything is dispatched. Its first read fails, and the
+/// daemon says once that it waits, and claims no issue and starts no stage
+/// execution until a later tick has read the run; it then drives the run to
+/// `human_review`.
+fn the_daemon_dispatches_nothing_until_every_run_it_found_is_compared_with_github() {
+    within(async {
+        let world = World::new("daemon-recover", &[APPEND_LINE]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let number = world.approved();
+        let config = at_level_none(&world);
+        let target = Target::parse(&format!("{SCRATCH}#{number}")).unwrap();
+        let report = run::run(
+            &config,
+            &target,
+            Inputs {
+                api: world.fake.url(),
+                timer: world.timer.clone(),
+                triple: Some(HOST),
+                clock: &FixedClock,
+                ids: &mut OneId,
+                sessions: None,
+                shutdown: CancellationToken::new(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(report.outcome, Outcome::Claimed { .. }),
+            "{}",
+            report.text()
+        );
+        // A second issue, which no tick claims before the run is compared.
+        let other = world.approved_with("Another thing", BODY);
+        world.fake.refuse_once(
+            "GET",
+            &format!("/repos/{SCRATCH}/git/ref/heads/{}", work_branch(number)),
+            &Refusal::new(403, &[], "Resource not accessible by integration"),
+        );
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                lines
+                    .iter()
+                    .any(|line| line.contains("The run stands at the stage `human_review`"))
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let at = |text: &str| {
+            lines
+                .iter()
+                .position(|line| line.contains(text))
+                .unwrap_or_else(|| panic!("no line holds {text:?}: {lines:#?}"))
+        };
+        let failed = at("cannot be read");
+        let waits = at("are not yet compared with GitHub");
+        let rested = at("The run stands at the stage `human_review`");
+        assert!(failed < waits && waits < rested, "{lines:#?}");
+        assert_eq!(
+            holding(&lines, "are not yet compared").len(),
+            1,
+            "{lines:#?}"
+        );
+        // The session started after the read, on a later tick: its stage
+        // execution is the first of the run.
+        let store = world.store();
+        let row = store.run(RUN).unwrap().unwrap();
+        assert_eq!(row.stage, Stage::HumanReview);
+        assert!(store.activity(activity(0)).unwrap().is_some());
+        // The second issue is claimed, if at all, once the run has freed
+        // its slot.
+        if let Some(claimed) = lines
+            .iter()
+            .position(|line| line.contains(&format!("{SCRATCH}#{other} is claimed")))
+        {
+            assert!(rested < claimed, "{lines:#?}");
+        }
+        assert!(
+            lines[..rested]
+                .iter()
+                .all(|line| !line.contains(&format!("#{other}"))),
+            "{lines:#?}"
+        );
+    });
+}
+
+/// The row "Process crash" of 19.4, 8.4, INV-7: `sf daemon` built with
+/// failpoints is killed with SIGKILL at each stage boundary from `claim` to
+/// `publish`, within the claim after its label is added and during a
+/// capture, and started again. It reaps what the kill left live, completes
+/// the claim of a run left at `claim`, compares each run with GitHub, and drives the run from the start
+/// of its recorded stage to `human_review`, where a daemon that was never
+/// killed brings it. `fake-github` then holds what that daemon left: no
+/// second ref, label change, pull request, check run or comment, and the
+/// work branch holds the candidate of the row.
+fn the_daemon_killed_at_each_stage_boundary_comes_to_where_it_would_have() {
+    let rested = |lines: &[String]| {
+        lines
+            .iter()
+            .any(|line| line.contains("The run stands at the stage `human_review`"))
+    };
+    let baseline = {
+        let (tx, rx) = std::sync::mpsc::channel();
+        within(async {
+            let world = World::new("crash-base", &[APPEND_LINE]);
+            world.script(&[echo(), result(&implemented("success", &[]))]);
+            let number = world.approved();
+            let (ended, _) = world.daemon(&at_level_none(&world), rested).await;
+            assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+            let comments = world.fake.comments(SCRATCH, number).len();
+            tx.send((number, writes(&world), comments)).unwrap();
+        });
+        rx.recv().unwrap()
+    };
+    for (tag, failpoint, stage) in [
+        ("crash-0", "add-label", Stage::Claim),
+        ("crash-1", "stage-claim-implement", Stage::Implement),
+        ("crash-2", "stage-implement-capture", Stage::Capture),
+        ("crash-c", "capture-live", Stage::Capture),
+        ("crash-3", "stage-capture-integrity", Stage::Integrity),
+        ("crash-4", "stage-integrity-verify", Stage::Verify),
+        ("crash-5", "stage-verify-publish", Stage::Publish),
+        ("crash-6", "stage-publish-ci", Stage::Ci),
+    ] {
+        within(async {
+            let world = World::new(tag, &[APPEND_LINE]);
+            world.script(&[echo(), result(&implemented("success", &[]))]);
+            let number = world.approved();
+            assert_eq!(number, baseline.0, "{failpoint}");
+            world.for_sf_run(number);
+
+            let status = world
+                .process(SF_DAEMON, "`sf daemon`", Some(failpoint))
+                .await;
+
+            assert_eq!(
+                std::os::unix::process::ExitStatusExt::signal(&status),
+                Some(9),
+                "{failpoint}: {status:?}"
+            );
+            assert_eq!(run_row(&world).stage, stage, "{failpoint}");
+            // Within a stage the kill cut off a live stage execution.
+            let cut_off = !failpoint.starts_with("stage-") && stage != Stage::Claim;
+            let live = world.store().live_activities().unwrap();
+            assert_eq!(live.len(), usize::from(cut_off), "{failpoint}: {live:?}");
+
+            let (ended, lines) = world.daemon(&at_level_none(&world), rested).await;
+
+            assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+            // ORCH-3: what was live is reaped and abandoned, and its stage
+            // starts again as a new stage execution. The first tick compared
+            // the run with GitHub before the dispatch drove it.
+            assert_eq!(
+                holding(&lines, "reaped").len(),
+                usize::from(cut_off),
+                "{failpoint}: {lines:#?}"
+            );
+            // 8.4: the recovery completed a claim that the kill left.
+            assert!(
+                holding(&lines, "so it is not read").is_empty(),
+                "{failpoint}: {lines:#?}"
+            );
+            if let Some(activity) = live.first() {
+                assert!(
+                    matches!(
+                        world.store().activity(activity.id).unwrap().unwrap().state,
+                        ActivityState::Abandoned { .. }
+                    ),
+                    "{failpoint}"
+                );
+            }
+            assert!(
+                holding(&lines, "are not yet compared with GitHub").is_empty(),
+                "{failpoint}: {lines:#?}"
+            );
+            let row = run_row(&world);
+            assert_eq!(row.stage, Stage::HumanReview, "{failpoint}");
+            // INV-7: what a daemon that was never killed wrote, and no more.
+            assert_eq!(writes(&world), baseline.1, "{failpoint}");
+            assert_eq!(requests_to(&world, "POST", "/git/refs"), 1, "{failpoint}");
+            let pulls = world.fake.pull_requests(SCRATCH);
+            assert_eq!(pulls.len(), 1, "{failpoint}: {pulls:?}");
+            let candidate = row.candidate.unwrap().sha;
+            assert_eq!(
+                world.fake.branch(SCRATCH, &work_branch(number)),
+                Some(candidate.0.clone()),
+                "{failpoint}"
+            );
+            assert_eq!(row.pushed_head, Some(candidate.clone()), "{failpoint}");
+            factory_checks(&world, &candidate);
+            status_comment(&world, number);
+            assert_eq!(
+                world.fake.comments(SCRATCH, number).len(),
+                baseline.2,
+                "{failpoint}"
+            );
+        });
+    }
+}
+
 /// SEC-7: at the level `process`, below `hardened`, the daemon given the
 /// fake agent claims no issue and says so once.
 fn below_hardened_the_daemon_claims_nothing_with_the_fake_agent() {
@@ -7703,12 +7903,25 @@ impl World {
     /// shim. With a failpoint, it is killed with SIGKILL once it reports that
     /// it reached it. Its exit status.
     async fn sf_run_process(&self, failpoint: Option<&str>) -> std::process::ExitStatus {
+        self.process(SF_RUN, "`sf run`", failpoint).await
+    }
+
+    /// Runs this binary as a process of its own with the variable `role`
+    /// set to the directory of the world, which makes it `name`. With a
+    /// failpoint, it is killed with SIGKILL once it reports that it reached
+    /// it. Its exit status.
+    async fn process(
+        &self,
+        role: &str,
+        name: &str,
+        failpoint: Option<&str>,
+    ) -> std::process::ExitStatus {
         let mut command = factory_proc::Command::new(std::env::current_exe().unwrap());
         command
-            .env(SF_RUN, &self.dir)
+            .env(role, &self.dir)
             .env("PATH", std::env::var_os("PATH").unwrap_or_default());
-        if let Some(name) = failpoint {
-            command.env(factory_daemon::failpoint::VARIABLE, name);
+        if let Some(failpoint) = failpoint {
+            command.env(factory_daemon::failpoint::VARIABLE, failpoint);
         }
         let mut process = command.spawn(tokio::io::sink()).await.unwrap();
         let mut stdout = String::new();
@@ -7716,8 +7929,8 @@ impl World {
             let factory_proc::Line::Text(text) = line else {
                 continue;
             };
-            if let Some(name) = failpoint
-                && text == format!("failpoint {name}")
+            if let Some(failpoint) = failpoint
+                && text == format!("failpoint {failpoint}")
             {
                 factory_testkit::kill::sigkill(process.id()).unwrap();
                 return process.wait().await.unwrap();
@@ -7727,7 +7940,7 @@ impl World {
         let status = process.wait().await.unwrap();
         assert!(
             failpoint.is_none(),
-            "`sf run` never reached the failpoint {failpoint:?}: {status:?} {stdout}"
+            "{name} never reached the failpoint {failpoint:?}: {status:?} {stdout}"
         );
         status
     }
@@ -7786,61 +7999,133 @@ fn sigterm_to_sf_run_stops_the_session_records_it_and_releases_the_lock() {
     });
 }
 
+/// What a process of this binary that is `sf run` or `sf daemon` reads of
+/// the world in `dir`, and runs its stage executions with: the fake agent,
+/// each command through this binary as the shim.
+struct Shimmed {
+    config: OperatorConfig,
+    api: String,
+    upstream: PathBuf,
+    fake: FakeAgent,
+    backend: OnTheHost,
+    git: GitCli,
+}
+
+impl Shimmed {
+    fn read(dir: &Path) -> Self {
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        let fake_dir = dir.join("fake");
+        let exe = std::env::current_exe().unwrap();
+        Self {
+            config: OperatorConfig::parse(read("config.toml").as_bytes()).unwrap(),
+            api: read("api"),
+            upstream: PathBuf::from(read("upstream").trim()),
+            fake: FakeAgent {
+                program: exe.clone(),
+                script: fake_dir.join("script"),
+                pids: fake_dir.join("pids"),
+            },
+            backend: OnTheHost {
+                shim: Some(exe),
+                ..OnTheHost::new(&fake_dir)
+            },
+            git: GitCli::new(git_program()),
+        }
+    }
+
+    /// The remote of the upstream repository.
+    fn remote(&self) -> impl Fn(&factory_github::app::Repository) -> Result<Remote, String> {
+        let upstream = self.upstream.clone();
+        move |_: &factory_github::app::Repository| {
+            Remote::path(&upstream).map_err(|e| e.to_string())
+        }
+    }
+
+    /// What a stage execution runs with, `remote` among it.
+    fn sessions<'a>(
+        &'a self,
+        remote: &'a (dyn Fn(&factory_github::app::Repository) -> Result<Remote, String> + Sync),
+    ) -> Sessions<'a> {
+        Sessions {
+            sandbox: Ok(&self.backend),
+            connect: nowhere,
+            git: &self.git,
+            remote,
+            agent: Agent::Driver {
+                driver: &self.fake,
+                mounts: Vec::new(),
+                cli: FAKE_CLI,
+            },
+            idle: Duration::from_secs(3_600),
+            batch_interval: Duration::ZERO,
+            advisory: None,
+        }
+    }
+}
+
 /// `sf run` on what `dir` names, as [`World::run`] runs it but with each
 /// command through this binary as the shim, and the report as JSON on stdout.
 fn be_sf_run(dir: &Path) -> ExitCode {
-    let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
-    let config = OperatorConfig::parse(read("config.toml").as_bytes()).unwrap();
-    let target = Target::parse(read("target").trim()).unwrap();
-    let api = read("api");
-    let upstream = PathBuf::from(read("upstream").trim());
-    let fake_dir = dir.join("fake");
-    let exe = std::env::current_exe().unwrap();
-    let fake = FakeAgent {
-        program: exe.clone(),
-        script: fake_dir.join("script"),
-        pids: fake_dir.join("pids"),
-    };
-    let backend = OnTheHost {
-        shim: Some(exe),
-        ..OnTheHost::new(&fake_dir)
-    };
-    let git = GitCli::new(git_program());
-    let remote = move |_: &factory_github::app::Repository| {
-        Remote::path(&upstream).map_err(|e| e.to_string())
-    };
+    let parts = Shimmed::read(dir);
+    let target =
+        Target::parse(std::fs::read_to_string(dir.join("target")).unwrap().trim()).unwrap();
+    let remote = parts.remote();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
     let report = runtime.block_on(run::signalled(
-        &config,
+        &parts.config,
         &target,
         Inputs {
-            api: api.trim(),
+            api: parts.api.trim(),
             timer: Arc::new(FakeTimer::new(0.5)),
             triple: Some(HOST),
             clock: &FixedClock,
             ids: &mut OneId,
-            sessions: Some(Sessions {
-                sandbox: Ok(&backend),
-                connect: nowhere,
-                git: &git,
-                remote: &remote,
-                agent: Agent::Driver {
-                    driver: &fake,
-                    mounts: Vec::new(),
-                    cli: FAKE_CLI,
-                },
-                idle: Duration::from_secs(3_600),
-                batch_interval: Duration::ZERO,
-                advisory: None,
-            }),
+            sessions: Some(parts.sessions(&remote)),
             shutdown: CancellationToken::new(),
         },
     ));
     println!("{}", report.json());
     ExitCode::SUCCESS
+}
+
+/// The variable that makes this binary the `sf daemon` that a test kills.
+/// It holds the directory of the world, which holds what [`be_sf_daemon`]
+/// reads: what [`World::for_sf_run`] writes, but for the target.
+const SF_DAEMON: &str = "SF_TEST_RUN_IMPLEMENT_SF_DAEMON";
+
+/// `sf daemon` on what `dir` names, at the level `none` with the fake
+/// agent, as [`World::daemon`] runs it but with each command through this
+/// binary as the shim, until it is killed. Its log goes to stderr.
+fn be_sf_daemon(dir: &Path) -> ExitCode {
+    let parts = Shimmed::read(dir);
+    let mut config = parts.config.clone();
+    config.sandbox.level = SandboxLevel::None;
+    let remote = parts.remote();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let log = |line: &str| eprintln!("{line}");
+    let mut ids = Rising(RUN.0 - 1);
+    let ended = runtime.block_on(factory_daemon::daemon::signalled(
+        &config,
+        factory_daemon::daemon::Inputs {
+            api: parts.api.trim(),
+            timer: Arc::new(FakeTimer::new(0.5)),
+            clock: &FixedClock,
+            triple: Some(HOST),
+            ids: &mut ids,
+            sandbox: Ok(&parts.backend),
+            sessions: Some(parts.sessions(&remote)),
+            interval: Duration::from_millis(10),
+            shutdown: CancellationToken::new(),
+            log: &log,
+        },
+    ));
+    ended.exit_code()
 }
 
 fn killed_during_implement_leaves_no_worker_and_the_next_run_reaps_it() {
@@ -8229,6 +8514,14 @@ const TESTS: &[(&str, fn())] = &[
         the_daemon_drives_a_run_that_it_finds_holding_a_slot,
     ),
     (
+        "the_daemon_dispatches_nothing_until_every_run_it_found_is_compared_with_github",
+        the_daemon_dispatches_nothing_until_every_run_it_found_is_compared_with_github,
+    ),
+    (
+        "the_daemon_killed_at_each_stage_boundary_comes_to_where_it_would_have",
+        the_daemon_killed_at_each_stage_boundary_comes_to_where_it_would_have,
+    ),
+    (
         "below_hardened_the_daemon_claims_nothing_with_the_fake_agent",
         below_hardened_the_daemon_claims_nothing_with_the_fake_agent,
     ),
@@ -8541,6 +8834,9 @@ fn main() -> ExitCode {
     }
     if let Some(dir) = std::env::var_os(SF_RUN) {
         return be_sf_run(Path::new(&dir));
+    }
+    if let Some(dir) = std::env::var_os(SF_DAEMON) {
+        return be_sf_daemon(Path::new(&dir));
     }
     #[cfg(target_os = "linux")]
     if std::env::args().nth(1).as_deref() == Some(linux::INIT) {

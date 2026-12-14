@@ -7809,18 +7809,15 @@ fn the_daemon_dispatches_nothing_until_every_run_it_found_is_compared_with_githu
 /// second ref, label change, pull request, check run or comment, and the
 /// work branch holds the candidate of the row.
 fn the_daemon_killed_at_each_stage_boundary_comes_to_where_it_would_have() {
-    let rested = |lines: &[String]| {
-        lines
-            .iter()
-            .any(|line| line.contains("The run stands at the stage `human_review`"))
-    };
     let baseline = {
         let (tx, rx) = std::sync::mpsc::channel();
         within(async {
             let world = World::new("crash-base", &[APPEND_LINE]);
             world.script(&[echo(), result(&implemented("success", &[]))]);
             let number = world.approved();
-            let (ended, _) = world.daemon(&at_level_none(&world), rested).await;
+            let (ended, _) = world
+                .daemon(&at_level_none(&world), standing(&world, Stage::HumanReview))
+                .await;
             assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
             let comments = world.fake.comments(SCRATCH, number).len();
             tx.send((number, writes(&world), comments)).unwrap();
@@ -7859,7 +7856,9 @@ fn the_daemon_killed_at_each_stage_boundary_comes_to_where_it_would_have() {
             let live = world.store().live_activities().unwrap();
             assert_eq!(live.len(), usize::from(cut_off), "{failpoint}: {live:?}");
 
-            let (ended, lines) = world.daemon(&at_level_none(&world), rested).await;
+            let (ended, lines) = world
+                .daemon(&at_level_none(&world), standing(&world, Stage::HumanReview))
+                .await;
 
             assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
             // ORCH-3: what was live is reaped and abandoned, and its stage
@@ -7930,6 +7929,84 @@ fn showing<'a>(world: &'a World, number: u64, stage: &'a str) -> impl Fn(&[Strin
     move |_: &[String]| marker_stage(world, number).as_deref() == Some(stage)
 }
 
+/// The stage and the status of the row of [`RUN`], as the store writes
+/// them, read from the store's file read-only, as [`events`] reads the
+/// journal: the daemon holds the store's lock. `None` while there is no
+/// such row, or while the file cannot be read, as while the daemon creates
+/// it.
+fn row_state(world: &World) -> Option<(String, String)> {
+    let db = rusqlite::Connection::open_with_flags(
+        world.data_dir().join(factory_store::STORE_FILE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .ok()?;
+    db.query_row(
+        "SELECT stage, status FROM runs WHERE run_id = ?1",
+        [RUN.0.to_be_bytes()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .ok()
+}
+
+/// The listings of the issues of the scratch repository: one opens each
+/// tick of the daemon, a resync or a poll (GH-18, GH-19), as long as the
+/// daemon watches that repository alone and its issues fit on one page.
+fn listings(world: &World) -> usize {
+    requests_to(world, "GET", &format!("/repos/{SCRATCH}/issues"))
+}
+
+/// A done condition for [`World::daemon`]: the row of [`RUN`] is as `row`
+/// would have it, and the daemon has come to it. Where the row is so
+/// already when the condition is made, the daemon has come to it once a
+/// second tick has opened, so that the first, which compares the run with
+/// GitHub and delivers what the run still owes (8.4, step 3), is over;
+/// where it is not, once the log holds `said`, if there is one. Unlike the
+/// marker of the status comment, which leads the row, the condition holds
+/// at no daemon's start, so a restarted daemon is not shut down before its
+/// recovery commits.
+fn come_to<'a>(
+    world: &'a World,
+    row: impl Fn(&str, &str) -> bool + 'a,
+    said: Option<String>,
+) -> impl Fn(&[String]) -> bool + 'a {
+    let holds = move || row_state(world).is_some_and(|(stage, status)| row(&stage, &status));
+    // The listing that opens the second tick.
+    let second_tick = holds().then(|| listings(world) + 2);
+    move |lines: &[String]| {
+        holds()
+            && match (second_tick, &said) {
+                (Some(opened), _) => listings(world) >= opened,
+                (None, Some(said)) => lines.iter().any(|line| line.contains(said.as_str())),
+                (None, None) => true,
+            }
+    }
+}
+
+/// [`come_to`] the row of [`RUN`] active at `stage`, of which a daemon
+/// that drives the run there says that the run stands there once its
+/// drive has landed.
+fn standing(world: &World, stage: Stage) -> impl Fn(&[String]) -> bool + '_ {
+    come_to(
+        world,
+        move |at, status| at == stage.name() && status == "active",
+        Some(format!("The run stands at the stage `{}`", stage.name())),
+    )
+}
+
+/// [`come_to`] the row of [`RUN`] ended as `end` ends it, which ends
+/// after the final status comment (GH-4), and of which the daemon says
+/// [`End::said`] once it has.
+fn ended_as(world: &World, end: End) -> impl Fn(&[String]) -> bool + '_ {
+    come_to(
+        world,
+        move |at, status| match end {
+            End::Merge => at == Stage::Done.name() && status == "done",
+            End::Cancel => status == "cancelled",
+        },
+        Some(end.said().to_owned()),
+    )
+}
+
 /// How a run that the daemon brought to `human_review` ends, made on
 /// `fake-github` while no daemon runs: its pull request merged with the
 /// issue left open, so that `done` closes it (12.3, step 4), or its issue
@@ -7955,6 +8032,14 @@ impl End {
                     .fake
                     .change_issue(SCRATCH, number, Some(&world.operator), Change::Close);
             }
+        }
+    }
+
+    /// What the line holds in which the daemon says that the run ended.
+    fn said(self) -> &'static str {
+        match self {
+            End::Merge => "the run is done",
+            End::Cancel => "is cancelled at the stage",
         }
     }
 
@@ -7989,27 +8074,27 @@ fn the_daemon_killed_at_each_later_boundary_comes_to_where_it_would_have() {
             let number = world.approved();
             let config = at_level_none(&world);
             world
-                .daemon(&config, showing(&world, number, "human_review"))
+                .daemon(&config, standing(&world, Stage::HumanReview))
                 .await;
+            assert_eq!(
+                marker_stage(&world, number).as_deref(),
+                Some("human_review")
+            );
             end.make(&world, number);
 
-            let (ended, lines) = world
-                .daemon(&config, showing(&world, number, end.marker()))
-                .await;
+            let (ended, lines) = world.daemon(&config, ended_as(&world, end)).await;
 
             assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
             let row = run_row(&world);
-            let line = match end {
+            match end {
                 End::Merge => {
                     assert_eq!((row.stage, row.status), (Stage::Done, Done));
-                    "the run is done"
                 }
                 End::Cancel => {
                     assert_eq!(row.status, factory_core::engine::RunStatus::Cancelled);
-                    "is cancelled at the stage"
                 }
-            };
-            assert_eq!(holding(&lines, line).len(), 1, "{lines:#?}");
+            }
+            assert_eq!(holding(&lines, end.said()).len(), 1, "{lines:#?}");
             let comments = world.fake.comments(SCRATCH, number).len();
             tx.send((number, writes(&world), comments)).unwrap();
         });
@@ -8147,8 +8232,13 @@ fn the_daemon_killed_at_each_later_boundary_comes_to_where_it_would_have() {
             let config = at_level_none(&world);
             if !early {
                 world
-                    .daemon(&config, showing(&world, number, "human_review"))
+                    .daemon(&config, standing(&world, Stage::HumanReview))
                     .await;
+                assert_eq!(
+                    marker_stage(&world, number).as_deref(),
+                    Some("human_review"),
+                    "{failpoint}"
+                );
                 end.make(&world, number);
             }
 
@@ -8166,7 +8256,7 @@ fn the_daemon_killed_at_each_later_boundary_comes_to_where_it_would_have() {
             assert!(world.store().live_activities().unwrap().is_empty());
             if early {
                 let (ended, lines) = world
-                    .daemon(&config, showing(&world, number, "human_review"))
+                    .daemon(&config, standing(&world, Stage::HumanReview))
                     .await;
                 assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
                 assert!(
@@ -8174,12 +8264,15 @@ fn the_daemon_killed_at_each_later_boundary_comes_to_where_it_would_have() {
                     "{failpoint}: {lines:#?}"
                 );
                 assert_ready(&world, number, failpoint);
+                assert_eq!(
+                    marker_stage(&world, number).as_deref(),
+                    Some("human_review"),
+                    "{failpoint}"
+                );
                 end.make(&world, number);
             }
 
-            let (ended, lines) = world
-                .daemon(&config, showing(&world, number, end.marker()))
-                .await;
+            let (ended, lines) = world.daemon(&config, ended_as(&world, end)).await;
 
             assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
             assert!(

@@ -3,8 +3,9 @@
 
 use std::ffi::OsString;
 use std::fmt;
+use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
 
 use crate::mutants;
 use crate::vm::{self, Vm};
@@ -184,6 +185,7 @@ fn in_the_vm(root: &Path, vm: &Vm, sf_base_sha: Option<OsString>) -> Result<(), 
     // mutation step and gives the VM the diff (DEV-2a).
     let diff = mutants::diff_of_the_work_tree(&root, sf_base_sha)?;
     vm.ensure(&root.join("lima.yaml"))?;
+    vm.make_room(&vm::ROOM)?;
     vm.check(&root, &diff)
 }
 
@@ -340,13 +342,14 @@ pub fn run(steps: &[Step], worker: bool) -> Result<Vec<String>, String> {
             continue;
         }
         eprintln!("xtask check: {step}");
-        let status = Command::new(&step.program)
-            .args(&step.arguments)
-            .envs(step.variables.iter().map(|(name, value)| (name, value)))
-            .status()
-            .map_err(|error| format!("`{step}` could not be started: {error}"))?;
+        let (status, out_of_space) = relayed(step)?;
         if !status.success() {
             let failure = format!("`{step}` {}", vm::ended(status));
+            let failure = if out_of_space {
+                format!("{failure}; the disk ran out of space: the step said `{NO_SPACE}` (DEV-3)")
+            } else {
+                failure
+            };
             let failure = match step.on_failure {
                 Some(advice) => format!("{failure}; {advice}"),
                 None => failure,
@@ -359,6 +362,123 @@ pub fn run(steps: &[Step], worker: bool) -> Result<Vec<String>, String> {
         }
     }
     Ok(not_run)
+}
+
+/// What a program says where a write found its disk full (`ENOSPC`).
+pub const NO_SPACE: &str = "No space left on device";
+
+/// Whether `text` holds [`NO_SPACE`].
+pub fn says_no_space(text: &[u8]) -> bool {
+    let needle = NO_SPACE.as_bytes();
+    text.windows(needle.len()).any(|window| window == needle)
+}
+
+/// Runs the program of `step` with its output passed on as it comes, and
+/// returns how it ended and whether its output said [`NO_SPACE`]. A failure
+/// for want of space shows deep in the log of a step, so the check names it
+/// in its last line (DEV-3).
+fn relayed(step: &Step) -> Result<(ExitStatus, bool), String> {
+    let mut command = Command::new(&step.program);
+    command
+        .args(&step.arguments)
+        .envs(step.variables.iter().map(|(name, value)| (name, value)))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // The output reaches the terminal through a pipe, and cargo colours only
+    // what it writes to a terminal.
+    if colours(
+        std::io::stderr().is_terminal(),
+        std::env::var_os("CARGO_TERM_COLOR").as_deref(),
+    ) {
+        command.env("CARGO_TERM_COLOR", "always");
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("`{step}` could not be started: {error}"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .map(|from| relay(from, std::io::stdout()));
+    let stderr = child
+        .stderr
+        .take()
+        .map(|from| relay(from, std::io::stderr()));
+    let status = child
+        .wait()
+        .map_err(|error| format!("`{step}` was lost: {error}"))?;
+    // Both are joined, so that all of the step's output comes before what
+    // the check says after it.
+    let said: Vec<bool> = [stdout, stderr]
+        .into_iter()
+        .flatten()
+        .map(|relay| relay.join().unwrap_or(false))
+        .collect();
+    let said = said.contains(&true);
+    Ok((status, said))
+}
+
+/// Whether the steps are told to colour their output: where the check writes
+/// to a terminal, and `cargo_term_color`, the value of `CARGO_TERM_COLOR`,
+/// says nothing of its own.
+fn colours(on_a_terminal: bool, cargo_term_color: Option<&std::ffi::OsStr>) -> bool {
+    on_a_terminal && cargo_term_color.is_none()
+}
+
+/// Copies `from` to `to` on a thread of its own as it comes, and tells at the
+/// end whether what it copied held [`NO_SPACE`].
+fn relay(
+    mut from: impl Read + Send + 'static,
+    to: impl Write + Send + 'static,
+) -> std::thread::JoinHandle<bool> {
+    std::thread::spawn(move || {
+        let mut tee = Tee {
+            to,
+            scan: Scan::default(),
+        };
+        // A read that fails ends the copy; what was read is passed on.
+        let _ = std::io::copy(&mut from, &mut tee);
+        tee.scan.found
+    })
+}
+
+/// A writer that passes what it is given on to `to` and through a [`Scan`].
+struct Tee<W> {
+    to: W,
+    scan: Scan,
+}
+
+impl<W: Write> Write for Tee<W> {
+    fn write(&mut self, piece: &[u8]) -> std::io::Result<usize> {
+        self.scan.feed(piece);
+        // A reader that is gone loses the output, not the step.
+        let _ = self.to.write_all(piece).and_then(|()| self.to.flush());
+        Ok(piece.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Looks for [`NO_SPACE`] in output that comes in pieces, a piece of it
+/// split between two of them.
+#[derive(Default)]
+struct Scan {
+    found: bool,
+    /// The end of the output so far, shorter than the text looked for.
+    tail: Vec<u8>,
+}
+
+impl Scan {
+    fn feed(&mut self, piece: &[u8]) {
+        if self.found {
+            return;
+        }
+        self.tail.extend_from_slice(piece);
+        self.found = says_no_space(&self.tail);
+        let excess = self.tail.len().saturating_sub(NO_SPACE.len() - 1);
+        self.tail.drain(..excess);
+    }
 }
 
 #[cfg(test)]
@@ -748,6 +868,91 @@ mod tests {
             .find(|step| step.contains("cargo nextest run --workspace"))
             .expect("the plain test run");
         assert_eq!(plain, "cargo nextest run --workspace --locked");
+    }
+
+    #[test]
+    fn a_step_that_runs_out_of_disk_says_so_in_the_last_line() {
+        for stream in ["", ">&2"] {
+            let step = Step::new(
+                "sh",
+                &[
+                    "-c",
+                    &format!(
+                        "echo 'error: No space left on device (os error 28)' {stream}; exit 101"
+                    ),
+                ],
+            );
+
+            let failure = run(&[step], false).expect_err("the check fails");
+
+            assert!(failure.contains("exit code 101"), "{failure}");
+            assert!(
+                failure.ends_with(
+                    "the disk ran out of space: the step said `No space left on device` (DEV-3)"
+                ),
+                "{failure}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_step_that_fails_for_another_reason_says_nothing_of_the_disk() {
+        let step = Step::new("sh", &["-c", "echo 'No space here'; exit 1"]);
+
+        let failure = run(&[step], false).expect_err("the check fails");
+
+        assert!(!failure.contains("disk"), "{failure}");
+    }
+
+    #[test]
+    fn the_scan_finds_the_words_split_between_two_pieces_of_output() {
+        for split in 1..NO_SPACE.len() {
+            let mut scan = Scan::default();
+            let (first, second) = NO_SPACE.split_at(split);
+            scan.feed(format!("error: {first}").as_bytes());
+            assert!(!scan.found, "{split}");
+            scan.feed(format!("{second} (os error 28)").as_bytes());
+            assert!(scan.found, "{split}");
+        }
+        let mut scan = Scan::default();
+        for byte in &NO_SPACE.as_bytes()[..NO_SPACE.len() - 1] {
+            scan.feed(&[*byte]);
+        }
+        assert!(!scan.found);
+    }
+
+    #[test]
+    fn the_scan_keeps_no_more_than_it_needs_of_the_output() {
+        let mut scan = Scan::default();
+
+        scan.feed(b"short");
+        assert_eq!(scan.tail, b"short");
+        scan.feed(&[b'x'; 100]);
+        assert_eq!(scan.tail.len(), NO_SPACE.len() - 1);
+    }
+
+    #[test]
+    fn the_output_of_a_step_is_passed_on_whole_and_scanned() {
+        let output = format!("{}error: {NO_SPACE}\n", "line\n".repeat(5000));
+        let mut tee = Tee {
+            to: Vec::new(),
+            scan: Scan::default(),
+        };
+
+        std::io::copy(&mut output.as_bytes(), &mut tee).expect("copy the output");
+
+        assert_eq!(tee.to, output.as_bytes());
+        assert!(tee.scan.found);
+    }
+
+    #[test]
+    fn the_steps_colour_their_output_on_a_terminal_unless_told_otherwise() {
+        use std::ffi::OsStr;
+
+        assert!(colours(true, None));
+        assert!(!colours(false, None));
+        assert!(!colours(true, Some(OsStr::new("never"))));
+        assert!(!colours(false, Some(OsStr::new("always"))));
     }
 
     #[test]

@@ -14,6 +14,9 @@ pub const NAME: &str = "sf-dev";
 pub struct Vm {
     limactl: String,
     name: String,
+    /// The directory of the VM's processes, where it looks for a cargo that
+    /// runs before it removes build output.
+    processes: String,
 }
 
 impl Vm {
@@ -21,6 +24,7 @@ impl Vm {
         Self {
             limactl: limactl.to_owned(),
             name: name.to_owned(),
+            processes: "/proc".to_owned(),
         }
     }
 
@@ -78,6 +82,99 @@ impl Vm {
         self.task(root, "check", "sf", "the check set", Some(diff))
     }
 
+    /// Reads the free space of the VM's disk before the set runs in it, and
+    /// where it is below `room.clean_below`, removes build output that the
+    /// next build makes again, one kind of [`REGENERABLE`] after another,
+    /// until it is not. It says what it removed and what that freed. Where
+    /// less than `room.needed` is free after that, it fails by name with the
+    /// free space and the space needed, before a step runs (DEV-3). Where a
+    /// cargo runs in the VM, for the check of another work tree or a fetch,
+    /// it removes nothing, since that build may be using what it would remove.
+    pub fn make_room(&self, room: &Room) -> Result<(), String> {
+        let free = self
+            .free()
+            .map_err(|error| self.failure("measured", &error))?;
+        let mut busy = None;
+        tidy(
+            &self.name,
+            room,
+            free,
+            |kind| {
+                let building = match busy {
+                    Some(building) => building,
+                    None => {
+                        let building = self
+                            .building()
+                            .map_err(|error| self.failure("measured", &error))?;
+                        if building {
+                            eprintln!(
+                                "xtask check: a cargo runs in the development VM `{}`, so no \
+                                 build output is removed (DEV-3)",
+                                self.name
+                            );
+                        }
+                        *busy.insert(building)
+                    }
+                };
+                if building {
+                    return Ok((Vec::new(), free));
+                }
+                self.remove(kind)
+                    .map_err(|error| self.failure("given room", &error))
+            },
+            |said| eprintln!("xtask check: {said}"),
+        )
+    }
+
+    /// Whether a process named `cargo` runs in the VM.
+    fn building(&self) -> Result<bool, String> {
+        let said = self.read(
+            "if grep -qsx cargo \"$1\"/[0-9]*/comm; then echo yes; else echo no; fi",
+            &[&self.processes],
+        )?;
+        Ok(said.trim() == "yes")
+    }
+
+    /// The free space of the disk of the VM's home directory, in KiB.
+    fn free(&self) -> Result<u64, String> {
+        let said = self.read("cd && df -Pk .", &[])?;
+        free_of(&said)
+    }
+
+    /// Removes every directory of `kind` below the build output in the VM,
+    /// and returns the directories that it removed, relative to the home
+    /// directory, and the free space after, in KiB.
+    fn remove(&self, kind: &Regenerable) -> Result<(Vec<String>, u64), String> {
+        let said = self.read(
+            "cd || exit 1\n\
+             if [ -d \"$1\" ]; then\n\
+             \x20 find \"$1\" -type d -path \"*/$2\" -prune -print -exec rm -rf -- {} + || exit 1\n\
+             fi\n\
+             df -Pk .",
+            &[BUILD_OUTPUT, kind.path_end],
+        )?;
+        let removed = said
+            .lines()
+            .take_while(|line| !line.starts_with("Filesystem"))
+            .map(str::to_owned)
+            .collect();
+        Ok((removed, free_of(&said)?))
+    }
+
+    /// Runs `script` with `sh` in the VM as [`Vm::shell`] says, and returns
+    /// what it printed.
+    fn read(&self, script: &str, arguments: &[&str]) -> Result<String, String> {
+        let output = Command::new(&self.limactl)
+            .args(self.shell(script, arguments))
+            .stderr(Stdio::inherit())
+            .output()
+            .map_err(|error| format!("`{} shell` could not be started: {error}", self.limactl))?;
+        if !output.status.success() {
+            return Err(format!("`{} shell` {}", self.limactl, ended(output.status)));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
     /// Runs `cargo xtask fetch` in the VM as [`Vm::check`] runs the check,
     /// on a copy of its own at `~/sf/fetch/tree` with its build output at
     /// `~/sf/fetch/target`, so that a fetch that a session started runs beside
@@ -121,9 +218,19 @@ impl Vm {
         );
         // The variable names the diff where one is given, and is unset
         // where none is, so that none that the environment holds is used.
+        // The mutation step is told the room it needs here alone: a hosted
+        // runner has less (DEV-2a).
         let variable = match diff {
-            Some(_) => format!("{}=\"$HOME/$4\" && export {0}", mutants::DIFF_VARIABLE),
-            None => format!("unset {}", mutants::DIFF_VARIABLE),
+            Some(_) => format!(
+                "{}=\"$HOME/$4\" && export {0} && {}=\"$5\" && export {1}",
+                mutants::DIFF_VARIABLE,
+                mutants::ROOM_VARIABLE
+            ),
+            None => format!(
+                "unset {} {}",
+                mutants::DIFF_VARIABLE,
+                mutants::ROOM_VARIABLE
+            ),
         };
         let script = format!(
             "cd \"$HOME/$1\" && CARGO_TARGET_DIR=\"$HOME/$2\" && export CARGO_TARGET_DIR \
@@ -137,6 +244,7 @@ impl Vm {
                 &target.to_string_lossy(),
                 task,
                 &diff_file.to_string_lossy(),
+                &ROOM.needed.to_string(),
             ],
         ))
         .map_err(|error| {
@@ -351,6 +459,132 @@ pub fn work_tree_files(root: &Path) -> Result<Vec<String>, String> {
     files.sort();
     files.dedup();
     Ok(files)
+}
+
+/// The space that the check keeps free on the VM's disk (DEV-3), in KiB.
+pub struct Room {
+    /// The free space below which the check removes build output.
+    pub clean_below: u64,
+    /// The free space below which the check fails before a step runs, and
+    /// the mutation step before `cargo mutants` runs (DEV-2a).
+    pub needed: u64,
+}
+
+/// The KiB of a GiB.
+const KIB_PER_GIB: u64 = 1024 * 1024;
+
+/// The room of the development VM *(tunable)*. A run of the set needed some
+/// 25 GB free for the copies of the mutation step, with the build output of
+/// earlier runs in place (DEV-3).
+pub const ROOM: Room = Room {
+    clean_below: 40 * KIB_PER_GIB,
+    needed: 25 * KIB_PER_GIB,
+};
+
+/// The build output of the checks in the VM, of every work tree, relative to
+/// its home directory (DEV-3). Everything below it is made again by the next
+/// build.
+const BUILD_OUTPUT: &str = "sf/target";
+
+/// A kind of directory of the build output that the next build makes again.
+struct Regenerable {
+    /// The end of the path of each directory of the kind.
+    path_end: &'static str,
+    /// What its removal costs the next run, for the message.
+    cost: &'static str,
+}
+
+/// What the check removes where the VM's disk is short, in the order that it
+/// removes them (DEV-3). The first two stay free until the mutation step,
+/// which runs before the coverage step; the build of the steps before it
+/// fills the last two again.
+const REGENERABLE: [Regenerable; 4] = [
+    Regenerable {
+        path_end: "mutants.tmp",
+        cost: "nothing: they are the copies of a mutation step that did not end",
+    },
+    Regenerable {
+        path_end: "llvm-cov-target",
+        cost: "the coverage step's build, from the start",
+    },
+    Regenerable {
+        path_end: "debug/incremental",
+        cost: "a full build of the workspace's own crates",
+    },
+    Regenerable {
+        path_end: "debug",
+        cost: "the whole build, from the start",
+    },
+];
+
+/// Whether `free` KiB are enough where `needed` are needed.
+pub fn enough(free: u64, needed: u64) -> bool {
+    free >= needed
+}
+
+/// Removes the kinds of [`REGENERABLE`] in order with `remove`, which
+/// returns what it removed and the free space after, while `free` is not
+/// enough for `room.clean_below`, and fails where it is not enough for
+/// `room.needed` at the end. It tells `say` what it does. The VM is named
+/// `name` in what it says.
+fn tidy(
+    name: &str,
+    room: &Room,
+    mut free: u64,
+    mut remove: impl FnMut(&Regenerable) -> Result<(Vec<String>, u64), String>,
+    mut say: impl FnMut(String),
+) -> Result<(), String> {
+    for (removal, kind) in REGENERABLE.iter().enumerate() {
+        if enough(free, room.clean_below) {
+            break;
+        }
+        if removal == 0 {
+            say(format!(
+                "the development VM `{name}` has {} free, below the {} at which the check \
+                 removes build output that the next build makes again (DEV-3)",
+                gib(free),
+                gib(room.clean_below)
+            ));
+        }
+        let (removed, after) = remove(kind)?;
+        if removed.is_empty() {
+            continue;
+        }
+        say(format!(
+            "removed `{}` in the development VM, which freed {} and costs {}: {}",
+            kind.path_end,
+            gib(after.saturating_sub(free)),
+            kind.cost,
+            removed.join(", ")
+        ));
+        free = after;
+    }
+    if enough(free, room.needed) {
+        return Ok(());
+    }
+    Err(format!(
+        "the development VM `{name}` has {} free after the build output that the next \
+         build makes again was removed, and the check needs {} (DEV-3); see what else \
+         fills its disk with `limactl shell {name} -- df -h`",
+        gib(free),
+        gib(room.needed)
+    ))
+}
+
+/// The free space that `df -Pk` printed, in KiB: the fourth field of its last
+/// line.
+pub fn free_of(said: &str) -> Result<u64, String> {
+    said.lines()
+        .last()
+        .and_then(|line| line.split_whitespace().nth(3))
+        .and_then(|field| field.parse().ok())
+        .ok_or_else(|| format!("`df -Pk` printed no free space: {said:?}"))
+}
+
+/// `kib` KiB in GiB, for a message.
+pub fn gib(kib: u64) -> String {
+    let gib = kib as f64 / KIB_PER_GIB as f64;
+    format!("{gib:.1} GiB")
 }
 
 /// The file in Lima's directory of the instance that holds the configuration
@@ -614,7 +848,7 @@ mod tests {
             &mise,
             format!(
                 "#!/bin/sh\n\
-                 echo \"$* in $PWD with $CARGO_TARGET_DIR and ${{XTASK_MUTANTS_DIFF:-no diff}}\" >> '{calls}'\n\
+                 echo \"$* in $PWD with $CARGO_TARGET_DIR and ${{XTASK_MUTANTS_DIFF:-no diff}}${{XTASK_MUTANTS_ROOM:+ needing $XTASK_MUTANTS_ROOM}}\" >> '{calls}'\n\
                  [ \"$1\" = exec ] && exit {exit}\n\
                  exit 0\n",
                 calls = scratch.0.join("mise-calls").display(),
@@ -678,10 +912,11 @@ mod tests {
         assert!(!tree.join("stale").exists(), "the earlier copy was kept");
         let calls = std::fs::read_to_string(scratch.0.join("mise-calls")).expect("mise ran");
         let with = format!(
-            "in {} with {} and {}",
+            "in {} with {} and {} needing {}",
             tree.display(),
             target.display(),
-            diff.display()
+            diff.display(),
+            ROOM.needed
         );
         assert_eq!(
             calls.lines().collect::<Vec<_>>(),
@@ -765,6 +1000,341 @@ mod tests {
 
         assert!(failure.contains("`sf-test`"), "{failure}");
         assert!(failure.contains("exit code 5"), "{failure}");
+    }
+
+    /// Runs [`tidy`] from `free` with a removal that leaves the free space
+    /// of `after`, one value to a removal, and returns its outcome and the
+    /// kinds that it removed.
+    fn tidied(room: &Room, free: u64, after: &[u64]) -> (Result<(), String>, Vec<&'static str>) {
+        let mut removed = Vec::new();
+        let mut frees = after.iter();
+        let outcome = tidy(
+            "sf-test",
+            room,
+            free,
+            |kind| {
+                removed.push(kind.path_end);
+                let free = *frees.next().expect("no more removals than kinds");
+                Ok((vec![format!("sf/target/x/{}", kind.path_end)], free))
+            },
+            |_| {},
+        );
+        (outcome, removed)
+    }
+
+    /// A room counted in single KiB.
+    const TEST_ROOM: Room = Room {
+        clean_below: 40,
+        needed: 25,
+    };
+
+    #[test]
+    fn enough_is_as_much_as_is_needed_or_more() {
+        assert!(enough(25, 25));
+        assert!(enough(26, 25));
+        assert!(!enough(24, 25));
+    }
+
+    #[test]
+    fn the_room_of_the_vm_is_40_gib_to_clean_and_25_gib_to_run() {
+        assert_eq!(gib(ROOM.clean_below), "40.0 GiB");
+        assert_eq!(gib(ROOM.needed), "25.0 GiB");
+        assert_eq!(gib(3 * 512 * 1024), "1.5 GiB");
+    }
+
+    #[test]
+    fn what_the_check_removes_and_frees_is_said() {
+        let mut said = Vec::new();
+        let mut frees = [12, 12, 45].into_iter();
+
+        let outcome = tidy(
+            "sf-test",
+            &TEST_ROOM,
+            10,
+            |kind| {
+                let free = frees.next().expect("no more removals than kinds");
+                // `llvm-cov-target` is not there to remove.
+                let removed = if kind.path_end == "llvm-cov-target" {
+                    Vec::new()
+                } else {
+                    vec![format!("sf/target/x/{}", kind.path_end)]
+                };
+                Ok((removed, free))
+            },
+            |line| said.push(line),
+        );
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(said.len(), 3, "{said:#?}");
+        assert!(said[0].starts_with("the development VM `sf-test` has 0.0 GiB free"));
+        assert!(
+            said[1].starts_with("removed `mutants.tmp` in the development VM"),
+            "{}",
+            said[1]
+        );
+        assert!(
+            said[1].ends_with(": sf/target/x/mutants.tmp"),
+            "{}",
+            said[1]
+        );
+        assert!(
+            said[2].starts_with("removed `debug/incremental` in the development VM"),
+            "{}",
+            said[2]
+        );
+    }
+
+    #[test]
+    fn the_space_freed_is_counted_from_the_removal_before() {
+        let mut said = Vec::new();
+        let mut frees = [KIB_PER_GIB, 3 * KIB_PER_GIB].into_iter();
+        let room = Room {
+            clean_below: 3 * KIB_PER_GIB,
+            needed: 0,
+        };
+
+        let outcome = tidy(
+            "sf-test",
+            &room,
+            0,
+            |kind| {
+                Ok((
+                    vec![kind.path_end.to_owned()],
+                    frees.next().expect("a free"),
+                ))
+            },
+            |line| said.push(line),
+        );
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(said[1].contains("freed 1.0 GiB"), "{}", said[1]);
+        assert!(said[2].contains("freed 2.0 GiB"), "{}", said[2]);
+    }
+
+    #[test]
+    fn a_disk_with_room_is_left_as_it_is() {
+        let (outcome, removed) = tidied(&TEST_ROOM, 40, &[]);
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(removed.is_empty(), "{removed:?}");
+    }
+
+    #[test]
+    fn a_short_disk_loses_what_costs_least_first_until_it_has_room() {
+        let (outcome, removed) = tidied(&TEST_ROOM, 10, &[12, 30, 45, 99]);
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(
+            removed,
+            ["mutants.tmp", "llvm-cov-target", "debug/incremental"]
+        );
+    }
+
+    #[test]
+    fn a_disk_with_what_a_run_needs_after_every_removal_passes() {
+        let (outcome, removed) = tidied(&TEST_ROOM, 10, &[12, 14, 20, 30]);
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(removed.len(), REGENERABLE.len());
+    }
+
+    #[test]
+    fn a_disk_still_short_after_every_removal_fails_by_name_with_the_space() {
+        let room = Room {
+            clean_below: 40 * KIB_PER_GIB,
+            needed: 25 * KIB_PER_GIB,
+        };
+        let (outcome, removed) = tidied(
+            &room,
+            5 * KIB_PER_GIB,
+            &[
+                6 * KIB_PER_GIB,
+                7 * KIB_PER_GIB,
+                8 * KIB_PER_GIB,
+                9 * KIB_PER_GIB,
+            ],
+        );
+
+        let failure = outcome.expect_err("there is no room");
+        assert_eq!(removed.len(), REGENERABLE.len());
+        assert!(failure.contains("`sf-test`"), "{failure}");
+        assert!(failure.contains("9.0 GiB free"), "{failure}");
+        assert!(failure.contains("needs 25.0 GiB"), "{failure}");
+    }
+
+    #[test]
+    fn a_removal_that_fails_fails_the_check() {
+        let failure = tidy(
+            "sf-test",
+            &TEST_ROOM,
+            10,
+            |_| Err("rm failed".to_owned()),
+            |_| {},
+        )
+        .expect_err("the removal failed");
+
+        assert_eq!(failure, "rm failed");
+    }
+
+    #[test]
+    fn the_free_space_is_the_fourth_field_of_the_last_line_of_df() {
+        let said = "Filesystem 1024-blocks Used Available Capacity Mounted on\n\
+                    /dev/vda1 103081248 98000000 5081248 96% /\n";
+
+        assert_eq!(free_of(said), Ok(5_081_248));
+        assert!(free_of("").is_err());
+        assert!(free_of("Filesystem 1024-blocks Used Available\n").is_err());
+    }
+
+    /// A home directory of the VM with `files`, and a VM whose shell runs in
+    /// it on this machine.
+    fn home_with(scratch: &Scratch, files: &[&str]) -> (PathBuf, Vm) {
+        let home = scratch.0.join("home");
+        for file in files {
+            let path = home.join(file);
+            std::fs::create_dir_all(path.parent().expect("a parent")).expect("create a directory");
+            std::fs::write(&path, "").expect("write a file");
+        }
+        let vm = Vm::new(&local_limactl(scratch, &home, 0), "sf-test");
+        (home, vm)
+    }
+
+    /// Files of the copies of the work trees and outside the build output,
+    /// which the check never removes, some in directories of the names it
+    /// removes.
+    const NOT_BUILD_OUTPUT: [&str; 4] = [
+        "sf/tree/w/src/debug/lib.rs",
+        "sf/fetch/target/w/debug/incremental/x",
+        "sf/tree/w/mutants.tmp/kept",
+        "other/debug/incremental/kept",
+    ];
+
+    #[test]
+    fn a_kind_is_removed_below_the_build_output_of_every_work_tree() {
+        let scratch = Scratch::new("remove");
+        let kept = [
+            "sf/target/w/xtask/mutants.diff",
+            "sf/target/w/debug/deps/libx.rlib",
+        ];
+        let removed = [
+            "sf/target/w/mutants.tmp/copy/src/lib.rs",
+            "sf/target/v/w/mutants.tmp/copy",
+            "sf/target/w/debug/incremental/x/y",
+        ];
+        let files: Vec<&str> = NOT_BUILD_OUTPUT
+            .iter()
+            .chain(&kept)
+            .chain(&removed)
+            .copied()
+            .collect();
+        let (home, vm) = home_with(&scratch, &files);
+
+        let (copies, free) = vm.remove(&REGENERABLE[0]).expect("remove the copies");
+        let (incremental, _) = vm.remove(&REGENERABLE[2]).expect("remove the incremental");
+
+        assert!(free > 0);
+        let mut gone = [copies, incremental].concat();
+        gone.sort();
+        assert_eq!(
+            gone,
+            [
+                "sf/target/v/w/mutants.tmp",
+                "sf/target/w/debug/incremental",
+                "sf/target/w/mutants.tmp",
+            ]
+        );
+        for file in removed {
+            assert!(!home.join(file).exists(), "{file} was kept");
+        }
+        for file in NOT_BUILD_OUTPUT.iter().chain(&kept) {
+            assert!(home.join(file).exists(), "{file} was removed");
+        }
+    }
+
+    #[test]
+    fn a_vm_short_of_room_loses_its_build_output_and_keeps_the_rest() {
+        let scratch = Scratch::new("room");
+        let build_output = [
+            "sf/target/w/debug/deps/libx.rlib",
+            "sf/target/w/llvm-cov-target/debug/x",
+        ];
+        let files: Vec<&str> = NOT_BUILD_OUTPUT
+            .iter()
+            .chain(&build_output)
+            .copied()
+            .collect();
+        let (home, vm) = home_with(&scratch, &files);
+        let short = Room {
+            clean_below: u64::MAX,
+            needed: 0,
+        };
+
+        let outcome = vm.make_room(&short);
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        for file in build_output {
+            assert!(!home.join(file).exists(), "{file} was kept");
+        }
+        for file in NOT_BUILD_OUTPUT {
+            assert!(home.join(file).exists(), "{file} was removed");
+        }
+    }
+
+    #[test]
+    fn a_vm_with_room_keeps_its_build_output() {
+        let scratch = Scratch::new("roomy");
+        let (home, vm) = home_with(&scratch, &["sf/target/w/debug/deps/libx.rlib"]);
+        // Any disk has two KiB free, so the check removes nothing and runs.
+        let roomy = Room {
+            clean_below: 0,
+            needed: 2,
+        };
+
+        let outcome = vm.make_room(&roomy);
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(home.join("sf/target/w/debug/deps/libx.rlib").exists());
+    }
+
+    #[test]
+    fn while_a_cargo_runs_in_the_vm_no_build_output_is_removed() {
+        let scratch = Scratch::new("busy");
+        let output = "sf/target/w/mutants.tmp/copy";
+        let (home, mut vm) = home_with(&scratch, &[output]);
+        let processes = scratch.0.join("proc");
+        for (pid, name) in [("1", "systemd"), ("42", "cargo")] {
+            std::fs::create_dir_all(processes.join(pid)).expect("create a process");
+            std::fs::write(processes.join(pid).join("comm"), format!("{name}\n"))
+                .expect("name the process");
+        }
+        vm.processes = processes.to_string_lossy().into_owned();
+        let short = Room {
+            clean_below: u64::MAX,
+            needed: 0,
+        };
+
+        let outcome = vm.make_room(&short);
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(home.join(output).exists(), "the build output was removed");
+        std::fs::write(processes.join("42/comm"), "cargo-nextest\n").expect("rename it");
+        vm.make_room(&short).expect("the room is made");
+        assert!(!home.join(output).exists(), "the build output was kept");
+    }
+
+    #[test]
+    fn a_vm_without_the_room_a_run_needs_fails_by_name() {
+        let scratch = Scratch::new("no-room");
+        let (_, vm) = home_with(&scratch, &[]);
+        let never = Room {
+            clean_below: u64::MAX,
+            needed: u64::MAX,
+        };
+
+        let failure = vm.make_room(&never).expect_err("there is never room");
+
+        assert!(failure.contains("`sf-test` has"), "{failure}");
+        assert!(failure.contains("free after"), "{failure}");
     }
 
     #[test]

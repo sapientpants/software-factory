@@ -23,6 +23,11 @@ pub const SANDBOX_CODE: &[&str] = &[
 /// Mac wrote: the copy of the work tree in the VM holds no `.git` (DEV-3).
 pub const DIFF_VARIABLE: &str = "XTASK_MUTANTS_DIFF";
 
+/// The variable through which the development VM tells the step the free
+/// space, in KiB, that `cargo mutants` needs there; the step fails by name
+/// where less is free, before the tool runs (DEV-2a, DEV-3).
+pub const ROOM_VARIABLE: &str = "XTASK_MUTANTS_ROOM";
+
 /// The file below the build output `target` that holds the diff.
 pub fn diff_file(target: &Path) -> PathBuf {
     target.join("xtask").join("mutants.diff")
@@ -56,7 +61,14 @@ fn run(root: &Path) -> Result<(), String> {
         }
     };
     let worker = check::is_a_worker(std::env::var_os("SF_SANDBOX").as_deref());
-    mutate("cargo", &file, &target, worker)
+    let room =
+        match std::env::var(ROOM_VARIABLE) {
+            Ok(room) => Some(room.parse().map_err(|_| {
+                format!("`{ROOM_VARIABLE}` holds `{room}`, which is no number of KiB")
+            })?),
+            Err(_) => None,
+        };
+    mutate("cargo", &file, &target, worker, room)
 }
 
 /// The diff from the base to the work tree at `root`, each found as DEV-2a
@@ -165,7 +177,17 @@ fn diff(root: &Path, base: &str) -> Result<Vec<u8>, String> {
 /// mutant of the sandbox's code survives.
 /// In a worker's sandbox (`worker`) they cannot run, and the files of
 /// [`SANDBOX_CODE`] are left out of the mutation, which the step says.
-pub fn mutate(cargo: &str, file: &Path, target: &Path, worker: bool) -> Result<(), String> {
+///
+/// Where `room` is given, the step fails by name where less than that many
+/// KiB are free on the disk of the copies, before `cargo mutants` runs: the
+/// build of the steps before it may have filled what the check freed (DEV-3).
+pub fn mutate(
+    cargo: &str,
+    file: &Path,
+    target: &Path,
+    worker: bool,
+    room: Option<u64>,
+) -> Result<(), String> {
     let diff = std::fs::read(file)
         .map_err(|error| format!("cannot read the diff {}: {error}", file.display()))?;
     if diff.is_empty() {
@@ -207,6 +229,18 @@ pub fn mutate(cargo: &str, file: &Path, target: &Path, worker: bool) -> Result<(
         .map_err(|error| format!("cannot create {}: {error}", copies.display()))?;
     let copies = std::fs::canonicalize(&copies)
         .map_err(|error| format!("cannot resolve {}: {error}", copies.display()))?;
+    if let Some(needed) = room {
+        let free = free_below(&copies)?;
+        if !vm::enough(free, needed) {
+            return Err(format!(
+                "the disk of {} has {} free, and `cargo mutants` needs {} for its copies \
+                 (DEV-3); `cargo mutants` was not run",
+                copies.display(),
+                vm::gib(free),
+                vm::gib(needed)
+            ));
+        }
+    }
     let mut command = Command::new(cargo);
     command
         .args(&step)
@@ -221,15 +255,85 @@ pub fn mutate(cargo: &str, file: &Path, target: &Path, worker: bool) -> Result<(
         .status()
         .map_err(|error| format!("`{cargo} mutants` could not be started: {error}"))?;
     if status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "`{cargo} mutants` {}: a mutant survived, timed out or the tests failed without one; \
-             its report is in {}",
-            vm::ended(status),
-            target.join("mutants.out").display()
-        ))
+        return Ok(());
     }
+    let report = target.join("mutants.out");
+    let failure = format!(
+        "`{cargo} mutants` {}: a mutant survived, timed out or the tests failed without one; \
+         its report is in {}",
+        vm::ended(status),
+        report.display()
+    );
+    // `cargo mutants` keeps the output of each build in its logs, and says of
+    // a build that failed for want of space only that it failed (DEV-2a).
+    Err(match log_out_of_space(&report) {
+        Some(log) => format!(
+            "{failure}; a build ran out of space: its log {} says `{}` (DEV-3)",
+            log.display(),
+            check::NO_SPACE
+        ),
+        None => failure,
+    })
+}
+
+/// Whether a build in `log`, a log of `cargo mutants`, says
+/// [`check::NO_SPACE`]. The log is made of sections, each under a line that
+/// starts with `*** `: the mutation's diff, which quotes the source, and each
+/// command with its output, the tests' output among them. Only the sections
+/// of a command that builds are read.
+fn a_build_says_no_space(log: &[u8]) -> bool {
+    let mut building = false;
+    log.split(|&byte| byte == b'\n').any(|line| {
+        if let Some(header) = line.strip_prefix(b"*** ") {
+            building = String::from_utf8_lossy(header)
+                .split_whitespace()
+                .any(|word| ["build", "check", "--no-run"].contains(&word));
+            return false;
+        }
+        building && check::says_no_space(line)
+    })
+}
+
+/// The free space of the disk of `directory`, in KiB, as `df -Pk` says.
+fn free_below(directory: &Path) -> Result<u64, String> {
+    let output = Command::new("df")
+        .arg("-Pk")
+        .arg(directory)
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|error| format!("`df` could not be started: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "`df -Pk {}` {}",
+            directory.display(),
+            vm::ended(output.status)
+        ));
+    }
+    vm::free_of(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The first file below `report`, in the order of their paths, in which a
+/// build says [`check::NO_SPACE`]: one of the logs of `cargo mutants`.
+fn log_out_of_space(report: &Path) -> Option<PathBuf> {
+    let mut directories = vec![report.to_path_buf()];
+    let mut logs = Vec::new();
+    while let Some(directory) = directories.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() => directories.push(path),
+                // A file of the report that is no log has no section of a
+                // build, and one that cannot be read is passed over.
+                _ => logs.push(path),
+            }
+        }
+    }
+    logs.sort();
+    logs.into_iter()
+        .find(|log| std::fs::read(log).is_ok_and(|text| a_build_says_no_space(&text)))
 }
 
 /// Writes `contents` to `file`, creating its directory.
@@ -519,7 +623,7 @@ mod tests {
         let file = scratch.0.join("mutants.diff");
         std::fs::write(&file, "").expect("write the diff");
 
-        let outcome = mutate(&cargo, &file, &scratch.0.join("target"), false);
+        let outcome = mutate(&cargo, &file, &scratch.0.join("target"), false, None);
 
         assert!(outcome.is_ok(), "{outcome:?}");
         assert_eq!(scratch.runs(), None, "cargo ran");
@@ -533,7 +637,7 @@ mod tests {
         std::fs::write(&file, "diff --git a/x b/x\n").expect("write the diff");
         let target = scratch.0.join("target");
 
-        let outcome = mutate(&cargo, &file, &target, false);
+        let outcome = mutate(&cargo, &file, &target, false, None);
 
         assert!(outcome.is_ok(), "{outcome:?}");
         assert_eq!(
@@ -566,7 +670,7 @@ mod tests {
         // The build output as CI names it, `xtask/../target`.
         let target = scratch.0.join("xtask").join("..").join("target");
 
-        let outcome = mutate(&cargo, &file, &target, false);
+        let outcome = mutate(&cargo, &file, &target, false, None);
 
         assert!(outcome.is_ok(), "{outcome:?}");
         let named = std::fs::read_to_string(scratch.0.join("tmpdir")).expect("read TMPDIR");
@@ -584,7 +688,7 @@ mod tests {
         std::fs::write(&file, "diff --git a/x b/x\n").expect("write the diff");
         let target = scratch.0.join("target");
 
-        let outcome = mutate(&cargo, &file, &target, true);
+        let outcome = mutate(&cargo, &file, &target, true, None);
 
         assert!(outcome.is_ok(), "{outcome:?}");
         assert_eq!(
@@ -621,10 +725,130 @@ mod tests {
         std::fs::write(&file, "diff --git a/x b/x\n").expect("write the diff");
 
         let failure =
-            mutate(&cargo, &file, &scratch.0.join("target"), false).expect_err("it fails");
+            mutate(&cargo, &file, &scratch.0.join("target"), false, None).expect_err("it fails");
 
         assert!(failure.contains("mutants"), "{failure}");
         assert!(failure.contains("exit code 2"), "{failure}");
         assert!(failure.contains("survived"), "{failure}");
+        assert!(!failure.contains("space"), "{failure}");
+    }
+
+    #[test]
+    fn a_build_that_ran_out_of_space_fails_the_step_by_name_with_its_log() {
+        let scratch = Scratch::new("no-space");
+        let cargo = scratch.cargo(4);
+        let file = scratch.0.join("mutants.diff");
+        std::fs::write(&file, "diff --git a/x b/x\n").expect("write the diff");
+        scratch.write("target/mutants.out/log/a.log", "test result: ok\n");
+        scratch.write(
+            "target/mutants.out/log/baseline.log",
+            "*** /bin/cargo nextest run --no-run --locked\n\
+             error: failed to write: No space left on device (os error 28)\n",
+        );
+        scratch.write(
+            "target/mutants.out/outcomes.json",
+            "No space left on device",
+        );
+
+        let failure =
+            mutate(&cargo, &file, &scratch.0.join("target"), false, None).expect_err("it fails");
+
+        assert!(failure.contains("exit code 4"), "{failure}");
+        assert!(failure.contains("survived"), "{failure}");
+        assert!(failure.contains("ran out of space"), "{failure}");
+        assert!(
+            failure.contains("mutants.out/log/baseline.log says `No space left on device`"),
+            "{failure}"
+        );
+    }
+
+    #[test]
+    fn without_the_room_it_needs_the_step_fails_by_name_before_cargo_mutants_runs() {
+        let scratch = Scratch::new("no-room");
+        let cargo = scratch.cargo(0);
+        let file = scratch.0.join("mutants.diff");
+        std::fs::write(&file, "diff --git a/x b/x\n").expect("write the diff");
+
+        let failure = mutate(
+            &cargo,
+            &file,
+            &scratch.0.join("target"),
+            false,
+            Some(u64::MAX),
+        )
+        .expect_err("there is never room");
+
+        assert!(
+            failure.contains("free, and `cargo mutants` needs"),
+            "{failure}"
+        );
+        assert_eq!(scratch.runs(), None, "cargo mutants ran");
+    }
+
+    #[test]
+    fn with_the_room_it_needs_the_step_runs_cargo_mutants() {
+        let scratch = Scratch::new("room");
+        let cargo = scratch.cargo(0);
+        let file = scratch.0.join("mutants.diff");
+        std::fs::write(&file, "diff --git a/x b/x\n").expect("write the diff");
+
+        let outcome = mutate(&cargo, &file, &scratch.0.join("target"), false, Some(1));
+
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(scratch.runs().is_some(), "cargo mutants did not run");
+    }
+
+    #[test]
+    fn the_free_space_of_a_directory_is_that_of_its_disk() {
+        let scratch = Scratch::new("free");
+
+        let free = free_below(&scratch.0).expect("df reads the disk");
+
+        // Every disk that runs the tests has more than two KiB free.
+        assert!(free > 2, "{free}");
+        assert!(free_below(&scratch.0.join("absent")).is_err());
+    }
+
+    #[test]
+    fn only_a_log_that_says_it_names_a_want_of_space() {
+        let scratch = Scratch::new("logs");
+        let report = scratch.0.join("mutants.out");
+        scratch.write("mutants.out/outcomes.json", "No space left on device");
+        scratch.write("mutants.out/log/a.log", "ok\n");
+        std::fs::create_dir_all(report.join("log/dir.log")).expect("create a directory");
+
+        assert_eq!(log_out_of_space(&report), None);
+
+        scratch.write(
+            "mutants.out/log/dir.log/b.log",
+            "*** /bin/cargo build --tests\nNo space left on device\n",
+        );
+        assert_eq!(
+            log_out_of_space(&report),
+            Some(report.join("log/dir.log/b.log"))
+        );
+    }
+
+    #[test]
+    fn a_want_of_space_counts_in_the_output_of_a_build_alone() {
+        let log = |text: &str| a_build_says_no_space(text.as_bytes());
+        let diff = "*** mutation diff:\n pub const NO_SPACE: &str = \"No space left on device\";\n";
+        let tests = "*** /bin/cargo nextest run --locked\n  left: \"No space left on device\"\n";
+
+        assert!(!log(diff));
+        assert!(!log(tests));
+        assert!(!log("No space left on device\n"), "before any section");
+        for build in [
+            "cargo build --tests",
+            "cargo check",
+            "cargo nextest run --no-run",
+        ] {
+            let said = format!("{diff}*** /bin/{build}\nerror: No space left on device\n");
+            assert!(log(&said), "{build}");
+        }
+        assert!(!log(&format!(
+            "*** /bin/cargo build\n*** result: Success\n{}",
+            "No space left on device\n"
+        )));
     }
 }

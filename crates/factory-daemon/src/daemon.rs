@@ -374,11 +374,14 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         let mut landed = Vec::new();
         let started = {
             let tick = async {
-                ticks.tick(&dispatch, timer.wall(), &flying).await;
+                // One time for the whole tick: a backoff that its reconcile
+                // found running is not over by its dispatch (8.6).
+                let now = timer.wall();
+                ticks.tick(&dispatch, now, &flying).await;
                 // No activity is live during the claim, so a shutdown
                 // drops it.
                 if sessions.is_some() {
-                    ticks.dispatch(&dispatch, &mut *ids, &flying).await
+                    ticks.dispatch(&dispatch, &mut *ids, &flying, now).await
                 } else {
                     Vec::new()
                 }
@@ -824,12 +827,14 @@ impl Ticks {
     /// otherwise. Each run that holds a slot is then driven, but a run in
     /// `flying`, whose drive is in flight. While the limits leave room, the
     /// issues of the intake are then claimed in the dispatch order of 5.3,
-    /// each run that a claim makes holding a slot.
+    /// each run that a claim makes holding a slot. `now` is the time of the
+    /// tick, by the daemon's clock, which its reconcile read too.
     async fn dispatch(
         &mut self,
         dispatch: &Dispatch<'_, '_>,
         ids: &mut dyn IdGen,
         flying: &HashSet<RunId>,
+        now: std::time::SystemTime,
     ) -> Vec<(RunId, String)> {
         let log = dispatch.log;
         // 8.4: nothing is dispatched before step 3 is done for every run.
@@ -931,7 +936,7 @@ impl Ticks {
                 }
                 continue;
             }
-            if let Some(due) = self.due(dispatch, row) {
+            if let Some(due) = self.due(dispatch, row, now) {
                 drives.push(due);
             }
         }
@@ -1205,11 +1210,15 @@ impl Ticks {
 
 impl Ticks {
     /// The run of `row`, which holds the slot, with its issue as the log
-    /// names it, where its backoff lets it be driven now (8.6): its time
-    /// has come, and the engine was told so, or it has none. `None` where it
-    /// waits, which is logged once for each time that it waits for.
-    fn due(&mut self, dispatch: &Dispatch<'_, '_>, row: &RunRow) -> Option<(RunId, String)> {
-        let now = dispatch.timer.wall();
+    /// names it, where its backoff lets it be driven at `now` (8.6): its
+    /// time has come, and the engine was told so, or it has none. `None`
+    /// where it waits, which is logged once for each time that it waits for.
+    fn due(
+        &mut self,
+        dispatch: &Dispatch<'_, '_>,
+        row: &RunRow,
+        now: std::time::SystemTime,
+    ) -> Option<(RunId, String)> {
         (!self.backs_off(dispatch, row, now)).then(|| (row.id, dispatch.target(row)))
     }
 

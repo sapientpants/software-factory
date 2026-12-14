@@ -7695,19 +7695,35 @@ fn an_invalid_policy_at_the_head_pauses_its_repository_until_a_valid_one() {
             valid < at(&format!("{SCRATCH}#{waiting} is claimed as run ")),
             "{lines:#?}"
         );
-        let mut runs: Vec<(u64, Stage, String)> = world
+        // Issue numbers start at 1 in each repository: a run is known by
+        // its repository and its number.
+        let scratch = world.fake.repository_id(SCRATCH);
+        let second = world.fake.repository_id(SECOND);
+        let mut runs: Vec<(u64, u64, Stage, String)> = world
             .store()
             .active_runs()
             .unwrap()
             .iter()
-            .map(|row| (row.issue.number, row.stage, row.policy_sha.0.clone()))
+            .map(|row| {
+                (
+                    row.issue.repo.0,
+                    row.issue.number,
+                    row.stage,
+                    row.policy_sha.0.clone(),
+                )
+            })
             .collect();
         runs.sort_unstable();
-        let second_head = runs.iter().find(|run| run.0 == other).unwrap().2.clone();
+        let second_head = runs
+            .iter()
+            .find(|run| run.0 == second && run.1 == other)
+            .unwrap()
+            .3
+            .clone();
         let mut expected = vec![
-            (first, Stage::HumanReview, world.head.clone()),
-            (waiting, Stage::HumanReview, heads[2].clone()),
-            (other, Stage::HumanReview, second_head),
+            (scratch, first, Stage::HumanReview, world.head.clone()),
+            (scratch, waiting, Stage::HumanReview, heads[2].clone()),
+            (second, other, Stage::HumanReview, second_head),
         ];
         expected.sort_unstable();
         assert_eq!(runs, expected);

@@ -551,6 +551,24 @@ pub struct Exhausted {
     pub until: Option<SystemTime>,
 }
 
+tokio::task_local! {
+    /// The requests of one caller of [`counted`] that ended exhausted.
+    static CALLER: std::cell::Cell<Exhausted>;
+}
+
+/// Awaits `future` as one caller of every gateway, with the requests that
+/// it made which ended in a Transient failure or a rate limit after their
+/// last attempt counted apart from those of every other caller: what the
+/// daemon reads of one run while others go on beside it (8.6, 8.3).
+pub async fn counted<F: std::future::Future>(future: F) -> (F::Output, Exhausted) {
+    CALLER
+        .scope(std::cell::Cell::new(Exhausted::default()), async {
+            let output = future.await;
+            (output, CALLER.with(std::cell::Cell::get))
+        })
+        .await
+}
+
 impl fmt::Debug for Gateway {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -675,17 +693,25 @@ impl Gateway {
             self.timer.sleep(wait).await;
         }
         let (attempts, failure, last) = ended;
+        let until = match failure {
+            Failure::RateLimited { until } => Some(until),
+            Failure::Transient | Failure::Permanent => None,
+        };
         {
             let mut exhausted = self
                 .exhausted
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             exhausted.count += 1;
-            exhausted.until = match failure {
-                Failure::RateLimited { until } => Some(until),
-                Failure::Transient | Failure::Permanent => None,
-            };
+            exhausted.until = until;
         }
+        // The caller's own count, where it is counted apart.
+        let _ = CALLER.try_with(|caller| {
+            caller.set(Exhausted {
+                count: caller.get().count + 1,
+                until,
+            });
+        });
         Err(Error::Exhausted {
             method: request.method.clone(),
             path: request.path.clone(),

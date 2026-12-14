@@ -104,11 +104,12 @@ pub(super) fn fire(
     Ok(true)
 }
 
-/// What the gateway's count says of a drive that failed: `None` where no
-/// call of it ended in a Transient failure or a rate limit, and otherwise
-/// the end of the rate limit that the last one met, where it met one.
-pub(super) fn transient(before: Exhausted, after: Exhausted) -> Option<Option<SystemTime>> {
-    (after.count > before.count).then_some(after.until)
+/// What the gateway's count of the calls of a drive that failed says of it
+/// (`gateway::counted`): `None` where no call of it ended in a Transient
+/// failure or a rate limit, and otherwise the end of the rate limit that the
+/// last one met, where it met one.
+pub(super) fn transient(exhausted: Exhausted) -> Option<Option<SystemTime>> {
+    (exhausted.count > 0).then_some(exhausted.until)
 }
 
 /// Arms the backoff of the run `run`, whose drive met a Transient failure at

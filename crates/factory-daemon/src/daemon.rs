@@ -1,6 +1,7 @@
 //! `sf daemon` (CLI-3, 8.3, 8.4), as far as this build has made it: the
 //! start of 8.4, the reconcile of 7.7 on every tick, with the actions that
-//! ORCH-9 gives each row, and then the dispatch of one run at a time.
+//! ORCH-9 gives each row, and then the dispatch of the runs that hold a slot
+//! under the limits of 8.3, each driven beside the others.
 //!
 //! - **The start** (8.4, steps 1 and 2). Before anything else the value of
 //!   the subscription token is read, and a value that is too short ends the
@@ -55,46 +56,73 @@
 //!   stage `claim` is not read, but by the recovery: the dispatch completes
 //!   its claim.
 //! - **The dispatch** (8.3, its last steps, 5.3, 7.3). After the reconcile,
-//!   once the recovery is done for every run, where a non-terminal run of
-//!   the store holds a slot (7.3), that run is
-//!   driven, and no issue is claimed: the limits above one run are M2's (8.3, 22).
-//!   A run that ORCH-10 returned to `implement` or that ORCH-11 stopped
-//!   keeps its slot and is not driven: it stays there, and is logged once,
-//!   until a person takes it on with `sf run`. A run that the reconcile
-//!   found on hold or in `needs-human` releases its slot (7.3). Where no
-//!   run holds a slot, the issues of the intake that the dispatch may claim,
-//!   open and carrying `state:ready`, are sorted as 5.3 orders dispatch and
-//!   claimed as 8.2 says, in that order, until one claim is complete. An
-//!   issue that step 1 of the claim refuses leaves no run row and nothing on
-//!   GitHub, and the next issue is tried in the same tick; the refusal is
+//!   once the recovery is done for every run, the daemon keeps which runs
+//!   hold a slot. A run holds one from its claim while its stage has it hold
+//!   one (7.3), and releases it at a stage that holds none, as
+//!   `human_review`, and where the reconcile found it on hold or in
+//!   `needs-human`, once its drive, if one is in flight, has landed. A run
+//!   whose stage holds a slot and that has none, one
+//!   whose hold was lifted or that the store held at the start, takes one
+//!   where the limits leave room, in the order of the claims, and otherwise
+//!   waits at its stage, which is logged once. No more runs hold a slot than
+//!   `[limits.slots] global`, and in a repository no more than the lower of
+//!   `per_repository` and the `[limits] slots` of its policy (16.4, 16.2,
+//!   CFG-1), as the last claim in it read the policy, or as the daemon read
+//!   it at the default-branch head where no claim has yet. Each run that
+//!   holds a slot is driven where no drive of it is in flight. A run that
+//!   ORCH-10 returned to `implement` or that ORCH-11 stopped keeps its slot
+//!   and is not driven: it stays there, and is logged once, until a person
+//!   takes it on with `sf run`. While the limits leave room, the issues of
+//!   the intake that the dispatch may claim, open and carrying
+//!   `state:ready`, are sorted as 5.3 orders dispatch and claimed as 8.2
+//!   says, in that order, each run that a claim makes holding a slot; an
+//!   issue of a repository at its limit is passed over for the next. An
+//!   issue that step 1 of the claim refuses leaves no run row and nothing
+//!   on GitHub, and the next issue is tried in the same tick; the refusal is
 //!   logged, once for as long as it reads the same. An issue whose claim
 //!   ended either way is not claimed again until the poll lists it again or
-//!   a resync finds it. A claim that fails ends the dispatch of the tick,
-//!   and the next tick tries it again.
-//! - **The drive.** The run is driven by the driver of `sf run` as 8.8 has
-//!   it, a stage that leaves the run at the next followed by it in the same
-//!   tick, as far as `human_review`, a return or a stop, each logged as
-//!   `sf run` reports it. The advisory database is fetched first (VAL-1a).
-//!   The `ci` wait is made in the tick, as `sf run` makes it (ORCH-12), and
-//!   no other run is read until it ends. It ends at the deadline on the row,
-//!   which its first poll arms (8.2, ORCH-3): a daemon that starts during
-//!   the wait does not wait once more, as `sf run` does. A drive that fails
-//!   leaves the run at its stage, which the next tick starts over (ORCH-8).
+//!   a resync finds it. A claim that fails ends the claims of the tick, and
+//!   the next tick tries again.
+//! - **The drives** (ORCH-2, INV-6). Each run is driven by the driver of
+//!   `sf run` as 8.8 has it, a stage that leaves the run at the next
+//!   followed by it in the same drive, as far as `human_review`, a return or
+//!   a stop, each logged as `sf run` reports it. The advisory database is
+//!   fetched first, by one drive at a time (VAL-1a). The drives of different
+//!   runs go on beside each other and beside the ticks, in the one task of
+//!   the daemon, as its module `flights` says: the daemon spawns none, and a
+//!   run has one drive at a time, so one stage execution at a time. A tick
+//!   reads no run whose drive is in flight, and a read that was due for it
+//!   is made on the first tick after the drive lands. The `ci` wait is made
+//!   in the drive, as `sf run` makes it (ORCH-12). It ends at the deadline
+//!   on the row, which its first poll arms (8.2, ORCH-3): a daemon that
+//!   starts during the wait does not wait once more, as `sf run` does. A
+//!   drive that fails leaves the run at its stage, which the next tick
+//!   starts over (ORCH-8).
+//! - **A panic** (ORCH-5, 19.3). A panic in the step of a run, in its drive,
+//!   in its read or in the completion of its claim, ends that step alone and
+//!   is logged: every other run goes on, and the daemon reads and drives the
+//!   run no more, which keeps its stage and releases its slot, as a run in
+//!   `needs-human` does (7.3), until the next start recovers it (8.4). A
+//!   panic in a claim leaves the issue unclaimed until it changes. The
+//!   escalation of such a run (ORCH-5) is not built yet.
 //! - **The backoff** (8.6). A drive that a Transient failure ended, after
 //!   the gateway's own attempts (GH-14), arms the backoff of the run, as its
-//!   module `backoff` says: the run is not driven again before its time,
+//!   module `backoff` says. The failures are those of the run's own calls,
+//!   which the gateway counts apart for each drive and each read, so that a
+//!   run beside it arms none (`gateway::counted`). The run is not driven again before its time,
 //!   with no round and no failure counted, and holds its slot meanwhile. At
 //!   its start the daemon logs each deadline that the store holds, a
 //!   backoff and the end of a `ci` wait, which it arms again from there.
 //! - **The shutdown** (19.3). SIGINT and SIGTERM cancel
 //!   [`Inputs::shutdown`]. No activity is live during the reconcile or the
 //!   claim, so either is dropped as a kill would end it, and the next start
-//!   reads again (ORCH-7). A live activity is stopped by the stop sequence
-//!   (AG-12) and recorded as ended, as in `sf run`, and the run keeps its
-//!   stage. The store, and with it the lock, is released before [`daemon`]
+//!   reads again (ORCH-7). No drive is dropped: each live activity is
+//!   stopped by the stop sequence (AG-12) and recorded as ended, as in
+//!   `sf run`, and each run keeps its stage. The store, and with it the lock, is released before [`daemon`]
 //!   returns.
 
 mod backoff;
+mod flights;
 mod intake;
 
 use std::collections::{HashMap, HashSet};
@@ -105,14 +133,16 @@ use std::time::Duration;
 use factory_agent::session::Token;
 use factory_core::config::OperatorConfig;
 use factory_core::ecosystem::HostTriple;
-use factory_core::engine::{Clock, IdGen, Rest, RunId, Stage};
+use factory_core::engine::{Clock, IdGen, RepoId, Rest, RunId, Stage};
 use factory_core::literal_scan::Scan;
-use factory_github::app::App;
+use factory_github::app::{App, Repository};
+use factory_github::gateway::counted;
 use factory_github::timer::{SystemTimer, Timer};
 use factory_sandbox::{Level, Sandbox};
 use factory_store::{RunRow, SqliteStore, Store as _};
 use tokio_util::sync::CancellationToken;
 
+use self::flights::{Flights, Landed};
 use crate::advisory;
 use crate::run::driver::{Advanced, Driver, Going, Parts};
 use crate::run::implement::{self, Agent, Sessions};
@@ -295,6 +325,7 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         clock,
         timer: timer.as_ref(),
         log,
+        advisory: tokio::sync::Mutex::new(()),
     };
     let mut ticks = Ticks::new(config);
     // 8.4, step 3: every run that the store holds now, before anything is
@@ -310,41 +341,60 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         }
         Err(error) => return Ended::Refused(error.to_string()),
     }
-    loop {
-        tokio::select! {
-            biased;
-            () = shutdown.cancelled() => break,
-            () = ticks.tick(&dispatch, timer.wall()) => {}
+    // ORCH-2: the drives of the runs go on beside each other in this task,
+    // through the ticks and the waits between them.
+    let mut flights = Flights::default();
+    'ticks: loop {
+        let flying = flights.runs();
+        let mut landed = Vec::new();
+        let started = {
+            let tick = async {
+                ticks.tick(&dispatch, timer.wall(), &flying).await;
+                // No activity is live during the claim, so a shutdown
+                // drops it.
+                if sessions.is_some() {
+                    ticks.dispatch(&dispatch, &mut *ids, &flying).await
+                } else {
+                    Vec::new()
+                }
+            };
+            // On the heap: the claim and the reads make a large future.
+            let mut tick = Box::pin(tick);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break 'ticks,
+                    started = &mut tick => break started,
+                    flight = flights.next() => landed.push(flight),
+                }
+            }
+        };
+        for flight in landed {
+            ticks.landed(&dispatch, flight);
         }
         if let Some(sessions) = &sessions {
-            // No activity is live during the claim, so a shutdown drops it.
-            let next = tokio::select! {
-                biased;
-                () = shutdown.cancelled() => break,
-                next = ticks.next(&dispatch, &mut *ids) => next,
-            };
-            // A live activity is stopped by the stop sequence: the drive is
-            // not dropped, and ends where the shutdown cut it off.
-            if let Some((run, target)) = next
-                && dispatch
-                    .drive(
-                        run,
-                        &target,
-                        sessions,
-                        (data_dir, timer.as_ref()),
-                        &shutdown,
-                    )
-                    .await
-            {
-                break;
+            for (run, target) in started {
+                let drive = dispatch.drive(run, target.clone(), sessions, data_dir, &shutdown);
+                flights.launch(run, target, drive);
             }
         }
-        tokio::select! {
-            biased;
-            () = shutdown.cancelled() => break,
-            () = tokio::time::sleep(interval) => {}
+        let mut wait = std::pin::pin!(tokio::time::sleep(interval));
+        loop {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break 'ticks,
+                () = &mut wait => break,
+                flight = flights.next() => ticks.landed(&dispatch, flight),
+            }
         }
     }
+    // 19.3: a live activity is stopped by the stop sequence: no drive is
+    // dropped, and each ends where the shutdown cut it off.
+    while !flights.is_empty() {
+        let flight = flights.next().await;
+        ticks.landed(&dispatch, flight);
+    }
+    drop(flights);
     drop(driver);
     drop(store);
     log("sf daemon: shut down on a signal, and the store lock is released (19.3)");
@@ -361,7 +411,8 @@ fn reaped_line(reaped: &reap::Reaped) -> String {
 struct Ticks {
     /// What the poll and the resync keep of each repository.
     intake: intake::Intake,
-    /// The runs whose last read failed, which the next tick reads again.
+    /// The runs whose last read failed, or which were in flight when a read
+    /// was due, which the next tick reads again.
     unread: HashSet<RunId>,
     /// The stop that the last read of each run came to, which its status
     /// comment and the log hold already.
@@ -385,6 +436,20 @@ struct Ticks {
     /// The end of the backoff that each run was logged as waiting for
     /// (8.6).
     backing: HashMap<RunId, factory_core::engine::Timestamp>,
+    /// The runs that hold a slot (7.3), each with its repository.
+    slots: HashMap<RunId, RepoId>,
+    /// The runs that wait in their stage for a slot, which were logged as
+    /// waiting (7.3).
+    queued: HashSet<RunId>,
+    /// The runs whose step panicked, which this daemon reads and drives no
+    /// more (ORCH-5).
+    panicked: HashSet<RunId>,
+    /// The id of each repository that a claim was tried in, by its name.
+    repositories: HashMap<String, RepoId>,
+    /// The limit of the slots of each repository that its policy gives
+    /// (8.3, CFG-1), as the last read of it found it, `None` where the
+    /// policy names none.
+    policies: HashMap<RepoId, Option<u64>>,
 }
 
 impl Ticks {
@@ -401,6 +466,11 @@ impl Ticks {
             dispatches: false,
             waiting: false,
             backing: HashMap::new(),
+            slots: HashMap::new(),
+            queued: HashSet::new(),
+            panicked: HashSet::new(),
+            repositories: HashMap::new(),
+            policies: HashMap::new(),
         }
     }
 
@@ -416,8 +486,15 @@ impl Ticks {
 
     /// One tick at `now`, by the daemon's clock: the intake, and the read
     /// of ORCH-9 for each non-terminal run of the store that it calls for,
-    /// with its answer.
-    async fn tick(&mut self, dispatch: &Dispatch<'_, '_>, now: std::time::SystemTime) {
+    /// with its answer. A run in `flying`, whose drive is in flight, is not
+    /// read: a read that is due for it is made on the first tick after its
+    /// drive lands.
+    async fn tick(
+        &mut self,
+        dispatch: &Dispatch<'_, '_>,
+        now: std::time::SystemTime,
+        flying: &HashSet<RunId>,
+    ) {
         let (driver, log) = (dispatch.driver, dispatch.log);
         // The store first: a poll whose changes no run could be read for
         // would move the watermark past them.
@@ -438,12 +515,28 @@ impl Ticks {
         self.left.retain(active);
         self.unread.retain(active);
         self.unrecovered.retain(active);
+        self.panicked.retain(active);
         for row in runs {
             let run = row.id;
             let issue = format!(
                 "issue #{} of repository {}",
                 row.issue.number, row.issue.repo.0
             );
+            // ORCH-5: a run whose step panicked is left as it is.
+            if self.panicked.contains(&run) {
+                continue;
+            }
+            // GH-18: what changed, and the pull request of a run.
+            let due = || {
+                polled.resynced || polled.changed.contains(&row.issue) || row.pull_request.is_some()
+            };
+            // INV-6: its drive reads it, and the tick after it lands.
+            if flying.contains(&run) {
+                if due() {
+                    self.unread.insert(run);
+                }
+                continue;
+            }
             let recovering = self.unrecovered.contains(&run);
             // 8.6: a run in its backoff makes no call, its read and the
             // delivery of its writes among them.
@@ -470,17 +563,19 @@ impl Ticks {
                 }
                 continue;
             }
-            // GH-18: what changed, and the pull request of a run.
-            let read = recovering
-                || polled.resynced
-                || polled.changed.contains(&row.issue)
-                || row.pull_request.is_some()
-                || self.unread.contains(&run);
+            let read = recovering || due() || self.unread.contains(&run);
             if !read {
                 continue;
             }
-            let exhausted = dispatch.app.exhausted();
-            let settled = driver.settle(run, self.reported.get(&run)).await;
+            let reported = self.reported.get(&run);
+            let caught = flights::caught(counted(driver.settle(run, reported))).await;
+            let (settled, exhausted) = match caught {
+                Ok(settled) => settled,
+                Err(panic) => {
+                    self.panicked(dispatch, run, &dispatch.target(&row), &panic);
+                    continue;
+                }
+            };
             if settled.is_err() {
                 self.unread.insert(run);
             } else {
@@ -519,7 +614,7 @@ impl Ticks {
                 }
                 // 8.6: the read, or the delivery before it, met a Transient
                 // failure, and the run backs off before it is read again.
-                Err(error) => match backoff::transient(exhausted, dispatch.app.exhausted()) {
+                Err(error) => match backoff::transient(exhausted) {
                     Some(limit) => dispatch.back_off(run, &target, limit, &error),
                     None => log(&format!(
                         "sf daemon: run {} of {target} keeps the stage `{}`, and nothing is \
@@ -530,6 +625,36 @@ impl Ticks {
                 },
             }
         }
+    }
+
+    /// Takes in what the drive of the run `run`, of the issue `target`,
+    /// came to: where it panicked, the run is driven no more (ORCH-5).
+    fn landed(
+        &mut self,
+        dispatch: &Dispatch<'_, '_>,
+        (run, target, landed): (RunId, String, Landed),
+    ) {
+        if let Err(panic) = landed {
+            self.panicked(dispatch, run, &target, &panic);
+        }
+    }
+
+    /// Takes the run `run`, of the issue `target`, whose step panicked with
+    /// `panic`, as one that this daemon reads and drives no more, and logs
+    /// it (ORCH-5, 19.3).
+    fn panicked(&mut self, dispatch: &Dispatch<'_, '_>, run: RunId, target: &str, panic: &str) {
+        self.panicked.insert(run);
+        // 8.4: the recovery waits for it no more, and 7.3: it releases its
+        // slot, as a run in `needs-human` does.
+        self.unrecovered.remove(&run);
+        self.slots.remove(&run);
+        (dispatch.log)(&format!(
+            "sf daemon: the step of run {} of {target} panicked: {panic}. Every other run goes \
+             on; this daemon reads and drives the run no more, and it keeps its stage and \
+             releases its slot until the next start of the daemon recovers it (ORCH-5, 19.3, \
+             7.3, 8.4)",
+            run_id_text(run),
+        ));
     }
 }
 
@@ -548,7 +673,7 @@ impl Ticks {
     /// started, as `sf run` completes it (8.2, ORCH-8), and logs where it
     /// came to.
     async fn complete(
-        &self,
+        &mut self,
         dispatch: &Dispatch<'_, '_>,
         row: &RunRow,
         issue: &str,
@@ -557,7 +682,14 @@ impl Ticks {
         let log = dispatch.log;
         let run = row.id;
         let mut going = Going::on_deadlines(now);
-        match dispatch.driver.advance(run, &mut going).await {
+        let advanced = match flights::caught(dispatch.driver.advance(run, &mut going)).await {
+            Ok(advanced) => advanced,
+            Err(panic) => {
+                self.panicked(dispatch, run, &dispatch.target(row), &panic);
+                return Completed::Failed;
+            }
+        };
+        match advanced {
             Ok(Advanced::Rests(outcome)) => {
                 let target = dispatch.target(row);
                 if let Outcome::Claimed { stage, branch, .. } = outcome.as_ref() {
@@ -629,6 +761,9 @@ struct Dispatch<'a, 'b> {
     /// The clocks of the deadlines on the rows (ORCH-3), the gateway's.
     timer: &'b dyn Timer,
     log: &'b dyn Fn(&str),
+    /// Held by the fetch of the advisory database, of which the data
+    /// directory holds one clone for every run (VAL-1a, 9.1).
+    advisory: tokio::sync::Mutex<()>,
 }
 
 /// Whether the run `run` released its slot although its stage holds one:
@@ -652,15 +787,20 @@ fn parked(row: &RunRow, reported: &HashMap<RunId, Outcome>) -> bool {
 }
 
 impl Ticks {
-    /// The dispatch of one tick, after its reconcile (8.3): the run that
-    /// holds a slot, where it is to be driven, or else the run that the
-    /// first issue of the dispatch order that is claimed makes, with the
-    /// issue as its log names it. `None` where nothing is to be driven.
-    async fn next(
+    /// The dispatch of one tick, after its reconcile (8.3, 7.3): the runs
+    /// to be driven, each with its issue as the log names it. Each run that
+    /// its stage has hold a slot, and that has none, takes one where the
+    /// limits leave room, in the order of the claims, and waits in its stage
+    /// otherwise. Each run that holds a slot is then driven, but a run in
+    /// `flying`, whose drive is in flight. While the limits leave room, the
+    /// issues of the intake are then claimed in the dispatch order of 5.3,
+    /// each run that a claim makes holding a slot.
+    async fn dispatch(
         &mut self,
         dispatch: &Dispatch<'_, '_>,
         ids: &mut dyn IdGen,
-    ) -> Option<(RunId, String)> {
+        flying: &HashSet<RunId>,
+    ) -> Vec<(RunId, String)> {
         let log = dispatch.log;
         // 8.4: nothing is dispatched before step 3 is done for every run.
         if !self.unrecovered.is_empty() {
@@ -673,7 +813,7 @@ impl Ticks {
                     self.unrecovered.len(),
                 ));
             }
-            return None;
+            return Vec::new();
         }
         let runs = match dispatch.store.active_runs() {
             Ok(runs) => runs,
@@ -682,51 +822,158 @@ impl Ticks {
                     "sf daemon: the store cannot be read, so nothing is dispatched on this \
                      tick: {error}"
                 ));
-                return None;
+                return Vec::new();
             }
         };
-        self.parked
-            .retain(|run| runs.iter().any(|row| row.id == *run));
-        self.backing
-            .retain(|run, _| runs.iter().any(|row| row.id == *run));
-        // 7.3: one run at a time.
-        let holding: Vec<&RunRow> = runs
+        let active = |run: &RunId| runs.iter().any(|row| row.id == *run);
+        self.parked.retain(active);
+        self.queued.retain(active);
+        self.backing.retain(|run, _| active(run));
+        // 7.3: the stage of a run says whether it holds a slot, and a run on
+        // hold or in `needs-human` releases its own.
+        let wants = |row: &RunRow| {
+            row.stage.holds_slot()
+                && !released(row.id, &self.reported)
+                && !self.panicked.contains(&row.id)
+        };
+        // A run whose drive is in flight keeps its slot until the drive
+        // lands, whatever stage its row has come to meanwhile.
+        let kept: HashSet<RunId> = runs
             .iter()
-            .filter(|row| row.stage.holds_slot() && !released(row.id, &self.reported))
+            .filter(|row| wants(row))
+            .map(|row| row.id)
+            .chain(flying.iter().copied())
             .collect();
-        if let Some(row) = holding.iter().find(|row| !parked(row, &self.reported)) {
-            return self.due(dispatch, row);
-        }
-        for row in &holding {
-            if self.parked.insert(row.id) {
-                log(&format!(
-                    "sf daemon: run {} of {} stays at the stage `{}`, where ORCH-10 or ORCH-11 \
-                     left it, until a person takes it on, and holds its slot, so no issue is \
-                     claimed (7.3)",
-                    run_id_text(row.id),
-                    dispatch.target(row),
-                    row.stage.name(),
-                ));
+        self.slots.retain(|run, _| kept.contains(run));
+        let mut waiting: Vec<&RunRow> = runs
+            .iter()
+            .filter(|row| wants(row) && !self.slots.contains_key(&row.id))
+            .collect();
+        waiting.sort_by_key(|row| (row.claimed_at, row.id));
+        for row in waiting {
+            let repo = row.issue.repo;
+            let repository = dispatch.driver.known(repo);
+            match self.room(dispatch, repo, repository.as_ref()).await {
+                Ok(()) => {
+                    self.slots.insert(row.id, repo);
+                    if self.queued.remove(&row.id) {
+                        log(&format!(
+                            "sf daemon: run {} of {} takes a slot again, at the stage `{}` \
+                             (7.3)",
+                            run_id_text(row.id),
+                            dispatch.target(row),
+                            row.stage.name(),
+                        ));
+                    }
+                }
+                Err(full) => {
+                    if self.queued.insert(row.id) {
+                        log(&format!(
+                            "sf daemon: run {} of {} waits at the stage `{}` for a slot: {full} \
+                             (7.3, 8.3)",
+                            run_id_text(row.id),
+                            dispatch.target(row),
+                            row.stage.name(),
+                        ));
+                    }
+                }
             }
         }
-        if !holding.is_empty() {
-            return None;
+        let mut drives = Vec::new();
+        for row in &runs {
+            if !self.slots.contains_key(&row.id) || flying.contains(&row.id) {
+                continue;
+            }
+            if parked(row, &self.reported) {
+                if self.parked.insert(row.id) {
+                    log(&format!(
+                        "sf daemon: run {} of {} stays at the stage `{}`, where ORCH-10 or \
+                         ORCH-11 left it, until a person takes it on, and holds its slot (7.3)",
+                        run_id_text(row.id),
+                        dispatch.target(row),
+                        row.stage.name(),
+                    ));
+                }
+                continue;
+            }
+            if let Some(due) = self.due(dispatch, row) {
+                drives.push(due);
+            }
         }
+        // 7.3: a run that waits for a slot has taken one before an issue
+        // does, where the limits leave room for it.
+        self.claim(dispatch, ids, &mut drives).await;
+        drives
+    }
+
+    /// Claims the issues of the intake in the dispatch order of 5.3, as 8.2
+    /// says, while the limits leave room (8.3), and puts each run that a
+    /// claim makes into `drives`. A claim that fails ends the claims of the
+    /// tick, and the next tick tries again.
+    async fn claim(
+        &mut self,
+        dispatch: &Dispatch<'_, '_>,
+        ids: &mut dyn IdGen,
+        drives: &mut Vec<(RunId, String)>,
+    ) {
+        let log = dispatch.log;
         for target in self.intake.ready() {
             let issue = target.to_string();
+            // 8.3: the limit of the repository, before its issue is read.
+            let name = target.repository.to_string();
+            let repo = match self.repositories.get(&name) {
+                Some(repo) => *repo,
+                None => match dispatch.driver.repository_id(&target.repository).await {
+                    Ok(repo) => *self.repositories.entry(name).or_insert(repo),
+                    Err(error) => {
+                        log(&format!(
+                            "sf daemon: the claim of {issue} failed, and the next tick tries \
+                             again: {} cannot be read: {error}",
+                            target.repository,
+                        ));
+                        return;
+                    }
+                },
+            };
+            // A repository at its limit: the next issue may be of another.
+            if self
+                .room(dispatch, repo, Some(&target.repository))
+                .await
+                .is_err()
+            {
+                continue;
+            }
             let key = (target.repository.to_string(), target.number);
             let mut others = Vec::new();
             let mut existed = false;
-            let claimed = run::claim(
+            let mut policy = None;
+            let claimed = flights::caught(run::claim(
                 dispatch.driver,
                 dispatch.app,
                 dispatch.store,
                 dispatch.config,
                 &target,
                 (dispatch.triple, dispatch.clock, &mut *ids),
-                (&mut others, &mut existed),
-            )
+                (&mut others, &mut existed, &mut policy),
+            ))
             .await;
+            // 8.3: the policy that this claim read holds from the next.
+            if let Some(policy) = policy {
+                self.policies.insert(repo, policy);
+            }
+            let claimed = match claimed {
+                Ok(claimed) => claimed,
+                Err(panic) => {
+                    // ORCH-5: not claimed again until the issue changes.
+                    self.intake.take(&target);
+                    log(&format!(
+                        "sf daemon: the claim of {issue} panicked: {panic}. Every other run \
+                         goes on, and the issue is not claimed again until it changes (ORCH-5, \
+                         19.3)"
+                    ));
+                    continue;
+                }
+            };
             if claimed.is_ok() {
                 self.intake.take(&target);
             }
@@ -745,24 +992,73 @@ impl Ticks {
                 Ok(Outcome::Exists { .. }) => {}
                 Ok(Outcome::Claimed { run, stage, branch }) => {
                     self.refused.remove(&key);
+                    self.slots.insert(run, repo);
                     log(&claimed_line(&issue, run, stage, &branch));
-                    return Some((run, issue));
+                    drives.push((run, issue));
                 }
-                // A write of the claim stopped the run (ORCH-11).
+                // A write of the claim stopped the run (ORCH-11), which
+                // takes its slot on the next tick.
                 Ok(outcome) => {
                     log(&outcome_line(&issue, &outcome));
-                    return None;
+                    return;
                 }
                 Err(error) => {
                     log(&format!(
                         "sf daemon: the claim of {issue} failed, and the next tick tries again: \
                          {error}"
                     ));
-                    return None;
+                    return;
                 }
             }
         }
-        None
+    }
+
+    /// Whether the limits of 8.3 leave room for one more run that holds a
+    /// slot in the repository `repo`, which is `repository` where the driver
+    /// knows it: `Err` with what is full where they do not. The limit of
+    /// the repository is the lower of the operator's and its policy's
+    /// (CFG-1), and the policy is read where the daemon has read none of it
+    /// yet; where that read fails, the operator's holds.
+    async fn room(
+        &mut self,
+        dispatch: &Dispatch<'_, '_>,
+        repo: RepoId,
+        repository: Option<&Repository>,
+    ) -> Result<(), String> {
+        let slots = &dispatch.config.limits.slots;
+        let global = slots.global.get();
+        let holding = self.slots.len() as u64;
+        if holding >= global {
+            return Err(format!(
+                "{holding} run(s) hold a slot, and the global limit is {global}"
+            ));
+        }
+        let policy = match self.policies.get(&repo) {
+            Some(policy) => *policy,
+            None => match repository {
+                Some(repository) => match dispatch.driver.policy_slots(repository).await {
+                    Ok(policy) => *self.policies.entry(repo).or_insert(policy),
+                    Err(error) => {
+                        (dispatch.log)(&format!(
+                            "sf daemon: the policy of {repository} cannot be read for the limit \
+                             of its slots, so the operator's holds on this tick: {error}"
+                        ));
+                        None
+                    }
+                },
+                None => None,
+            },
+        };
+        let limit = policy.map_or(slots.per_repository.get(), |policy| {
+            policy.min(slots.per_repository.get())
+        });
+        let in_repository = self.slots.values().filter(|held| **held == repo).count() as u64;
+        if in_repository >= limit {
+            return Err(format!(
+                "{in_repository} run(s) of its repository hold a slot, and its limit is {limit}"
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -837,52 +1133,56 @@ impl Dispatch<'_, '_> {
         )
     }
 
-    /// Drives the run `run` of the issue `target` as far as it goes in one
-    /// tick, after the fetch of the advisory database into `data_dir`
-    /// (VAL-1a), and logs where it came to. Whether a shutdown cut it off.
+    /// Drives the run `run` of the issue `target` as far as it goes, after
+    /// the fetch of the advisory database into `data_dir` (VAL-1a), and logs
+    /// where it came to. It goes on beside the drives of other runs, and a
+    /// Transient failure of its own calls alone arms its backoff (8.6).
     async fn drive(
         &self,
         run: RunId,
-        target: &str,
+        target: String,
         sessions: &Sessions<'_>,
-        (data_dir, timer): (&std::path::Path, &dyn Timer),
+        data_dir: &std::path::Path,
         shutdown: &CancellationToken,
-    ) -> bool {
+    ) {
         let log = self.log;
-        match run::fetch_advisory(sessions, data_dir, timer.wall(), shutdown).await {
-            advisory::Fetched::Interrupted => return true,
+        let fetched = {
+            // VAL-1a: one clone, fetched by one run at a time.
+            let _fetching = self.advisory.lock().await;
+            run::fetch_advisory(sessions, data_dir, self.timer.wall(), shutdown).await
+        };
+        match fetched {
+            advisory::Fetched::Interrupted => return,
             advisory::Fetched::Failed(failure) => {
                 log(&daemon_text(&failure.text()));
             }
             advisory::Fetched::Recent | advisory::Fetched::Updated => {}
         }
-        let mut going = Going::on_deadlines(timer.wall());
-        let exhausted = self.app.exhausted();
-        let mut went = run::go_on(self.driver, run, &mut going).await;
-        // 8.2: a claim that the drive completed goes on at `implement`.
-        if let Ok(Outcome::Claimed { stage, branch, .. }) = &went {
-            log(&claimed_line(target, run, *stage, branch));
-            if shutdown.is_cancelled() {
-                return true;
-            }
-            went = run::go_on(self.driver, run, &mut going).await;
-        }
-        match went {
-            Ok(outcome) => {
-                log(&outcome_line(target, &outcome));
-                matches!(outcome, Outcome::Interrupted { .. })
-            }
-            Err(error) => {
-                match backoff::transient(exhausted, self.app.exhausted()) {
-                    Some(limit) => self.back_off(run, target, limit, &error),
-                    None => log(&format!(
-                        "sf daemon: run {} of {target} keeps its stage, which the next tick \
-                         starts over (ORCH-8): {error}",
-                        run_id_text(run),
-                    )),
+        let (went, exhausted) = counted(async {
+            let mut going = Going::on_deadlines(self.timer.wall());
+            let mut went = run::go_on(self.driver, run, &mut going).await;
+            // 8.2: a claim that the drive completed goes on at `implement`.
+            if let Ok(Outcome::Claimed { stage, branch, .. }) = &went {
+                log(&claimed_line(&target, run, *stage, branch));
+                if shutdown.is_cancelled() {
+                    return None;
                 }
-                shutdown.is_cancelled()
+                went = run::go_on(self.driver, run, &mut going).await;
             }
+            Some(went)
+        })
+        .await;
+        match went {
+            None => {}
+            Some(Ok(outcome)) => log(&outcome_line(&target, &outcome)),
+            Some(Err(error)) => match backoff::transient(exhausted) {
+                Some(limit) => self.back_off(run, &target, limit, &error),
+                None => log(&format!(
+                    "sf daemon: run {} of {target} keeps its stage, which the next tick starts \
+                     over (ORCH-8): {error}",
+                    run_id_text(run),
+                )),
+            },
         }
     }
 

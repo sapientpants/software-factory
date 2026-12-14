@@ -186,6 +186,25 @@ impl<'a> Driver<'a> {
         }
     }
 
+    /// The limit of the slots of `repository` that the policy at the head of
+    /// its default branch gives (8.3, CFG-1), `None` where it names none. A
+    /// policy that is missing or invalid gives none: the claim refuses each
+    /// issue of the repository on it (8.2).
+    ///
+    /// # Errors
+    ///
+    /// Where GitHub cannot be read.
+    pub(crate) async fn policy_slots(&self, repository: &Repository) -> Result<Option<u64>, Error> {
+        let app = self.parts.app;
+        let head = app.default_head(repository).await?;
+        let at = app.policy_at(repository, &head).await?;
+        Ok(at
+            .read
+            .ok()
+            .and_then(|governing| governing.policy.limits.slots)
+            .map(config::Limit::get))
+    }
+
     /// The id of `repository` on GitHub, which the driver then knows a run
     /// of it by.
     ///

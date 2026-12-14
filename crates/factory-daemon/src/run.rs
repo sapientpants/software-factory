@@ -131,7 +131,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use factory_agent::session::Token;
 use factory_core::base_tree::{self, Fault};
 use factory_core::ci::CheckState;
-use factory_core::config::{Limit, OperatorConfig, RequiredCheck};
+use factory_core::config::{OperatorConfig, RequiredCheck};
 use factory_core::ecosystem::HostTriple;
 use factory_core::enforcement::Detection;
 use factory_core::engine::{
@@ -142,7 +142,7 @@ use factory_core::integrity::Listing;
 use factory_core::issue::{ClaimRule, IdFault, Reason, claim_rules};
 use factory_core::labels::{self, IN_PROGRESS, Missing as MissingLabel};
 use factory_core::literal_scan::Scan;
-use factory_core::policy::{EcosystemName, SessionStage};
+use factory_core::policy::{self, EcosystemName, SessionStage};
 use factory_core::readiness::{
     Account, Authority, Classes, Place, Refusal, Risk, Tier, accounts, approval, classes,
 };
@@ -2717,8 +2717,9 @@ pub fn app(
 /// The run of the issue as the store holds it, or the claim. The other
 /// non-terminal runs go into `others` as soon as they are known, so that a
 /// later failure is reported with them, `existed` says whether the store
-/// held a run of the issue, and `slots` takes the limit of the slots of the
-/// repository that its policy gives, where the claim read the policy (8.3).
+/// held a run of the issue, and `limits` takes the `[limits]` of the
+/// repository's policy, where the claim read a valid one, for the limits of
+/// 8.3 that it lowers (CFG-1).
 pub(crate) async fn claim(
     driver: &Driver<'_>,
     app: &App,
@@ -2726,7 +2727,7 @@ pub(crate) async fn claim(
     config: &OperatorConfig,
     target: &Target,
     (triple, clock, ids): (Option<HostTriple>, &dyn Clock, &mut dyn IdGen),
-    (others, existed, slots): (&mut Vec<OtherRun>, &mut bool, &mut Option<Option<u64>>),
+    (others, existed, limits): (&mut Vec<OtherRun>, &mut bool, &mut Option<policy::Limits>),
 ) -> Result<Outcome, String> {
     // ORCH-12: from the store alone, so that they are named whatever GitHub
     // answers. The run of the issue is taken out once its key is known.
@@ -2777,9 +2778,9 @@ pub(crate) async fn claim(
             stage: row.stage,
         });
     }
-    // 8.3: `slots` takes the limit of the repository's slots that its
-    // policy gives, where this claim reads it.
-    let read = match read(app, config, target, triple, slots).await? {
+    // 8.3: `limits` takes the limits that the repository's policy gives,
+    // where this claim reads it.
+    let read = match read(app, config, target, triple, limits).await? {
         Ok(read) => read,
         Err(ended) => return Ok(Outcome::Ended(ended)),
     };
@@ -3232,7 +3233,7 @@ async fn read(
     config: &OperatorConfig,
     target: &Target,
     triple: Option<HostTriple>,
-    slots: &mut Option<Option<u64>>,
+    limits: &mut Option<policy::Limits>,
 ) -> Result<Result<Claim, Ended>, String> {
     let repository = &target.repository;
     let number = target.number;
@@ -3301,7 +3302,7 @@ async fn read(
             }));
         }
     };
-    *slots = Some(governing.policy.limits.slots.map(Limit::get));
+    *limits = Some(governing.policy.limits.clone());
     let missing = held_to_the_host(config, &governing, triple);
     if !missing.is_empty() {
         return Ok(Err(Ended::Host {

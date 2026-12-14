@@ -244,8 +244,9 @@ pub struct Model {
 }
 
 /// `[limits]`: the round caps of 7.3, the size budget of 11.3 and the
-/// tool-call deadline of 8.2, whose numbers are the defaults, and the limit
-/// of the runs of the repository that hold a slot (8.3).
+/// tool-call deadline of 8.2, whose numbers are the defaults, and the limits
+/// of 8.3 on the runs of the repository that hold a slot and that await
+/// human review.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
@@ -265,6 +266,10 @@ pub struct Limits {
     /// lowers the operator's limit (CFG-1): the lower of the two holds, and
     /// the operator's where the policy names none.
     pub slots: Option<Limit>,
+    /// Runs of this repository that await human review (8.3), where the
+    /// policy lowers the operator's limit (CFG-1): the lower of the two
+    /// holds, and the operator's where the policy names none.
+    pub review_queue: Option<Limit>,
 }
 
 impl Default for Limits {
@@ -277,6 +282,7 @@ impl Default for Limits {
             max_changed_lines: Limit::new(600),
             tool_call_timeout_secs: Limit::new(1800),
             slots: None,
+            review_queue: None,
         }
     }
 }

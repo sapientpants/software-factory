@@ -76,7 +76,16 @@
 //!   the intake that the dispatch may claim, open and carrying
 //!   `state:ready`, are sorted as 5.3 orders dispatch and claimed as 8.2
 //!   says, in that order, each run that a claim makes holding a slot; an
-//!   issue of a repository at its limit is passed over for the next. Before
+//!   issue of a repository at its limit is passed over for the next. So is
+//!   an issue of a repository whose review queue is at its limit (rule 5 of
+//!   5.3, 8.3): as many of its runs await human review, as
+//!   [`Stage::awaits_human_review`] says, as the lower of
+//!   `[limits.review_queue] per_repository` and the policy's
+//!   `[limits] review_queue` allows. Such an issue is logged once for each
+//!   count that it reads, has nothing written to it, and stays among those
+//!   to claim, so that the first dispatch that finds the queue below its
+//!   limit, after a merge or a cancellation, claims it. A run claimed before
+//!   goes on, whatever the queue. Before
 //!   its claim the blockers of each issue are read, as GH-23 says (rule 3
 //!   of 5.3, P-52): an issue that one of them holds back is passed over as
 //!   a refused one is, and the next issue is tried. The close of its last blocker leaves its
@@ -136,10 +145,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use factory_agent::session::Token;
-use factory_core::config::OperatorConfig;
+use factory_core::config::{Limit, OperatorConfig};
 use factory_core::ecosystem::HostTriple;
 use factory_core::engine::{Clock, IdGen, RepoId, Rest, RunId, Stage};
 use factory_core::literal_scan::Scan;
+use factory_core::policy;
 use factory_github::app::{App, Repository};
 use factory_github::gateway::counted;
 use factory_github::timer::{SystemTimer, Timer};
@@ -428,9 +438,10 @@ struct Ticks {
     /// them, which were logged as not driven.
     parked: HashSet<RunId>,
     /// The line last logged of each issue that step 1 of the claim refused,
-    /// or that the dispatch passed over for its blockers (GH-23), by its
-    /// repository and number.
-    refused: HashMap<(String, u64), String>,
+    /// or that the dispatch passed over for its blockers (GH-23) or for the
+    /// review queue of its repository (rule 5 of 5.3), by its repository and
+    /// number.
+    passed: HashMap<(String, u64), String>,
     /// The runs that the store held at the start, for which step 3 of 8.4
     /// is not done yet: until none is left, nothing is dispatched.
     unrecovered: HashSet<RunId>,
@@ -452,10 +463,9 @@ struct Ticks {
     panicked: HashSet<RunId>,
     /// The id of each repository that a claim was tried in, by its name.
     repositories: HashMap<String, RepoId>,
-    /// The limit of the slots of each repository that its policy gives
-    /// (8.3, CFG-1), as the last read of it found it, `None` where the
-    /// policy names none.
-    policies: HashMap<RepoId, Option<u64>>,
+    /// The `[limits]` of the policy of each repository, for the limits of
+    /// 8.3 that it lowers (CFG-1), as the last read of it found them.
+    policies: HashMap<RepoId, policy::Limits>,
 }
 
 impl Ticks {
@@ -467,7 +477,7 @@ impl Ticks {
             reported: HashMap::new(),
             left: HashSet::new(),
             parked: HashSet::new(),
-            refused: HashMap::new(),
+            passed: HashMap::new(),
             unrecovered: HashSet::new(),
             dispatches: false,
             waiting: false,
@@ -906,21 +916,32 @@ impl Ticks {
                 drives.push(due);
             }
         }
+        // 8.3: the runs of each repository that await human review.
+        let mut queues: HashMap<RepoId, u64> = HashMap::new();
+        for row in &runs {
+            if row.stage.awaits_human_review(&row.rounds) {
+                *queues.entry(row.issue.repo).or_default() += 1;
+            }
+        }
         // 7.3: a run that waits for a slot has taken one before an issue
         // does, where the limits leave room for it.
-        self.claim(dispatch, ids, &mut drives).await;
+        self.claim(dispatch, ids, &mut drives, &queues).await;
         drives
     }
 
     /// Claims the issues of the intake in the dispatch order of 5.3, as 8.2
     /// says, while the limits leave room (8.3), and puts each run that a
-    /// claim makes into `drives`. A claim that fails ends the claims of the
+    /// claim makes into `drives`. `queues` holds the runs of each
+    /// repository that await human review, and an issue of a repository
+    /// whose queue is at its limit is passed over and kept for a later
+    /// dispatch (rule 5 of 5.3). A claim that fails ends the claims of the
     /// tick, and the next tick tries again.
     async fn claim(
         &mut self,
         dispatch: &Dispatch<'_, '_>,
         ids: &mut dyn IdGen,
         drives: &mut Vec<(RunId, String)>,
+        queues: &HashMap<RepoId, u64>,
     ) {
         let log = dispatch.log;
         for target in self.intake.ready() {
@@ -950,6 +971,20 @@ impl Ticks {
                 continue;
             }
             let key = (target.repository.to_string(), target.number);
+            // Rule 5 of 5.3: kept among the issues to claim, with nothing
+            // written, until the queue is below its limit.
+            let queued = queues.get(&repo).copied().unwrap_or_default();
+            if let Some(full) = self
+                .queue_full(dispatch, repo, &target.repository, queued)
+                .await
+            {
+                let line = queue_line(&issue, &full);
+                if self.passed.get(&key) != Some(&line) {
+                    log(&line);
+                    self.passed.insert(key, line);
+                }
+                continue;
+            }
             // GH-23: an issue that a blocker holds back is passed over with
             // nothing written, and the next one is tried.
             let blockers = match dispatch
@@ -969,9 +1004,9 @@ impl Ticks {
             if !blockers.is_empty() {
                 self.intake.take(&target);
                 let line = passed_over_line(&issue, &blockers);
-                if self.refused.get(&key) != Some(&line) {
+                if self.passed.get(&key) != Some(&line) {
                     log(&line);
-                    self.refused.insert(key, line);
+                    self.passed.insert(key, line);
                 }
                 continue;
             }
@@ -989,8 +1024,8 @@ impl Ticks {
             ))
             .await;
             // 8.3: the policy that this claim read holds from the next.
-            if let Some(policy) = policy {
-                self.policies.insert(repo, policy);
+            if let Some(limits) = policy {
+                self.policies.insert(repo, limits);
             }
             let claimed = match claimed {
                 Ok(claimed) => claimed,
@@ -1013,16 +1048,16 @@ impl Ticks {
                 // next issue is tried.
                 Ok(outcome @ Outcome::Ended(_)) => {
                     let line = outcome_line(&issue, &outcome);
-                    if self.refused.get(&key) != Some(&line) {
+                    if self.passed.get(&key) != Some(&line) {
                         log(&line);
-                        self.refused.insert(key, line);
+                        self.passed.insert(key, line);
                     }
                 }
                 // A run of the issue that holds no slot, which the
                 // reconcile reads.
                 Ok(Outcome::Exists { .. }) => {}
                 Ok(Outcome::Claimed { run, stage, branch }) => {
-                    self.refused.remove(&key);
+                    self.passed.remove(&key);
                     self.slots.insert(run, repo);
                     log(&claimed_line(&issue, run, stage, &branch));
                     drives.push((run, issue));
@@ -1048,8 +1083,7 @@ impl Ticks {
     /// slot in the repository `repo`, which is `repository` where the driver
     /// knows it: `Err` with what is full where they do not. The limit of
     /// the repository is the lower of the operator's and its policy's
-    /// (CFG-1), and the policy is read where the daemon has read none of it
-    /// yet; where that read fails, the operator's holds.
+    /// (CFG-1), as [`Ticks::limits`] reads the policy.
     async fn room(
         &mut self,
         dispatch: &Dispatch<'_, '_>,
@@ -1064,25 +1098,8 @@ impl Ticks {
                 "{holding} run(s) hold a slot, and the global limit is {global}"
             ));
         }
-        let policy = match self.policies.get(&repo) {
-            Some(policy) => *policy,
-            None => match repository {
-                Some(repository) => match dispatch.driver.policy_slots(repository).await {
-                    Ok(policy) => *self.policies.entry(repo).or_insert(policy),
-                    Err(error) => {
-                        (dispatch.log)(&format!(
-                            "sf daemon: the policy of {repository} cannot be read for the limit \
-                             of its slots, so the operator's holds on this tick: {error}"
-                        ));
-                        None
-                    }
-                },
-                None => None,
-            },
-        };
-        let limit = policy.map_or(slots.per_repository.get(), |policy| {
-            policy.min(slots.per_repository.get())
-        });
+        let policy = self.limits(dispatch, repo, repository).await.slots;
+        let limit = lowered(slots.per_repository, policy);
         let in_repository = self.slots.values().filter(|held| **held == repo).count() as u64;
         if in_repository >= limit {
             return Err(format!(
@@ -1090,6 +1107,64 @@ impl Ticks {
             ));
         }
         Ok(())
+    }
+}
+
+impl Ticks {
+    /// Why no issue of the repository `repo`, which is `repository`, may be
+    /// claimed, where `queued` of its runs await human review and its queue
+    /// is at its limit (8.3, rule 5 of 5.3), or `None` where it is below.
+    /// The limit is the lower of the operator's and its policy's (CFG-1),
+    /// as [`Ticks::limits`] reads the policy.
+    async fn queue_full(
+        &mut self,
+        dispatch: &Dispatch<'_, '_>,
+        repo: RepoId,
+        repository: &Repository,
+        queued: u64,
+    ) -> Option<String> {
+        let operator = dispatch.config.limits.review_queue.per_repository;
+        let policy = self
+            .limits(dispatch, repo, Some(repository))
+            .await
+            .review_queue;
+        let limit = lowered(operator, policy);
+        (queued >= limit).then(|| {
+            format!(
+                "{queued} pull request(s) of its repository await human review, and the limit \
+                 of its review queue is {limit}"
+            )
+        })
+    }
+
+    /// The `[limits]` of the policy of the repository `repo`, which is
+    /// `repository` where the driver knows it, for the limits of 8.3 that it
+    /// lowers (CFG-1): as the last claim in it read them, or as the daemon
+    /// reads them at the head of its default branch where none has yet.
+    /// Where that read fails, or the repository is not known, the policy
+    /// lowers none on this tick, and the operator's limits hold.
+    async fn limits(
+        &mut self,
+        dispatch: &Dispatch<'_, '_>,
+        repo: RepoId,
+        repository: Option<&Repository>,
+    ) -> policy::Limits {
+        if let Some(limits) = self.policies.get(&repo) {
+            return limits.clone();
+        }
+        let Some(repository) = repository else {
+            return policy::Limits::default();
+        };
+        match dispatch.driver.policy_limits(repository).await {
+            Ok(limits) => self.policies.entry(repo).or_insert(limits).clone(),
+            Err(error) => {
+                (dispatch.log)(&format!(
+                    "sf daemon: the policy of {repository} cannot be read for the limits of 8.3 \
+                     that it lowers, so the operator's hold on this tick: {error}"
+                ));
+                policy::Limits::default()
+            }
+        }
     }
 }
 
@@ -1259,6 +1334,24 @@ fn passed_over_line(target: &str, holding: &[String]) -> String {
          `state:ready`, and is read again when a poll lists it or the next resync finds it \
          (GH-18, GH-19)",
         holding.join("; "),
+    )
+}
+
+/// The limit of a repository where the operator's is `operator` and its
+/// policy's `policy`: the lower of the two, and the operator's where the
+/// policy names none (CFG-1).
+fn lowered(operator: Limit, policy: Option<Limit>) -> u64 {
+    let operator = operator.get();
+    policy.map_or(operator, |policy| policy.get().min(operator))
+}
+
+/// The line that says that the issue `target` is passed over because the
+/// review queue of its repository is `full` (rule 5 of 5.3, 8.3).
+fn queue_line(target: &str, full: &str) -> String {
+    format!(
+        "sf daemon: {target} is passed over: {full} (rule 5 of 5.3, 8.3). It keeps \
+         `state:ready`, nothing is written to it, and it is claimed once the queue is below \
+         the limit"
     )
 }
 

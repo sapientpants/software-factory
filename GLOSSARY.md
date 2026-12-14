@@ -43,6 +43,9 @@ One execution of a stage: one agent session, one capture, or one verify command 
 **Round**:
 One trip back to the implement stage after a failed gate.
 
+**Review queue**:
+The runs of a repository that await human review: each from its `ready` stage, in which its pull request is marked ready, until the run ends. While the queue is at its limit, no issue of the repository is dispatched (8.3).
+
 **Turn**:
 One model call of an agent session, made by its main loop or by a subagent. A session's turn limit counts them, which the agent CLI's own `--max-turns` does not (BUD-6).
 

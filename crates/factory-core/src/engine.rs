@@ -205,6 +205,24 @@ impl Stage {
             Self::PlanGate | Self::HumanReview | Self::Merge | Self::Done | Self::AwaitChildren
         )
     }
+
+    /// Whether a run at this stage, with `rounds`, awaits human review and
+    /// so counts toward the review queue of its repository (8.3): from
+    /// `ready`, in which its pull request is marked ready, through
+    /// `human_review` and `merge`, and at any stage before `done` once a
+    /// human round (PR-1) or a base update (12.4) has taken it back through
+    /// the pipeline. A run on hold or in `needs-human` keeps its stage, and
+    /// so counts as its stage and rounds say. The clean case of a base
+    /// update counts no round; the change that builds it records the run
+    /// as through `ready` (8.3).
+    #[must_use]
+    pub const fn awaits_human_review(self, rounds: &Rounds) -> bool {
+        match self {
+            Self::Ready | Self::HumanReview | Self::Merge => true,
+            Self::Done => false,
+            _ => rounds.human > 0 || rounds.merge_conflict > 0,
+        }
+    }
 }
 
 /// Where a run is: in the pipeline, or in one of the terminal states of a

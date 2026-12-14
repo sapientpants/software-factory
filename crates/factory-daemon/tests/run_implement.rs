@@ -7216,7 +7216,13 @@ fn the_daemon_claims_an_issue_that_the_poll_lists_as_given_state_ready() {
 /// Whether `fake` received a request other than a read that names the
 /// issue `number` of the scratch repository.
 fn written_to(fake: &FakeGitHub, number: u64) -> bool {
-    let issue = format!("/repos/{SCRATCH}/issues/{number}");
+    written_in(fake, SCRATCH, number)
+}
+
+/// Whether `fake` received a write to the issue `number` of `repository`,
+/// or to anything below it.
+fn written_in(fake: &FakeGitHub, repository: &str, number: u64) -> bool {
+    let issue = format!("/repos/{repository}/issues/{number}");
     fake.requests().iter().any(|request| {
         request.method.as_str() != "GET"
             && (request.path == issue || request.path.starts_with(&format!("{issue}/")))
@@ -7382,6 +7388,154 @@ fn a_blocked_issue_is_claimed_by_the_resync_after_its_blocker_closes() {
                 .collect::<Vec<_>>(),
             [(blocked, Stage::HumanReview)]
         );
+    });
+}
+
+/// The pull request of the run of the issue `number` of `repository`, by
+/// its work branch.
+fn pull_of(world: &World, repository: &str, number: u64) -> u64 {
+    let branch = work_branch(number);
+    world
+        .fake
+        .pull_requests(repository)
+        .iter()
+        .find(|pull| pull.head == branch)
+        .unwrap_or_else(|| panic!("no pull request of {repository}#{number}"))
+        .number
+}
+
+/// Approves and merges the pull request of the run of the issue `number`
+/// of `repository`, as the operator would.
+fn merge_run(world: &World, repository: &str, number: u64) {
+    let pull = pull_of(world, repository, number);
+    world.fake.change_pull_request(
+        repository,
+        pull,
+        PullChange::Review(&world.operator, "APPROVED"),
+    );
+    world
+        .fake
+        .change_pull_request(repository, pull, PullChange::Merge);
+}
+
+/// Rule 5 of 5.3, 8.3, CFG-1, the row "End to end" of 19.4: the policy of
+/// [`SECOND`] lowers the limit of its review queue to 1, and its three
+/// issues are given `state:ready`. The first two are claimed together, and
+/// each goes on to `human_review` although the other's run already awaits
+/// human review there: a run claimed before goes on. The third is then
+/// passed over: it keeps `state:ready`, has nothing written to it, and is
+/// logged once for each count of the queue that it reads. An issue of the
+/// scratch repository, approved while [`SECOND`] is at its limit, is
+/// claimed and reaches `human_review`. The merge of the first pull request
+/// leaves the queue at its limit, and the third issue is claimed by itself
+/// only after the merge of the second, and reaches `human_review`.
+fn a_repository_at_its_review_queue_limit_claims_again_after_a_merge() {
+    within(async {
+        let setup = policy(&[APPEND_LINE], (VERIFY, VERIFY_TIMEOUT));
+        let world = World::new("daemon-queue", &[APPEND_LINE])
+            .with_repository(SECOND, &format!("{setup}[limits]\nreview_queue = 1\n"));
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let first = world.approved_in(SECOND, "First of the second");
+        let second = world.approved_in(SECOND, "Second of the second");
+        let third = world.approved_in(SECOND, "Third of the second");
+        let config = repositories(&world, &[SECOND], "global = 4\nper_repository = 2\n");
+        let passed = format!("{SECOND}#{third} is passed over");
+        let rested = |lines: &[String], repository: &str, number: u64| {
+            lines.iter().any(|line| {
+                line.contains(&format!("{repository}#{number} "))
+                    && line.contains("The run stands at the stage `human_review`")
+            })
+        };
+        let merged = |lines: &[String], number: u64| {
+            lines
+                .iter()
+                .any(|line| line.contains(&format!("{SECOND}#{number} is merged")))
+        };
+        // The issue of the scratch repository, once it is approved, and how
+        // far the test has come.
+        let step = std::sync::Mutex::new((None::<u64>, 0_u8));
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                world.sync_clocks();
+                let mut step = step.lock().unwrap();
+                match step.1 {
+                    0 if lines.iter().any(|line| line.contains(&passed)) => {
+                        step.0 = Some(world.approved_in(SCRATCH, "Of another repository"));
+                        step.1 = 1;
+                    }
+                    1 if step.0.is_some_and(|other| rested(lines, SCRATCH, other))
+                        && rested(lines, SECOND, first)
+                        && rested(lines, SECOND, second) =>
+                    {
+                        merge_run(&world, SECOND, first);
+                        step.1 = 2;
+                    }
+                    2 if merged(lines, first) => {
+                        // Rule 5 of 5.3: nothing written, `state:ready` kept.
+                        assert!(!written_in(&world.fake, SECOND, third), "{lines:#?}");
+                        assert_eq!(world.fake.issue_labels(SECOND, third), ["state:ready"]);
+                        assert!(world.fake.comments(SECOND, third).is_empty());
+                        merge_run(&world, SECOND, second);
+                        step.1 = 3;
+                    }
+                    _ => {}
+                }
+                rested(lines, SECOND, third)
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let at = |text: &str| {
+            lines
+                .iter()
+                .position(|line| line.contains(text))
+                .unwrap_or_else(|| panic!("{text}\n{lines:#?}"))
+        };
+        let claimed = |repository: &str, number: u64| {
+            at(&format!("{repository}#{number} is claimed as run "))
+        };
+        let other = step.into_inner().unwrap().0.unwrap();
+        // The first two together, before either awaited human review.
+        let rests = at("The run stands at the stage `human_review`");
+        assert!(claimed(SECOND, first) < rests, "{lines:#?}");
+        assert!(claimed(SECOND, second) < rests, "{lines:#?}");
+        // The other repository is not held up.
+        assert!(at(&passed) < claimed(SCRATCH, other), "{lines:#?}");
+        // The third, by itself once the queue is below the limit: after the
+        // second merge, and not the first.
+        let second_merged = at(&format!("{SECOND}#{second} is merged"));
+        assert!(at(&format!("{SECOND}#{first} is merged")) < second_merged);
+        assert!(second_merged < claimed(SECOND, third), "{lines:#?}");
+        let passes = holding(&lines, &passed);
+        assert!(
+            passes.iter().all(|line| line.contains("rule 5 of 5.3")
+                && line.contains("of its review queue is 1")
+                && line.contains("keeps `state:ready`")),
+            "{passes:#?}"
+        );
+        let mut distinct = passes.clone();
+        distinct.dedup();
+        assert_eq!(distinct, passes, "logged once for each count");
+        assert!(
+            lines
+                .iter()
+                .rposition(|line| line.contains(&passed))
+                .unwrap()
+                < second_merged,
+            "{lines:#?}"
+        );
+        let mut runs: Vec<(u64, Stage)> = world
+            .store()
+            .active_runs()
+            .unwrap()
+            .iter()
+            .map(|row| (row.issue.number, row.stage))
+            .collect();
+        runs.sort_unstable();
+        let mut expected = vec![(other, Stage::HumanReview), (third, Stage::HumanReview)];
+        expected.sort_unstable();
+        assert_eq!(runs, expected);
     });
 }
 
@@ -10216,6 +10370,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_blocked_issue_is_claimed_by_the_resync_after_its_blocker_closes",
         a_blocked_issue_is_claimed_by_the_resync_after_its_blocker_closes,
+    ),
+    (
+        "a_repository_at_its_review_queue_limit_claims_again_after_a_merge",
+        a_repository_at_its_review_queue_limit_claims_again_after_a_merge,
     ),
     (
         "a_run_that_returns_holds_its_slot_and_no_other_issue_is_claimed",

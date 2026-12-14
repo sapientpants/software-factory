@@ -30,6 +30,7 @@ fn mutants(variables: &[(&str, &str)], target: &Scratch) -> Output {
     task.arg("mutants")
         .env_remove("SF_BASE_SHA")
         .env_remove("XTASK_MUTANTS_DIFF")
+        .env_remove("XTASK_MUTANTS_ROOM")
         .env_remove("GIT_DIR")
         .env_remove("GIT_INDEX_FILE")
         .env_remove("GIT_WORK_TREE")

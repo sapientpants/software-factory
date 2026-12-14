@@ -55,6 +55,15 @@
 //!   writes nothing, and the next tick reads it again (ORCH-9). A run at the
 //!   stage `claim` is not read, but by the recovery: the dispatch completes
 //!   its claim.
+//! - **The policy** (8.3, its second step, 16.3). Where the daemon
+//!   dispatches, each tick then reads the head of the default branch of each
+//!   repository, and the policy at it where the head moved, as its module
+//!   `pause` says. An invalid policy pauses the claims of that repository
+//!   alone, which the first tick that finds a valid one at the head lifts.
+//!   A claim that finds the policy at a newer head invalid pauses it too, and
+//!   its issue stays among those to claim. Where no claim in a repository
+//!   has read its policy yet, the limits of 8.3 are those of the policy at
+//!   the head as the last tick read it.
 //! - **The dispatch** (8.3, its last steps, 5.3, 7.3). After the reconcile,
 //!   once the recovery is done for every run, the daemon keeps which runs
 //!   hold a slot. A run holds one from its claim while its stage has it hold
@@ -138,6 +147,7 @@
 mod backoff;
 mod flights;
 mod intake;
+mod pause;
 
 use std::collections::{HashMap, HashSet};
 use std::process::ExitCode;
@@ -464,8 +474,11 @@ struct Ticks {
     /// The id of each repository that a claim was tried in, by its name.
     repositories: HashMap<String, RepoId>,
     /// The `[limits]` of the policy of each repository, for the limits of
-    /// 8.3 that it lowers (CFG-1), as the last read of it found them.
+    /// 8.3 that it lowers (CFG-1), as the last claim in it read them.
     policies: HashMap<RepoId, policy::Limits>,
+    /// The head of the default branch of each repository, its policy, and
+    /// the pause of its dispatch that an invalid one makes (16.3).
+    heads: pause::Heads,
 }
 
 impl Ticks {
@@ -487,6 +500,7 @@ impl Ticks {
             panicked: HashSet::new(),
             repositories: HashMap::new(),
             policies: HashMap::new(),
+            heads: pause::Heads::default(),
         }
     }
 
@@ -831,6 +845,11 @@ impl Ticks {
             }
             return Vec::new();
         }
+        // 8.3, 16.3: the policy of each repository, read again where the
+        // head of its default branch moved.
+        self.heads
+            .validate(dispatch.app, dispatch.config, log)
+            .await;
         let runs = match dispatch.store.active_runs() {
             Ok(runs) => runs,
             Err(error) => {
@@ -948,10 +967,15 @@ impl Ticks {
             let issue = target.to_string();
             // 8.3: the limit of the repository, before its issue is read.
             let name = target.repository.to_string();
+            // 16.3: kept among the issues to claim, with nothing read or
+            // written, until a valid policy stands at the head.
+            if self.heads.paused(&name).is_some() {
+                continue;
+            }
             let repo = match self.repositories.get(&name) {
                 Some(repo) => *repo,
                 None => match dispatch.driver.repository_id(&target.repository).await {
-                    Ok(repo) => *self.repositories.entry(name).or_insert(repo),
+                    Ok(repo) => *self.repositories.entry(name.clone()).or_insert(repo),
                     Err(error) => {
                         log(&format!(
                             "sf daemon: the claim of {issue} failed, and the next tick tries \
@@ -1040,6 +1064,13 @@ impl Ticks {
                     continue;
                 }
             };
+            // 16.3: the claim found the policy at a newer head invalid, and
+            // the issue is claimed once a valid one stands there.
+            if let Ok(Outcome::Ended(run::Ended::Policy { commit, fault })) = &claimed {
+                self.heads
+                    .invalid(&name, commit.clone(), fault.clone(), log);
+                continue;
+            }
             if claimed.is_ok() {
                 self.intake.take(&target);
             }
@@ -1155,6 +1186,10 @@ impl Ticks {
         let Some(repository) = repository else {
             return policy::Limits::default();
         };
+        // 16.3: as the last tick read the policy at the head.
+        if let Some(limits) = self.heads.limits(&repository.to_string()) {
+            return limits.clone();
+        }
         match dispatch.driver.policy_limits(repository).await {
             Ok(limits) => self.policies.entry(repo).or_insert(limits).clone(),
             Err(error) => {

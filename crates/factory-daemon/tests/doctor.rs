@@ -855,6 +855,7 @@ mod repositories {
 
     fn committed() -> Vec<(&'static str, Entry<'static>)> {
         vec![
+            ("AGENTS.md", Entry::File(b"# Agents\n")),
             (".factory/policy.toml", Entry::File(POLICY.as_bytes())),
             (toolchain_file(), Entry::File(TOOLCHAIN.as_bytes())),
         ]
@@ -1016,7 +1017,10 @@ mod repositories {
         );
 
         // A tree without the file names no toolchain, which is missing.
-        let files = [(".factory/policy.toml", Entry::File(POLICY.as_bytes()))];
+        let files = [
+            ("AGENTS.md", Entry::File(b"# Agents\n")),
+            (".factory/policy.toml", Entry::File(POLICY.as_bytes())),
+        ];
         let (checks, _) = held("repo-no-file", &files, &EVERYTHING);
         assert_eq!(failed(&checks), ["sapientpants/sf-scratch: toolchain"]);
         assert_eq!(
@@ -1073,6 +1077,7 @@ mod repositories {
             "",
         );
         let files = [
+            ("AGENTS.md", Entry::File(b"# Agents\n")),
             (".factory/policy.toml", Entry::File(policy.as_bytes())),
             (toolchain_file(), Entry::File(TOOLCHAIN.as_bytes())),
         ];
@@ -1110,6 +1115,26 @@ mod repositories {
             checks[0]
                 .text
                 .contains("`.factory/policy.toml` is invalid: `tools.Typos`"),
+            "{}",
+            checks[0].text
+        );
+    }
+
+    /// AG-2b, 16.3: a valid policy beside an `AGENTS.md` that the
+    /// instruction set cannot start from fails the policy check.
+    #[test]
+    fn a_policy_without_an_agents_md_fails_with_its_reason() {
+        let files = [
+            (".factory/policy.toml", Entry::File(POLICY.as_bytes())),
+            (toolchain_file(), Entry::File(TOOLCHAIN.as_bytes())),
+        ];
+        let (checks, _) = held("repo-no-agents", &files, &EVERYTHING);
+        assert_eq!(names(&checks), ["sapientpants/sf-scratch: policy"]);
+        assert!(!checks[0].ok);
+        assert!(
+            checks[0]
+                .text
+                .ends_with("the tree holds no `AGENTS.md` at its root (AG-2b)"),
             "{}",
             checks[0].text
         );

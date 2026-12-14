@@ -227,6 +227,7 @@ impl World {
         let head = fake.commit(
             SCRATCH,
             &[
+                ("AGENTS.md", Entry::File(b"# Agents\n")),
                 (".factory/policy.toml", Entry::File(POLICY.as_bytes())),
                 (Rust.toolchain_file(), Entry::File(TOOLCHAIN.as_bytes())),
                 ("src/lib.rs", Entry::File(b"")),
@@ -430,6 +431,7 @@ fn killed_after_the_force_update_of_a_cancelled_runs_ref() {
     let head = world.fake.commit(
         SCRATCH,
         &[
+            ("AGENTS.md", Entry::File(b"# Agents\n")),
             (".factory/policy.toml", Entry::File(POLICY.as_bytes())),
             (Rust.toolchain_file(), Entry::File(TOOLCHAIN.as_bytes())),
             ("src/lib.rs", Entry::File(b"")),

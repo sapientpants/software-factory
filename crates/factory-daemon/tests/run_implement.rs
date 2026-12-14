@@ -7539,6 +7539,181 @@ fn a_repository_at_its_review_queue_limit_claims_again_after_a_merge() {
     });
 }
 
+/// Commits to the default branch of the scratch repository of `world` its
+/// files with `policy` as its policy, and without `AGENTS.md` where
+/// `agents` is false, as a merge of other work would move it: in the bare
+/// repository and in `fake-github`, whose tree of it is that of the work
+/// tree. The commit.
+fn policy_head(world: &World, policy: &str, agents: bool) -> String {
+    let work = world.dir.join("upstream-work");
+    std::fs::write(work.join(".factory/policy.toml"), policy).unwrap();
+    let agents_md = work.join("AGENTS.md");
+    if agents {
+        std::fs::write(&agents_md, AGENTS_MD).unwrap();
+    } else {
+        let _ = std::fs::remove_file(&agents_md);
+    }
+    let head = advance_main(world, &[]);
+    let paths = git(&work, &["ls-files"]);
+    let files: Vec<(&str, Vec<u8>)> = paths
+        .lines()
+        .map(|path| (path, std::fs::read(work.join(path)).unwrap()))
+        .collect();
+    let entries: Vec<(&str, Entry<'_>)> = files
+        .iter()
+        .map(|(path, bytes)| (*path, Entry::File(bytes)))
+        .collect();
+    world.fake.commit_as(SCRATCH, &head, &entries);
+    head
+}
+
+/// 16.3, 8.3, 8.2, VAL-5c, AG-2b, the row "End to end" of 19.4: while a run
+/// of the scratch repository is in a stage and an issue of it waits in
+/// `state:ready`, the head of its default branch brings a policy with a path
+/// pattern that the matcher cannot read. The repository pauses: the log
+/// names it, the commit and the pattern, the issue is not claimed and has
+/// nothing written to it, and the run goes on to `human_review` under the
+/// policy commit of its claim. An issue of [`SECOND`] is claimed meanwhile
+/// and reaches `human_review`. The next head holds a valid policy and no
+/// `AGENTS.md`, which pauses the repository again with its own reason. The
+/// head after it mends both, the pause ends with no command, and the issue
+/// that waited is claimed and reaches `human_review`.
+fn an_invalid_policy_at_the_head_pauses_its_repository_until_a_valid_one() {
+    within(async {
+        let setup = policy(&[APPEND_LINE], (VERIFY, VERIFY_TIMEOUT));
+        let world = World::new("daemon-paused", &[APPEND_LINE]).with_repository(SECOND, &setup);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let first = world.approved();
+        let config = repositories(&world, &[SECOND], "global = 4\nper_repository = 2\n");
+        let unreadable = format!("{setup}[paths]\ngenerated = [\"**/*.snap\", \"a/\"]\n");
+        let rested = |lines: &[String], repository: &str, number: u64| {
+            lines.iter().any(|line| {
+                line.contains(&format!("{repository}#{number} "))
+                    && line.contains("The run stands at the stage `human_review`")
+            })
+        };
+        let paused = |lines: &[String], commit: &str| {
+            lines.iter().any(|line| {
+                line.contains(&format!("the policy of {SCRATCH} at {commit} is invalid"))
+            })
+        };
+        // The heads, the issue that waits, the issue of the second
+        // repository, and how far the test has come.
+        let step = std::sync::Mutex::new((Vec::<String>::new(), None::<u64>, None::<u64>, 0_u8));
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                world.sync_clocks();
+                let mut step = step.lock().unwrap();
+                let claimed = format!("{SCRATCH}#{first} is claimed as run");
+                match step.3 {
+                    0 if lines.iter().any(|line| line.contains(&claimed)) => {
+                        step.0.push(policy_head(&world, &unreadable, true));
+                        step.1 = Some(world.approved_with("Waits for a valid policy", BODY));
+                        step.3 = 1;
+                    }
+                    1 if paused(lines, &step.0[0]) && rested(lines, SCRATCH, first) => {
+                        step.2 = Some(world.approved_in(SECOND, "Of another repository"));
+                        step.3 = 2;
+                    }
+                    2 if step.2.is_some_and(|other| rested(lines, SECOND, other)) => {
+                        step.0.push(policy_head(&world, &setup, false));
+                        step.3 = 3;
+                    }
+                    3 if paused(lines, &step.0[1]) => {
+                        let waiting = step.1.unwrap();
+                        assert!(!written_to(&world.fake, waiting), "{lines:#?}");
+                        assert_eq!(world.fake.issue_labels(SCRATCH, waiting), ["state:ready"]);
+                        assert!(world.fake.comments(SCRATCH, waiting).is_empty());
+                        assert_eq!(world.fake.branch(SCRATCH, &work_branch(waiting)), None);
+                        step.0.push(policy_head(&world, &setup, true));
+                        step.3 = 4;
+                    }
+                    _ => {}
+                }
+                step.1
+                    .is_some_and(|waiting| rested(lines, SCRATCH, waiting))
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let (heads, waiting, other, _) = step.into_inner().unwrap();
+        let (waiting, other) = (waiting.unwrap(), other.unwrap());
+        let at = |text: &str| {
+            lines
+                .iter()
+                .position(|line| line.contains(text))
+                .unwrap_or_else(|| panic!("{text}\n{lines:#?}"))
+        };
+        // Each head is logged once, with the commit and what makes its
+        // policy invalid.
+        let pause = |commit: &str| {
+            let text = format!("the policy of {SCRATCH} at {commit} is invalid");
+            let found = holding(&lines, &text);
+            assert_eq!(found.len(), 1, "{lines:#?}");
+            found[0].clone()
+        };
+        let unreadable = pause(&heads[0]);
+        assert!(
+            unreadable.contains("`paths.generated[1]`")
+                && unreadable.contains("the path pattern `a/` cannot be read")
+                && unreadable.contains("16.3"),
+            "{unreadable}"
+        );
+        let no_agents = pause(&heads[1]);
+        assert!(
+            no_agents.contains("the tree holds no `AGENTS.md` at its root (AG-2b)"),
+            "{no_agents}"
+        );
+        let valid = at(&format!(
+            "the policy of {SCRATCH} at {} is valid, and the dispatch of {SCRATCH} goes on",
+            heads[2]
+        ));
+        assert_eq!(
+            holding(&lines, &format!("the policy of {SCRATCH} at")).len(),
+            3,
+            "{lines:#?}"
+        );
+        // The run in a stage went on, and the other repository was
+        // dispatched, while the scratch repository was paused.
+        let first_paused = at(&format!("the policy of {SCRATCH} at {}", heads[0]));
+        let first_rested = lines
+            .iter()
+            .position(|line| {
+                line.contains(&format!("{SCRATCH}#{first} "))
+                    && line.contains("The run stands at the stage `human_review`")
+            })
+            .unwrap();
+        assert!(first_paused < first_rested, "{lines:#?}");
+        let other_claimed = at(&format!("{SECOND}#{other} is claimed as run "));
+        assert!(
+            first_paused < other_claimed && other_claimed < valid,
+            "{lines:#?}"
+        );
+        // The issue that waited, by itself once the policy is valid.
+        assert!(
+            valid < at(&format!("{SCRATCH}#{waiting} is claimed as run ")),
+            "{lines:#?}"
+        );
+        let mut runs: Vec<(u64, Stage, String)> = world
+            .store()
+            .active_runs()
+            .unwrap()
+            .iter()
+            .map(|row| (row.issue.number, row.stage, row.policy_sha.0.clone()))
+            .collect();
+        runs.sort_unstable();
+        let second_head = runs.iter().find(|run| run.0 == other).unwrap().2.clone();
+        let mut expected = vec![
+            (first, Stage::HumanReview, world.head.clone()),
+            (waiting, Stage::HumanReview, heads[2].clone()),
+            (other, Stage::HumanReview, second_head),
+        ];
+        expected.sort_unstable();
+        assert_eq!(runs, expected);
+    });
+}
+
 /// GH-18, 8.2: an issue that step 1 of the claim refused is not read for a
 /// claim again across the ticks on which it does not change: its blockers
 /// and the claim's first read are each read once.
@@ -10374,6 +10549,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_repository_at_its_review_queue_limit_claims_again_after_a_merge",
         a_repository_at_its_review_queue_limit_claims_again_after_a_merge,
+    ),
+    (
+        "an_invalid_policy_at_the_head_pauses_its_repository_until_a_valid_one",
+        an_invalid_policy_at_the_head_pauses_its_repository_until_a_valid_one,
     ),
     (
         "a_run_that_returns_holds_its_slot_and_no_other_issue_is_claimed",

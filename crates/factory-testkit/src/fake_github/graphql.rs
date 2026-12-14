@@ -220,6 +220,17 @@ impl Query {
                     })?;
                     items.retain(|item| item.id < before);
                 }
+                // A cursor of null asks from the start of the direction asked.
+                ("after" | "before", Value::Null) => {}
+                ("after", Value::String(cursor)) if name != "userContentEdits" => {
+                    let after = read_cursor(cursor).ok_or_else(|| {
+                        Failed::new(
+                            "INVALID_CURSOR_ARGUMENTS",
+                            format!("`{cursor}` does not appear to be a valid cursor."),
+                        )
+                    })?;
+                    items.retain(|item| item.id > after);
+                }
                 // The items of the timeline were taken by their types.
                 ("itemTypes", _) if name == "timelineItems" => {}
                 _ => {

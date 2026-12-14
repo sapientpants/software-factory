@@ -7213,8 +7213,181 @@ fn the_daemon_claims_an_issue_that_the_poll_lists_as_given_state_ready() {
     });
 }
 
+/// Whether `fake` received a request other than a read that names the
+/// issue `number` of the scratch repository.
+fn written_to(fake: &FakeGitHub, number: u64) -> bool {
+    let issue = format!("/repos/{SCRATCH}/issues/{number}");
+    fake.requests().iter().any(|request| {
+        request.method.as_str() != "GET"
+            && (request.path == issue || request.path.starts_with(&format!("{issue}/")))
+    })
+}
+
+/// Rule 3 of 5.3, 8.3, the rows "GitHub" and "End to end" of 19.4: of three
+/// issues given `state:ready`, the daemon with one slot passes over the two
+/// that 5.3 orders first, one with an open native blocker and one whose
+/// line of the fallback names it, and claims the third, whose blocker is
+/// closed, which reaches `human_review`. Each issue passed over is logged
+/// once with what holds it, keeps `state:ready`, and has no run row and
+/// nothing written to it.
+fn a_blocked_issue_is_passed_over_and_the_next_is_claimed() {
+    within(async {
+        let world = World::new("daemon-blocked", &[APPEND_LINE]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let open = world
+            .fake
+            .open_issue(SCRATCH, Some(&world.operator), "Not done", BODY);
+        let closed = world
+            .fake
+            .open_issue(SCRATCH, Some(&world.operator), "Done", BODY);
+        world
+            .fake
+            .change_issue(SCRATCH, closed, Some(&world.operator), Change::Close);
+        let natively = world.approved_with("Blocked natively", BODY);
+        world.fake.add_blocker(SCRATCH, natively, SCRATCH, open);
+        let by_line = world.approved_with(
+            "Blocked by its line",
+            &format!("Blocked by: #{open}\n\n{BODY}"),
+        );
+        let free = world.approved_with("Its blocker is closed", BODY);
+        world.fake.add_blocker(SCRATCH, free, SCRATCH, closed);
+        for (number, label) in [(natively, "priority:p0"), (by_line, "priority:p1")] {
+            world
+                .fake
+                .change_issue(SCRATCH, number, Some(&world.operator), Change::Label(label));
+        }
+        let config = with_one_slot(&world);
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                lines
+                    .iter()
+                    .any(|line| line.contains("The run stands at the stage `human_review`"))
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let claimed = lines
+            .iter()
+            .position(|line| line.contains(&format!("{SCRATCH}#{free} is claimed as run")))
+            .unwrap_or_else(|| panic!("{lines:#?}"));
+        for (number, priority) in [(natively, "priority:p0"), (by_line, "priority:p1")] {
+            let passed = holding(&lines, &format!("{SCRATCH}#{number} is passed over"));
+            assert_eq!(passed.len(), 1, "{lines:#?}");
+            assert!(
+                passed[0].contains(&format!("blocked by {SCRATCH}#{open}, which is open"))
+                    && passed[0].contains("rule 3 of 5.3"),
+                "{passed:?}"
+            );
+            let at = lines.iter().position(|line| line == passed[0]).unwrap();
+            assert!(at < claimed, "{lines:#?}");
+            let mut labels = world.fake.issue_labels(SCRATCH, number);
+            labels.sort();
+            assert_eq!(labels, [priority, "state:ready"]);
+            assert!(world.fake.comments(SCRATCH, number).is_empty());
+            assert_eq!(world.fake.branch(SCRATCH, &work_branch(number)), None);
+            assert!(!written_to(&world.fake, number));
+        }
+        let runs = world.store().active_runs().unwrap();
+        assert_eq!(
+            runs.iter()
+                .map(|row| (row.issue.number, row.stage))
+                .collect::<Vec<_>>(),
+            [(free, Stage::HumanReview)]
+        );
+    });
+}
+
+/// Rule 3 of 5.3, GH-18, GH-19, P-52: the close of the last blocker of an
+/// issue that was passed over leaves its `updated_at` as it was, so the
+/// polls that follow do not claim it; the next resync finds it and claims
+/// it, with no change made to it, and its run reaches `human_review`.
+fn a_blocked_issue_is_claimed_by_the_resync_after_its_blocker_closes() {
+    within(async {
+        let world = World::new("daemon-unblocked", &[APPEND_LINE]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let blocker = world
+            .fake
+            .open_issue(SCRATCH, Some(&world.operator), "Not done yet", BODY);
+        let blocked = world.approved_with("Waits for its blocker", BODY);
+        world.fake.add_blocker(SCRATCH, blocked, SCRATCH, blocker);
+        // What the test wrote is final at the first tick, so that no poll
+        // lists the issue again.
+        world.fake.advance(Duration::from_secs(2));
+        world.timer.advance(Duration::from_secs(2));
+        let config = at_level_none(&world);
+        let polls = || {
+            let path = format!("/repos/{SCRATCH}/issues?state=all&sort=updated&since=");
+            world
+                .fake
+                .requests()
+                .iter()
+                .filter(|request| request.path.starts_with(&path))
+                .count()
+        };
+        // The polls when the blocker closed, and whether the resync is due.
+        let step = std::sync::Mutex::new((None::<usize>, false));
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                let mut step = step.lock().unwrap();
+                let passed = lines.iter().any(|line| line.contains("is passed over"));
+                match *step {
+                    (None, _) if passed => {
+                        world.fake.advance(Duration::from_secs(1));
+                        world.timer.advance(Duration::from_secs(1));
+                        world.fake.change_issue(
+                            SCRATCH,
+                            blocker,
+                            Some(&world.operator),
+                            Change::Close,
+                        );
+                        step.0 = Some(polls());
+                    }
+                    (Some(at), false) if polls() >= at + 3 => {
+                        assert!(
+                            !lines.iter().any(|line| line.contains("is claimed as run")),
+                            "{lines:#?}"
+                        );
+                        world.fake.advance(factory_daemon::daemon::RESYNC);
+                        world.timer.advance(factory_daemon::daemon::RESYNC);
+                        step.1 = true;
+                    }
+                    _ => {}
+                }
+                lines
+                    .iter()
+                    .any(|line| line.contains("The run stands at the stage `human_review`"))
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        assert_eq!(holding(&lines, "is passed over").len(), 1, "{lines:#?}");
+        let claimed = lines
+            .iter()
+            .position(|line| line.contains(&format!("{SCRATCH}#{blocked} is claimed as run")))
+            .unwrap_or_else(|| panic!("{lines:#?}"));
+        let resynced: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains("is resynced"))
+            .map(|(at, _)| at)
+            .collect();
+        assert_eq!(resynced.len(), 2, "{lines:#?}");
+        assert!(resynced[1] < claimed, "{lines:#?}");
+        let runs = world.store().active_runs().unwrap();
+        assert_eq!(
+            runs.iter()
+                .map(|row| (row.issue.number, row.stage))
+                .collect::<Vec<_>>(),
+            [(blocked, Stage::HumanReview)]
+        );
+    });
+}
+
 /// GH-18, 8.2: an issue that step 1 of the claim refused is not read for a
-/// claim again across the ticks on which it does not change.
+/// claim again across the ticks on which it does not change: its blockers
+/// and the claim's first read are each read once.
 fn a_refused_issue_is_not_claimed_again_until_it_changes() {
     within(async {
         let world = World::new("daemon-refused", &[]);
@@ -7263,7 +7436,8 @@ fn a_refused_issue_is_not_claimed_again_until_it_changes() {
                         == Some(&serde_json::json!(held))
             })
             .count();
-        assert_eq!(reads, 1, "{lines:#?}");
+        // The read of its blockers, and the claim's first read.
+        assert_eq!(reads, 2, "{lines:#?}");
     });
 }
 
@@ -9941,6 +10115,14 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_refused_issue_is_not_claimed_again_until_it_changes",
         a_refused_issue_is_not_claimed_again_until_it_changes,
+    ),
+    (
+        "a_blocked_issue_is_passed_over_and_the_next_is_claimed",
+        a_blocked_issue_is_passed_over_and_the_next_is_claimed,
+    ),
+    (
+        "a_blocked_issue_is_claimed_by_the_resync_after_its_blocker_closes",
+        a_blocked_issue_is_claimed_by_the_resync_after_its_blocker_closes,
     ),
     (
         "a_run_that_returns_holds_its_slot_and_no_other_issue_is_claimed",

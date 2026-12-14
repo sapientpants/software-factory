@@ -76,7 +76,12 @@
 //!   the intake that the dispatch may claim, open and carrying
 //!   `state:ready`, are sorted as 5.3 orders dispatch and claimed as 8.2
 //!   says, in that order, each run that a claim makes holding a slot; an
-//!   issue of a repository at its limit is passed over for the next. An
+//!   issue of a repository at its limit is passed over for the next. Before
+//!   its claim the blockers of each issue are read, as GH-23 says (rule 3
+//!   of 5.3, P-52): an issue that one of them holds back is passed over as
+//!   a refused one is, and the next issue is tried. The close of its last blocker leaves its
+//!   `updated_at` as it was, so no poll lists it, and the next resync finds
+//!   it and claims it with no change made to it. An
 //!   issue that step 1 of the claim refuses leaves no run row and nothing
 //!   on GitHub, and the next issue is tried in the same tick; the refusal is
 //!   logged, once for as long as it reads the same. An issue whose claim
@@ -423,7 +428,8 @@ struct Ticks {
     /// them, which were logged as not driven.
     parked: HashSet<RunId>,
     /// The line last logged of each issue that step 1 of the claim refused,
-    /// by its repository and number.
+    /// or that the dispatch passed over for its blockers (GH-23), by its
+    /// repository and number.
     refused: HashMap<(String, u64), String>,
     /// The runs that the store held at the start, for which step 3 of 8.4
     /// is not done yet: until none is left, nothing is dispatched.
@@ -944,6 +950,31 @@ impl Ticks {
                 continue;
             }
             let key = (target.repository.to_string(), target.number);
+            // GH-23: an issue that a blocker holds back is passed over with
+            // nothing written, and the next one is tried.
+            let blockers = match dispatch
+                .app
+                .blockers(&target.repository, target.number)
+                .await
+            {
+                Ok(blockers) => blockers.holding(),
+                Err(error) => {
+                    log(&format!(
+                        "sf daemon: the claim of {issue} failed, and the next tick tries \
+                         again: its blockers cannot be read: {error}"
+                    ));
+                    return;
+                }
+            };
+            if !blockers.is_empty() {
+                self.intake.take(&target);
+                let line = passed_over_line(&issue, &blockers);
+                if self.refused.get(&key) != Some(&line) {
+                    log(&line);
+                    self.refused.insert(key, line);
+                }
+                continue;
+            }
             let mut others = Vec::new();
             let mut existed = false;
             let mut policy = None;
@@ -1218,6 +1249,17 @@ impl Dispatch<'_, '_> {
             )),
         }
     }
+}
+
+/// The line that says that the issue `target` is passed over for what
+/// `holding` names (GH-23).
+fn passed_over_line(target: &str, holding: &[String]) -> String {
+    format!(
+        "sf daemon: {target} is passed over: it is blocked by {} (rule 3 of 5.3). It keeps \
+         `state:ready`, and is read again when a poll lists it or the next resync finds it \
+         (GH-18, GH-19)",
+        holding.join("; "),
+    )
 }
 
 /// The line that the daemon logs of a complete claim of the issue

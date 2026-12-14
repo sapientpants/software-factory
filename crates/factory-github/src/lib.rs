@@ -15,6 +15,7 @@
 //! `done` close the issue and delete the work branch (12.3).
 
 pub mod app;
+pub mod blockers;
 pub mod checks;
 pub mod comment;
 pub mod commit;

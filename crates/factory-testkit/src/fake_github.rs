@@ -5,7 +5,7 @@
 //! App check of `sf doctor` (CLI-1), and each later call joins it in the
 //! change that adds the call to the adapter. Where a probe saw GitHub answer
 //! a call, the fake answers as GitHub did: `docs/research/17-scratch-app.md`
-//! and probes P-5, P-8, P-25, P-38 and P-45 of `docs/research/probes.md`, as
+//! and probes P-5, P-8, P-25, P-38, P-45 and P-52 of `docs/research/probes.md`, as
 //! the scratch App.
 //!
 //! | Call | Credential | Answer |
@@ -30,6 +30,7 @@
 //! | `PATCH /repos/{o}/{r}/issues/{n}` | `issues: write` | `200` with the issue; a `state` of `closed` closes it as the App's bot with the `state_reason` that the request names, as GitHub documents it, which was not observed; `404 Not Found` for an issue that is not there |
 //! | `DELETE /repos/{o}/{r}/git/refs/heads/{branch}` | `contents: write` | `204`, and the branch is gone; `422 Reference does not exist` for a branch that is not there, as GitHub documents it, which was not observed |
 //! | `GET /repos/{o}/{r}/issues` | | the issues in the `state` that `state` names, `open` where it names none, that carry every label that `labels` names and whose `updated_at` is at or after `since`, where it names one, the newest first, by `updated_at` where `sort` is `updated` and by creation otherwise, in pages, each with its `number`, `state`, `title`, `labels`, `created_at` and `updated_at`, as GitHub documents it, which was not observed (GH-18, GH-19). An issue's `updated_at` is its creation or its latest change, a comment that the App writes among them. No pull request is listed: the fake keeps them apart from the issues, and the daemon reads the run of one on every tick |
+//! | `GET /repos/{o}/{r}/issues/{n}` | an installation token of the repository, or of another where this one is public ([`FakeGitHub::make_private`]) | the issue with its `state`, its `state_reason` (`completed` for a close that named none), its `body`, its labels and its `issue_dependencies_summary`: `blocked_by` the open blockers and `total_blocked_by` all of them, whoever may read them, and `blocking` and `total_blocking` the same of the issues that it blocks, as in P-52; `404 Not Found` for an issue of a private repository that the token does not hold, as in P-52, and for one that is not there |
 //! | `GET /repos/{o}/{r}/issues/{n}/labels` | | the labels that the issue carries, as GitHub documents it, which was not observed |
 //! | `POST /repos/{o}/{r}/issues/{n}/labels` | `issues: write` | adds each label that the issue lacks, as the App's bot, and creates a label that the repository lacks, as in P-25; `200` with the issue's labels |
 //! | `DELETE /repos/{o}/{r}/issues/{n}/labels/{name}` | `issues: write` | removes the label as the App's bot, `200` with the labels left; `404 Label does not exist` for a label that the issue does not carry, as GitHub documents it, which was not observed |
@@ -47,7 +48,7 @@
 //! | `GET /repos/{o}/{r}/actions/jobs/{id}/logs` | | `302` with a `Location` of the fake, `/_job-logs/{o}/{r}/{id}`, whose `GET` needs no credential and answers the job's log as plain text, as GitHub documents the download URL; `404 Not Found` for a check run without a job. Not observed |
 //! | `PATCH /repos/{o}/{r}/pulls/{n}` | `pull_requests: write` | the pull request with the `title`, the `body` and the `state` that the request names: `closed` closes it, as GitHub documents it, which was not observed |
 //! | `GET`, `POST /{o}/{r}.git/{info/refs, git-upload-pack, git-receive-pack}` | none for a fetch; for a push an installation token of the repository that holds `contents: write`, as the password of HTTP Basic | git's smart HTTP protocol, served by `git http-backend` over the bare repository of [`FakeGitHub::attach_git`]. A push without a credential gets `401` with `WWW-Authenticate: Basic`, which makes git ask its credential helper. A push that [`FakeGitHub::refuse_push`] refuses meets a `pre-receive` hook that prints the lines of the test, as a rule's refusal names its rule (P-45) |
-//! | `POST /graphql` | | a query of one issue, with the fields that it selects of its state, title, body, labels, edit history, events and comments, each list in pages as in P-8: the claim's, and the read of ORCH-9, which selects no list but the labels. An issue that is not there is null, with an error of type `NOT_FOUND`, as GitHub answered the adapter's query on 2026-12-01, sent with the operator's token. And a query of the `node` of a comment, with its `bodyHTML` rendered after what P-15 saw (`render.rs`); a node that is not there is null, with an error of type `NOT_FOUND`. And the mutation `markPullRequestReadyForReview` of a pull request by its node id, which it takes out of draft for a token with `pull_requests: write`, as GitHub documents it, which was not observed |
+//! | `POST /graphql` | | a query of one issue, with the fields that it selects of its state, title, body, labels, edit history, events and comments, each list in pages as in P-8: the claim's, and the read of ORCH-9, which selects no list but the labels. Of its blockers ([`FakeGitHub::add_blocker`]), the counts of `issueDependenciesSummary`, as REST gives them, and the connection `blockedBy`, the blocker added last first, each with its `number`, `state`, `stateReason`, `closed` and `repository { nameWithOwner }`, paged by `first` and `after` with a cursor for each place, as in P-52. A blocker of a private repository that the token does not hold is in no page and in no `totalCount`, as in P-52. Adding or removing a blocker moves neither issue's `updated_at`, as in P-52, and leaves no event on the timeline, where GitHub leaves one. An issue that is not there is null, with an error of type `NOT_FOUND`, as GitHub answered the adapter's query on 2026-12-01, sent with the operator's token. And a query of the `node` of a comment, with its `bodyHTML` rendered after what P-15 saw (`render.rs`); a node that is not there is null, with an error of type `NOT_FOUND`. And the mutation `markPullRequestReadyForReview` of a pull request by its node id, which it takes out of draft for a token with `pull_requests: write`, as GitHub documents it, which was not observed |
 //!
 //! A list of the REST API comes in pages of 30, or of `per_page` up to 100,
 //! with a `Link` header that names the next page and the last one, as P-8 saw
@@ -97,7 +98,7 @@ use crate::app_key::MadeUpKey;
 
 pub use self::checks::{CheckRun, JobStep, StoredCheckRun};
 pub use self::git::{DEFAULT_BRANCH, Entry};
-use self::graphql::{Failed, Node, Query};
+use self::graphql::{Failed, Item, Node, Query};
 pub use self::pulls::{LineComment, PullChange, PullRequest, PullState, Submitted};
 pub use self::repository::{Actor, Change, LabelChange};
 use self::repository::{Issue, Repository};
@@ -424,6 +425,22 @@ impl FakeGitHub {
     /// (4.1, `docs/research/07-gaps.md`).
     pub fn without_rulesets(&self, repository: &str) {
         lock(&self.state).repository(repository).without_rulesets = true;
+    }
+
+    /// Makes `repository` private: a token that does not hold it may not
+    /// read its issues, which a list of blockers then leaves out (P-52).
+    pub fn make_private(&self, repository: &str) {
+        lock(&self.state).repository(repository).private = true;
+    }
+
+    /// Adds the issue `blocker` of `of` to the blockers of the issue
+    /// `number` of `repository`, as an account that may read both, with no
+    /// change to either's `updated_at` (P-52).
+    pub fn add_blocker(&self, repository: &str, number: u64, of: &str, blocker: u64) {
+        let mut state = lock(&self.state);
+        if let Some(issue) = state.repository(repository).issues.get_mut(&number) {
+            issue.add_blocker(of, blocker);
+        }
     }
 
     /// Commits a tree of `files`, each at its path from the root with `/`
@@ -1300,6 +1317,9 @@ fn route(
                 Err(refused) => refused,
             }
         }
+        (&Method::GET, ["repos", owner, repo, "issues", number]) => {
+            get_issue(state, token.as_ref(), &format!("{owner}/{repo}"), number)
+        }
         (&Method::GET, ["repos", owner, repo, rest @ ..]) => read(
             state,
             token.as_ref(),
@@ -1334,7 +1354,7 @@ fn read(
                     "id": state.repository_id(name),
                     "name": short,
                     "full_name": name,
-                    "private": false,
+                    "private": repository.private,
                     "default_branch": repository.git.default_branch(),
                 }),
             )
@@ -1482,6 +1502,168 @@ fn issues(repository: &Repository, query: &str) -> Value {
             })
         })
         .collect()
+}
+
+/// Whether `token` may read the issues of the repository `name`: one that
+/// it holds, or one that is public, as P-52 saw a token restricted to one
+/// repository read an issue of another that is public, and not one of
+/// another that is private.
+fn reads_issues_of(state: &State, token: &Issued, name: &str) -> bool {
+    token.repositories.iter().any(|known| known == name)
+        || state
+            .repositories
+            .get(name)
+            .is_some_and(|repository| !repository.private)
+}
+
+/// The issue `number` of the repository `name`, where it is there.
+fn find_issue<'a>(state: &'a State, name: &str, number: u64) -> Option<&'a Issue> {
+    state.repositories.get(name)?.issues.get(&number)
+}
+
+/// The counts of `issue_dependencies_summary` of the issue `number` of
+/// `name`: its open blockers, all of them, the open issues that it blocks
+/// and all of those. Each counts every issue, whoever may read it (P-52).
+fn dependencies(state: &State, name: &str, number: u64) -> [usize; 4] {
+    let open = |(name, number): &(String, u64)| {
+        find_issue(state, name, *number).is_some_and(Issue::is_open)
+    };
+    let blockers = find_issue(state, name, number).map_or(&[][..], Issue::blocked_by);
+    let blocked: Vec<(String, u64)> = state
+        .repositories
+        .iter()
+        .flat_map(|(other, repository)| {
+            repository
+                .issues
+                .iter()
+                .filter(|(_, issue)| {
+                    issue
+                        .blocked_by()
+                        .iter()
+                        .any(|(of, known)| of == name && *known == number)
+                })
+                .map(move |(known, _)| (other.clone(), *known))
+        })
+        .collect();
+    [
+        blockers.iter().filter(|blocker| open(blocker)).count(),
+        blockers.len(),
+        blocked.iter().filter(|issue| open(issue)).count(),
+        blocked.len(),
+    ]
+}
+
+/// The `state_reason` of a closed issue in REST: the one that its close
+/// named, and `completed` where it named none, as GitHub closes an issue.
+fn state_reason(issue: &Issue) -> Option<String> {
+    (!issue.is_open()).then(|| issue.state_reason().unwrap_or("completed").to_owned())
+}
+
+/// `GET /repos/{o}/{r}/issues/{n}`: the issue, with its `body`, its state
+/// and the counts of its dependencies, as P-52 saw GitHub give them, for a
+/// token that may read the repository's issues; `404 Not Found` otherwise,
+/// as P-52 saw for an issue of a private repository, and for an issue that
+/// is not there.
+fn get_issue(
+    state: &State,
+    token: Option<&Issued>,
+    name: &str,
+    number: &str,
+) -> (StatusCode, Value) {
+    let Some(token) = token else {
+        return error(StatusCode::UNAUTHORIZED, "Bad credentials");
+    };
+    let found = number
+        .parse::<u64>()
+        .ok()
+        .filter(|_| reads_issues_of(state, token, name))
+        .and_then(|number| Some((number, find_issue(state, name, number)?)));
+    let Some((number, issue)) = found else {
+        return not_found();
+    };
+    let label = |name: &String| json!({ "name": name, "color": "ededed", "default": false, "description": null });
+    let [open, total, blocking, total_blocking] = dependencies(state, name, number);
+    (
+        StatusCode::OK,
+        json!({
+            "number": number,
+            "repository_url": format!("https://api.github.com/repos/{name}"),
+            "state": if issue.is_open() { "open" } else { "closed" },
+            "state_reason": state_reason(issue),
+            "title": issue.title(),
+            "body": issue.body(),
+            "labels": issue.labels().iter().map(label).collect::<Vec<_>>(),
+            "created_at": iso(issue.created()),
+            "updated_at": iso(issue.updated()),
+            "issue_dependencies_summary": {
+                "blocked_by": open,
+                "total_blocked_by": total,
+                "blocking": blocking,
+                "total_blocking": total_blocking,
+            },
+        }),
+    )
+}
+
+/// The fields `issueDependenciesSummary` and `blockedBy` of the issue
+/// `number` of `name`, as a query of `token` reads them (P-52): the counts
+/// of every blocker, and the list of those whose repository `token` may
+/// read, the blocker added last first. The cursor of an entry is its place
+/// in the list, from 1, as GitHub's was.
+fn dependency_nodes(
+    state: &State,
+    token: &Issued,
+    name: &str,
+    number: u64,
+) -> [(&'static str, Node); 2] {
+    let [open, total, blocking, total_blocking] = dependencies(state, name, number);
+    let leaf = |value: Value| Node::Leaf(value);
+    let summary = Node::Object(
+        "IssueDependenciesSummary",
+        BTreeMap::from([
+            ("blockedBy", leaf(json!(open))),
+            ("totalBlockedBy", leaf(json!(total))),
+            ("blocking", leaf(json!(blocking))),
+            ("totalBlocking", leaf(json!(total_blocking))),
+        ]),
+    );
+    let blockers = find_issue(state, name, number).map_or(&[][..], Issue::blocked_by);
+    let listed = blockers
+        .iter()
+        .rev()
+        .filter(|(of, _)| reads_issues_of(state, token, of))
+        .filter_map(|(of, known)| Some((of, *known, find_issue(state, of, *known)?)))
+        .zip(1..)
+        .map(|((of, known, blocker), id)| {
+            let reason = state_reason(blocker).map(|reason| reason.to_uppercase());
+            Item {
+                id,
+                node: Node::Object(
+                    "Issue",
+                    BTreeMap::from([
+                        ("number", leaf(json!(known))),
+                        (
+                            "state",
+                            leaf(json!(if blocker.is_open() { "OPEN" } else { "CLOSED" })),
+                        ),
+                        ("stateReason", leaf(json!(reason))),
+                        ("closed", leaf(json!(!blocker.is_open()))),
+                        (
+                            "repository",
+                            Node::Object(
+                                "Repository",
+                                BTreeMap::from([("nameWithOwner", leaf(json!(of)))]),
+                            ),
+                        ),
+                    ]),
+                ),
+            }
+        })
+        .collect();
+    [
+        ("issueDependenciesSummary", summary),
+        ("blockedBy", Node::List(listed)),
+    ]
 }
 
 /// `answer` to a read of the repository `name` with `token`: there is no
@@ -2141,11 +2323,15 @@ fn issue_query(state: &State, token: &Issued, query: &Query) -> Result<Value, Fa
         .and_then(Value::as_array)
         .map(|types| types.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
+    let mut node = issue.node(&types);
+    if let Node::Object(_, fields) = &mut node {
+        fields.extend(dependency_nodes(state, token, &name, number));
+    }
     let object = |kind, name, node| Node::Object(kind, BTreeMap::from([(name, node)]));
     query.answer(&object(
         "Query",
         "repository",
-        object("Repository", "issue", issue.node(&types)),
+        object("Repository", "issue", node),
     ))
 }
 

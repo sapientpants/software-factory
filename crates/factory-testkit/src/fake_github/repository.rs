@@ -156,6 +156,9 @@ pub(super) struct Issue {
     edits: Vec<Edit>,
     events: Vec<Event>,
     comments: Vec<Comment>,
+    /// The issues that block it, each as its repository and its number, in
+    /// the order they were added (P-52).
+    blocked_by: Vec<(String, u64)>,
 }
 
 impl Issue {
@@ -172,7 +175,27 @@ impl Issue {
             edits: Vec::new(),
             events: Vec::new(),
             comments: Vec::new(),
+            blocked_by: Vec::new(),
         }
+    }
+
+    /// The issues that block it, in the order they were added.
+    pub(super) fn blocked_by(&self) -> &[(String, u64)] {
+        &self.blocked_by
+    }
+
+    /// Adds the issue `number` of `repository` to its blockers, where it is
+    /// none of them. Its `updated_at` does not move (P-52).
+    pub(super) fn add_blocker(&mut self, repository: &str, number: u64) {
+        let blocker = (repository.to_owned(), number);
+        if !self.blocked_by.contains(&blocker) {
+            self.blocked_by.push(blocker);
+        }
+    }
+
+    /// Its body.
+    pub(super) fn body(&self) -> &str {
+        &self.body
     }
 
     /// Makes `change` as `actor` at `at`. `id` gives new ids, which rise.
@@ -433,6 +456,9 @@ pub(super) struct Repository {
     /// Whether the plan of the repository has no rulesets, which makes
     /// GitHub refuse the rules read with a 403 (4.1).
     pub without_rulesets: bool,
+    /// Whether it is private: a token of an installation that does not hold
+    /// it may not read its issues, as P-52 saw. A public one's it may.
+    pub private: bool,
     /// The role of an account, by its login in REST.
     pub roles: BTreeMap<String, String>,
     /// The issues, by their numbers.

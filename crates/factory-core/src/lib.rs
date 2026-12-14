@@ -1,6 +1,7 @@
 //! Domain types, effects and events, the pure engine, policy and config types (SPEC 19.1).
 
 pub mod base_tree;
+pub mod blockers;
 pub mod check_tool;
 pub mod ci;
 pub mod codeowners;

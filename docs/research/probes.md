@@ -5559,3 +5559,91 @@ The other eight cases passed as on 2026-12-03, with costs of $0.0075 to $0.1410.
 1. CLI-8: the cases name a read-only role as well as the implementer, and the build holds nine.
 
 The change of #314 also changed 9.1, 10.4 with AG-23, and section 14 with BUD-11, for the session of any role; this run bears on CLI-8 alone.
+
+## P-52: what GitHub returns of a blocker
+
+Answered on 2026-12-14 for #327, between 08:21 and 08:55 UTC, on issue 154 of `sapientpants/sf-scratch`, the blocked issue, and the 13 issues that block it. GitHub's documentation was not read. Every request went out under `X-GitHub-Api-Version: 2026-03-10`, the version GH-17 pins.
+
+- **The scratch App** made every read but the operator's one, and every write but the operator's. It used an installation token of App 5926866, minted in the development VM `sf-dev` from the key at `/etc/sf/app-key.pem` (GH-11a, DEV-4), restricted to the scratch repository and revoked at the end of each script (204 each time). The scripts were Python 3.13 with its standard library and `openssl` 3.5.10, which alone read the key, run as `python3 -I` in the VM. The App made the blocked issue #154 and the blockers #155 to #166, all in the scratch repository. It added, closed and removed blockers there, and added a blocker in `sapientpants/sf-scratch-public`.
+- **The operator**, with their own `gh` login on the Mac, ran a script that the session wrote, `operator.sh`. Its `setup` made the public repository `sapientpants/sf-scratch-public` and the private `sapientpants/sf-scratch-private`, on which no App is installed, with one issue in each. It added the private issue as a blocker of #154, an add that the App cannot make (below). The answer to that add was not printed, since the Mac's `sed` refused the expression that cut it. That it was made is known from the summary of #154, whose counts rose by one, and from the operator's later list. Its `read` read the list once as the operator, to compare with the App's. An answer about what an identity may read is the App's, and the operator's read is set against it (23.2, D-38).
+
+The issue asks for the answer on the scratch repository alone (BOOT-2), and also for a blocker in another repository. The operator chose to make the two repositories for this probe alone, so that no other repository of theirs gained an issue or a dependency. Each holds a README and one issue. They stay until the operator deletes them.
+
+The scripts and every response of the App's are on the branch `prototype/blocker-probe`, in `crates/factory-github/prototype/blocker/`, as throwaway code. Each response is one JSON line with the status, the headers that say the date, the API version, the request id, the permissions accepted and the `Link`, and the body. No line holds a token.
+
+### Answer
+
+**The reads.** Two reads give the blockers of an issue, and both are covered by Issues read (5.7).
+
+| Read | What it gives |
+|---|---|
+| `GET /repos/{o}/{r}/issues/{n}/dependencies/blocked_by` | A list of issues, in the order the blockers were added. `X-Accepted-GitHub-Permissions: issues=read`. Five to a page under `per_page=5`, with the next page, the last and from the second the previous and the first in the `Link` header. With `per_page=100` the whole list came on one page, without a `Link` header |
+| GraphQL `Issue.blockedBy(first:, after:)` | A connection of issues, the blocker added last first, with `totalCount` and `pageInfo`. The cursors were `MQ`, `NQ`, `Ng`, `MTA`, `MTE` and `MTI`, the base64 of the positions 1, 5, 6, 10, 11 and 12. The query also takes `last`, `before` and `orderBy`, and no `orderBy` was sent |
+| `issue_dependencies_summary` of `GET /repos/{o}/{r}/issues/{n}`, and GraphQL `Issue.issueDependenciesSummary` | Four counts of the issue: `blocked_by`, the open blockers, `total_blocked_by`, all of them, and `blocking` and `total_blocking` the same of the issues it blocks. Every issue in a list of blockers carries it too |
+
+**What is returned of a blocker.** Each entry is the whole issue, as `GET /repos/{o}/{r}/issues/{n}` gives it in REST and as the fields asked for give it in GraphQL.
+
+| Blocker | REST | GraphQL |
+|---|---|---|
+| Open, #155 | `state` `open`, `state_reason` null | `state` `OPEN`, `stateReason` null, `closed` false |
+| Closed as completed, #156 | `closed`, `completed` | `CLOSED`, `COMPLETED`, with `closedAt` |
+| Closed as not planned, #157 | `closed`, `not_planned` | `CLOSED`, `NOT_PLANNED`, with `closedAt` |
+| In `sapientpants/sf-scratch-public`, #1 | Listed like the others, with `number` 1 and the `repository_url` of that repository | Listed, with `repository.nameWithOwner` `sapientpants/sf-scratch-public` |
+| In `sapientpants/sf-scratch-private`, #1, which the App may not read | Not listed | Not listed, and not counted in `totalCount` |
+
+The App's read of that private issue, `GET /repos/sapientpants/sf-scratch-private/issues/1`, was a 404, `Not Found`. Where it was not listed, no error and no placeholder stood in its place. The counts of the blocked issue held it all the same, for the App as for the operator:
+
+| When | The operator's lists | The App's lists | The summary, to each |
+|---|---|---|---|
+| After the App's part, 11 blockers in the scratch repository, two of them closed | Not read | 11 entries in REST, `totalCount` 11 | `blocked_by` 9, `total_blocked_by` 11 |
+| After the operator added the private blocker | Not read | 11 entries in REST, `totalCount` 11 | 10 and 12 |
+| After the App added the public blocker | 13 entries in REST, `totalCount` 13 | 12 entries in REST, `totalCount` 12 | 11 and 13 |
+
+Five to a page, the App's pages held 5, 5 and 2 entries in REST and in GraphQL, its 12. Whether the blocker that it may not read takes a place in a page was not shown: with 12 entries visible, the pages are the same either way.
+
+**The poll.** For each change that the App made, the script read the blocked issue and the blocker, waited two seconds, took the `Date` of a GitHub answer, waited one second, made the change, waited three seconds, and read both issues again and the list of GH-18 `since` that `Date`.
+
+| Change, by the App | The blocked issue's `updated_at` | The blocker's | The poll listed |
+|---|---|---|---|
+| #155 added through REST, `POST …/dependencies/blocked_by` with `issue_id` (201) | Unchanged | Unchanged | Nothing |
+| #166 added through GraphQL, `addBlockedBy` (200) | Unchanged | Unchanged | Nothing |
+| #156 closed as completed | Unchanged | Moved | #156 |
+| #157 closed as not planned | Unchanged | Moved | Nothing (below) |
+| #165 removed through REST, `DELETE …/dependencies/blocked_by/{issue_id}` (200) | Unchanged | Unchanged | Nothing |
+
+The `updated_at` of #157 moved to 08:23:47. The list was asked at 08:23:53, `since` 08:23:46, and was empty, where the same list had held #156 five seconds after its close. Ten seconds later a list `since` 08:23:56 was empty too, as it should be. Why the list left #157 out was not looked into: the poll lists an issue later than its `updated_at` says, or once not at all, and this probe has the one case. The question asked of the poll was about the blocked issue. #154 stayed at its `updated_at` of 08:22:26, when it was created, through all 14 adds and the removal: the App's 13, and the operator's add of the private blocker at about 08:25. It was at 08:22:26 still at 08:55:19. No list of the poll was read around the operator's add. The resync of GH-19, which lists every open issue each hour, is what finds an issue that the poll's list leaves out.
+
+**The timeline.** Each add and each removal left an event on the blocked issue's timeline, `blocked_by_added` or `blocked_by_removed`, with the actor and a `blocked_by` object that names the blocker with its number, title, state and repository. The App's read of the timeline held 13 `blocked_by_added` events and one `blocked_by_removed`, and no event for the operator's add of the private blocker. The timeline answered with `X-Accepted-GitHub-Permissions: issues=read; pull_requests=read`. Closing a blocker left no event on the blocked issue.
+
+### Found on the way
+
+- **What the App may write.** The App's add of the public blocker in another repository was a 201, with `X-Accepted-GitHub-Permissions: issues=write`. Its add of the private one was a 403, `Resource not accessible by integration`. That issue was then a blocker already, by the operator's add, so the 403 does not show which of the two refused it.
+- **The errors of an add**, as the App:
+
+| Request | Status and `message` |
+|---|---|
+| A blocker that is one already | 422, `An error occurred while adding the blocking issue to the issue. Validation failed: Target issue has already been taken` |
+| The blocked issue as its own blocker | 422, `… Validation failed: Target issue cannot be the same as the source issue` |
+| An `issue_id` of 1 | 404, `Not Found` |
+| The removal of a blocker that was removed already | 200, with the blocked issue as body, as for the first removal |
+
+- **Every entry carries more than was asked.** An entry of the REST list has the keys of an issue, `issue_dependencies_summary`, `sub_issues_summary`, `issue_field_values`, `pinned_comment` and `type` among them, and its whole `body`.
+
+### Not observed
+
+- **The per-issue limit** of P-9. The longest list here was 13.
+- **Whether a blocker that the App may not read takes a place in a REST page.** Thirteen blockers to a page of five leave the same pages either way.
+- **A blocker that the App may not read, closed.** Whether the summary's count of open blockers moves when such a blocker closes was not tried. It stayed open.
+- **A blocker that is deleted, transferred or closed as a duplicate**, a blocker that is reopened, and a blocked issue that is itself closed.
+- **Why the list left #157 out**, and whether it lists such an issue later. GH-18 rests on the list holding every issue changed `since` the watermark.
+- **The poll with an ETag** (GH-14), and the resync of GH-19, which lists every open issue and so lists the blocked one whatever its blockers did.
+- **The factory's App.** Every write and read was the scratch App's or the operator's. The two Apps hold the same permissions (5.7).
+- **The fallback** of rule 3, a line `Blocked by: #n` in the body, which needs no probe.
+
+### What changed in the spec
+
+1. The row of P-52 in 23.2, with the mark of M2 and 5.3 as its design impact.
+2. The row of P-9: a blocker in another repository was accepted, and the limit was not tried.
+3. 5.3: the paragraph on rules 2, 3 and 5 no longer says that no probe has seen what GitHub returns of a blocker. It names the two facts of P-52 that the dispatch of M2 has to answer.
+
+GH-18 does not change. The list that left #157 out is one case, not explained, and GH-19 already holds the hourly resync for what the poll misses.

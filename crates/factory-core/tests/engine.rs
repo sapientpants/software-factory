@@ -6,8 +6,9 @@
 use factory_core::engine::{
     ActivityId, ActivityOutcome, Actor, ActorKind, Backoff, CancelCause, CiConclusion, Effect,
     EffectId, EngineConfig, EscalationCategory, Event, FactoryCheck, IssueKey, Jitter,
-    MergeStrategy, Mode, Observation, PublicState, RepoId, ReviewId, ReviewVerdict, RoundCaps, Run,
-    RunId, RunStatus, Sha, Stage, State, Timestamp, Write, WriteOutcome, backoff_ms, step,
+    MergeStrategy, Mode, Observation, PublicState, RepoId, ReviewId, ReviewVerdict, RoundCaps,
+    Rounds, Run, RunId, RunStatus, Sha, Stage, State, Timestamp, Write, WriteOutcome, backoff_ms,
+    step,
 };
 use factory_core::implementer::Limit;
 use factory_core::usage::UsageBatch;
@@ -1224,6 +1225,67 @@ fn a_run_holds_a_slot_from_claim_through_review() {
     for stage in releasing {
         assert!(!stage.holds_slot(), "{}", stage.name());
     }
+}
+
+/// 8.3, the review queue: a run awaits human review from `ready`, in which
+/// its pull request is marked ready, through `human_review` and `merge`,
+/// and while a human round or a base update takes it back through the
+/// pipeline; before its first `ready` it awaits none, whatever its other
+/// rounds. A run on hold or in `needs-human` keeps its stage, so its stage
+/// and rounds say it too.
+#[test]
+fn a_run_awaits_human_review_from_ready_until_it_ends() {
+    let before = [
+        Stage::Claim,
+        Stage::Plan,
+        Stage::PlanGate,
+        Stage::AuthorTests,
+        Stage::Implement,
+        Stage::Capture,
+        Stage::Integrity,
+        Stage::Verify,
+        Stage::Publish,
+        Stage::Ci,
+        Stage::Review,
+        Stage::Decompose,
+        Stage::AwaitChildren,
+    ];
+    let after = [Stage::Ready, Stage::HumanReview, Stage::Merge];
+    let gate = Rounds {
+        verify: 2,
+        ci: 1,
+        review: 1,
+        ..Rounds::default()
+    };
+    for stage in before {
+        assert!(
+            !stage.awaits_human_review(&Rounds::default()),
+            "{}",
+            stage.name()
+        );
+        assert!(!stage.awaits_human_review(&gate), "{}", stage.name());
+    }
+    for stage in after {
+        assert!(
+            stage.awaits_human_review(&Rounds::default()),
+            "{}",
+            stage.name()
+        );
+    }
+    // A human round (PR-1) or a base update (12.4) took it back.
+    let human = Rounds {
+        human: 1,
+        ..Rounds::default()
+    };
+    let conflict = Rounds {
+        merge_conflict: 1,
+        ..Rounds::default()
+    };
+    for stage in before {
+        assert!(stage.awaits_human_review(&human), "{}", stage.name());
+        assert!(stage.awaits_human_review(&conflict), "{}", stage.name());
+    }
+    assert!(!Stage::Done.awaits_human_review(&human));
 }
 
 fn transient(at: u64, jitter: u32, not_before: Option<u64>, failed_before: u32) -> Event {

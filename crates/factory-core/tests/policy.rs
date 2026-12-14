@@ -62,6 +62,7 @@ fn the_example_of_16_2_parses_with_its_values() {
     assert_eq!(policy.limits.max_changed_lines.get(), 600);
     assert_eq!(policy.limits.tool_call_timeout_secs.get(), 1800);
     assert_eq!(policy.limits.slots.map(|slots| slots.get()), Some(2));
+    assert_eq!(policy.limits.review_queue.map(|queue| queue.get()), Some(3));
 
     assert_eq!(policy.setup.commands.len(), 1);
     assert_eq!(policy.setup.timeout_secs.get(), 600);
@@ -118,8 +119,9 @@ fn the_policy_of_boot_6_parses_and_leaves_the_rest_to_the_defaults() {
     assert_eq!(policy.limits.verify_rounds.get(), 3);
     assert_eq!(policy.limits.max_changed_lines.get(), 600);
     assert_eq!(policy.limits.tool_call_timeout_secs.get(), 1800);
-    // The operator's limit of 8.3 holds (CFG-1).
+    // The operator's limits of 8.3 hold (CFG-1).
     assert_eq!(policy.limits.slots, None);
+    assert_eq!(policy.limits.review_queue, None);
     assert_eq!(policy.setup.timeout_secs.get(), 600);
     assert_eq!(policy.verify.timeout_secs.get(), 1800);
     assert_eq!(policy.ci.timeout_secs.get(), 3600);
@@ -153,8 +155,9 @@ fn a_key_left_out_gets_what_the_table_of_16_2_says() {
     assert_eq!(policy.limits.review_rounds.get(), 2);
     assert_eq!(policy.limits.max_changed_lines.get(), 600);
     assert_eq!(policy.limits.tool_call_timeout_secs.get(), 1800);
-    // The operator's limit of 8.3 holds (CFG-1).
+    // The operator's limits of 8.3 hold (CFG-1).
     assert_eq!(policy.limits.slots, None);
+    assert_eq!(policy.limits.review_queue, None);
     assert!(policy.setup.commands.is_empty());
     assert_eq!(policy.setup.timeout_secs.get(), 600);
     assert_eq!(policy.verify.timeout_secs.get(), 1800);
@@ -492,6 +495,12 @@ fn invalid_cases() -> Vec<(&'static str, String, &'static str, &'static str)> {
             "zero slots",
             with("[limits]\nslots = 0\n"),
             "limits.slots",
+            LIMIT,
+        ),
+        (
+            "an empty review queue",
+            with("[limits]\nreview_queue = 0\n"),
+            "limits.review_queue",
             LIMIT,
         ),
         (

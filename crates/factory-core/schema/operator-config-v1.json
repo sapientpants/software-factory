@@ -59,6 +59,9 @@
           "file_bytes": 5242880,
           "timeout_secs": 300
         },
+        "review_queue": {
+          "per_repository": 3
+        },
         "session": {
           "implement_usd": 20.0,
           "minutes": 90,
@@ -270,6 +273,13 @@
             "timeout_secs": 300
           }
         },
+        "review_queue": {
+          "description": "`[limits.review_queue]` (8.3).",
+          "$ref": "#/$defs/ReviewQueueLimits",
+          "default": {
+            "per_repository": 3
+          }
+        },
         "session": {
           "description": "`[limits.session]` (section 14).",
           "$ref": "#/$defs/SessionLimits",
@@ -374,6 +384,18 @@
         "name",
         "app_id"
       ]
+    },
+    "ReviewQueueLimits": {
+      "description": "`[limits.review_queue]`: the limit of 8.3 on the runs of a repository\nthat await human review, at which its dispatch pauses, whose number is\nthe default. A policy may lower the limit of its own repository (CFG-1).",
+      "type": "object",
+      "properties": {
+        "per_repository": {
+          "description": "Runs of one repository that await human review.",
+          "$ref": "#/$defs/Limit",
+          "default": 3
+        }
+      },
+      "additionalProperties": false
     },
     "RustEcosystem": {
       "description": "`[ecosystem.rust]` (WS-7).",

@@ -70,6 +70,7 @@ fn the_example_of_16_4_parses_with_its_values() {
     assert_eq!(config.limits.capture.timeout_secs.get(), 300);
     assert_eq!(config.limits.slots.global.get(), 4);
     assert_eq!(config.limits.slots.per_repository.get(), 2);
+    assert_eq!(config.limits.review_queue.per_repository.get(), 3);
 
     assert_eq!(config.prices.len(), 1);
     let row = &config.prices["claude-opus-5-5"];
@@ -110,6 +111,7 @@ fn a_key_left_out_gets_what_the_table_of_16_4_says() {
     // The defaults of 8.3.
     assert_eq!(config.limits.slots.global.get(), 4);
     assert_eq!(config.limits.slots.per_repository.get(), 2);
+    assert_eq!(config.limits.review_queue.per_repository.get(), 3);
     assert!(config.prices.is_empty());
     assert!(config.repositories.is_empty());
 }
@@ -118,7 +120,7 @@ fn a_key_left_out_gets_what_the_table_of_16_4_says() {
 fn a_table_that_leaves_out_some_keys_keeps_the_defaults_of_the_others() {
     let file = format!(
         "{MINIMAL}[credentials]\n[limits.session]\nturns = 7\n[limits.capture]\ntimeout_secs = 9\n\
-         [limits.slots]\nglobal = 3\n\
+         [limits.slots]\nglobal = 3\n[limits.review_queue]\n\
          [[repository]]\nname = \"o/r\"\n[[repository]]\nname = \"o/s\"\n\
          required_checks = [{{ name = \"check\", app_id = 15368 }}]\n"
     );
@@ -132,6 +134,7 @@ fn a_table_that_leaves_out_some_keys_keeps_the_defaults_of_the_others() {
     assert_eq!(config.limits.capture.timeout_secs.get(), 9);
     assert_eq!(config.limits.slots.global.get(), 3);
     assert_eq!(config.limits.slots.per_repository.get(), 2);
+    assert_eq!(config.limits.review_queue.per_repository.get(), 3);
     assert_eq!(config.repositories.len(), 2);
     assert!(config.repositories[0].required_checks.is_empty());
     assert_eq!(config.repositories[1].name, "o/s");
@@ -447,6 +450,12 @@ fn invalid_cases() -> Vec<(&'static str, String, &'static str, &'static str)> {
             "negative slots of a repository",
             with("[limits.slots]\nper_repository = -2\n"),
             "limits.slots.per_repository",
+            LIMIT,
+        ),
+        (
+            "an empty review queue of a repository",
+            with("[limits.review_queue]\nper_repository = 0\n"),
+            "limits.review_queue.per_repository",
             LIMIT,
         ),
         // CFG-6: implement_usd is a number greater than zero.

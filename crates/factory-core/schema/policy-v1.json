@@ -32,6 +32,7 @@
         "ci_rounds": 2,
         "max_changed_lines": 600,
         "plan_rounds": 2,
+        "review_queue": null,
         "review_rounds": 2,
         "slots": null,
         "tool_call_timeout_secs": 1800,
@@ -158,7 +159,7 @@
       "minimum": 1
     },
     "Limits": {
-      "description": "`[limits]`: the round caps of 7.3, the size budget of 11.3 and the\ntool-call deadline of 8.2, whose numbers are the defaults, and the limit\nof the runs of the repository that hold a slot (8.3).",
+      "description": "`[limits]`: the round caps of 7.3, the size budget of 11.3 and the\ntool-call deadline of 8.2, whose numbers are the defaults, and the limits\nof 8.3 on the runs of the repository that hold a slot and that await\nhuman review.",
       "type": "object",
       "properties": {
         "ci_rounds": {
@@ -175,6 +176,18 @@
           "description": "Plan rounds.",
           "$ref": "#/$defs/Limit",
           "default": 2
+        },
+        "review_queue": {
+          "description": "Runs of this repository that await human review (8.3), where the\npolicy lowers the operator's limit (CFG-1): the lower of the two\nholds, and the operator's where the policy names none.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Limit"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "review_rounds": {
           "description": "Review rounds.",

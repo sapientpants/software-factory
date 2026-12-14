@@ -33,6 +33,7 @@ use factory_agent::session::Token;
 use factory_core::config::{self, OperatorConfig};
 use factory_core::ecosystem::HostTriple;
 use factory_core::engine::{self, Clock, Effect, Event, RepoId, Rest, RunId, Stage, State};
+use factory_core::policy;
 use factory_github::app::{App, Repository};
 use factory_github::gateway::Error;
 use factory_github::pulls::Review;
@@ -186,23 +187,27 @@ impl<'a> Driver<'a> {
         }
     }
 
-    /// The limit of the slots of `repository` that the policy at the head of
-    /// its default branch gives (8.3, CFG-1), `None` where it names none. A
-    /// policy that is missing or invalid gives none: the claim refuses each
-    /// issue of the repository on it (8.2).
+    /// The `[limits]` of the policy at the head of the default branch of
+    /// `repository`, for the limits of 8.3 that it lowers (CFG-1): those of
+    /// the slots and of the review queue. A policy that is missing or invalid
+    /// lowers none: the claim refuses each issue of the repository on it
+    /// (8.2).
     ///
     /// # Errors
     ///
     /// Where GitHub cannot be read.
-    pub(crate) async fn policy_slots(&self, repository: &Repository) -> Result<Option<u64>, Error> {
+    pub(crate) async fn policy_limits(
+        &self,
+        repository: &Repository,
+    ) -> Result<policy::Limits, Error> {
         let app = self.parts.app;
         let head = app.default_head(repository).await?;
         let at = app.policy_at(repository, &head).await?;
         Ok(at
             .read
             .ok()
-            .and_then(|governing| governing.policy.limits.slots)
-            .map(config::Limit::get))
+            .map(|governing| governing.policy.limits)
+            .unwrap_or_default())
     }
 
     /// The id of `repository` on GitHub, which the driver then knows a run

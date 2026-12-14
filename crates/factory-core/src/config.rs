@@ -200,6 +200,9 @@ pub struct Limits {
     /// `[limits.slots]` (8.3, 7.3).
     #[serde(default)]
     pub slots: SlotLimits,
+    /// `[limits.review_queue]` (8.3).
+    #[serde(default)]
+    pub review_queue: ReviewQueueLimits,
 }
 
 /// `[limits.session]`: the session limits of section 14, whose numbers are
@@ -265,6 +268,24 @@ impl Default for SlotLimits {
         Self {
             global: Limit::new(4),
             per_repository: Limit::new(2),
+        }
+    }
+}
+
+/// `[limits.review_queue]`: the limit of 8.3 on the runs of a repository
+/// that await human review, at which its dispatch pauses, whose number is
+/// the default. A policy may lower the limit of its own repository (CFG-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReviewQueueLimits {
+    /// Runs of one repository that await human review.
+    pub per_repository: Limit,
+}
+
+impl Default for ReviewQueueLimits {
+    fn default() -> Self {
+        Self {
+            per_repository: Limit::new(3),
         }
     }
 }

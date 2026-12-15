@@ -12,7 +12,7 @@ use std::convert::Infallible;
 
 use factory_core::instructions::{
     AgentsMdError, BuildError, Entry, FILE_CAP, InstructionSet, LeftOut, Name, Reason, Reference,
-    SET_CAP, Tree, instruction_set, references,
+    SET_CAP, Tree, agents_md, instruction_set, references,
 };
 use factory_core::path_pattern::PathPattern;
 use factory_core::policy::Policy;
@@ -493,9 +493,15 @@ fn each_case_of_agents_md_itself_makes_the_policy_invalid() {
             instruction_set(&tree, &patterns(&["/docs/**"])),
             Err(BuildError::AgentsMd(expected))
         );
+        // 16.3: the start alone, as the daemon and the claim read it.
+        assert_eq!(agents_md(&tree), Err(BuildError::AgentsMd(expected)));
     }
-    // At the cap exactly it is valid.
-    let tree = MapTree::default().file("AGENTS.md", vec![b'a'; cap]);
+    // At the cap exactly it is valid, and the start reads its blob alone.
+    let tree = MapTree::default()
+        .file("AGENTS.md", vec![b'a'; cap])
+        .file("docs/guide.md", "x");
+    assert_eq!(agents_md(&tree), Ok(()));
+    assert_eq!(*tree.1.borrow(), ["AGENTS.md"]);
     assert_eq!(paths(&build(&tree, &["/docs/**"])), ["AGENTS.md"]);
 }
 

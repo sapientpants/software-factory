@@ -1,7 +1,8 @@
 //! The reads of a default-branch commit (INV-10): the head of the default
-//! branch, read once, and the policy and the toolchain file at that commit,
-//! read as data from the Git data API, with an installation token. Nothing
-//! is read from a work tree. `sf doctor` reads the head as the commit whose
+//! branch, read once, and the policy, the `AGENTS.md` that its validity
+//! rests on (AG-2b, 16.3) and the toolchain file at that commit, read as
+//! data from the Git data API, with an installation token. Nothing is read
+//! from a work tree. `sf doctor` reads the head as the commit whose
 //! policy it holds to the host (CLI-1), and step 1 of the claim is to read it
 //! as its `base_sha` and `policy_sha` (8.2), with the same two functions,
 //! once the claim is built (D-62).
@@ -26,6 +27,7 @@ use base64::engine::general_purpose::STANDARD;
 use factory_core::base_tree;
 use factory_core::ecosystem::ToolchainFileError;
 use factory_core::engine::{RepoId, Sha};
+use factory_core::instructions::{self, AgentsMdError, BuildError};
 use factory_core::policy::{self, Policy, PolicyError};
 use serde::Deserialize;
 
@@ -54,6 +56,11 @@ pub enum PolicyFault {
     /// The file is no valid policy of version 1.
     #[error("`{path}` is invalid: {0}", path = policy::PATH)]
     Invalid(PolicyError),
+    /// The policy is valid, but the instruction set cannot start from the
+    /// `AGENTS.md` of the commit, which makes the policy invalid (AG-2b,
+    /// 16.3).
+    #[error("the policy is invalid: {0} (AG-2b)")]
+    AgentsMd(AgentsMdError),
 }
 
 /// What a commit holds of the policy and of the toolchain.
@@ -117,6 +124,9 @@ struct TreeEntry {
     #[serde(rename = "type")]
     kind: String,
     sha: String,
+    /// The size of a blob, which GitHub gives for an entry of a blob.
+    #[serde(default)]
+    size: Option<u64>,
 }
 
 impl TreeEntry {
@@ -135,6 +145,32 @@ impl TreeEntry {
 struct Blob {
     content: String,
     encoding: String,
+}
+
+/// The `AGENTS.md` of a commit's root tree as [`instructions::agents_md`]
+/// reads it: its entry, and its bytes once they are read.
+struct Root {
+    agents_md: Option<instructions::Entry>,
+    bytes: Option<Vec<u8>>,
+}
+
+/// The blob of `AGENTS.md`, which [`Root`] has not read yet.
+struct Unread(String);
+
+impl instructions::Tree for Root {
+    type Error = Unread;
+
+    fn entry(&self, path: &[u8]) -> Result<Option<instructions::Entry>, Unread> {
+        Ok(if path == instructions::AGENTS_MD {
+            self.agents_md.clone()
+        } else {
+            None
+        })
+    }
+
+    fn blob(&self, blob: &str) -> Result<Vec<u8>, Unread> {
+        self.bytes.clone().ok_or_else(|| Unread(blob.to_owned()))
+    }
 }
 
 /// What a path names in a tree.
@@ -247,8 +283,10 @@ impl App {
 
     /// The policy at `commit` of `repository`, and the toolchain file that
     /// its ecosystem names at the same commit (INV-10, WS-7). A tree
-    /// without the policy, a policy that is no regular file and one that is
-    /// invalid each hold no policy, and then no toolchain file is read.
+    /// without the policy, a policy that is no regular file, one that is
+    /// invalid and one beside an `AGENTS.md` that the instruction set cannot
+    /// start from (AG-2b) each hold no policy, and then no toolchain file is
+    /// read.
     ///
     /// # Errors
     ///
@@ -267,7 +305,12 @@ impl App {
                 let bytes = self.blob(repository, &sha).await?;
                 match Policy::parse(&bytes) {
                     Err(error) => Err(PolicyFault::Invalid(error)),
-                    Ok(policy) => {
+                    Ok(policy) => 'read: {
+                        // AG-2b: an `AGENTS.md` that the instruction set
+                        // cannot start from makes the policy invalid.
+                        if let Err(error) = self.agents_md(repository, &root).await? {
+                            break 'read Err(PolicyFault::AgentsMd(error));
+                        }
                         let file = policy.ecosystem.ecosystem().toolchain_file();
                         let refused = |problem: String| ToolchainFileError { file, problem };
                         let toolchain_file = match self.find(repository, &root, file).await? {
@@ -289,6 +332,51 @@ impl App {
             commit: commit.clone(),
             read,
         })
+    }
+
+    /// Whether the instruction set can start from the `AGENTS.md` among the
+    /// entries of `root` (AG-2b), whose blob is read only where its entry is
+    /// a regular file within the cap, or where GitHub gives no size for it.
+    async fn agents_md(
+        &self,
+        repository: &Repository,
+        entries: &[TreeEntry],
+    ) -> Result<Result<(), AgentsMdError>, Error> {
+        let mut root = Root {
+            agents_md: None,
+            bytes: None,
+        };
+        let name = instructions::AGENTS_MD;
+        if let Some(entry) = entries.iter().find(|entry| entry.path.as_bytes() == name) {
+            root.agents_md = Some(if entry.is_file() {
+                let size = match entry.size {
+                    Some(size) => size,
+                    None => {
+                        let bytes = self.blob(repository, &entry.sha).await?;
+                        let size = bytes.len() as u64;
+                        root.bytes = Some(bytes);
+                        size
+                    }
+                };
+                instructions::Entry::File {
+                    blob: entry.sha.clone(),
+                    size,
+                }
+            } else {
+                // Every entry that is no regular file is refused alike
+                // (AG-2b), so its kind is not told apart.
+                instructions::Entry::Directory
+            });
+        }
+        loop {
+            match instructions::agents_md(&root) {
+                Ok(()) => return Ok(Ok(())),
+                Err(BuildError::AgentsMd(error)) => return Ok(Err(error)),
+                Err(BuildError::Tree(Unread(sha))) => {
+                    root.bytes = Some(self.blob(repository, &sha).await?);
+                }
+            }
+        }
     }
 
     /// The entries of the tree `sha`, or of the tree of the commit `sha`.

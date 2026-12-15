@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use factory_core::base_tree;
 use factory_core::engine::{RepoId, Sha};
+use factory_core::instructions::{self, AgentsMdError};
 use factory_core::literal_scan::Scan;
 use factory_core::policy::EcosystemName;
 use factory_github::app::{App, Repository};
@@ -34,6 +35,9 @@ const POLICY: &[u8] = b"schema_version = 1\necosystem = \"rust\"\n\
     [tools]\nnextest = \"0.9.105\"\n";
 
 const TOOLCHAIN: &[u8] = b"[toolchain]\nchannel = \"1.100.0\"\n";
+
+/// An `AGENTS.md` that the instruction set can start from (AG-2b).
+const AGENTS: &[u8] = b"# Agents\n";
 
 /// The toolchain file of the policy's ecosystem.
 fn toolchain_file() -> &'static str {
@@ -74,6 +78,7 @@ async fn the_head_is_read_once_and_the_files_at_that_commit() {
     let first = fake.commit(
         SCRATCH,
         &[
+            ("AGENTS.md", Entry::File(AGENTS)),
             (".factory/policy.toml", Entry::File(POLICY)),
             (toolchain_file(), Entry::File(TOOLCHAIN)),
         ],
@@ -127,7 +132,13 @@ async fn the_head_of_a_default_branch_of_another_name() {
 #[tokio::test]
 async fn a_tree_without_a_toolchain_file_names_none() {
     let (fake, app) = world();
-    let sha = fake.commit(SCRATCH, &[(".factory/policy.toml", Entry::File(POLICY))]);
+    let sha = fake.commit(
+        SCRATCH,
+        &[
+            ("AGENTS.md", Entry::File(AGENTS)),
+            (".factory/policy.toml", Entry::File(POLICY)),
+        ],
+    );
     let at = app.policy_at(&scratch(), &Sha(sha)).await.unwrap();
     assert_eq!(at.read.unwrap().toolchain_file, Ok(None));
 }
@@ -138,6 +149,7 @@ async fn a_toolchain_file_that_is_a_link_is_not_followed() {
     let sha = fake.commit(
         SCRATCH,
         &[
+            ("AGENTS.md", Entry::File(AGENTS)),
             (".factory/policy.toml", Entry::File(POLICY)),
             ("toolchain", Entry::File(TOOLCHAIN)),
             (toolchain_file(), Entry::Link("toolchain")),
@@ -160,7 +172,10 @@ async fn an_executable_policy_is_a_regular_file() {
     let (fake, app) = world();
     let sha = fake.commit(
         SCRATCH,
-        &[(".factory/policy.toml", Entry::Executable(POLICY))],
+        &[
+            ("AGENTS.md", Entry::Executable(AGENTS)),
+            (".factory/policy.toml", Entry::Executable(POLICY)),
+        ],
     );
     let at = app.policy_at(&scratch(), &Sha(sha)).await.unwrap();
     assert!(at.read.is_ok(), "{at:?}");
@@ -216,6 +231,58 @@ async fn a_commit_without_a_valid_policy_holds_none_and_no_toolchain_is_read() {
             entry: ".factory/policy.toml".to_owned(),
             mode: "160000".to_owned()
         }
+    );
+}
+
+/// AG-2b, 16.3: a valid policy beside an `AGENTS.md` that the instruction
+/// set cannot start from holds no policy, and no toolchain file is read. The
+/// blob of an `AGENTS.md` over the cap is not read.
+#[tokio::test]
+async fn a_policy_beside_an_agents_md_that_the_set_cannot_start_from_holds_none() {
+    let (fake, app) = world();
+    let over = vec![b'a'; usize::try_from(instructions::FILE_CAP).unwrap() + 1];
+    let cases: [(Option<Entry<'_>>, AgentsMdError, usize); 5] = [
+        (None, AgentsMdError::Missing, 0),
+        (
+            Some(Entry::Link("README.md")),
+            AgentsMdError::NotRegularFile,
+            0,
+        ),
+        (Some(Entry::Submodule), AgentsMdError::NotRegularFile, 0),
+        (
+            Some(Entry::File(&over)),
+            AgentsMdError::OverCap {
+                size: instructions::FILE_CAP + 1,
+            },
+            0,
+        ),
+        (
+            Some(Entry::File(b"# Agents\n\xff\n")),
+            AgentsMdError::NotUtf8 { offset: 9 },
+            1,
+        ),
+    ];
+    for (agents, error, read) in cases {
+        let mut files = vec![
+            (".factory/policy.toml", Entry::File(POLICY)),
+            (toolchain_file(), Entry::File(TOOLCHAIN)),
+        ];
+        files.extend(agents.map(|entry| ("AGENTS.md", entry)));
+        let sha = fake.commit(SCRATCH, &files);
+        let before = reads(&fake).len();
+        let at = app.policy_at(&scratch(), &Sha(sha)).await.unwrap();
+        assert_eq!(at.read, Err(PolicyFault::AgentsMd(error)));
+        // The policy's blob, and that of `AGENTS.md` where it is read.
+        let blobs = reads(&fake)[before..]
+            .iter()
+            .filter(|path| path.contains("/git/blobs/"))
+            .count();
+        assert_eq!(blobs, 1 + read, "{:?}", &reads(&fake)[before..]);
+    }
+    let fault = PolicyFault::AgentsMd(AgentsMdError::Missing).to_string();
+    assert_eq!(
+        fault,
+        "the policy is invalid: the tree holds no `AGENTS.md` at its root (AG-2b)"
     );
 }
 
@@ -305,6 +372,55 @@ async fn a_branch_name_is_escaped_in_the_path_of_its_ref() {
         asked.iter().any(|at| at.ends_with("/heads/dev%20%231")),
         "{asked:?}"
     );
+}
+
+/// AG-2b: where the tree gives no size for `AGENTS.md`, its blob is read
+/// for it, and one over the cap holds no policy.
+#[tokio::test]
+async fn an_agents_md_without_a_size_in_the_tree_is_read_for_its_size() {
+    use base64::Engine as _;
+    let policy = json!({ "path": ".factory", "mode": "040000", "type": "tree", "sha": "f" });
+    let file = json!({ "path": "policy.toml", "mode": "100644", "type": "blob", "sha": "b" });
+    let agents = json!({ "path": "AGENTS.md", "mode": "100644", "type": "blob", "sha": "a" });
+    let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+    let over = vec![b'a'; usize::try_from(instructions::FILE_CAP).unwrap() + 1];
+    for (bytes, read) in [
+        (AGENTS.to_vec(), Ok(())),
+        (
+            over,
+            Err(AgentsMdError::OverCap {
+                size: instructions::FILE_CAP + 1,
+            }),
+        ),
+    ] {
+        let (_server, app) = mocked(&[
+            (
+                "/repos/sapientpants/sf-scratch/git/trees/c",
+                json!({ "tree": [policy, agents], "truncated": false }),
+            ),
+            (
+                "/repos/sapientpants/sf-scratch/git/trees/f",
+                json!({ "tree": [file], "truncated": false }),
+            ),
+            (
+                "/repos/sapientpants/sf-scratch/git/blobs/b",
+                json!({ "content": encode(POLICY), "encoding": "base64" }),
+            ),
+            (
+                "/repos/sapientpants/sf-scratch/git/blobs/a",
+                json!({ "content": encode(&bytes), "encoding": "base64" }),
+            ),
+        ])
+        .await;
+        let at = app
+            .policy_at(&scratch(), &Sha("c".to_owned()))
+            .await
+            .unwrap();
+        match read {
+            Ok(()) => assert!(at.read.is_ok(), "{at:?}"),
+            Err(error) => assert_eq!(at.read, Err(PolicyFault::AgentsMd(error))),
+        }
+    }
 }
 
 #[tokio::test]

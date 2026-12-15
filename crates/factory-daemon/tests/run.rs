@@ -309,6 +309,7 @@ impl World {
 
 fn committed() -> Vec<(&'static str, Entry<'static>)> {
     vec![
+        ("AGENTS.md", Entry::File(b"# Agents\n")),
         (".factory/policy.toml", Entry::File(POLICY.as_bytes())),
         (Rust.toolchain_file(), Entry::File(TOOLCHAIN.as_bytes())),
         ("src/lib.rs", Entry::File(b"")),

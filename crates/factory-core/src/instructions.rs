@@ -355,6 +355,44 @@ pub enum BuildError<E> {
     Tree(#[source] E),
 }
 
+/// `AGENTS.md` of a tree that the instruction set can start from.
+struct Start {
+    blob: String,
+    size: u64,
+    text: String,
+}
+
+/// Whether the instruction set of `tree` can start from its `AGENTS.md`
+/// (AG-2b): the tree holds it at its root as a regular file, within
+/// [`FILE_CAP`], whose bytes are UTF-8. Where it cannot, the policy at that
+/// commit is invalid (16.3). Only the blob of `AGENTS.md` is read, and only
+/// where its entry passes the tests before the read.
+///
+/// # Errors
+///
+/// As [`instruction_set`] for `AGENTS.md` itself.
+pub fn agents_md<T: Tree>(tree: &T) -> Result<(), BuildError<T::Error>> {
+    start(tree).map(|_| ())
+}
+
+fn start<T: Tree>(tree: &T) -> Result<Start, BuildError<T::Error>> {
+    let (blob, size) = match tree.entry(AGENTS_MD).map_err(BuildError::Tree)? {
+        None => return Err(BuildError::AgentsMd(AgentsMdError::Missing)),
+        Some(Entry::File { blob, size }) => (blob, size),
+        Some(_) => return Err(BuildError::AgentsMd(AgentsMdError::NotRegularFile)),
+    };
+    if size > FILE_CAP {
+        return Err(BuildError::AgentsMd(AgentsMdError::OverCap { size }));
+    }
+    let bytes = tree.blob(&blob).map_err(BuildError::Tree)?;
+    let text = String::from_utf8(bytes).map_err(|error| {
+        BuildError::AgentsMd(AgentsMdError::NotUtf8 {
+            offset: error.utf8_error().valid_up_to(),
+        })
+    })?;
+    Ok(Start { blob, size, text })
+}
+
 /// The instruction set of the tree at the policy commit, admitted by the
 /// patterns of `[instructions] directories` (AG-2a, AG-2b).
 ///
@@ -375,21 +413,7 @@ pub fn instruction_set<T: Tree>(
     tree: &T,
     directories: &[PathPattern],
 ) -> Result<InstructionSet, BuildError<T::Error>> {
-    let (blob, size) = match tree.entry(AGENTS_MD).map_err(BuildError::Tree)? {
-        None => return Err(BuildError::AgentsMd(AgentsMdError::Missing)),
-        Some(Entry::File { blob, size }) => (blob, size),
-        Some(_) => return Err(BuildError::AgentsMd(AgentsMdError::NotRegularFile)),
-    };
-    if size > FILE_CAP {
-        return Err(BuildError::AgentsMd(AgentsMdError::OverCap { size }));
-    }
-    let bytes = tree.blob(&blob).map_err(BuildError::Tree)?;
-    let text = String::from_utf8(bytes).map_err(|error| {
-        BuildError::AgentsMd(AgentsMdError::NotUtf8 {
-            offset: error.utf8_error().valid_up_to(),
-        })
-    })?;
-
+    let Start { blob, size, text } = start(tree)?;
     let mut walk = Walk {
         tree,
         directories,

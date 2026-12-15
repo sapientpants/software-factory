@@ -289,6 +289,27 @@ impl Store for SqliteStore {
             )?)
         })
     }
+
+    fn spend_by_repository(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<Vec<(RepoId, u64)>, StoreError> {
+        self.call(move |db| spend_sums(db, from, to))
+    }
+}
+
+/// The sums of [`Store::spend_by_repository`], from the statement's rows.
+fn spend_sums(
+    db: &Connection,
+    from: Timestamp,
+    to: Timestamp,
+) -> Result<Vec<(RepoId, u64)>, StoreError> {
+    let mut statement = db.prepare(
+        "SELECT repo_id, sum(micro_usd) FROM spend WHERE at >= ?1 AND at < ?2 GROUP BY repo_id",
+    )?;
+    let rows = statement.query_map((from.0, to.0), |row| Ok((RepoId(row.get(0)?), row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 /// Writes a transition in the open transaction: the run row first, so that

@@ -206,6 +206,18 @@ impl Stage {
         )
     }
 
+    /// Whether a stage execution of this stage is an agent session: `plan`,
+    /// `author_tests`, `implement` and `review` (7.3). The host runs every
+    /// other stage alone, `decompose` among them (7.4). A daily limit holds
+    /// back the start of such a stage (BUD-2).
+    #[must_use]
+    pub const fn runs_session(self) -> bool {
+        matches!(
+            self,
+            Self::Plan | Self::AuthorTests | Self::Implement | Self::Review
+        )
+    }
+
     /// Whether a run at this stage, with `rounds`, awaits human review and
     /// so counts toward the review queue of its repository (8.3): from
     /// `ready`, in which its pull request is marked ready, through

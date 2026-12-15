@@ -71,6 +71,8 @@ fn the_example_of_16_4_parses_with_its_values() {
     assert_eq!(config.limits.slots.global.get(), 4);
     assert_eq!(config.limits.slots.per_repository.get(), 2);
     assert_eq!(config.limits.review_queue.per_repository.get(), 3);
+    assert_eq!(config.limits.daily.per_repository_usd.get(), 100.0);
+    assert_eq!(config.limits.daily.global_usd.get(), 150.0);
 
     assert_eq!(config.prices.len(), 1);
     let row = &config.prices["claude-opus-5-5"];
@@ -112,6 +114,8 @@ fn a_key_left_out_gets_what_the_table_of_16_4_says() {
     assert_eq!(config.limits.slots.global.get(), 4);
     assert_eq!(config.limits.slots.per_repository.get(), 2);
     assert_eq!(config.limits.review_queue.per_repository.get(), 3);
+    assert_eq!(config.limits.daily.per_repository_usd.get(), 100.0);
+    assert_eq!(config.limits.daily.global_usd.get(), 150.0);
     assert!(config.prices.is_empty());
     assert!(config.repositories.is_empty());
 }
@@ -120,7 +124,7 @@ fn a_key_left_out_gets_what_the_table_of_16_4_says() {
 fn a_table_that_leaves_out_some_keys_keeps_the_defaults_of_the_others() {
     let file = format!(
         "{MINIMAL}[credentials]\n[limits.session]\nturns = 7\n[limits.capture]\ntimeout_secs = 9\n\
-         [limits.slots]\nglobal = 3\n[limits.review_queue]\n\
+         [limits.slots]\nglobal = 3\n[limits.review_queue]\n[limits.daily]\n\
          [[repository]]\nname = \"o/r\"\n[[repository]]\nname = \"o/s\"\n\
          required_checks = [{{ name = \"check\", app_id = 15368 }}]\n"
     );
@@ -135,6 +139,8 @@ fn a_table_that_leaves_out_some_keys_keeps_the_defaults_of_the_others() {
     assert_eq!(config.limits.slots.global.get(), 3);
     assert_eq!(config.limits.slots.per_repository.get(), 2);
     assert_eq!(config.limits.review_queue.per_repository.get(), 3);
+    assert_eq!(config.limits.daily.per_repository_usd.get(), 100.0);
+    assert_eq!(config.limits.daily.global_usd.get(), 150.0);
     assert_eq!(config.repositories.len(), 2);
     assert!(config.repositories[0].required_checks.is_empty());
     assert_eq!(config.repositories[1].name, "o/s");
@@ -159,11 +165,12 @@ fn an_empty_github_table_holds_neither_key() {
 #[test]
 fn an_amount_may_be_written_as_an_integer_and_a_price_may_be_zero() {
     let file = format!(
-        "{MINIMAL}[limits.session]\nimplement_usd = 3\n[prices.m]\ninput = 0\noutput = 0.0\n\
+        "{MINIMAL}[limits.session]\nimplement_usd = 3\n[limits.daily]\nglobal_usd = 7\n[prices.m]\ninput = 0\noutput = 0.0\n\
          cache_read = 1\ncache_write_5m = 0.25\ncache_write_1h = 0\n"
     );
     let config = OperatorConfig::parse(file.as_bytes()).expect("valid");
     assert_eq!(config.limits.session.implement_usd.get(), 3.0);
+    assert_eq!(config.limits.daily.global_usd.get(), 7.0);
     let row = &config.prices["m"];
     assert_eq!(row.input.get(), 0.0);
     assert_eq!(row.output.get(), 0.0);
@@ -457,6 +464,19 @@ fn invalid_cases() -> Vec<(&'static str, String, &'static str, &'static str)> {
             with("[limits.review_queue]\nper_repository = 0\n"),
             "limits.review_queue.per_repository",
             LIMIT,
+        ),
+        // CFG-6: a daily limit is a number greater than zero.
+        (
+            "a zero daily limit of a repository",
+            with("[limits.daily]\nper_repository_usd = 0\n"),
+            "limits.daily.per_repository_usd",
+            POSITIVE,
+        ),
+        (
+            "a negative global daily limit",
+            with("[limits.daily]\nglobal_usd = -150.0\n"),
+            "limits.daily.global_usd",
+            POSITIVE,
         ),
         // CFG-6: implement_usd is a number greater than zero.
         (

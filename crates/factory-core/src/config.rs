@@ -203,6 +203,9 @@ pub struct Limits {
     /// `[limits.review_queue]` (8.3).
     #[serde(default)]
     pub review_queue: ReviewQueueLimits,
+    /// `[limits.daily]` (section 14, BUD-2).
+    #[serde(default)]
+    pub daily: DailyLimits,
 }
 
 /// `[limits.session]`: the session limits of section 14, whose numbers are
@@ -286,6 +289,27 @@ impl Default for ReviewQueueLimits {
     fn default() -> Self {
         Self {
             per_repository: Limit::new(3),
+        }
+    }
+}
+
+/// `[limits.daily]`: the daily limits of section 14, in dollars of a UTC
+/// day, whose numbers are the defaults and stay assumed (D-14). At either,
+/// less its headroom, dispatch pauses until the next UTC day (BUD-2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct DailyLimits {
+    /// Dollars that one repository spends in a day.
+    pub per_repository_usd: PositiveAmount,
+    /// Dollars that every repository spends in a day, together.
+    pub global_usd: PositiveAmount,
+}
+
+impl Default for DailyLimits {
+    fn default() -> Self {
+        Self {
+            per_repository_usd: PositiveAmount(100.0),
+            global_usd: PositiveAmount(150.0),
         }
     }
 }

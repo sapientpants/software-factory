@@ -609,6 +609,76 @@ fn the_spend_of_an_issue_sums_its_runs_the_cancelled_ones_among_them() {
     assert_eq!(store.issue_spend(ISSUE).unwrap().input_tokens, 20);
 }
 
+/// BUD-2, ORCH-6: the spend of a time span is summed from the `spend` rows
+/// whose time lies in it, its start in and its end out, for each repository
+/// that spent in it; a repository that spent nothing in it is not named.
+#[test]
+fn the_spend_of_a_span_is_summed_by_repository() {
+    let scratch = Scratch::new("span-spend");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    let other = IssueKey {
+        repo: RepoId(78),
+        number: 4,
+    };
+    let quiet = IssueKey {
+        repo: RepoId(79),
+        number: 5,
+    };
+    let second = IssueKey {
+        number: 194,
+        ..ISSUE
+    };
+    let runs = [
+        (1, ISSUE, [(999, 1), (1_000, 10), (1_500, 100)]),
+        (2, second, [(1_999, 1_000), (2_000, 10_000), (2_500, 1)]),
+        (3, other, [(1_000, 7), (1_999, 70), (900, 1)]),
+        (4, quiet, [(10, 1), (2_000, 2), (3_000, 3)]),
+    ];
+    for (run, issue, records) in runs {
+        claim(
+            &store,
+            RunRow {
+                issue,
+                ..claimed(run)
+            },
+        )
+        .unwrap();
+        let activity = session(run, 1);
+        let id = activity.id;
+        store
+            .commit(
+                Transition::event(event(run, "activity_started"))
+                    .with_activity(ActivityWrite::Start(activity)),
+            )
+            .unwrap();
+        let spend = records
+            .iter()
+            .map(|(at, micro_usd)| SpendRecord {
+                activity: id,
+                at: Timestamp(*at),
+                model: "claude-opus-5-5".to_owned(),
+                kind: SpendKind::Call,
+                usage: usage(1, 1, *micro_usd),
+            })
+            .collect();
+        store
+            .commit(Transition::event(event(run, "usage_batch")).with_spend(spend))
+            .unwrap();
+    }
+
+    let mut spent = store
+        .spend_by_repository(Timestamp(1_000), Timestamp(2_000))
+        .unwrap();
+    spent.sort_unstable();
+    assert_eq!(spent, [(RepoId(77), 1_110), (RepoId(78), 77)]);
+    assert!(
+        store
+            .spend_by_repository(Timestamp(5_000), Timestamp(6_000))
+            .unwrap()
+            .is_empty()
+    );
+}
+
 #[test]
 fn run_state_is_read_from_the_row_and_never_from_events() {
     let scratch = Scratch::new("no-replay");

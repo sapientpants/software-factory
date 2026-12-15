@@ -59,6 +59,10 @@
           "file_bytes": 5242880,
           "timeout_secs": 300
         },
+        "daily": {
+          "global_usd": 150.0,
+          "per_repository_usd": 100.0
+        },
         "review_queue": {
           "per_repository": 3
         },
@@ -192,6 +196,23 @@
       },
       "additionalProperties": false
     },
+    "DailyLimits": {
+      "description": "`[limits.daily]`: the daily limits of section 14, in dollars of a UTC\nday, whose numbers are the defaults and stay assumed (D-14). At either,\nless its headroom, dispatch pauses until the next UTC day (BUD-2).",
+      "type": "object",
+      "properties": {
+        "global_usd": {
+          "description": "Dollars that every repository spends in a day, together.",
+          "$ref": "#/$defs/PositiveAmount",
+          "default": 150.0
+        },
+        "per_repository_usd": {
+          "description": "Dollars that one repository spends in a day.",
+          "$ref": "#/$defs/PositiveAmount",
+          "default": 100.0
+        }
+      },
+      "additionalProperties": false
+    },
     "Ecosystems": {
       "description": "`[ecosystem]`: one table for each ecosystem, of which version 1 knows\n`rust` alone.",
       "type": "object",
@@ -271,6 +292,14 @@
             "candidate_bytes": 52428800,
             "file_bytes": 5242880,
             "timeout_secs": 300
+          }
+        },
+        "daily": {
+          "description": "`[limits.daily]` (section 14, BUD-2).",
+          "$ref": "#/$defs/DailyLimits",
+          "default": {
+            "global_usd": 150.0,
+            "per_repository_usd": 100.0
           }
         },
         "review_queue": {

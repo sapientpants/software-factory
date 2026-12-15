@@ -33,7 +33,8 @@ use std::path::PathBuf;
 use factory_core::enforcement::Mode;
 use factory_core::engine::{
     self, ActivityId, ActivityOutcome, Approval, Backoff, EffectId, EscalationCategory, Feedback,
-    IssueKey, Rest, Returned, ReviewId, Rounds, RunId, RunStatus, Sha, Stage, Timestamp, Write,
+    IssueKey, RepoId, Rest, Returned, ReviewId, Rounds, RunId, RunStatus, Sha, Stage, Timestamp,
+    Write,
 };
 use serde::{Deserialize, Serialize};
 
@@ -680,4 +681,18 @@ pub trait Store {
     ///
     /// As [`Store::activity`].
     fn issue_spend(&self, issue: IssueKey) -> Result<Usage, StoreError>;
+
+    /// The dollars, in millionths, of the `spend` rows whose time lies from
+    /// `from` to before `to`, summed for each repository that spent in that
+    /// span, the runs that ended among them: the spend of a UTC day that
+    /// the daily limits of section 14 hold (BUD-2, BUD-4).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::activity`].
+    fn spend_by_repository(
+        &self,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> Result<Vec<(RepoId, u64)>, StoreError>;
 }

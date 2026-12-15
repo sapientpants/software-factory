@@ -998,6 +998,8 @@ async fn steps(
             })),
         )
         .map_err(|error| error.to_string())?;
+    // While the activity is live (19.4).
+    crate::failpoint::hit("implement-live");
     let mut spawned = false;
     let mut first = |process: &Process| -> Result<(), String> {
         if std::mem::replace(&mut spawned, true) {

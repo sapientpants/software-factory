@@ -56,7 +56,9 @@ use factory_proc::StopTimes;
 use factory_sandbox::{
     BoxFuture, ExecSpec, Level, Sandbox, SandboxCaps, SandboxInstance, SandboxPolicy, SandboxRecord,
 };
-use factory_store::{ActivityState, SpendKind, SqliteStore, Store as _};
+use factory_store::{
+    ActivityState, NewEvent, SpendKind, SpendRecord, SqliteStore, Store as _, Transition,
+};
 use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_agent;
 use factory_testkit::fake_github::{
@@ -657,6 +659,33 @@ impl World {
         timer: Arc<dyn Timer>,
         done: impl Fn(&[String]) -> bool,
     ) -> (factory_daemon::daemon::Ended, Vec<String>) {
+        self.daemon_with(config, (timer, &FixedClock, RUN), done)
+            .await
+    }
+
+    /// [`World::daemon`] with `clock` as the time of what the daemon commits,
+    /// which the test moves with the timer ([`OnTheTimer`]), and run ids
+    /// that rise from `first`, so that a second daemon on the same store
+    /// claims with ids of its own.
+    async fn daemon_clocked(
+        &self,
+        config: &OperatorConfig,
+        first: RunId,
+        done: impl Fn(&[String]) -> bool,
+    ) -> (factory_daemon::daemon::Ended, Vec<String>) {
+        let clock = OnTheTimer(self.timer.clone());
+        self.daemon_with(config, (self.timer.clone(), &clock, first), done)
+            .await
+    }
+
+    /// [`World::daemon`] with the daemon's timer, its clock and the first
+    /// of its run ids.
+    async fn daemon_with(
+        &self,
+        config: &OperatorConfig,
+        (timer, clock, first): (Arc<dyn Timer>, &dyn Clock, RunId),
+        done: impl Fn(&[String]) -> bool,
+    ) -> (factory_daemon::daemon::Ended, Vec<String>) {
         let fake = DaemonAgent {
             fake: FakeAgent {
                 program: std::env::current_exe().unwrap(),
@@ -686,13 +715,13 @@ impl World {
         let lines = std::sync::Mutex::new(Vec::<String>::new());
         let log = |line: &str| lines.lock().unwrap().push(line.to_owned());
         let shutdown = CancellationToken::new();
-        let mut ids = Rising(RUN.0 - 1);
+        let mut ids = Rising(first.0 - 1);
         let daemon = factory_daemon::daemon::daemon(
             config,
             factory_daemon::daemon::Inputs {
                 api: self.fake.url(),
                 timer,
-                clock: &FixedClock,
+                clock,
                 triple: Some(HOST),
                 ids: &mut ids,
                 sandbox: Ok(&backend),
@@ -725,6 +754,16 @@ impl World {
         };
         let (ended, ()) = tokio::join!(daemon, watch);
         (ended, lines.into_inner().unwrap())
+    }
+}
+
+/// The time of the world's timer, which the test moves, as the clock of
+/// what a daemon commits: the time of its `spend` rows among them (BUD-2).
+struct OnTheTimer(Arc<FakeTimer>);
+
+impl Clock for OnTheTimer {
+    fn now(&self) -> Timestamp {
+        run::timestamp_of(self.0.wall())
     }
 }
 
@@ -7730,6 +7769,323 @@ fn an_invalid_policy_at_the_head_pauses_its_repository_until_a_valid_one() {
     });
 }
 
+/// Moves the world's timer, and the clock of `fake-github` with it, to a
+/// minute into the next UTC day (BUD-2).
+fn into_the_next_utc_day(world: &World) {
+    let now = world
+        .timer
+        .wall()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    let into_day = Duration::new(now.as_secs() % 86_400, now.subsec_nanos());
+    world
+        .timer
+        .advance(Duration::from_secs(86_400) - into_day + Duration::from_secs(60));
+    world.sync_clocks();
+}
+
+/// The script of a session of three model calls, each of which the price
+/// table puts at a few hundred millionths of a dollar or more, that waits
+/// `pause` milliseconds before its result.
+fn spending(pause: u64) -> Vec<String> {
+    vec![
+        echo(),
+        turn("msg_1"),
+        turn("msg_2"),
+        turn("msg_3"),
+        format!("!pause {pause}"),
+        result(&implemented("success", &[])),
+    ]
+}
+
+/// Whether `lines` say that the run of `repository`#`number` rests in
+/// `human_review`.
+fn rested_in(lines: &[String], repository: &str, number: u64) -> bool {
+    rests_at(lines, repository, number).is_some()
+}
+
+/// The position in `lines` of the line that says that the run of
+/// `repository`#`number` rests in `human_review`, where one does.
+fn rests_at(lines: &[String], repository: &str, number: u64) -> Option<usize> {
+    lines.iter().position(|line| {
+        line.contains(&format!("{repository}#{number} "))
+            && line.contains("The run stands at the stage `human_review`")
+    })
+}
+
+/// The position in `lines` of the first line that holds `text`.
+fn position(lines: &[String], text: &str) -> usize {
+    lines
+        .iter()
+        .position(|line| line.contains(text))
+        .unwrap_or_else(|| panic!("{text}\n{lines:#?}"))
+}
+
+/// BUD-1, BUD-2, 8.3, the row "End to end" of 19.4: the daily limit of a
+/// repository is $0.001, and the session of its first issue spends more
+/// than that less the headroom. The daemon holds the repository from the
+/// first dispatch that reads the spend, while the session still runs, and
+/// logs it once; the session finishes its stage, and the run goes on to
+/// `human_review`. An issue of the repository approved then is passed
+/// over: it keeps `state:ready` and nothing is written to it. An issue of
+/// a second repository approved with it is claimed and reaches
+/// `human_review`. When the test moves the clock into the next UTC day, the
+/// hold ends with no command, and the issue is claimed.
+fn a_repository_at_its_daily_limit_claims_again_on_the_next_utc_day() {
+    within(async {
+        let setup = policy(&[APPEND_LINE], (VERIFY, VERIFY_TIMEOUT));
+        let world = World::new("daemon-daily", &[APPEND_LINE]).with_repository(SECOND, &setup);
+        // A whole day ahead, which no test outlasts.
+        into_the_next_utc_day(&world);
+        world.script(&spending(500));
+        let first = world.approved_in(SCRATCH, "Spends the day");
+        let config = repositories(
+            &world,
+            &[SECOND],
+            "global = 4\nper_repository = 2\n\
+             [limits.daily]\nper_repository_usd = 0.001\nglobal_usd = 1.0\n",
+        );
+        let held = format!("{SCRATCH} spent $");
+        // The two issues approved during the hold, and how far the test has
+        // come.
+        let step = std::sync::Mutex::new((None::<(u64, u64)>, 0_u8));
+
+        let (ended, lines) = world
+            .daemon_clocked(&config, RUN, |lines| {
+                world.sync_clocks();
+                let mut step = step.lock().unwrap();
+                match step.1 {
+                    0 if lines.iter().any(|line| line.contains(&held)) => {
+                        let later = world.approved_in(SCRATCH, "Waits for the next day");
+                        let other = world.approved_in(SECOND, "Of another repository");
+                        step.0 = Some((later, other));
+                        step.1 = 1;
+                    }
+                    1 => {
+                        let (later, other) = step.0.unwrap();
+                        let passed = format!("{SCRATCH}#{later} is passed over");
+                        if rested_in(lines, SCRATCH, first)
+                            && rested_in(lines, SECOND, other)
+                            && lines.iter().any(|line| line.contains(&passed))
+                        {
+                            // BUD-2: nothing written, `state:ready` kept.
+                            assert!(!written_in(&world.fake, SCRATCH, later), "{lines:#?}");
+                            assert_eq!(world.fake.issue_labels(SCRATCH, later), ["state:ready"]);
+                            into_the_next_utc_day(&world);
+                            step.1 = 2;
+                        }
+                    }
+                    _ => {}
+                }
+                step.0
+                    .is_some_and(|(later, _)| rested_in(lines, SCRATCH, later))
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let (later, other) = step.into_inner().unwrap().0.unwrap();
+        // Once for the day; the session of the later issue spends again on
+        // the next, which holds the repository again from then.
+        let day = |line: &str| {
+            line.split("on the UTC day ")
+                .nth(1)
+                .map(|rest| rest[..10].to_owned())
+        };
+        let holds = holding(&lines, &held);
+        assert_eq!(holds.len(), 2, "{lines:#?}");
+        assert_ne!(
+            day(holds[0]),
+            day(holds[1]),
+            "logged once a day: {holds:#?}"
+        );
+        assert!(
+            holds[0].contains("its daily limit of $0.001 less the headroom of BUD-1")
+                && holds[0].contains("a session that runs finishes its stage"),
+            "{}",
+            holds[0]
+        );
+        let held_at = position(&lines, &held);
+        // The session that reached the limit finishes its stage, and its run
+        // goes on through the stages that the host runs.
+        let first_rests = rests_at(&lines, SCRATCH, first).unwrap();
+        assert!(held_at < first_rests, "{lines:#?}");
+        // The other repository is not held.
+        let claimed = |repository: &str, number: u64| {
+            position(&lines, &format!("{repository}#{number} is claimed as run "))
+        };
+        assert!(held_at < claimed(SECOND, other), "{lines:#?}");
+        // The held issue, once and with what holds it, until the next day.
+        let passed = format!("{SCRATCH}#{later} is passed over");
+        let passes = holding(&lines, &passed);
+        assert_eq!(passes.len(), 1, "{lines:#?}");
+        assert!(
+            passes[0].contains("a daily limit holds its repository until the next UTC day")
+                && passes[0].contains("keeps `state:ready`"),
+            "{}",
+            passes[0]
+        );
+        let began = position(
+            &lines,
+            &format!("began, and the daily limit no longer pauses the dispatch of {SCRATCH}"),
+        );
+        assert!(position(&lines, &passed) < began, "{lines:#?}");
+        assert!(began < claimed(SCRATCH, later), "{lines:#?}");
+        let mut runs: Vec<(u64, Stage)> = world
+            .store()
+            .active_runs()
+            .unwrap()
+            .iter()
+            .map(|row| (row.issue.number, row.stage))
+            .collect();
+        runs.sort_unstable();
+        let mut expected = vec![
+            (first, Stage::HumanReview),
+            (later, Stage::HumanReview),
+            (other, Stage::HumanReview),
+        ];
+        expected.sort_unstable();
+        assert_eq!(runs, expected);
+    });
+}
+
+/// BUD-2, 8.3, 8.4, the rows "End to end" and "Process crash" of 19.4: a
+/// daemon is killed with SIGKILL while the `implement` session of a run is
+/// live, after that session's calls spent $0.002, the global daily limit,
+/// in the UTC day of the test's clock. The daemon that starts finds the
+/// pause again from the store at its first dispatch, and holds every
+/// repository: the run, recovered at `implement`, waits there and holds its
+/// slot, since a stage that runs a session starts no more, and an issue
+/// approved then is passed over, with nothing written to it. When the test
+/// moves the clock into the next UTC day, the pause ends with no command:
+/// the run goes on to `human_review`, and the issue is claimed and follows.
+fn the_global_daily_limit_holds_a_run_at_implement_across_a_restart() {
+    within(async {
+        let world = World::new("daemon-global", &[APPEND_LINE]);
+        world.script(&spending(0));
+        let first = world.approved();
+        world.for_sf_run(first);
+
+        let status = world
+            .process(SF_DAEMON, "`sf daemon`", Some("implement-live"))
+            .await;
+
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(9),
+            "{status:?}"
+        );
+        assert_eq!(run_row(&world).stage, Stage::Implement);
+        // A whole day ahead, which no test outlasts, in which the calls that
+        // the killed session made are recorded (BUD-4).
+        into_the_next_utc_day(&world);
+        let now = run::timestamp_of(world.timer.wall());
+        let call = SpendRecord {
+            activity: activity(0),
+            at: now,
+            model: MODEL.to_owned(),
+            kind: SpendKind::Call,
+            usage: factory_store::Usage {
+                input_tokens: 250,
+                micro_usd: 1_000,
+                ..factory_store::Usage::default()
+            },
+        };
+        world
+            .store()
+            .commit(
+                Transition::event(NewEvent {
+                    run: RUN,
+                    at: now,
+                    kind: "usage_batch".to_owned(),
+                    detail: "{}".to_owned(),
+                })
+                .with_spend(vec![call.clone(), call]),
+            )
+            .unwrap();
+        let mut config =
+            world.config("[limits.daily]\nper_repository_usd = 1.0\nglobal_usd = 0.002\n");
+        config.sandbox.level = SandboxLevel::None;
+        let held = "$0.002 together on the UTC day";
+        let waits = format!("of {SCRATCH}#{first} waits at the stage `implement`");
+        let later = std::sync::Mutex::new((None::<u64>, false));
+
+        let (ended, lines) = world
+            .daemon_clocked(&config, RunId(RUN.0 + 10), |lines| {
+                world.sync_clocks();
+                let mut later = later.lock().unwrap();
+                match *later {
+                    (None, _) if lines.iter().any(|line| line.contains(&waits)) => {
+                        later.0 = Some(world.approved_with("Waits for the next day", BODY));
+                    }
+                    (Some(number), false)
+                        if lines.iter().any(|line| {
+                            line.contains(&format!("{SCRATCH}#{number} is passed over"))
+                        }) =>
+                    {
+                        // BUD-2: nothing claimed, nothing driven.
+                        assert!(!written_to(&world.fake, number), "{lines:#?}");
+                        assert_eq!(world.fake.issue_labels(SCRATCH, number), ["state:ready"]);
+                        let live = activities_now(&world)
+                            .iter()
+                            .filter(|(state, _)| state == "live")
+                            .count();
+                        assert_eq!(live, 0, "{lines:#?}");
+                        into_the_next_utc_day(&world);
+                        later.1 = true;
+                    }
+                    _ => {}
+                }
+                rested_in(lines, SCRATCH, first)
+                    && later
+                        .0
+                        .is_some_and(|number| rested_in(lines, SCRATCH, number))
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let later = later.into_inner().unwrap().0.unwrap();
+        // 8.4: found again from the store, before anything was driven.
+        let found = position(&lines, held);
+        assert!(
+            lines[found].contains("the global daily limit of $0.002 less the headroom of BUD-1")
+                && lines[found].contains("in any repository"),
+            "{}",
+            lines[found]
+        );
+        let wait = position(&lines, &waits);
+        assert!(
+            lines[wait].contains("the stage runs a session")
+                && lines[wait].contains("holds its slot")
+                && lines[wait].contains("BUD-2"),
+            "{}",
+            lines[wait]
+        );
+        // Once, and of no other run or stage: the claim of the later issue
+        // spends again on the next day, but its session was started.
+        assert_eq!(
+            holding(&lines, "waits at the stage"),
+            [&lines[wait]],
+            "logged once: {lines:#?}"
+        );
+        let began = position(
+            &lines,
+            "began, and the global daily limit no longer pauses the dispatch of every repository",
+        );
+        assert!(found < wait && wait < began, "{lines:#?}");
+        let passed = format!("{SCRATCH}#{later} is passed over");
+        assert_eq!(holding(&lines, &passed).len(), 1, "{lines:#?}");
+        assert!(position(&lines, &passed) < began, "{lines:#?}");
+        assert!(
+            began < position(&lines, &format!("{SCRATCH}#{later} is claimed as run ")),
+            "{lines:#?}"
+        );
+        assert!(
+            began < rests_at(&lines, SCRATCH, first).unwrap(),
+            "{lines:#?}"
+        );
+    });
+}
+
 /// GH-18, 8.2: an issue that step 1 of the claim refused is not read for a
 /// claim again across the ticks on which it does not change: its blockers
 /// and the claim's first read are each read once.
@@ -10565,6 +10921,14 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_repository_at_its_review_queue_limit_claims_again_after_a_merge",
         a_repository_at_its_review_queue_limit_claims_again_after_a_merge,
+    ),
+    (
+        "a_repository_at_its_daily_limit_claims_again_on_the_next_utc_day",
+        a_repository_at_its_daily_limit_claims_again_on_the_next_utc_day,
+    ),
+    (
+        "the_global_daily_limit_holds_a_run_at_implement_across_a_restart",
+        the_global_daily_limit_holds_a_run_at_implement_across_a_restart,
     ),
     (
         "an_invalid_policy_at_the_head_pauses_its_repository_until_a_valid_one",

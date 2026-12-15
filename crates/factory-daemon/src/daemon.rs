@@ -94,7 +94,15 @@
 //!   count that it reads, has nothing written to it, and stays among those
 //!   to claim, so that the first dispatch that finds the queue below its
 //!   limit, after a merge or a cancellation, claims it. A run claimed before
-//!   goes on, whatever the queue. Before
+//!   goes on, whatever the queue. Each dispatch first sums the spend of the
+//!   UTC day of the daemon's clock from the store, as its module `daily`
+//!   says: while a daily limit holds a repository, or every one at the
+//!   global limit, an issue of it is passed over as for the review queue,
+//!   and a run of it at a stage that runs a session is not driven: it
+//!   waits there, keeps a slot that it holds and takes none, logged once
+//!   (BUD-2). A drive in
+//!   flight finishes its session and goes on through the stages that the
+//!   host runs. The next UTC day ends the hold. Before
 //!   its claim the blockers of each issue are read, as GH-23 says (rule 3
 //!   of 5.3, P-52): an issue that one of them holds back is passed over as
 //!   a refused one is, and the next issue is tried. The close of its last blocker leaves its
@@ -145,6 +153,7 @@
 //!   returns.
 
 mod backoff;
+mod daily;
 mod flights;
 mod intake;
 mod pause;
@@ -482,6 +491,11 @@ struct Ticks {
     /// The head of the default branch of each repository, its policy, and
     /// the pause of its dispatch that an invalid one makes (16.3).
     heads: pause::Heads,
+    /// What the spend of the UTC day holds of the dispatch (BUD-2).
+    daily: daily::Daily,
+    /// The runs that wait at a stage that runs a session while a daily
+    /// limit holds their repository, which were logged as waiting (BUD-2).
+    held: HashSet<RunId>,
 }
 
 impl Ticks {
@@ -504,6 +518,8 @@ impl Ticks {
             repositories: HashMap::new(),
             policies: HashMap::new(),
             heads: pause::Heads::default(),
+            daily: daily::Daily::default(),
+            held: HashSet::new(),
         }
     }
 
@@ -865,9 +881,24 @@ impl Ticks {
                 return Vec::new();
             }
         };
+        // BUD-2: the spend of the UTC day, by the clock that stamps it.
+        let name = |repo: RepoId| {
+            dispatch.driver.known(repo).map_or_else(
+                || format!("repository {}", repo.0),
+                |repository| repository.to_string(),
+            )
+        };
+        self.daily.read(
+            dispatch.store,
+            &dispatch.config.limits.daily,
+            dispatch.clock.now(),
+            &name,
+            log,
+        );
         let active = |run: &RunId| runs.iter().any(|row| row.id == *run);
         self.parked.retain(active);
         self.queued.retain(active);
+        self.held.retain(active);
         self.backing.retain(|run, _| active(run));
         // 7.3: the stage of a run says whether it holds a slot, and a run on
         // hold or in `needs-human` releases its own.
@@ -885,9 +916,33 @@ impl Ticks {
             .chain(flying.iter().copied())
             .collect();
         self.slots.retain(|run, _| kept.contains(run));
+        // BUD-2: a session that runs finishes its stage, and none starts
+        // while a daily limit holds the repository. A run reaches the
+        // dispatch at `claim` only with a claim to complete, which the
+        // recovery completes first, so its next stage is `implement`.
+        let daily = &self.daily;
+        let held = |row: &RunRow| row.stage.runs_session() && daily.holds(row.issue.repo);
+        // A run whose drive is in flight waits for nothing: its session
+        // finishes its stage.
+        let waits = |row: &&RunRow| wants(row) && held(row) && !flying.contains(&row.id);
+        for row in runs.iter().filter(waits) {
+            if self.held.insert(row.id) {
+                log(&format!(
+                    "sf daemon: run {} of {} waits at the stage `{}` until the next UTC day, \
+                     since a daily limit holds its repository and the stage runs a session; \
+                     it holds its slot where it has one, and takes none (BUD-2, 7.3)",
+                    run_id_text(row.id),
+                    dispatch.target(row),
+                    row.stage.name(),
+                ));
+            }
+        }
+        self.held
+            .retain(|run| runs.iter().any(|row| row.id == *run && held(row)));
+        // A held run takes no slot that another repository could use.
         let mut waiting: Vec<&RunRow> = runs
             .iter()
-            .filter(|row| wants(row) && !self.slots.contains_key(&row.id))
+            .filter(|row| wants(row) && !held(row) && !self.slots.contains_key(&row.id))
             .collect();
         waiting.sort_by_key(|row| (row.claimed_at, row.id));
         for row in waiting {
@@ -934,6 +989,9 @@ impl Ticks {
                         row.stage.name(),
                     ));
                 }
+                continue;
+            }
+            if self.held.contains(&row.id) {
                 continue;
             }
             if let Some(due) = self.due(dispatch, row, now) {
@@ -991,6 +1049,17 @@ impl Ticks {
                     }
                 },
             };
+            let key = (target.repository.to_string(), target.number);
+            // BUD-2: kept among the issues to claim, with nothing read or
+            // written, until the next UTC day.
+            if self.daily.holds(repo) {
+                let line = daily_line(&issue);
+                if self.passed.get(&key) != Some(&line) {
+                    log(&line);
+                    self.passed.insert(key, line);
+                }
+                continue;
+            }
             // A repository at its limit: the next issue may be of another.
             if self
                 .room(dispatch, repo, Some(&target.repository))
@@ -999,7 +1068,6 @@ impl Ticks {
             {
                 continue;
             }
-            let key = (target.repository.to_string(), target.number);
             // Rule 5 of 5.3: kept among the issues to claim, with nothing
             // written, until the queue is below its limit.
             let queued = queues.get(&repo).copied().unwrap_or_default();
@@ -1396,6 +1464,16 @@ fn queue_line(target: &str, full: &str) -> String {
         "sf daemon: {target} is passed over: {full} (rule 5 of 5.3, 8.3). It keeps \
          `state:ready`, nothing is written to it, and it is claimed once the queue is below \
          the limit"
+    )
+}
+
+/// The line that says that the issue `target` is passed over because a
+/// daily limit holds its repository (BUD-2).
+fn daily_line(target: &str) -> String {
+    format!(
+        "sf daemon: {target} is passed over: a daily limit holds its repository until the next \
+         UTC day (BUD-2, 8.3). It keeps `state:ready`, nothing is written to it, and it is \
+         claimed once the next UTC day begins"
     )
 }
 

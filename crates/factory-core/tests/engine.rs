@@ -1227,6 +1227,39 @@ fn a_run_holds_a_slot_from_claim_through_review() {
     }
 }
 
+/// BUD-2: the stages that run an agent session, which a daily limit holds
+/// back, and those that the host runs alone, which go on (7.3, 7.4).
+#[test]
+fn a_session_is_run_by_plan_author_tests_implement_and_review_alone() {
+    let sessions = [
+        Stage::Plan,
+        Stage::AuthorTests,
+        Stage::Implement,
+        Stage::Review,
+    ];
+    let host = [
+        Stage::Claim,
+        Stage::PlanGate,
+        Stage::Capture,
+        Stage::Integrity,
+        Stage::Verify,
+        Stage::Publish,
+        Stage::Ci,
+        Stage::Ready,
+        Stage::HumanReview,
+        Stage::Merge,
+        Stage::Done,
+        Stage::Decompose,
+        Stage::AwaitChildren,
+    ];
+    for stage in sessions {
+        assert!(stage.runs_session(), "{}", stage.name());
+    }
+    for stage in host {
+        assert!(!stage.runs_session(), "{}", stage.name());
+    }
+}
+
 /// 8.3, the review queue: a run awaits human review from `ready`, in which
 /// its pull request is marked ready, through `human_review` and `merge`,
 /// and while a human round or a base update takes it back through the

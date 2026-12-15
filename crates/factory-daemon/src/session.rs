@@ -138,12 +138,23 @@ fn below(limit: u64) -> u64 {
     limit - limit.div_ceil(HEADROOM.into())
 }
 
+/// The threshold of a limit of `usd` dollars, in millionths of a dollar:
+/// the limit less its headroom, rounded up (BUD-1).
+pub(crate) fn micro_usd_threshold(usd: f64) -> u64 {
+    below(micro_usd(usd))
+}
+
+/// `usd` dollars in millionths of a dollar, the nearest whole number.
+pub(crate) fn micro_usd(usd: f64) -> u64 {
+    whole(usd * 1e6)
+}
+
 impl Thresholds {
     fn new(limits: &Limits, started: Instant) -> Self {
         Self {
             // A session makes one call before it can be stopped.
             turns: below(limits.turns.into()).max(1),
-            micro_usd: below(whole(limits.usd * 1e6)),
+            micro_usd: micro_usd_threshold(limits.usd),
             wall_clock: after(started, limits.wall_clock - limits.wall_clock / HEADROOM),
         }
     }

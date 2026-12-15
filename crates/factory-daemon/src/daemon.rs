@@ -154,6 +154,14 @@
 //!   with no round and no failure counted, and holds its slot meanwhile. At
 //!   its start the daemon logs each deadline that the store holds, a
 //!   backoff and the end of a `ci` wait, which it arms again from there.
+//! - **The control API** (CLI-2). Once the runs of the store are read at
+//!   the start, the daemon listens on the socket of the data directory, in
+//!   place of one that a killed daemon left, as the module `control` says,
+//!   and serves it beside the ticks and the drives in its one task. What it
+//!   answers is read from the store and changes nothing that the daemon
+//!   does; `POST /v1/refresh` ends the wait between two ticks. At the
+//!   shutdown it takes no more connections, and the socket is removed once
+//!   every connection has ended.
 //! - **The shutdown** (19.3). SIGINT and SIGTERM cancel
 //!   [`Inputs::shutdown`]. No activity is live during the reconcile or the
 //!   claim, so either is dropped as a kill would end it, and the next start
@@ -184,11 +192,13 @@ use factory_github::app::{App, Repository};
 use factory_github::gateway::counted;
 use factory_github::timer::{SystemTimer, Timer};
 use factory_sandbox::{Level, Sandbox};
-use factory_store::{RunRow, SqliteStore, Store as _};
+use factory_store::{Reader, RunRow, SqliteStore, Store as _};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use self::flights::{Flights, Landed};
 use crate::advisory;
+use crate::control;
 use crate::run::driver::{Advanced, Driver, Going, Parts};
 use crate::run::implement::{self, Agent, Sessions};
 use crate::run::{self, Found, Outcome, Settled, SystemClock, Uuid7, reap, run_id_text};
@@ -391,62 +401,106 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         }
         Err(error) => return Ended::Refused(error.to_string()),
     }
+    // CLI-2: the control API, once the store lock is held (8.4), in place
+    // of a socket that a killed daemon left.
+    let refresh = Arc::new(Notify::new());
+    let reader = match Reader::open(data_dir) {
+        Ok(reader) => reader,
+        Err(error) => return Ended::Refused(error.to_string()),
+    };
+    let socket = control::socket(data_dir);
+    let listener = match control::bind(data_dir) {
+        Ok(listener) => listener,
+        Err(error) => {
+            return Ended::Refused(format!(
+                "cannot listen on the socket {}: {error} (CLI-2)",
+                socket.display()
+            ));
+        }
+    };
+    let api = control::Api::new(
+        config,
+        reader,
+        driver.names(),
+        Arc::clone(&refresh),
+        shutdown.clone(),
+        control::FOLLOW,
+    );
+    log(&format!(
+        "sf daemon: the control API listens on the socket {} (CLI-2)",
+        socket.display()
+    ));
+    let serving = async {
+        if let Err(error) = control::serve(listener, Arc::new(api), shutdown.clone()).await {
+            log(&format!(
+                "sf daemon: the control API stopped, and the daemon goes on without it: {error} \
+                 (CLI-2)"
+            ));
+        }
+    };
     // ORCH-2: the drives of the runs go on beside each other in this task,
     // through the ticks and the waits between them.
     let mut flights = Flights::default();
-    'ticks: loop {
-        let flying = flights.runs();
-        let mut landed = Vec::new();
-        let started = {
-            let tick = async {
-                // One time for the whole tick: a backoff that its reconcile
-                // found running is not over by its dispatch (8.6).
-                let now = timer.wall();
-                ticks.tick(&dispatch, now, &flying).await;
-                // No activity is live during the claim, so a shutdown
-                // drops it.
-                if sessions.is_some() {
-                    ticks.dispatch(&dispatch, &mut *ids, &flying, now).await
-                } else {
-                    Vec::new()
+    let ticking = async {
+        'ticks: loop {
+            let flying = flights.runs();
+            let mut landed = Vec::new();
+            let started = {
+                let tick = async {
+                    // One time for the whole tick: a backoff that its reconcile
+                    // found running is not over by its dispatch (8.6).
+                    let now = timer.wall();
+                    ticks.tick(&dispatch, now, &flying).await;
+                    // No activity is live during the claim, so a shutdown
+                    // drops it.
+                    if sessions.is_some() {
+                        ticks.dispatch(&dispatch, &mut *ids, &flying, now).await
+                    } else {
+                        Vec::new()
+                    }
+                };
+                // On the heap: the claim and the reads make a large future.
+                let mut tick = Box::pin(tick);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = shutdown.cancelled() => break 'ticks,
+                        started = &mut tick => break started,
+                        flight = flights.next() => landed.push(flight),
+                    }
                 }
             };
-            // On the heap: the claim and the reads make a large future.
-            let mut tick = Box::pin(tick);
+            for flight in landed {
+                ticks.landed(&dispatch, flight);
+            }
+            if let Some(sessions) = &sessions {
+                for (run, target) in started {
+                    let drive = dispatch.drive(run, target.clone(), sessions, data_dir, &shutdown);
+                    flights.launch(run, target, drive);
+                }
+            }
+            let mut wait = std::pin::pin!(tokio::time::sleep(interval));
             loop {
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => break 'ticks,
-                    started = &mut tick => break started,
-                    flight = flights.next() => landed.push(flight),
+                    () = &mut wait => break,
+                    // CLI-2: `POST /v1/refresh`.
+                    () = refresh.notified() => break,
+                    flight = flights.next() => ticks.landed(&dispatch, flight),
                 }
             }
-        };
-        for flight in landed {
+        }
+        // 19.3: a live activity is stopped by the stop sequence: no drive is
+        // dropped, and each ends where the shutdown cut it off.
+        while !flights.is_empty() {
+            let flight = flights.next().await;
             ticks.landed(&dispatch, flight);
         }
-        if let Some(sessions) = &sessions {
-            for (run, target) in started {
-                let drive = dispatch.drive(run, target.clone(), sessions, data_dir, &shutdown);
-                flights.launch(run, target, drive);
-            }
-        }
-        let mut wait = std::pin::pin!(tokio::time::sleep(interval));
-        loop {
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => break 'ticks,
-                () = &mut wait => break,
-                flight = flights.next() => ticks.landed(&dispatch, flight),
-            }
-        }
-    }
-    // 19.3: a live activity is stopped by the stop sequence: no drive is
-    // dropped, and each ends where the shutdown cut it off.
-    while !flights.is_empty() {
-        let flight = flights.next().await;
-        ticks.landed(&dispatch, flight);
-    }
+    };
+    tokio::join!(ticking, serving);
+    // CLI-2: no client finds a socket that nothing listens on.
+    let _ = std::fs::remove_file(&socket);
     // 8.3: a report of the plan's limit that came since the last dispatch
     // is recorded, for the next start.
     ticks.plan.read(&store, &plan, clock.now(), log);

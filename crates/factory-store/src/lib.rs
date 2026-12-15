@@ -24,6 +24,7 @@
 
 mod codec;
 mod lock;
+mod reader;
 mod schema;
 mod sqlite;
 
@@ -39,6 +40,7 @@ use factory_core::engine::{
 use serde::{Deserialize, Serialize};
 
 pub use factory_core::usage::{SpendKind, Usage};
+pub use reader::{EventRow, Reader};
 pub use sqlite::{STORE_FILE, SqliteStore};
 
 /// The version of the form in which this release writes a `runs` row

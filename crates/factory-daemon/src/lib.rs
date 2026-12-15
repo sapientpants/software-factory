@@ -2,6 +2,7 @@
 
 pub mod advisory;
 pub mod contract;
+pub mod control;
 pub mod credential;
 pub mod daemon;
 pub mod doctor;
@@ -12,6 +13,7 @@ pub mod run;
 pub mod sandbox_exec;
 pub mod sandbox_init;
 pub mod session;
+pub mod status;
 pub mod supervise;
 
 /// The processes of `factory-proc`, for `factory-cli` and its tests, which

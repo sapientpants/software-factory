@@ -98,29 +98,52 @@ impl SqliteStore {
     /// that is of a version this release knows, and the run, its issue and
     /// its version of each that is not (18.1).
     fn stored_active_runs(&self) -> Result<Vec<Result<RunRow, UnknownRun>>, StoreError> {
-        self.call(|db| {
-            let mut statement = db.prepare(&format!(
-                "{SELECT_RUNS} WHERE status = 'active' ORDER BY claimed_at, run_id"
-            ))?;
-            let rows = statement.query_map([], read_run)?;
-            let mut runs = Vec::new();
-            for row in rows {
-                runs.push(match row? {
-                    Ok(row) => Ok(row),
-                    Err(StoreError::UnknownStateVersion {
-                        run,
-                        issue,
-                        version,
-                    }) => Err(UnknownRun {
-                        run,
-                        issue,
-                        version,
-                    }),
-                    Err(error) => return Err(error),
-                });
-            }
-            Ok(runs)
-        })
+        self.call(|db| active_runs(db))
+    }
+}
+
+/// Every non-terminal run of the store of `db`, in the order of their
+/// claims: the row of each that is of a version this release knows, and the
+/// run, its issue and its version of each that is not (18.1).
+pub(crate) fn active_runs(db: &Connection) -> Result<Vec<Result<RunRow, UnknownRun>>, StoreError> {
+    let mut statement = db.prepare(&format!(
+        "{SELECT_RUNS} WHERE status = 'active' ORDER BY claimed_at, run_id"
+    ))?;
+    let rows = statement.query_map([], read_run)?;
+    rows.map(|row| known(row?)).collect()
+}
+
+/// The run of `db` whose id is `id`, as [`active_runs`] gives a run, or
+/// `None` where the store has no row of it.
+pub(crate) fn any_run(
+    db: &Connection,
+    id: RunId,
+) -> Result<Option<Result<RunRow, UnknownRun>>, StoreError> {
+    db.query_row(
+        &format!("{SELECT_RUNS} WHERE run_id = ?1"),
+        [codec::run_id(id)],
+        read_run,
+    )
+    .optional()?
+    .map(known)
+    .transpose()
+}
+
+/// A row as [`read_run`] read it: a row of a version that the release does
+/// not know is that run, its issue and its version (18.1).
+fn known(row: Result<RunRow, StoreError>) -> Result<Result<RunRow, UnknownRun>, StoreError> {
+    match row {
+        Ok(row) => Ok(Ok(row)),
+        Err(StoreError::UnknownStateVersion {
+            run,
+            issue,
+            version,
+        }) => Ok(Err(UnknownRun {
+            run,
+            issue,
+            version,
+        })),
+        Err(error) => Err(error),
     }
 }
 

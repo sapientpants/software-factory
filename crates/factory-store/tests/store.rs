@@ -11,7 +11,7 @@ use factory_core::engine::{
 };
 use factory_store::{
     ActivityEnd, ActivityState, ActivityWrite, Candidate, Completion, EngineRun, NewActivity,
-    NewEvent, OutboxWrite, PendingWrite, PlanPause, ProcessRecord, Retry, RunRow, RunWrite,
+    NewEvent, OutboxWrite, PendingWrite, PlanPause, ProcessRecord, Reader, Retry, RunRow, RunWrite,
     STORE_FILE, SpendKind, SpendRecord, SqliteStore, Store, StoreError, StoredSnapshot, Transition,
     UnknownRun, Usage,
 };
@@ -1619,4 +1619,132 @@ fn the_id_of_a_done_write_is_taken_again_by_a_later_one() {
             retry: Retry::default(),
         }]
     );
+}
+
+/// CLI-2: the reader of the control API reads what the writer committed,
+/// while the writer holds the store lock, and its answers are those of the
+/// store: the non-terminal runs in the order of their claims, a run of any
+/// status by its id, and none for an id that has no row.
+#[test]
+fn a_reader_reads_the_runs_beside_the_writer_that_holds_the_lock() {
+    let scratch = Scratch::new("reader-runs");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    let reader = Reader::open(scratch.path()).unwrap();
+    assert_eq!(reader.active_runs().unwrap(), []);
+
+    claim(&store, claimed(1)).unwrap();
+    let other = RunRow {
+        issue: IssueKey {
+            repo: RepoId(78),
+            number: 4,
+        },
+        claimed_at: Timestamp(500),
+        ..claimed(2)
+    };
+    claim(&store, other.clone()).unwrap();
+    let cancelled = RunRow {
+        status: RunStatus::Cancelled,
+        ..claimed(1)
+    };
+    store
+        .commit(Transition::event(event(1, "cancel")).with_run(RunWrite::Update(cancelled.clone())))
+        .unwrap();
+    claim(&store, claimed(3)).unwrap();
+
+    let active: Vec<_> = reader
+        .active_runs()
+        .unwrap()
+        .into_iter()
+        .map(|run| run.unwrap().id)
+        .collect();
+    assert_eq!(active, [RunId(2), RunId(3)]);
+    assert_eq!(reader.run(RunId(1)).unwrap(), Some(Ok(cancelled)));
+    assert_eq!(reader.run(RunId(9)).unwrap(), None);
+}
+
+/// CLI-2: the events of a run are read in their order from a place on, at
+/// most as many as asked, and none of another run.
+#[test]
+fn a_reader_reads_the_events_of_a_run_from_a_place_on() {
+    let scratch = Scratch::new("reader-events");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    let reader = Reader::open(scratch.path()).unwrap();
+    claim(&store, claimed(1)).unwrap();
+    claim(
+        &store,
+        RunRow {
+            issue: IssueKey {
+                repo: RepoId(78),
+                number: 4,
+            },
+            ..claimed(2)
+        },
+    )
+    .unwrap();
+    for kind in ["first", "second", "third"] {
+        store.commit(Transition::event(event(1, kind))).unwrap();
+    }
+
+    let all = reader.events(RunId(1), 0, 100).unwrap();
+    let kinds: Vec<_> = all.iter().map(|event| event.kind.as_str()).collect();
+    assert_eq!(kinds, ["claim", "first", "second", "third"]);
+    assert_eq!(all[1].at, Timestamp(2_000));
+    assert_eq!(all[1].detail, "{}");
+    let after: Vec<_> = reader
+        .events(RunId(1), all[1].seq, 1)
+        .unwrap()
+        .into_iter()
+        .map(|event| event.kind)
+        .collect();
+    assert_eq!(after, ["second"]);
+    let others = reader.events(RunId(2), 0, 100).unwrap();
+    assert_eq!(others.len(), 1);
+    assert_eq!(reader.events(RunId(1), all[3].seq, 100).unwrap(), []);
+}
+
+/// DEP-1: the enforcement mode of each repository is that of its latest
+/// claim that detected one, terminal or not; a repository whose runs hold
+/// none has none.
+#[test]
+fn a_reader_gives_each_repository_the_mode_of_its_latest_claim() {
+    let scratch = Scratch::new("reader-modes");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    let reader = Reader::open(scratch.path()).unwrap();
+    let in_repo = |id: u128, repo: u64, at: u64, mode: Option<Mode>| RunRow {
+        issue: IssueKey {
+            repo: RepoId(repo),
+            number: u64::try_from(id).unwrap(),
+        },
+        claimed_at: Timestamp(at),
+        enforcement_mode: mode,
+        ..claimed(id)
+    };
+    claim(&store, in_repo(1, 10, 100, Some(Mode::FactoryEnforced))).unwrap();
+    claim(&store, in_repo(2, 10, 200, Some(Mode::EnforcedUnverified))).unwrap();
+    claim(&store, in_repo(3, 10, 300, None)).unwrap();
+    claim(&store, in_repo(4, 20, 50, Some(Mode::FactoryEnforced))).unwrap();
+    claim(&store, in_repo(5, 30, 50, None)).unwrap();
+    let done = RunRow {
+        status: RunStatus::Done,
+        ..in_repo(2, 10, 200, Some(Mode::EnforcedUnverified))
+    };
+    store
+        .commit(Transition::event(event(2, "done")).with_run(RunWrite::Update(done)))
+        .unwrap();
+
+    assert_eq!(
+        reader.modes().unwrap(),
+        [
+            (RepoId(10), Mode::EnforcedUnverified),
+            (RepoId(20), Mode::FactoryEnforced)
+        ]
+    );
+}
+
+/// CLI-2: the reader creates no store where there is none.
+#[test]
+fn a_reader_creates_no_store() {
+    let scratch = Scratch::new("reader-none");
+    assert!(Reader::open(scratch.path()).is_err());
+    assert!(!scratch.path().join(STORE_FILE).exists());
 }

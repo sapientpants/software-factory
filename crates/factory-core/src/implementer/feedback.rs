@@ -309,6 +309,9 @@ pub enum Limit {
     Spend,
     /// Usage credits were in use (BUD-8).
     UsageCredits,
+    /// Usage credits were switched on, or a line did not say that they are
+    /// refused, in a session of `sf daemon` (BUD-8, D-14).
+    CreditsOn,
     /// The session met the limit of the plan's window (BUD-9).
     PlanWindow,
 }
@@ -390,6 +393,7 @@ impl Feedback {
                     Limit::WallClock => "its wall clock limit",
                     Limit::Spend => "its spend limit",
                     Limit::UsageCredits => "the use of usage credits",
+                    Limit::CreditsOn => "usage credits that are switched on for the account",
                     Limit::PlanWindow => "the limit of the plan's usage window",
                 };
                 format!("The last session was stopped at {limit}.\n\n{CUT_SHORT}")

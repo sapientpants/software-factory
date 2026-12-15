@@ -283,6 +283,23 @@ pub enum RunWrite {
     Update(RunRow),
 }
 
+/// A plan-limit pause (8.3, BUD-9): a session of `sf daemon` met the limit
+/// of the plan, and no session starts until `until`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanPause {
+    /// The stage execution whose session reported it.
+    pub activity: ActivityId,
+    /// The repository of its run, where the run could be read.
+    pub repo: Option<RepoId>,
+    /// When the daemon took the report in.
+    pub at: Timestamp,
+    /// The time until which it holds.
+    pub until: Timestamp,
+    /// The `rate_limit_info` of the line that reported it, as it was read
+    /// (BUD-9).
+    pub info: String,
+}
+
 /// The event that a transition appends to `events`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewEvent {
@@ -695,4 +712,26 @@ pub trait Store {
         from: Timestamp,
         to: Timestamp,
     ) -> Result<Vec<(RepoId, u64)>, StoreError>;
+
+    /// Records a plan-limit pause (8.3).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::activity`].
+    fn record_pause(&self, pause: &PlanPause) -> Result<(), StoreError>;
+
+    /// The latest time until which a plan-limit pause that the store records
+    /// holds, past or not, or `None` where it records none (8.3).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::activity`].
+    fn pause_until(&self) -> Result<Option<Timestamp>, StoreError>;
+
+    /// Every plan-limit pause that the store records, in the order recorded.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::activity`].
+    fn pauses(&self) -> Result<Vec<PlanPause>, StoreError>;
 }

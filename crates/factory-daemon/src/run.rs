@@ -2485,6 +2485,7 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
         token: token.as_ref(),
         sessions: sessions.as_ref(),
         shutdown: &shutdown,
+        plan: None,
         timer: waits.as_ref(),
     });
     // What the read of ORCH-9 found, which every advance is given.

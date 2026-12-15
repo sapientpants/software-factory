@@ -42,6 +42,8 @@ use factory_store::{RunRow, SqliteStore};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
+use crate::session::PlanLimit;
+
 use super::execute::{Executor, resumed_claim};
 use super::implement::{self, Context, Sessions};
 use super::{
@@ -64,6 +66,9 @@ pub struct Parts<'a> {
     pub sessions: Option<&'a Sessions<'a>>,
     /// Cancelled when SIGINT or SIGTERM arrives (19.3, ORCH-8).
     pub shutdown: &'a CancellationToken,
+    /// The plan-limit pause that the sessions of `sf daemon` share (8.3),
+    /// or `None` for `sf run` (BUD-9).
+    pub plan: Option<&'a PlanLimit>,
     /// The clock and the waits of the `ci` wait (ORCH-12), the gateway's.
     pub timer: &'a dyn Timer,
 }
@@ -342,6 +347,7 @@ impl<'a> Driver<'a> {
             token: parts.token,
             sessions,
             shutdown: parts.shutdown,
+            plan: parts.plan,
             timer: parts.timer,
             started,
             once_more,

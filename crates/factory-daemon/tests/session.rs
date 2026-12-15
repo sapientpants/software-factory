@@ -27,7 +27,9 @@ use factory_core::engine::{ActivityId, ActivityOutcome, Event, RunId, Stage};
 use factory_core::implementer::{Deadline, Feedback, Limit};
 use factory_core::policy::{Limits as PolicyLimits, Model};
 use factory_core::usage::{PlanWindow, RateLimit, SpendKind, Usage, UsageBatch, UsageRecord};
-use factory_daemon::session::{BATCH_INTERVAL, Prices, Supervised, Supervision, limits_of};
+use factory_daemon::session::{
+    BATCH_INTERVAL, PlanLimit, Prices, Rejection, Supervised, Supervision, interrupts, limits_of,
+};
 use factory_proc::StopTimes;
 use factory_testkit::fake_agent::{self, FakeAgent};
 use factory_testkit::passthrough::Passthrough;
@@ -100,7 +102,7 @@ async fn supervise(
     limits: Limits,
     batch_interval: Duration,
     ago: Duration,
-    pids: &str,
+    (pids, plan): (&str, Option<&PlanLimit>),
 ) -> (Result<Supervised, Error>, Vec<Event>) {
     let dir = std::env::temp_dir().join(format!("sf-session-{}-{test}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -147,6 +149,7 @@ async fn supervise(
         prices: Prices::new(&table, MODEL).unwrap(),
         batch_interval,
         shutdown: &shutdown,
+        plan,
     };
     let session = agent.start(&spec, &instance).await.unwrap();
     let supervised = supervision
@@ -177,12 +180,42 @@ async fn run_with(
     batch_interval: Duration,
     ago: Duration,
 ) -> (Supervised, Vec<Event>) {
-    let (supervised, events) = supervise(test, script, limits, batch_interval, ago, "").await;
+    let (supervised, events) =
+        supervise(test, script, limits, batch_interval, ago, ("", None)).await;
     (supervised.unwrap(), events)
 }
 
 async fn run(test: &str, script: &[String], limits: Limits) -> (Supervised, Vec<Event>) {
     run_with(test, script, limits, BATCH_INTERVAL, Duration::ZERO).await
+}
+
+/// [`run`] as the daemon runs a session, with `plan` as the plan-limit pause
+/// that its sessions share (8.3).
+async fn run_in_daemon(
+    test: &str,
+    script: &[String],
+    plan: &PlanLimit,
+) -> (Supervised, Vec<Event>) {
+    let (supervised, events) = supervise(
+        test,
+        script,
+        FAR,
+        BATCH_INTERVAL,
+        Duration::ZERO,
+        ("", Some(plan)),
+    )
+    .await;
+    (supervised.unwrap(), events)
+}
+
+/// Checks that the session was interrupted as one that a shutdown or the
+/// plan-limit pause stops: no event before the end, and no feedback.
+fn interrupted(supervised: &Supervised, events: &[Event]) {
+    assert_eq!(
+        others(events),
+        [ended(supervised, ActivityOutcome::Interrupted)]
+    );
+    assert_eq!(supervised.feedback, None);
 }
 
 /// The `assistant` line of a call, whose output count is a placeholder, with
@@ -1015,6 +1048,154 @@ fn a_limit_of_the_plan_that_is_shown_after_a_result_takes_the_place_of_a_failure
     });
 }
 
+/// 8.3, BUD-9: in the daemon, a line whose `status` is `rejected` is the
+/// report of the plan's limit. The session is interrupted, with no limit
+/// reached and no feedback, and the pause takes the report with its reset
+/// time and the `rate_limit_info` as it was read; every session that shares
+/// the pause is to be interrupted from then. The `allowed` line that every
+/// session emits is no report.
+fn a_rejection_in_the_daemon_interrupts_the_session_and_reports_the_reset_time() {
+    within(async {
+        let info = json!({
+            "status": "rejected", "resetsAt": 1_795_615_200, "rateLimitType": "five_hour",
+            "overageStatus": "rejected", "isUsingOverage": false, "unknown": [1],
+        });
+        let shown = json!({"type": "rate_limit_event", "rate_limit_info": info}).to_string();
+        let plan = PlanLimit::default();
+        assert!(!plan.is_met());
+        let (supervised, events) =
+            run_in_daemon("plan-rejected", &[shown, line("!hang")], &plan).await;
+        interrupted(&supervised, &events);
+        assert!(plan.is_met());
+        assert_eq!(
+            plan.take(),
+            [Rejection {
+                activity: ACTIVITY,
+                resets_at: Some(1_795_615_200),
+                info,
+            }]
+        );
+        assert!(plan.take().is_empty());
+
+        let allowed = json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "allowed", "resetsAt": 1_795_615_200, "rateLimitType": "five_hour",
+            "overageStatus": "rejected", "isUsingOverage": false,
+        }})
+        .to_string();
+        let plan = PlanLimit::default();
+        let (supervised, events) =
+            run_in_daemon("plan-allowed", &[allowed, success()], &plan).await;
+        completed(&supervised, &events);
+        assert!(!plan.is_met() && plan.take().is_empty());
+    });
+}
+
+/// 8.3, AG-12: a session that runs while another meets the plan's limit is
+/// interrupted through the stop sequence, as is one that starts while the
+/// pause holds; neither reports anything. Once the pause is lifted, a session
+/// runs again.
+fn the_pause_interrupts_every_session_that_shares_it() {
+    within(async {
+        let plan = PlanLimit::default();
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            plan.hold();
+        };
+        let hangs = [line("!hang")];
+        let ((supervised, events), ()) =
+            tokio::join!(run_in_daemon("plan-other", &hangs, &plan), stop);
+        interrupted(&supervised, &events);
+        assert!(plan.take().is_empty());
+
+        let (supervised, events) = run_in_daemon("plan-held", &[success()], &plan).await;
+        interrupted(&supervised, &events);
+
+        // No session starts while the pause holds, nor after a shutdown.
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        assert!(interrupts(&shutdown, Some(&plan)));
+        assert!(!interrupts(&shutdown, None));
+
+        assert!(plan.lift());
+        assert!(!plan.lift(), "lifted once");
+        assert!(!interrupts(&shutdown, Some(&plan)));
+        shutdown.cancel();
+        assert!(interrupts(&shutdown, Some(&plan)));
+        let (supervised, events) = run_in_daemon("plan-lifted", &[success()], &plan).await;
+        completed(&supervised, &events);
+    });
+}
+
+/// BUD-8, D-14: in the daemon, usage credits switched on stop the session as
+/// a limit, whether they are in use or not, and so does a line that does not
+/// say that they are refused. Credits in use come before a rejection, and a
+/// rejection comes before credits that are switched on and not in use.
+fn credits_switched_on_stop_a_session_of_the_daemon() {
+    within(async {
+        let shown = |info: Value| json!({"type": "rate_limit_event", "rate_limit_info": info});
+        for (info, limit) in [
+            (
+                json!({"status": "allowed", "overageStatus": "allowed", "isUsingOverage": false}),
+                Some(Limit::CreditsOn),
+            ),
+            (json!({"status": "allowed"}), Some(Limit::CreditsOn)),
+            (
+                json!({"status": "rejected", "overageStatus": "allowed", "isUsingOverage": true}),
+                Some(Limit::UsageCredits),
+            ),
+            (
+                json!({"status": "rejected", "overageStatus": "allowed", "isUsingOverage": false}),
+                None,
+            ),
+        ] {
+            let plan = PlanLimit::default();
+            let script = [shown(info).to_string(), line("!hang")];
+            let (supervised, events) = run_in_daemon("plan-credits", &script, &plan).await;
+            match limit {
+                Some(limit) => {
+                    stopped_at(&supervised, &events, limit);
+                    assert!(!plan.is_met());
+                }
+                None => {
+                    interrupted(&supervised, &events);
+                    assert_eq!(plan.take().len(), 1);
+                }
+            }
+        }
+    });
+}
+
+/// BUD-9, 8.3: in the daemon, a rejection after the `result` of a session
+/// that failed is the report of the pause as well, and the session is
+/// interrupted, not failed.
+fn a_rejection_after_a_failed_result_reports_the_pause_in_the_daemon() {
+    within(async {
+        let shown = json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "overageStatus": "rejected", "isUsingOverage": false,
+        }})
+        .to_string();
+        let failure = result("error_during_execution", 0.0, &[]);
+        let script = [failure, line("!interrupt"), shown, line("!exit 1")];
+        let plan = PlanLimit::default();
+        let (supervised, events) = run_in_daemon("plan-late-daemon", &script, &plan).await;
+        interrupted(&supervised, &events);
+        let reports = plan.take();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].resets_at, None);
+
+        // BUD-9: a session that has completed keeps its result, and the
+        // rejection after it starts no pause.
+        let shown = json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "overageStatus": "rejected", "isUsingOverage": false,
+        }})
+        .to_string();
+        let script = [success(), line("!interrupt"), shown, line("!exit 0")];
+        let plan = PlanLimit::default();
+        let (supervised, events) = run_in_daemon("plan-late-completed", &script, &plan).await;
+        completed(&supervised, &events);
+        assert!(!plan.is_met() && plan.take().is_empty());
+    });
+}
+
 fn a_loop_of_one_subagent_is_found_and_two_subagents_make_none() {
     within(async {
         let script = |parents: [&str; 2]| -> Vec<String> {
@@ -1040,8 +1221,15 @@ fn an_error_of_the_host_hands_over_the_usage_and_no_end() {
     within(async {
         let script = [call("a", 1), vec![success()]].concat();
         let now = Duration::ZERO;
-        let (supervised, events) =
-            supervise("host", &script, FAR, BATCH_INTERVAL, now, "no pid\n").await;
+        let (supervised, events) = supervise(
+            "host",
+            &script,
+            FAR,
+            BATCH_INTERVAL,
+            now,
+            ("no pid\n", None),
+        )
+        .await;
         assert!(matches!(supervised, Err(Error::Sandbox(_))));
         assert_eq!(records(&events).len(), 1);
         assert_eq!(batches(&events).len(), events.len());
@@ -1144,6 +1332,22 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_loop_of_one_subagent_is_found_and_two_subagents_make_none",
         a_loop_of_one_subagent_is_found_and_two_subagents_make_none,
+    ),
+    (
+        "a_rejection_in_the_daemon_interrupts_the_session_and_reports_the_reset_time",
+        a_rejection_in_the_daemon_interrupts_the_session_and_reports_the_reset_time,
+    ),
+    (
+        "the_pause_interrupts_every_session_that_shares_it",
+        the_pause_interrupts_every_session_that_shares_it,
+    ),
+    (
+        "credits_switched_on_stop_a_session_of_the_daemon",
+        credits_switched_on_stop_a_session_of_the_daemon,
+    ),
+    (
+        "a_rejection_after_a_failed_result_reports_the_pause_in_the_daemon",
+        a_rejection_after_a_failed_result_reports_the_pause_in_the_daemon,
     ),
     (
         "an_error_of_the_host_hands_over_the_usage_and_no_end",

@@ -114,6 +114,16 @@
 //!   ended either way is not claimed again until the poll lists it again or
 //!   a resync finds it. A claim that fails ends the claims of the tick, and
 //!   the next tick tries again.
+//! - **The plan-limit pause** (8.3, BUD-9). A session that meets the limit
+//!   of the plan reports it to the pause that every session shares, which
+//!   interrupts each of them through the stop sequence: its run keeps its
+//!   stage, with no round and no failure counted. Each dispatch takes the
+//!   reports in and records them in the store, as its module `plan` says,
+//!   and while the latest that the store records holds, no issue is claimed
+//!   and no stage that runs a session starts, as for a daily limit. A
+//!   daemon that starts during the pause finds it there. The first dispatch
+//!   after it ends it, and each interrupted stage starts again with a fresh
+//!   session.
 //! - **The drives** (ORCH-2, INV-6). Each run is driven by the driver of
 //!   `sf run` as 8.8 has it, a stage that leaves the run at the next
 //!   followed by it in the same drive, as far as `human_review`, a return or
@@ -157,6 +167,7 @@ mod daily;
 mod flights;
 mod intake;
 mod pause;
+mod plan;
 
 use std::collections::{HashMap, HashSet};
 use std::process::ExitCode;
@@ -166,7 +177,7 @@ use std::time::Duration;
 use factory_agent::session::Token;
 use factory_core::config::{Limit, OperatorConfig};
 use factory_core::ecosystem::HostTriple;
-use factory_core::engine::{Clock, IdGen, RepoId, Rest, RunId, Stage};
+use factory_core::engine::{Clock, IdGen, RepoId, Rest, RunId, Stage, Stop, Timestamp};
 use factory_core::literal_scan::Scan;
 use factory_core::policy;
 use factory_github::app::{App, Repository};
@@ -182,6 +193,7 @@ use crate::run::driver::{Advanced, Driver, Going, Parts};
 use crate::run::implement::{self, Agent, Sessions};
 use crate::run::{self, Found, Outcome, Settled, SystemClock, Uuid7, reap, run_id_text};
 use crate::sandbox_exec;
+use crate::session::PlanLimit;
 
 /// The interval of the tick: that of the poll of GH-18, 30 s *(tunable)*.
 pub const INTERVAL: Duration = Duration::from_secs(30);
@@ -328,6 +340,8 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
     // with, and the daemon reads and answers alone.
     let refused = dispatch_refused(config, sessions.as_ref());
     let sessions = sessions.filter(|_| refused.is_none());
+    // 8.3: the plan-limit pause that every session shares.
+    let plan = PlanLimit::default();
     let driver = Driver::new(Parts {
         app: &app,
         store: &store,
@@ -337,6 +351,7 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         token: token.as_ref(),
         sessions: sessions.as_ref(),
         shutdown: &shutdown,
+        plan: Some(&plan),
         timer: timer.as_ref(),
     });
     log(&format!(
@@ -360,6 +375,7 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         timer: timer.as_ref(),
         log,
         advisory: tokio::sync::Mutex::new(()),
+        plan: &plan,
     };
     let mut ticks = Ticks::new(config);
     // 8.4, step 3: every run that the store holds now, before anything is
@@ -431,6 +447,9 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         let flight = flights.next().await;
         ticks.landed(&dispatch, flight);
     }
+    // 8.3: a report of the plan's limit that came since the last dispatch
+    // is recorded, for the next start.
+    ticks.plan.read(&store, &plan, clock.now(), log);
     drop(flights);
     drop(driver);
     drop(store);
@@ -494,8 +513,11 @@ struct Ticks {
     /// What the spend of the UTC day holds of the dispatch (BUD-2).
     daily: daily::Daily,
     /// The runs that wait at a stage that runs a session while a daily
-    /// limit holds their repository, which were logged as waiting (BUD-2).
+    /// limit holds their repository, or the plan-limit pause holds, which
+    /// were logged as waiting (BUD-2, 8.3).
     held: HashSet<RunId>,
+    /// What the plan-limit pause holds of the dispatch (8.3).
+    plan: plan::Plan,
 }
 
 impl Ticks {
@@ -520,6 +542,7 @@ impl Ticks {
             heads: pause::Heads::default(),
             daily: daily::Daily::default(),
             held: HashSet::new(),
+            plan: plan::Plan::default(),
         }
     }
 
@@ -813,6 +836,8 @@ struct Dispatch<'a, 'b> {
     /// Held by the fetch of the advisory database, of which the data
     /// directory holds one clone for every run (VAL-1a, 9.1).
     advisory: tokio::sync::Mutex<()>,
+    /// The plan-limit pause that every session shares (8.3).
+    plan: &'b PlanLimit,
 }
 
 /// Whether the run `run` released its slot although its stage holds one:
@@ -829,10 +854,17 @@ fn released(run: RunId, reported: &HashMap<RunId, Outcome>) -> bool {
 
 /// Whether the run of `row` stays where ORCH-10 returned it or ORCH-11
 /// stopped it, or where `reported`, the stops that the reconcile found,
-/// holds it: it is not driven until a person takes it on.
+/// holds it: it is not driven until a person takes it on. A run whose stage
+/// execution an interrupt ended, a shutdown or the plan-limit pause, is no
+/// such run: its drive starts the stage again, with no round and no failure
+/// counted (ORCH-8, 8.3).
 fn parked(row: &RunRow, reported: &HashMap<RunId, Outcome>) -> bool {
-    matches!(row.engine.rest, Some(Rest::Returned | Rest::Stopped(_)))
-        || reported.contains_key(&row.id)
+    let rests = match row.engine.rest {
+        Some(Rest::Stopped(Stop::Interrupted)) => false,
+        Some(Rest::Returned | Rest::Stopped(_)) => true,
+        _ => false,
+    };
+    rests || reported.contains_key(&row.id)
 }
 
 impl Ticks {
@@ -895,6 +927,10 @@ impl Ticks {
             &name,
             log,
         );
+        // 8.3: the reports of the plan's limit, and the pause that the store
+        // records.
+        self.plan
+            .read(dispatch.store, dispatch.plan, dispatch.clock.now(), log);
         let active = |run: &RunId| runs.iter().any(|row| row.id == *run);
         self.parked.retain(active);
         self.queued.retain(active);
@@ -920,21 +956,36 @@ impl Ticks {
         // while a daily limit holds the repository. A run reaches the
         // dispatch at `claim` only with a claim to complete, which the
         // recovery completes first, so its next stage is `implement`.
+        // 8.3: and none starts anywhere while the plan-limit pause holds.
         let daily = &self.daily;
-        let held = |row: &RunRow| row.stage.runs_session() && daily.holds(row.issue.repo);
+        let paused = self.plan.holds(dispatch.plan);
+        let held =
+            |row: &RunRow| row.stage.runs_session() && (paused || daily.holds(row.issue.repo));
         // A run whose drive is in flight waits for nothing: its session
         // finishes its stage.
         let waits = |row: &&RunRow| wants(row) && held(row) && !flying.contains(&row.id);
         for row in runs.iter().filter(waits) {
-            if self.held.insert(row.id) {
-                log(&format!(
+            if !self.held.insert(row.id) {
+                continue;
+            }
+            match self.plan.until().filter(|_| paused) {
+                Some(until) => log(&format!(
+                    "sf daemon: run {} of {} waits at the stage `{}` until {}, the end of the \
+                     pause for the limit of the plan, since the stage runs a session; it holds \
+                     its slot where it has one, and takes none (8.3, 7.3)",
+                    run_id_text(row.id),
+                    dispatch.target(row),
+                    row.stage.name(),
+                    plan::when(until),
+                )),
+                None => log(&format!(
                     "sf daemon: run {} of {} waits at the stage `{}` until the next UTC day, \
                      since a daily limit holds its repository and the stage runs a session; \
                      it holds its slot where it has one, and takes none (BUD-2, 7.3)",
                     run_id_text(row.id),
                     dispatch.target(row),
                     row.stage.name(),
-                ));
+                )),
             }
         }
         self.held
@@ -1028,6 +1079,15 @@ impl Ticks {
         let log = dispatch.log;
         for target in self.intake.ready() {
             let issue = target.to_string();
+            // 8.3: kept among the issues to claim, with nothing read or
+            // written, until the plan-limit pause ends. A report that came
+            // during this dispatch holds it too, before the next takes it in.
+            if self.plan.holds(dispatch.plan) {
+                if let Some(until) = self.plan.until() {
+                    self.pass_over(log, &target, plan_line(&issue, until));
+                }
+                continue;
+            }
             // 8.3: the limit of the repository, before its issue is read.
             let name = target.repository.to_string();
             // 16.3: kept among the issues to claim, with nothing read or
@@ -1053,11 +1113,7 @@ impl Ticks {
             // BUD-2: kept among the issues to claim, with nothing read or
             // written, until the next UTC day.
             if self.daily.holds(repo) {
-                let line = daily_line(&issue);
-                if self.passed.get(&key) != Some(&line) {
-                    log(&line);
-                    self.passed.insert(key, line);
-                }
+                self.pass_over(log, &target, daily_line(&issue));
                 continue;
             }
             // A repository at its limit: the next issue may be of another.
@@ -1180,6 +1236,16 @@ impl Ticks {
                     return;
                 }
             }
+        }
+    }
+
+    /// Logs `line`, which says why the issue `target` is passed over and
+    /// kept among those to claim, once for as long as it reads the same.
+    fn pass_over(&mut self, log: &dyn Fn(&str), target: &run::Target, line: String) {
+        let key = (target.repository.to_string(), target.number);
+        if self.passed.get(&key) != Some(&line) {
+            log(&line);
+            self.passed.insert(key, line);
         }
     }
 
@@ -1392,6 +1458,14 @@ impl Dispatch<'_, '_> {
         .await;
         match went {
             None => {}
+            // 8.3: no shutdown, so the plan-limit pause interrupted it.
+            Some(Ok(Outcome::Interrupted {
+                run: Some(run),
+                stage: Some(stage),
+                ..
+            })) if !shutdown.is_cancelled() => {
+                log(&plan::interrupted_line(&target, run, stage.name()));
+            }
             Some(Ok(outcome)) => log(&outcome_line(&target, &outcome)),
             Some(Err(error)) => match backoff::transient(exhausted) {
                 Some(limit) => self.back_off(run, &target, limit, &error),
@@ -1467,7 +1541,18 @@ fn queue_line(target: &str, full: &str) -> String {
     )
 }
 
-/// The line that says that the issue `target` is passed over because a
+/// The line that says that the issue `target` is passed over while the
+/// plan-limit pause holds, until `until` (8.3).
+fn plan_line(target: &str, until: Timestamp) -> String {
+    format!(
+        "sf daemon: {target} is passed over: the pause for the limit of the plan holds until {}. \
+         It keeps `state:ready`, nothing is written to it, and the first dispatch after the \
+         pause claims it (8.3)",
+        plan::when(until),
+    )
+}
+
+/// The line that says that the issue `target` is passed over while a
 /// daily limit holds its repository (BUD-2).
 fn daily_line(target: &str) -> String {
     format!(

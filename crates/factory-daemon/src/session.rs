@@ -6,6 +6,7 @@
 mod meter;
 mod watch;
 
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use factory_agent::driver::{Cap, Error, Limits, Outcome, SessionHandle, SessionOutcome};
@@ -68,6 +69,97 @@ pub struct Supervision<'a> {
     /// interrupted through the stop sequence and ends as
     /// [`ActivityOutcome::Interrupted`] (19.3, ORCH-8).
     pub shutdown: &'a CancellationToken,
+    /// The plan-limit pause that the sessions of `sf daemon` share (8.3),
+    /// or `None` for `sf run`, whose session meets the plan's limit as BUD-9
+    /// says. With it, a session that meets the plan's limit reports it here
+    /// and is interrupted, as is every other session that shares it while
+    /// the pause holds; and usage credits that are switched on stop the
+    /// session as a limit, in use or not (BUD-8, D-14).
+    pub plan: Option<&'a PlanLimit>,
+}
+
+/// Whether a session that is to start is interrupted before it starts: a
+/// shutdown has begun (19.3), or the plan-limit pause of the daemon holds
+/// (8.3).
+#[must_use]
+pub fn interrupts(shutdown: &CancellationToken, plan: Option<&PlanLimit>) -> bool {
+    shutdown.is_cancelled() || plan.is_some_and(PlanLimit::is_met)
+}
+
+/// The report of the plan's limit that a session read (8.3, BUD-9): a
+/// `rate_limit_event` whose `status` is `rejected`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rejection {
+    /// The stage execution of the session.
+    pub activity: ActivityId,
+    /// The reset time that it names, in Unix seconds, where it names one.
+    pub resets_at: Option<u64>,
+    /// Its `rate_limit_info`, as it was read: no probe has observed a
+    /// rejection, so it is kept whole (BUD-9, P-22).
+    pub info: Value,
+}
+
+/// The plan-limit pause of `sf daemon` (8.3), which every session that it
+/// supervises shares: whether it holds, and the reports that came since the
+/// daemon last took them. While it holds, each session that shares it is
+/// interrupted through the stop sequence (AG-12).
+#[derive(Debug, Default)]
+pub struct PlanLimit {
+    inner: Mutex<Held>,
+}
+
+#[derive(Debug, Default)]
+struct Held {
+    /// Cancelled while the pause holds.
+    met: CancellationToken,
+    /// The reports not yet taken.
+    reports: Vec<Rejection>,
+}
+
+impl PlanLimit {
+    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the pause holds.
+    #[must_use]
+    pub fn is_met(&self) -> bool {
+        self.held().met.is_cancelled()
+    }
+
+    /// The token that is cancelled while the pause holds, as it stands now.
+    fn token(&self) -> CancellationToken {
+        self.held().met.clone()
+    }
+
+    /// Takes in `rejection`, and holds the pause from now.
+    pub(crate) fn report(&self, rejection: Rejection) {
+        let mut held = self.held();
+        held.reports.push(rejection);
+        held.met.cancel();
+    }
+
+    /// Holds the pause from now with no report: a daemon that starts while
+    /// the store records one that holds (8.3).
+    pub fn hold(&self) {
+        self.held().met.cancel();
+    }
+
+    /// The reports that came since the last call.
+    pub fn take(&self) -> Vec<Rejection> {
+        std::mem::take(&mut self.held().reports)
+    }
+
+    /// Lifts the pause, where it holds and no report waits to be taken, so
+    /// that the sessions that start from now run: whether it lifted it.
+    pub fn lift(&self) -> bool {
+        let mut held = self.held();
+        if !held.met.is_cancelled() || !held.reports.is_empty() {
+            return false;
+        }
+        held.met = CancellationToken::new();
+        true
+    }
 }
 
 /// How a supervised session ended.
@@ -91,8 +183,13 @@ enum Cut {
     Stall(Deadline),
     /// A loop, with the note that describes it.
     Loop(String),
-    /// SIGINT or SIGTERM reached `sf` (19.3).
-    Shutdown,
+    /// SIGINT or SIGTERM reached `sf` (19.3), or the plan-limit pause
+    /// holds (8.3).
+    Interrupted,
+    /// The session read the report of the plan's limit, which starts the
+    /// plan-limit pause of the daemon (8.3) once the cut is taken: the
+    /// session is interrupted as every other is.
+    PlanLimit(Rejection),
 }
 
 impl Cut {
@@ -117,7 +214,7 @@ impl Cut {
                 ActivityOutcome::Looped,
                 Some(Feedback::Loop { note }),
             ),
-            Self::Shutdown => (None, ActivityOutcome::Interrupted, None),
+            Self::Interrupted | Self::PlanLimit(_) => (None, ActivityOutcome::Interrupted, None),
         }
     }
 }
@@ -192,6 +289,9 @@ impl Supervision<'_> {
         // would.
         let send = |event| drop(engine.send(event));
         let announce = |cut: Cut| {
+            if let (Cut::PlanLimit(rejection), Some(plan)) = (&cut, self.plan) {
+                plan.report(rejection.clone());
+            }
             let (event, outcome, feedback) = cut.parts(activity);
             if let Some(event) = event {
                 send(event);
@@ -200,7 +300,8 @@ impl Supervision<'_> {
         };
         let mut meter = Meter::new(self.prices);
         let mut cut = None;
-        if let Some(why) = self.watch(&mut session, &mut meter, &send).await {
+        let paused = self.plan.map(PlanLimit::token).unwrap_or_default();
+        if let Some(why) = self.watch(&mut session, &mut meter, &send, &paused).await {
             session.interrupt();
             cut = Some(announce(why));
         }
@@ -210,19 +311,22 @@ impl Supervision<'_> {
         let ended = session
             .wait(|event| {
                 meter.read(&event);
-                shown = shown.or(plan_limit(&event));
+                if shown.is_none() {
+                    shown = self.shown(&event);
+                }
             })
             .await;
         let late = match ended.as_ref().map(|session| &session.outcome) {
-            Ok(Outcome::Capped(Cap::Turns)) => Some(Limit::Turns),
-            Ok(Outcome::Capped(Cap::Budget)) => Some(Limit::Spend),
+            Ok(Outcome::Capped(Cap::Turns)) => Some(Cut::Limit(Limit::Turns)),
+            Ok(Outcome::Capped(Cap::Budget)) => Some(Cut::Limit(Limit::Spend)),
             Ok(Outcome::Failed(_)) => shown,
             _ => None,
         };
-        // A session that the shutdown stopped keeps that outcome.
+        // A session that the shutdown or the pause stopped keeps that
+        // outcome.
         let interrupted = matches!(&cut, Some((ActivityOutcome::Interrupted, _)));
-        if let Some(limit) = late.filter(|_| !interrupted) {
-            cut = Some(announce(Cut::Limit(limit)));
+        if let Some(late) = late.filter(|_| !interrupted) {
+            cut = Some(announce(late));
         }
         let usage = meter.finish();
         let batch = meter.batch();
@@ -255,6 +359,7 @@ impl Supervision<'_> {
         session: &mut SessionHandle<'_>,
         meter: &mut Meter<'_>,
         send: &impl Fn(Event),
+        paused: &CancellationToken,
     ) -> Option<Cut> {
         let activity = self.activity;
         let thresholds = Thresholds::new(&self.limits, self.started);
@@ -287,7 +392,8 @@ impl Supervision<'_> {
             }
             let read = tokio::select! {
                 biased;
-                () = self.shutdown.cancelled() => return Some(Cut::Shutdown),
+                () = self.shutdown.cancelled() => return Some(Cut::Interrupted),
+                () = paused.cancelled() => return Some(Cut::Interrupted),
                 read = timeout_at(wake, session.next_event()) => read,
             };
             let Ok(event) = read else {
@@ -301,7 +407,10 @@ impl Supervision<'_> {
             if matches!(event, AgentEvent::Result(_)) {
                 return None;
             }
-            if let Some(limit) = plan_limit(&event).or_else(|| thresholds.reached(meter)) {
+            if let Some(cut) = self.shown(&event) {
+                return Some(cut);
+            }
+            if let Some(limit) = thresholds.reached(meter) {
                 return Some(Cut::Limit(limit));
             }
             if let Some(note) = calls.read(&event) {
@@ -311,11 +420,32 @@ impl Supervision<'_> {
     }
 }
 
-/// The limit that `event` shows was reached, of the plan or of its credits.
-fn plan_limit(event: &AgentEvent) -> Option<Limit> {
-    match event {
-        AgentEvent::RateLimited { info } => rate_limit(info).reached(),
-        _ => None,
+impl Supervision<'_> {
+    /// What `event` shows of the plan and of its credits that cuts the
+    /// session short (BUD-8, BUD-9). Credits in use come first. For
+    /// `sf run` the plan's limit is a limit that was reached. For the
+    /// daemon it is the report of the pause, made when the cut is taken, and
+    /// the session is interrupted as every other is (8.3); credits switched
+    /// on, or a line that does not say that they are refused, are then a
+    /// limit as well (BUD-8, D-14).
+    fn shown(&self, event: &AgentEvent) -> Option<Cut> {
+        let AgentEvent::RateLimited { info } = event else {
+            return None;
+        };
+        let shown = rate_limit(info);
+        if self.plan.is_none() {
+            return shown.reached().map(Cut::Limit);
+        }
+        match shown.reached() {
+            Some(Limit::PlanWindow) => Some(Cut::PlanLimit(Rejection {
+                activity: self.activity,
+                resets_at: shown.resets_at,
+                info: info.clone(),
+            })),
+            Some(limit) => Some(Cut::Limit(limit)),
+            None if !shown.credits_refused() => Some(Cut::Limit(Limit::CreditsOn)),
+            None => None,
+        }
     }
 }
 

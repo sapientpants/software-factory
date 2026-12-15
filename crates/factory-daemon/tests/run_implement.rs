@@ -362,6 +362,25 @@ impl World {
         self
     }
 
+    /// The world with a file of pids for each run of the daemon, so that the
+    /// instance of one run kills no session of another of the same
+    /// repository that goes on beside it.
+    fn with_pids_per_run(mut self) -> Self {
+        self.per_run = true;
+        self
+    }
+
+    /// Whether a fake agent of the daemon has started, by the file of pids
+    /// of its run ([`World::with_pids_per_run`]).
+    fn agent_started(&self) -> bool {
+        std::fs::read_dir(self.fake_dir()).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                entry.file_name().to_string_lossy().starts_with("pids-")
+                    && entry.metadata().is_ok_and(|metadata| metadata.len() > 0)
+            })
+        })
+    }
+
     /// An issue of the operator's in `repository` with `title`, approved.
     fn approved_in(&self, repository: &str, title: &str) -> u64 {
         let number = self
@@ -1772,6 +1791,7 @@ fn a_driver_advances_the_runs_of_two_repositories_of_one_store() {
             token: Some(&token),
             sessions: Some(&sessions),
             shutdown: &shutdown,
+            plan: None,
             timer: world.timer.as_ref(),
         });
         let since = world.timer.wall();
@@ -7038,6 +7058,16 @@ fn a_shutdown_stops_the_live_session_of_every_run() {
             ],
             "{lines:#?}"
         );
+        // A shutdown, and not the plan-limit pause (8.3), interrupted them.
+        assert_eq!(
+            holding(&lines, "interrupted by SIGINT or SIGTERM").len(),
+            2,
+            "{lines:#?}"
+        );
+        assert!(
+            holding(&lines, "the pause for the limit of the plan").is_empty(),
+            "{lines:#?}"
+        );
     });
 }
 
@@ -8083,6 +8113,194 @@ fn the_global_daily_limit_holds_a_run_at_implement_across_a_restart() {
             began < rests_at(&lines, SCRATCH, first).unwrap(),
             "{lines:#?}"
         );
+    });
+}
+
+/// The `rate_limit_event` of a request that the plan's limit rejected, which
+/// names `resets_at`, in Unix seconds, as its reset time (BUD-9).
+fn rejected(resets_at: u64) -> String {
+    json!({"type": "rate_limit_event", "rate_limit_info": {
+        "status": "rejected", "resetsAt": resets_at, "rateLimitType": "five_hour",
+        "overageStatus": "rejected", "isUsingOverage": false,
+    }})
+    .to_string()
+}
+
+/// 8.3, BUD-9, AG-12, 8.4, the rows "Drivers" and "End to end" of 19.4: the
+/// session of one run meets the limit of the plan while the session of a
+/// second run goes on. Both are interrupted by the stop sequence, and the
+/// daemon pauses dispatch until a minute after the reported reset time,
+/// with the report recorded in the store as it was read. A daemon that
+/// starts during the pause finds it there: both runs wait at `implement`,
+/// and an issue approved then is passed over with nothing written to it.
+/// When the test moves the clock past the reset, the pause ends with no
+/// command: each stage starts again with a fresh session, and the runs and
+/// the issue reach `human_review`, the rounds of each run as they were.
+fn the_plan_limit_pauses_every_session_until_its_reset_and_across_a_restart() {
+    within(async {
+        let world = World::new("daemon-plan", &[APPEND_LINE]).with_pids_per_run();
+        let config = repositories(&world, &[], "global = 4\nper_repository = 2\n");
+        let wall = |world: &World| {
+            world
+                .timer
+                .wall()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        let reset = wall(&world) + 3_600;
+        // The session of the first run goes on until it is interrupted.
+        world.script(&[
+            echo(),
+            turn("msg_1"),
+            "!pause 60000".to_owned(),
+            result(&implemented("success", &[])),
+        ]);
+        let running = world.approved_with("Runs on", BODY);
+        let met = "met the limit of the plan (BUD-9)";
+        let interrupted = "was interrupted by the pause for the limit of the plan";
+        let meets = std::sync::Mutex::new(None::<u64>);
+
+        let (ended, lines) = world
+            .daemon_clocked(&config, RUN, |lines| {
+                world.sync_clocks();
+                let mut meets = meets.lock().unwrap();
+                if meets.is_none() && world.agent_started() {
+                    world.script(&[
+                        echo(),
+                        turn("msg_1"),
+                        rejected(reset),
+                        "!pause 60000".to_owned(),
+                    ]);
+                    *meets = Some(world.approved_with("Meets the limit", BODY));
+                }
+                holding(lines, interrupted).len() == 2
+                    && lines.iter().any(|line| line.contains(met))
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let meets = meets.into_inner().unwrap().unwrap();
+        let started = holding(&lines, met);
+        assert_eq!(started.len(), 1, "{lines:#?}");
+        let until =
+            factory_github::app::iso(std::time::UNIX_EPOCH + Duration::from_secs(reset + 60));
+        assert!(
+            started[0].contains(&format!("so dispatch pauses until {until}, 60 s after it"))
+                && started[0].contains("Every session that runs is interrupted"),
+            "{}",
+            started[0]
+        );
+        for number in [running, meets] {
+            let line = format!("of {SCRATCH}#{number} {interrupted}");
+            assert_eq!(holding(&lines, &line).len(), 1, "{lines:#?}");
+        }
+        // BUD-9: the report, kept as it was read, with the time until which
+        // it holds.
+        let store = world.store();
+        let pauses = store.pauses().unwrap();
+        assert_eq!(pauses.len(), 1, "{pauses:?}");
+        assert_eq!(pauses[0].activity.run, RunId(RUN.0 + 1));
+        assert_eq!(pauses[0].until, Timestamp((reset + 60) * 1_000));
+        let info: Value = serde_json::from_str(&pauses[0].info).unwrap();
+        assert_eq!(info["status"], "rejected");
+        assert_eq!(info["resetsAt"], reset);
+        // AG-12: each session ended as interrupted, which is no failure.
+        let before: Vec<factory_store::RunRow> = [RUN, RunId(RUN.0 + 1)]
+            .iter()
+            .map(|run| store.run(*run).unwrap().unwrap())
+            .collect();
+        for row in &before {
+            assert_eq!(row.stage, Stage::Implement);
+            let activities = store.activities(row.id).unwrap();
+            let [activity] = &activities[..] else {
+                panic!("{activities:?}");
+            };
+            assert!(
+                matches!(&activity.state, ActivityState::Ended(end)
+                    if end.outcome == factory_core::engine::ActivityOutcome::Interrupted),
+                "{activity:?}"
+            );
+        }
+        drop(store);
+
+        // A restart during the pause, whose sessions would complete.
+        world.script(&[echo(), turn("msg_1"), result(&implemented("success", &[]))]);
+        let found = "the store records a pause for the limit of the plan until";
+        let later = std::sync::Mutex::new((None::<u64>, false));
+        let (ended, lines) = world
+            .daemon_clocked(&config, RunId(RUN.0 + 10), |lines| {
+                world.sync_clocks();
+                let mut later = later.lock().unwrap();
+                match *later {
+                    (None, _) if lines.iter().any(|line| line.contains(found)) => {
+                        later.0 = Some(world.approved_with("Waits for the reset", BODY));
+                    }
+                    (Some(number), false)
+                        if holding(lines, "waits at the stage `implement` until").len() == 2
+                            && lines.iter().any(|line| {
+                                line.contains(&format!("{SCRATCH}#{number} is passed over"))
+                            }) =>
+                    {
+                        // 8.3: nothing claimed, no session started.
+                        assert!(!written_to(&world.fake, number), "{lines:#?}");
+                        assert_eq!(world.fake.issue_labels(SCRATCH, number), ["state:ready"]);
+                        let live = activities_now(&world)
+                            .iter()
+                            .filter(|(state, _)| state == "live")
+                            .count();
+                        assert_eq!(live, 0, "{lines:#?}");
+                        world.timer.advance(Duration::from_secs(2 * 3_600));
+                        world.sync_clocks();
+                        later.1 = true;
+                    }
+                    _ => {}
+                }
+                later.0.is_some_and(|number| {
+                    [running, meets, number]
+                        .iter()
+                        .all(|issue| rested_in(lines, SCRATCH, *issue))
+                })
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let later = later.into_inner().unwrap().0.unwrap();
+        let found_at = position(&lines, found);
+        assert!(lines[found_at].contains(&until), "{}", lines[found_at]);
+        let waits = holding(&lines, "waits at the stage `implement` until");
+        assert_eq!(waits.len(), 2, "logged once each: {lines:#?}");
+        assert!(
+            waits
+                .iter()
+                .all(|line| line.contains(&format!("until {until}, the end of the pause"))),
+            "{waits:#?}"
+        );
+        let passed = format!("{SCRATCH}#{later} is passed over");
+        assert_eq!(holding(&lines, &passed).len(), 1, "{lines:#?}");
+        let lifted = position(&lines, "the pause for the limit of the plan ended at");
+        assert!(position(&lines, &passed) < lifted, "{lines:#?}");
+        for number in [running, meets, later] {
+            assert!(
+                lifted < rests_at(&lines, SCRATCH, number).unwrap(),
+                "{lines:#?}"
+            );
+        }
+        // No round and no failure counted: each stage started again with a
+        // fresh session, after the one that the pause interrupted.
+        let store = world.store();
+        for row in &before {
+            let now = store.run(row.id).unwrap().unwrap();
+            assert_eq!(now.stage, Stage::HumanReview);
+            assert_eq!(now.rounds, row.rounds);
+            let sessions: Vec<_> = store
+                .activities(row.id)
+                .unwrap()
+                .into_iter()
+                .filter(|activity| activity.kind == Stage::Implement)
+                .collect();
+            assert_eq!(sessions.len(), 2, "{sessions:?}");
+        }
     });
 }
 
@@ -10929,6 +11147,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "the_global_daily_limit_holds_a_run_at_implement_across_a_restart",
         the_global_daily_limit_holds_a_run_at_implement_across_a_restart,
+    ),
+    (
+        "the_plan_limit_pauses_every_session_until_its_reset_and_across_a_restart",
+        the_plan_limit_pauses_every_session_until_its_reset_and_across_a_restart,
     ),
     (
         "an_invalid_policy_at_the_head_pauses_its_repository_until_a_valid_one",

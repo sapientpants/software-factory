@@ -7,15 +7,15 @@
 //! the enforcement mode (DEP-1), the count of the size budget (11.3) and
 //! the id of the review that last started a round (ORCH-10). Milestone M2
 //! gives it what the engine keeps of a run beyond those columns (ORCH-6),
-//! and adds `outbox` (ORCH-3). `etags` and `probes` arrive each with a
-//! migration of its own.
+//! and adds `outbox` (ORCH-3) and `pauses` (8.3). `etags` and `probes`
+//! arrive each with a migration of its own.
 
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::StoreError;
 
 /// The migrations, in order; the store's version is the count it has run.
-const MIGRATIONS: &[&str] = &[M1, M2, M3, M4, M5, M6];
+const MIGRATIONS: &[&str] = &[M1, M2, M3, M4, M5, M6, M7];
 
 /// The four tables of M1a (ORCH-6).
 ///
@@ -176,6 +176,24 @@ CREATE TABLE outbox (
 CREATE INDEX outbox_pending ON outbox (run_id, id) WHERE state = 'pending';
 
 ALTER TABLE events ADD COLUMN effect_seq INTEGER CHECK (effect_seq >= 0);
+";
+
+/// The plan-limit pauses (8.3, 18.1): one row for each report of the
+/// plan's limit that a session of the daemon read, with the stage execution
+/// of the session, the repository of its run where it could be read, when
+/// the daemon took it in,
+/// the time until which it holds, and the `rate_limit_info` of the line as
+/// it was read (BUD-9). A daemon that starts reads the latest `until`.
+const M7: &str = "
+CREATE TABLE pauses (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id BLOB NOT NULL CHECK (length(run_id) = 16),
+    activity_seq INTEGER NOT NULL CHECK (activity_seq >= 0),
+    repo_id INTEGER,
+    at INTEGER NOT NULL,
+    until INTEGER NOT NULL,
+    info TEXT NOT NULL
+) STRICT;
 ";
 
 /// Sets the connection up and runs every migration the store has not run.

@@ -68,7 +68,7 @@ use crate::failpoint;
 use crate::host::{self, Directories};
 use crate::logging;
 use crate::sandbox_exec::{self, AGENT, Given, HOME, Layout, WORK};
-use crate::session::{self as supervision, Prices, Supervision};
+use crate::session::{self as supervision, PlanLimit, Prices, Supervision};
 
 /// How a listed name is reached: [`proxy::resolve`], or a test's own
 /// function (SEC-10b).
@@ -322,6 +322,9 @@ pub(super) struct Context<'a> {
     pub(super) sessions: &'a Sessions<'a>,
     /// Cancelled when SIGINT or SIGTERM reaches `sf run` (19.3, ORCH-8).
     pub(super) shutdown: &'a CancellationToken,
+    /// The plan-limit pause that the sessions of `sf daemon` share (8.3),
+    /// or `None` for `sf run` (BUD-9).
+    pub(super) plan: Option<&'a PlanLimit>,
     /// The clock and the waits of the `ci` wait (ORCH-12), the gateway's.
     pub(super) timer: &'a dyn Timer,
     /// The earliest time from which the `ci` wait is counted, by
@@ -1044,7 +1047,8 @@ async fn steps(
         }
         SetupEnded::Interrupted => return Ok(ended(ActivityOutcome::Interrupted, None)),
     }
-    if context.shutdown.is_cancelled() {
+    // 8.3: no session starts while the plan-limit pause holds.
+    if supervision::interrupts(context.shutdown, context.plan) {
         return Ok(ended(ActivityOutcome::Interrupted, None));
     }
     session(context, id, prepared, instance, &mut first).await
@@ -1100,6 +1104,7 @@ async fn session(
         prices,
         batch_interval: sessions.batch_interval,
         shutdown: context.shutdown,
+        plan: context.plan,
     };
     // The claim held the section to WI-3, so it parses.
     let criteria = issue::criteria(&prepared.acceptance).unwrap_or_default();

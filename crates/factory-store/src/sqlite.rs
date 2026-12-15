@@ -19,8 +19,9 @@ use crate::lock::DataDirLock;
 use crate::schema;
 use crate::{
     ActivityEnd, ActivityRow, ActivityState, ActivityWrite, Candidate, Completion, EngineRun,
-    NewActivity, NewEvent, OutboxWrite, PendingWrite, ProcessRecord, Retry, RunRow, RunWrite,
-    STATE_VERSION, SpendRecord, Store, StoreError, StoredSnapshot, Transition, UnknownRun, Usage,
+    NewActivity, NewEvent, OutboxWrite, PendingWrite, PlanPause, ProcessRecord, Retry, RunRow,
+    RunWrite, STATE_VERSION, SpendRecord, Store, StoreError, StoredSnapshot, Transition,
+    UnknownRun, Usage,
 };
 
 /// The columns of a `runs` row as it is read, with `next_seq`: the
@@ -296,6 +297,65 @@ impl Store for SqliteStore {
         to: Timestamp,
     ) -> Result<Vec<(RepoId, u64)>, StoreError> {
         self.call(move |db| spend_sums(db, from, to))
+    }
+
+    fn record_pause(&self, pause: &PlanPause) -> Result<(), StoreError> {
+        let pause = pause.clone();
+        self.call(move |db| {
+            db.execute(
+                "INSERT INTO pauses (run_id, activity_seq, repo_id, at, until, info) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                (
+                    codec::run_id(pause.activity.run),
+                    pause.activity.seq,
+                    pause.repo.map(|repo| repo.0),
+                    pause.at.0,
+                    pause.until.0,
+                    pause.info,
+                ),
+            )?;
+            Ok(())
+        })
+    }
+
+    fn pause_until(&self) -> Result<Option<Timestamp>, StoreError> {
+        self.call(|db| {
+            let until: Option<u64> =
+                db.query_row("SELECT max(until) FROM pauses", [], |row| row.get(0))?;
+            Ok(until.map(Timestamp))
+        })
+    }
+
+    fn pauses(&self) -> Result<Vec<PlanPause>, StoreError> {
+        self.call(|db| {
+            let mut statement = db.prepare(
+                "SELECT run_id, activity_seq, repo_id, at, until, info FROM pauses ORDER BY id",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get(1)?,
+                    row.get::<_, Option<u64>>(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            })?;
+            rows.map(|row| {
+                let (run, seq, repo, at, until, info) = row?;
+                Ok(PlanPause {
+                    activity: ActivityId {
+                        run: codec::read_run_id(&run)?,
+                        seq,
+                    },
+                    repo: repo.map(RepoId),
+                    at: Timestamp(at),
+                    until: Timestamp(until),
+                    info,
+                })
+            })
+            .collect()
+        })
     }
 }
 

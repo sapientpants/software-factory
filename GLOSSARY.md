@@ -40,6 +40,9 @@ One step of the internal pipeline (7.3).
 **Stage execution**:
 One execution of a stage: one agent session, one capture, or one verify command sequence, together with the `setup` commands that precede it (WS-4). Each gets its own sandbox instance.
 
+**Checkpoint**:
+A point at which a run may stop with no activity live: the end of a stage execution, once its result is committed, and the wait at `ci`. `sf drain` stops each run at its next one (13.7).
+
 **Round**:
 One trip back to the implement stage after a failed gate.
 

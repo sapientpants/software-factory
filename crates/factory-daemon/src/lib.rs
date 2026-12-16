@@ -15,6 +15,7 @@ pub mod sandbox_init;
 pub mod session;
 pub mod status;
 pub mod supervise;
+pub mod switch;
 
 /// The processes of `factory-proc`, for `factory-cli` and its tests, which
 /// depend on this crate alone (19.1).

@@ -18,10 +18,10 @@ use crate::codec;
 use crate::lock::DataDirLock;
 use crate::schema;
 use crate::{
-    ActivityEnd, ActivityRow, ActivityState, ActivityWrite, Candidate, Completion, EngineRun,
-    NewActivity, NewEvent, OutboxWrite, PendingWrite, PlanPause, ProcessRecord, Retry, RunRow,
-    RunWrite, STATE_VERSION, SpendRecord, Store, StoreError, StoredSnapshot, Transition,
-    UnknownRun, Usage,
+    ActivityEnd, ActivityRow, ActivityState, ActivityWrite, Candidate, Completion, DispatchStop,
+    EngineRun, NewActivity, NewEvent, OutboxWrite, PendingWrite, PlanPause, ProcessRecord, Retry,
+    RunRow, RunWrite, STATE_VERSION, SpendRecord, Stopped, Store, StoreError, StoredSnapshot,
+    Transition, UnknownRun, Usage,
 };
 
 /// The columns of a `runs` row as it is read, with `next_seq`: the
@@ -378,6 +378,41 @@ impl Store for SqliteStore {
                 })
             })
             .collect()
+        })
+    }
+
+    fn record_dispatch(&self, stop: Option<DispatchStop>) -> Result<(), StoreError> {
+        self.call(move |db| {
+            match stop {
+                None => db.execute("DELETE FROM dispatch", [])?,
+                Some(stop) => db.execute(
+                    "INSERT INTO dispatch (id, state, since) VALUES (1, ?1, ?2) \
+                     ON CONFLICT (id) DO UPDATE SET state = excluded.state, \
+                     since = excluded.since",
+                    (stop.stopped.key(), stop.since.0),
+                )?,
+            };
+            Ok(())
+        })
+    }
+
+    fn dispatch(&self) -> Result<Option<DispatchStop>, StoreError> {
+        self.call(|db| {
+            let row: Option<(String, u64)> = db
+                .query_row("SELECT state, since FROM dispatch", [], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()?;
+            row.map(|(state, since)| {
+                let stopped = Stopped::from_key(&state).ok_or_else(|| {
+                    StoreError::Corrupt(format!("the dispatch is stopped as `{state}`"))
+                })?;
+                Ok(DispatchStop {
+                    stopped,
+                    since: Timestamp(since),
+                })
+            })
+            .transpose()
         })
     }
 }

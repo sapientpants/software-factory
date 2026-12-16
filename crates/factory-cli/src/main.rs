@@ -6,6 +6,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use factory_daemon::sandbox_exec::{self, Form, Request};
+use factory_daemon::status::Turn;
 
 #[derive(Debug, Parser)]
 #[command(name = "sf", version)]
@@ -70,18 +71,45 @@ enum Command {
     /// live (8.4), and then every 30 s reads GitHub for each non-terminal
     /// run of the store and answers what it finds as ORCH-9 says: a merged
     /// pull request finishes the run, a closed issue or `state:triage`
-    /// cancels it, and a run that a row stops keeps its stage. It claims
-    /// nothing and starts no stage. It serves the control API on the socket
-    /// `sf.sock` of the data directory, which `sf status` asks (CLI-2). Its
-    /// log goes to stderr. It exits with 0 after a shutdown and with a
+    /// cancels it, and a run that a row stops keeps its stage. It then claims
+    /// the issues that carry `state:ready` and drives each run under the
+    /// limits of 8.3, unless `sf pause` or `sf drain` stopped its dispatch
+    /// (13.7). It serves the control API on the socket `sf.sock` of the data
+    /// directory, which `sf status`, `sf pause`, `sf drain` and `sf resume`
+    /// ask (CLI-2). Its log goes to stderr. It exits with 0 after a shutdown and with a
     /// failure where it cannot start.
     Daemon,
     /// Asks the daemon on the socket of the data directory what the factory
-    /// is doing, and prints every non-terminal run of the store with its
+    /// is doing, and prints whether its dispatch is paused or draining and
+    /// since when (13.7), every non-terminal run of the store with its
     /// repository, its issue and its stage, and the enforcement mode of each
     /// repository (CLI-2, DEP-1). Where no daemon listens it says so and
     /// exits with a failure.
     Status {
+        /// The answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stops the daemon's dispatch at once (13.7): it claims no issue and
+    /// starts no stage, each stage execution under way is interrupted, and
+    /// each run keeps its stage until `sf resume`. The reconcile goes on,
+    /// and the stop outlasts a restart of the daemon.
+    Pause {
+        /// The answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stops the daemon's dispatch and lets each stage execution under way
+    /// reach its checkpoint (13.7): no next stage starts. `sf status` says
+    /// when the drain is complete, and the stop holds until `sf resume`.
+    Drain {
+        /// The answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Lets the daemon dispatch again after `sf pause` or `sf drain` (13.7):
+    /// each run goes on from its stage.
+    Resume {
         /// The answer as JSON.
         #[arg(long)]
         json: bool,
@@ -204,6 +232,9 @@ fn main() -> ExitCode {
         Some(Command::Run { issue, json }) => factory_daemon::run::main(&issue, json),
         Some(Command::Daemon) => factory_daemon::daemon::main(),
         Some(Command::Status { json }) => factory_daemon::status::main(json),
+        Some(Command::Pause { json }) => factory_daemon::status::turn_main(Turn::Pause, json),
+        Some(Command::Drain { json }) => factory_daemon::status::turn_main(Turn::Drain, json),
+        Some(Command::Resume { json }) => factory_daemon::status::turn_main(Turn::Resume, json),
         Some(Command::Sandbox {
             command: SandboxCommand::Exec(exec),
         }) => {
@@ -354,6 +385,33 @@ mod tests {
             &["sf", "status", "--", "true"],
         ] {
             assert!(parsed(refused).is_none(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn the_kill_switch_takes_json_and_no_argument() {
+        for (word, turn) in [
+            ("pause", Turn::Pause),
+            ("drain", Turn::Drain),
+            ("resume", Turn::Resume),
+        ] {
+            for json in [false, true] {
+                let words: &[&str] = if json {
+                    &["sf", word, "--json"]
+                } else {
+                    &["sf", word]
+                };
+                let found = match parsed(words) {
+                    Some(Command::Pause { json }) => Some((Turn::Pause, json)),
+                    Some(Command::Drain { json }) => Some((Turn::Drain, json)),
+                    Some(Command::Resume { json }) => Some((Turn::Resume, json)),
+                    _ => None,
+                };
+                assert_eq!(found, Some((turn, json)), "{words:?}");
+            }
+            for refused in [&["sf", word, "o/r#1"][..], &["sf", word, "--", "true"]] {
+                assert!(parsed(refused).is_none(), "{refused:?}");
+            }
         }
     }
 

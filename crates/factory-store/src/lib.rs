@@ -302,6 +302,44 @@ pub struct PlanPause {
     pub info: String,
 }
 
+/// How `sf pause` or `sf drain` stopped the daemon's dispatch (13.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    /// `sf pause`: the stage executions under way were interrupted.
+    Paused,
+    /// `sf drain`: they go on to their checkpoint.
+    Draining,
+}
+
+impl Stopped {
+    /// The name of the stop, as the store and the control API write it.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Paused => "paused",
+            Self::Draining => "draining",
+        }
+    }
+
+    /// The stop that `key` names, as [`Stopped::key`] writes it.
+    #[must_use]
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "paused" => Some(Self::Paused),
+            "draining" => Some(Self::Draining),
+            _ => None,
+        }
+    }
+}
+
+/// The stop of the daemon's dispatch that the store records (13.7, 18.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DispatchStop {
+    pub stopped: Stopped,
+    /// When dispatch was stopped so.
+    pub since: Timestamp,
+}
+
 /// The event that a transition appends to `events`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewEvent {
@@ -736,4 +774,21 @@ pub trait Store {
     ///
     /// As [`Store::activity`].
     fn pauses(&self) -> Result<Vec<PlanPause>, StoreError>;
+
+    /// Records `stop` as the stop of the daemon's dispatch, in place of the
+    /// one recorded, or with `None` that dispatch is not stopped (13.7).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::activity`].
+    fn record_dispatch(&self, stop: Option<DispatchStop>) -> Result<(), StoreError>;
+
+    /// The stop of the daemon's dispatch that the store records, or `None`
+    /// where it records none (13.7).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::activity`], and [`StoreError::Corrupt`] for a stop that
+    /// this build does not know.
+    fn dispatch(&self) -> Result<Option<DispatchStop>, StoreError>;
 }

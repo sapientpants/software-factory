@@ -71,9 +71,21 @@ enum Command {
     /// run of the store and answers what it finds as ORCH-9 says: a merged
     /// pull request finishes the run, a closed issue or `state:triage`
     /// cancels it, and a run that a row stops keeps its stage. It claims
-    /// nothing and starts no stage. Its log goes to stderr. It exits with 0
-    /// after a shutdown and with a failure where it cannot start.
+    /// nothing and starts no stage. It serves the control API on the socket
+    /// `sf.sock` of the data directory, which `sf status` asks (CLI-2). Its
+    /// log goes to stderr. It exits with 0 after a shutdown and with a
+    /// failure where it cannot start.
     Daemon,
+    /// Asks the daemon on the socket of the data directory what the factory
+    /// is doing, and prints every non-terminal run of the store with its
+    /// repository, its issue and its stage, and the enforcement mode of each
+    /// repository (CLI-2, DEP-1). Where no daemon listens it says so and
+    /// exits with a failure.
+    Status {
+        /// The answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Sandbox instances outside any run (CLI-6).
     Sandbox {
         #[command(subcommand)]
@@ -191,6 +203,7 @@ fn main() -> ExitCode {
         }) => factory_daemon::contract::main(&model, &effort, json),
         Some(Command::Run { issue, json }) => factory_daemon::run::main(&issue, json),
         Some(Command::Daemon) => factory_daemon::daemon::main(),
+        Some(Command::Status { json }) => factory_daemon::status::main(json),
         Some(Command::Sandbox {
             command: SandboxCommand::Exec(exec),
         }) => {
@@ -321,6 +334,24 @@ mod tests {
             &["sf", "daemon", "o/r#1"][..],
             &["sf", "daemon", "--json"],
             &["sf", "daemon", "--", "true"],
+        ] {
+            assert!(parsed(refused).is_none(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn status_takes_json_and_no_argument() {
+        assert!(matches!(
+            parsed(&["sf", "status"]),
+            Some(Command::Status { json: false })
+        ));
+        assert!(matches!(
+            parsed(&["sf", "status", "--json"]),
+            Some(Command::Status { json: true })
+        ));
+        for refused in [
+            &["sf", "status", "o/r#1"][..],
+            &["sf", "status", "--", "true"],
         ] {
             assert!(parsed(refused).is_none(), "{refused:?}");
         }

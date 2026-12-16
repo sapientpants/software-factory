@@ -167,7 +167,9 @@ impl Log {
 
 impl World {
     fn new(test: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("sf-daemon-{}-{test}", std::process::id()));
+        // Below `/tmp`, whatever `TMPDIR` says: the path of the daemon's
+        // socket has to be short enough for a socket (CLI-2).
+        let dir = Path::new("/tmp").join(format!("sf-daemon-{}-{test}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let key = MadeUpKey::generate();

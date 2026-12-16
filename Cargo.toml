@@ -64,6 +64,11 @@ base64 = "=0.22.1"
 # body, both in the tree through octocrab already.
 http = "1"
 http-body-util = "=0.1.5"
+# The HTTP row (SPEC 19.2): the control API on its Unix socket (CLI-2), with
+# HTTP/1 and the tokio glue alone; and the stream of a run's events, whose
+# body `axum` takes as a `Stream`. Both pre-1.0, so pinned exactly.
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
+futures-util = { version = "=0.3.34", default-features = false }
 # The testing row (SPEC 19.2). `rsa` generates the made-up key of a test, so
 # that no key is in the repository; nothing outside `factory-testkit` uses it.
 wiremock = "=0.6.5"

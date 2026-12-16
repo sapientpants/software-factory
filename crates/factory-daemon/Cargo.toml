@@ -8,6 +8,13 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+# The control API on its Unix socket (CLI-2), the stream of a run's events
+# and the client of `sf status`, which speaks HTTP/1 to it on the socket.
+axum.workspace = true
+futures-util.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client"] }
+hyper-util.workspace = true
 # The session of the agent form of `sf sandbox exec` (CLI-6).
 factory-agent = { path = "../factory-agent" }
 factory-core = { path = "../factory-core" }
@@ -26,7 +33,7 @@ factory-store = { path = "../factory-store" }
 # The report of `sf sandbox exec --json` (SPEC 17, CLI-6).
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util.workspace = true
 # The log of `sf run`: its spans and events, as JSON lines on disk and a
 # human-readable format on the terminal (15.1).

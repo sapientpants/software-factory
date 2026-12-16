@@ -33,6 +33,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::http::Method;
 use factory_agent::driver::{AgentDriver, Capabilities, Error, SessionHandle, SessionSpec};
 use factory_agent::session::Token;
 use factory_core::ci::CheckState;
@@ -49,6 +50,7 @@ use factory_core::status::Marker;
 use factory_daemon::run::driver::{Driver, Going, Parts};
 use factory_daemon::run::implement::{Agent, RunDir, Sessions};
 use factory_daemon::run::{self, Halt, Inputs, Made, Outcome, Report, SessionReport, Target};
+use factory_daemon::{control, status};
 use factory_git::{GitCli, Remote};
 use factory_github::permissions::TABLE;
 use factory_github::timer::{Timer, Wait as TimerWait};
@@ -705,6 +707,23 @@ impl World {
         (timer, clock, first): (Arc<dyn Timer>, &dyn Clock, RunId),
         done: impl Fn(&[String]) -> bool,
     ) -> (factory_daemon::daemon::Ended, Vec<String>) {
+        let (ended, lines, ()) = self
+            .daemon_beside(config, (timer, clock, first), done, async {})
+            .await;
+        (ended, lines)
+    }
+
+    /// [`World::daemon_with`] with `beside` going on beside the daemon, as
+    /// a client of its control API would (CLI-2): the daemon is shut down
+    /// once `done` holds of its log and `beside` is done, and what `beside`
+    /// came to is given with how it ended and its log.
+    async fn daemon_beside<T>(
+        &self,
+        config: &OperatorConfig,
+        (timer, clock, first): (Arc<dyn Timer>, &dyn Clock, RunId),
+        done: impl Fn(&[String]) -> bool,
+        beside: impl Future<Output = T>,
+    ) -> (factory_daemon::daemon::Ended, Vec<String>, T) {
         let fake = DaemonAgent {
             fake: FakeAgent {
                 program: std::env::current_exe().unwrap(),
@@ -764,15 +783,17 @@ impl World {
             },
         );
         let watch = async {
+            let beside = beside.await;
             while !done(&lines.lock().unwrap()) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
             // A few more ticks.
             tokio::time::sleep(Duration::from_millis(50)).await;
             shutdown.cancel();
+            beside
         };
-        let (ended, ()) = tokio::join!(daemon, watch);
-        (ended, lines.into_inner().unwrap())
+        let (ended, beside) = tokio::join!(daemon, watch);
+        (ended, lines.into_inner().unwrap(), beside)
     }
 }
 
@@ -7026,6 +7047,160 @@ fn the_policy_of_a_repository_is_read_before_its_first_claim() {
     });
 }
 
+/// What one world of [`sf_status_reads_a_run_at_its_stage_and_asks_nothing_of_the_run`]
+/// came to.
+struct Answered {
+    /// The state that `sf status --json` gave while the run stood at
+    /// `implement`, and `sf status` as text, where a client asked.
+    asked: Option<(Value, String)>,
+    writes: Vec<String>,
+    row: (Stage, factory_core::engine::RunStatus),
+    kinds: Vec<String>,
+    lines: Vec<String>,
+}
+
+/// One issue of `world` driven by `sf daemon` with the fake agent as far as
+/// `human_review`, from a data directory where a killed daemon left its
+/// socket (8.4). Where `ask` holds, a client asks the control API beside it
+/// (CLI-2): `sf status`, as text and as data, until the run stands at
+/// `implement`, the run itself, the first lines of its stream of events,
+/// and a refresh.
+async fn answered(world: &World, ask: bool) -> Answered {
+    world.script(&[
+        echo(),
+        "!pause 500".to_owned(),
+        result(&implemented("success", &[])),
+    ]);
+    let number = world.approved_in(SCRATCH, "Asked about");
+    let mut config = world.config(GREEN);
+    config.sandbox.level = SandboxLevel::None;
+    let data = world.data_dir();
+    std::fs::create_dir_all(&data).unwrap();
+    drop(std::os::unix::net::UnixListener::bind(control::socket(&data)).unwrap());
+    let client = async {
+        if !ask {
+            return None;
+        }
+        loop {
+            if let Ok(json) = status::status(&data, true).await {
+                let state: Value = serde_json::from_str(&json).unwrap();
+                if state["runs"][0]["stage"] == "implement" {
+                    let text = status::text(&state);
+                    assert_eq!(status::status(&data, false).await.unwrap(), text);
+                    return Some((state, text));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let client = async {
+        let asked = client.await;
+        if let Some((state, _)) = &asked {
+            let socket = control::socket(&data);
+            let run = state["runs"][0]["run"].as_str().unwrap();
+            let (code, body) = control::fetch(&socket, Method::GET, &format!("/v1/runs/{run}"))
+                .await
+                .unwrap();
+            assert_eq!(code, 200);
+            let found: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(found, state["runs"][0]);
+            let mut kinds = Vec::new();
+            let mut line = |line: &str| {
+                let line: Value = serde_json::from_str(line).unwrap();
+                kinds.push(line["kind"].as_str().unwrap().to_owned());
+                kinds.len() < 2
+            };
+            let path = format!("/v1/runs/{run}/events");
+            let code = control::follow(&socket, &path, &mut line).await.unwrap();
+            assert_eq!((code, kinds.len()), (200, 2));
+            let (code, _) = control::fetch(&socket, Method::POST, control::REFRESH)
+                .await
+                .unwrap();
+            assert_eq!(code, 202);
+        }
+        asked
+    };
+
+    let (ended, lines, asked) = world
+        .daemon_beside(
+            &config,
+            (world.timer.clone(), &FixedClock, RUN),
+            |lines| {
+                world.sync_clocks();
+                lines
+                    .iter()
+                    .any(|line| line.contains("The run stands at the stage `human_review`"))
+            },
+            client,
+        )
+        .await;
+
+    assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("sf daemon: the control API listens on the socket ")),
+        "{lines:#?}"
+    );
+    // CLI-2: the daemon that shut down removed its socket.
+    assert!(!control::socket(&data).exists());
+    let row = run_row(world);
+    assert_eq!(row.issue.number, number);
+    Answered {
+        asked,
+        writes: writes(world),
+        row: (row.stage, row.status),
+        kinds: events(world).into_iter().map(|(kind, _)| kind).collect(),
+        lines,
+    }
+}
+
+/// The row "End to end" of 19.4 from the daemon, CLI-2, DEP-1, 8.4: a
+/// daemon that starts where a killed daemon left its socket listens on it
+/// again, and `sf status` reads from it the run that stands at `implement`,
+/// with its repository, its issue and its stage, and the enforcement mode
+/// of the repository, as text and as data. A daemon that no client asks
+/// brings the same run to `human_review` in the same way: the same writes
+/// to GitHub, the same journal and the same row.
+fn sf_status_reads_a_run_at_its_stage_and_asks_nothing_of_the_run() {
+    within(async {
+        let asked = answered(&World::new("status-asked", &[APPEND_LINE]), true).await;
+        let unasked = answered(&World::new("status-unasked", &[APPEND_LINE]), false).await;
+
+        let (state, text) = asked.asked.as_ref().unwrap();
+        let run = &state["runs"][0];
+        assert_eq!(state["runs"].as_array().unwrap().len(), 1, "{state}");
+        assert_eq!(run["repository"], SCRATCH);
+        assert_eq!(run["issue"], 1);
+        assert_eq!(run["run"], factory_daemon::run::run_id_text(RUN));
+        let mode = run["enforcement_mode"].as_str().unwrap();
+        assert_eq!(
+            state["repositories"],
+            json!([{ "repository": SCRATCH, "enforcement_mode": mode }])
+        );
+        assert!(
+            text.contains(&format!("  {SCRATCH}#1  stage implement  run "))
+                && text.contains(&format!(
+                    "  {SCRATCH}  {}\n",
+                    factory_core::enforcement::Mode::from_key(mode).unwrap()
+                )),
+            "{text}"
+        );
+        assert_eq!(
+            asked.row,
+            (Stage::HumanReview, factory_core::engine::RunStatus::Active)
+        );
+        assert_eq!(asked.row, unasked.row);
+        assert_eq!(asked.writes, unasked.writes);
+        assert_eq!(
+            asked.kinds, unasked.kinds,
+            "{:#?}\n{:#?}",
+            asked.lines, unasked.lines
+        );
+        assert!(unasked.asked.is_none());
+    });
+}
+
 /// 19.3, AG-12: a shutdown while the sessions of two runs are live drops
 /// neither drive: each session is stopped by the stop sequence and its
 /// stage execution recorded as interrupted, and none is left live.
@@ -11111,6 +11286,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "the_policy_of_a_repository_is_read_before_its_first_claim",
         the_policy_of_a_repository_is_read_before_its_first_claim,
+    ),
+    (
+        "sf_status_reads_a_run_at_its_stage_and_asks_nothing_of_the_run",
+        sf_status_reads_a_run_at_its_stage_and_asks_nothing_of_the_run,
     ),
     (
         "a_shutdown_stops_the_live_session_of_every_run",

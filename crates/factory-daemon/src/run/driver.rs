@@ -26,7 +26,6 @@
 //!   a terminal: the caller makes its report from what the advances came to.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::SystemTime;
 
 use factory_agent::session::Token;
@@ -76,8 +75,9 @@ pub struct Parts<'a> {
 /// The driver of the runs of a store, as the module says.
 pub struct Driver<'a> {
     parts: Parts<'a>,
-    /// The repository of each id read so far.
-    known: Mutex<HashMap<RepoId, Repository>>,
+    /// The repository of each id read so far, which the control API names
+    /// runs by (CLI-2).
+    known: crate::control::Names,
 }
 
 /// What the caller brings to one advance: what belongs to its invocation
@@ -188,8 +188,14 @@ impl<'a> Driver<'a> {
     pub fn new(parts: Parts<'a>) -> Self {
         Self {
             parts,
-            known: Mutex::new(HashMap::new()),
+            known: crate::control::Names::default(),
         }
+    }
+
+    /// The repository of each id read so far, as the driver goes on to
+    /// learn them, for the control API (CLI-2).
+    pub(crate) fn names(&self) -> crate::control::Names {
+        std::sync::Arc::clone(&self.known)
     }
 
     /// The `[limits]` of the policy at the head of the default branch of

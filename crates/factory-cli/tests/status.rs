@@ -3,7 +3,8 @@
 //! killed daemon left it, the command says so and exits with a failure, as
 //! text on stderr and with `--json` as a JSON object with an `error` on
 //! stdout. It creates nothing in the data directory. So do `sf pause`,
-//! `sf drain` and `sf resume` (13.7).
+//! `sf drain` and `sf resume` (13.7), and `sf cancel` and `sf retry`
+//! (CLI-4).
 
 #![expect(
     clippy::unwrap_used,
@@ -157,6 +158,46 @@ fn where_no_daemon_listens_the_kill_switch_says_so_and_fails() {
                 .unwrap()
                 .starts_with("no daemon listens on the socket "),
             "{answer}"
+        );
+    }
+    assert!(names(&home).is_empty(), "{:?}", names(&home));
+}
+
+/// CLI-4: `sf cancel` and `sf retry` hand their request to the daemon
+/// alone. Where none listens, each says so and that the run is not changed,
+/// and exits with a failure; with `--json` as an object with an `error`. A
+/// run id that is none is refused before the socket is asked. Each creates
+/// nothing in the data directory.
+#[test]
+fn where_no_daemon_listens_cancel_and_retry_say_so_and_fail() {
+    let home = Home::new("asks");
+    let run = "0193d1c2-0000-7000-8000-000000000001";
+    for (command, not) in [("cancel", "cancelled"), ("retry", "retried")] {
+        let (code, stdout, stderr) = sf(&home.0, &[command, run]);
+        assert_eq!(code, Some(1), "{command}");
+        assert_eq!(stdout, "", "{command}");
+        assert!(
+            stderr.starts_with(&format!("sf {command}: no daemon listens on the socket "))
+                && stderr.contains(&format!(
+                    "so the run is not {not}: `sf {command}` asks the daemon alone (CLI-2)"
+                )),
+            "{stderr}"
+        );
+        let (code, stdout, _) = sf(&home.0, &[command, run, "--json"]);
+        assert_eq!(code, Some(1), "{command}");
+        let answer: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert!(
+            answer["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("no daemon listens on the socket "),
+            "{answer}"
+        );
+        let (code, _, stderr) = sf(&home.0, &[command, "nine"]);
+        assert_eq!(code, Some(1), "{command}");
+        assert_eq!(
+            stderr,
+            format!("sf {command}: `nine` is no run id (CLI-2)\n")
         );
     }
     assert!(names(&home).is_empty(), "{:?}", names(&home));

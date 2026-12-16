@@ -13,10 +13,13 @@
 //!   that the daemon has read, and the kill switch of 13.7. It changes
 //!   nothing that the daemon does, but for `POST /v1/refresh`, which starts
 //!   the next tick at once, and the kill switch, which [`PAUSE`], [`DRAIN`]
-//!   and [`RESUME`] turn: the daemon is correct without any client.
+//!   and [`RESUME`] turn, and the requests of `sf cancel` and `sf retry`,
+//!   which it hands to the daemon (CLI-4): the daemon is correct without any
+//!   client.
 //! - **The answers** are those of CLI-2: [`STATE`], `GET /v1/runs/{id}`,
-//!   its stream of events, [`REFRESH`], and the three of the kill switch.
-//!   An error is a JSON object with an `error`.
+//!   its stream of events, [`REFRESH`], the three of the kill switch, and
+//!   `POST /v1/runs/{id}/cancel|retry`. An error is a JSON object with an
+//!   `error`.
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
@@ -44,6 +47,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::asks::{Ask, Asks};
 use crate::run::run_id_text;
 use crate::switch::Switch;
 
@@ -121,6 +125,7 @@ pub struct Api {
     repositories: Vec<String>,
     refresh: Arc<Notify>,
     switch: Arc<Switch>,
+    asks: Arc<Asks>,
     shutdown: CancellationToken,
     follow: Duration,
 }
@@ -128,14 +133,15 @@ pub struct Api {
 impl Api {
     /// The API of a daemon of `config` that reads the store with `reader`,
     /// names repositories by `names`, is woken for a tick by `refresh`,
-    /// stops and resumes its dispatch with `switch`, and ends each stream at
-    /// `shutdown`. A stream reads the journal for more every `follow`.
+    /// stops and resumes its dispatch with `switch`, is handed the requests
+    /// for its runs in `asks`, and ends each stream at `shutdown`. A stream
+    /// reads the journal for more every `follow`.
     #[must_use]
     pub fn new(
         config: &OperatorConfig,
         reader: Reader,
         names: Names,
-        (refresh, switch): (Arc<Notify>, Arc<Switch>),
+        (refresh, switch, asks): (Arc<Notify>, Arc<Switch>, Arc<Asks>),
         shutdown: CancellationToken,
         follow: Duration,
     ) -> Self {
@@ -149,6 +155,7 @@ impl Api {
                 .collect(),
             refresh,
             switch,
+            asks,
             shutdown,
             follow,
         }
@@ -244,6 +251,8 @@ pub async fn serve(
         .route(PAUSE, post(pause))
         .route(DRAIN, post(drain))
         .route(RESUME, post(resume))
+        .route("/v1/runs/{id}/cancel", post(cancel))
+        .route("/v1/runs/{id}/retry", post(retry))
         .fallback(no_such)
         .method_not_allowed_fallback(no_such_method)
         .with_state(api);
@@ -402,6 +411,69 @@ async fn drain(State(api): State<Arc<Api>>) -> Response {
 async fn resume(State(api): State<Arc<Api>>) -> Response {
     let view = api.switch.resume();
     answer(StatusCode::OK, &json!({ "dispatch": view.json() }))
+}
+
+/// `POST /v1/runs/{id}/cancel` (CLI-4).
+async fn cancel(State(api): State<Arc<Api>>, Segment(id): Segment<String>) -> Response {
+    hand(&api, &id, Ask::Cancel)
+}
+
+/// `POST /v1/runs/{id}/retry` (CLI-4).
+async fn retry(State(api): State<Arc<Api>>, Segment(id): Segment<String>) -> Response {
+    hand(&api, &id, Ask::Retry)
+}
+
+/// Hands `ask` for the run that the segment `id` names to the daemon, which
+/// makes it on its next turn, and wakes the daemon: `202` with the run as it
+/// is now. `409` where the run takes no such request, with the reason.
+fn hand(api: &Api, id: &str, ask: Ask) -> Response {
+    let found = match find(api, id) {
+        Ok(found) => found,
+        Err((status, text)) => return error(status, &text),
+    };
+    let run = found
+        .as_ref()
+        .map_or_else(|unknown| unknown.run, |row| row.id);
+    if let Some(why) = refused(&found, ask) {
+        return error(
+            StatusCode::CONFLICT,
+            &format!(
+                "run {} takes no {}: {why} (CLI-4)",
+                run_id_text(run),
+                ask.name()
+            ),
+        );
+    }
+    api.asks.ask(run, ask);
+    api.refresh.notify_one();
+    answer(
+        StatusCode::ACCEPTED,
+        &json!({ ask.name(): "requested", "run": api.run(&found) }),
+    )
+}
+
+/// Why the run of `found` takes no `ask`, or `None` where it takes it
+/// (CLI-4). Neither request is taken of a terminal run, nor of a row of a
+/// version that the build does not know, which no daemon of it drives
+/// (18.1). A retry is refused as [`crate::asks::retry_refused`] says.
+fn refused(found: &Result<RunRow, UnknownRun>, ask: Ask) -> Option<String> {
+    let row = match found {
+        Ok(row) => row,
+        Err(unknown) => {
+            return Some(format!(
+                "its row has the `state_version` {}, which this build does not know, so no \
+                 daemon of it drives the run (18.1)",
+                unknown.version
+            ));
+        }
+    };
+    if row.status != RunStatus::Active {
+        return Some(format!("it is `{}` already", status_name(row.status)));
+    }
+    match ask {
+        Ask::Cancel => None,
+        Ask::Retry => crate::asks::retry_refused(row),
+    }
 }
 
 /// Where the stream of a run's events has come to.

@@ -18,11 +18,14 @@ use std::time::Duration;
 use axum::http::Method;
 use factory_core::config::OperatorConfig;
 use factory_core::enforcement::Mode;
-use factory_core::engine::{IssueKey, RepoId, Rounds, RunId, RunStatus, Sha, Stage, Timestamp};
+use factory_core::engine::{
+    EscalationCategory, IssueKey, RepoId, Rounds, RunId, RunStatus, Sha, Stage, Timestamp,
+};
+use factory_daemon::asks::{Ask, Asks};
 use factory_daemon::control::{self, Api, ClientError, Names};
 use factory_daemon::run::run_id_text;
 use factory_daemon::status::{self, Turn};
-use factory_daemon::switch::Switch;
+use factory_daemon::switch::{Switch, Tokens};
 use factory_github::app::Repository;
 use factory_github::timer::{SystemTimer, Timer};
 use factory_store::{
@@ -188,7 +191,8 @@ async fn serving<T>(
 ) -> T {
     let shutdown = CancellationToken::new();
     let switch = Arc::new(Switch::new(None, shutdown.clone(), timer()));
-    serving_with(data, names, (switch, shutdown), test).await
+    let asks = Arc::new(Asks::default());
+    serving_with(data, names, (switch, asks, shutdown), test).await
 }
 
 /// The timer of a switch.
@@ -196,12 +200,13 @@ fn timer() -> Arc<dyn Timer> {
     Arc::new(SystemTimer::default())
 }
 
-/// [`serving`] with `switch` as the kill switch of the daemon (13.7), and
-/// `shutdown` as its shutdown.
+/// [`serving`] with `switch` as the kill switch of the daemon (13.7),
+/// `asks` as the requests that it takes of its runs (CLI-4), and `shutdown`
+/// as its shutdown.
 async fn serving_with<T>(
     data: &Data,
     names: Names,
-    (switch, shutdown): (Arc<Switch>, CancellationToken),
+    (switch, asks, shutdown): (Arc<Switch>, Arc<Asks>, CancellationToken),
     test: impl AsyncFnOnce(Arc<Notify>, CancellationToken) -> T,
 ) -> T {
     let listener = control::bind(&data.0).unwrap();
@@ -210,7 +215,7 @@ async fn serving_with<T>(
         &config(data),
         Reader::open(&data.0).unwrap(),
         names,
-        (Arc::clone(&refresh), switch),
+        (Arc::clone(&refresh), switch, asks),
         shutdown.clone(),
         Duration::from_millis(10),
     );
@@ -457,63 +462,69 @@ async fn the_kill_switch_stops_and_resumes_the_dispatch() {
     let before = switch.tokens();
     let turned = Arc::clone(&switch);
 
-    serving_with(&data, Names::default(), (turned, shutdown), async |_, _| {
-        let post = async |turn: Turn| {
-            let text = status::turn(&data.0, turn, false).await.unwrap();
-            let json = status::turn(&data.0, turn, true).await.unwrap();
-            let answer: Value = serde_json::from_str(&json).unwrap();
-            (text, answer["dispatch"].clone())
-        };
-        let (text, drained) = post(Turn::Drain).await;
-        assert_eq!(drained["state"], "draining");
-        let since = drained["since"].as_u64().unwrap();
-        assert!(
-            text.starts_with("Dispatch: draining since ")
-                && text.ends_with(
-                    ", until `sf resume`; the drain is complete: no stage execution is under \
+    let asks = Arc::new(Asks::default());
+    serving_with(
+        &data,
+        Names::default(),
+        (turned, asks, shutdown),
+        async |_, _| {
+            let post = async |turn: Turn| {
+                let text = status::turn(&data.0, turn, false).await.unwrap();
+                let json = status::turn(&data.0, turn, true).await.unwrap();
+                let answer: Value = serde_json::from_str(&json).unwrap();
+                (text, answer["dispatch"].clone())
+            };
+            let (text, drained) = post(Turn::Drain).await;
+            assert_eq!(drained["state"], "draining");
+            let since = drained["since"].as_u64().unwrap();
+            assert!(
+                text.starts_with("Dispatch: draining since ")
+                    && text.ends_with(
+                        ", until `sf resume`; the drain is complete: no stage execution is under \
                      way (13.7)\n"
-                ),
-            "{text}"
-        );
-        assert!(before.drain.is_cancelled() && !before.cut.is_cancelled());
+                    ),
+                "{text}"
+            );
+            assert!(before.drain.is_cancelled() && !before.cut.is_cancelled());
 
-        // The drives under way, which the daemon counts.
-        switch.set_drives(2);
-        let (_, state) = get(&data, control::STATE).await;
-        assert_eq!(
-            state["dispatch"],
-            json!({ "state": "draining", "since": since, "drives": 2 })
-        );
-        assert!(
-            status::text(&state).starts_with("Dispatch: draining since ")
-                && status::text(&state).contains("; 2 drive(s) still under way (13.7)\n"),
-            "{}",
-            status::text(&state)
-        );
+            // The drives under way, which the daemon counts.
+            switch.set_drives(2);
+            let (_, state) = get(&data, control::STATE).await;
+            assert_eq!(
+                state["dispatch"],
+                json!({ "state": "draining", "since": since, "drives": 2 })
+            );
+            assert!(
+                status::text(&state).starts_with("Dispatch: draining since ")
+                    && status::text(&state).contains("; 2 drive(s) still under way (13.7)\n"),
+                "{}",
+                status::text(&state)
+            );
 
-        let (text, paused) = post(Turn::Pause).await;
-        assert_eq!(paused["state"], "paused");
-        assert!(paused["since"].as_u64().unwrap() >= since);
-        assert!(text.starts_with("Dispatch: paused since "), "{text}");
-        assert!(before.cut.is_cancelled());
-        let (_, again) = post(Turn::Drain).await;
-        assert_eq!(again, paused);
+            let (text, paused) = post(Turn::Pause).await;
+            assert_eq!(paused["state"], "paused");
+            assert!(paused["since"].as_u64().unwrap() >= since);
+            assert!(text.starts_with("Dispatch: paused since "), "{text}");
+            assert!(before.cut.is_cancelled());
+            let (_, again) = post(Turn::Drain).await;
+            assert_eq!(again, paused);
 
-        let (text, resumed) = post(Turn::Resume).await;
-        assert_eq!(text, "Dispatch: dispatching\n");
-        assert_eq!(
-            resumed,
-            json!({ "state": "dispatching", "since": null, "drives": 2 })
-        );
-        assert!(!switch.tokens().halted());
+            let (text, resumed) = post(Turn::Resume).await;
+            assert_eq!(text, "Dispatch: dispatching\n");
+            assert_eq!(
+                resumed,
+                json!({ "state": "dispatching", "since": null, "drives": 2 })
+            );
+            assert!(!switch.tokens().halted());
 
-        for path in [control::PAUSE, control::DRAIN, control::RESUME] {
-            let (code, _) = control::fetch(&data.socket(), Method::GET, path)
-                .await
-                .unwrap();
-            assert_eq!(code, 405, "{path}");
-        }
-    })
+            for path in [control::PAUSE, control::DRAIN, control::RESUME] {
+                let (code, _) = control::fetch(&data.socket(), Method::GET, path)
+                    .await
+                    .unwrap();
+                assert_eq!(code, 405, "{path}");
+            }
+        },
+    )
     .await;
 }
 
@@ -530,6 +541,186 @@ async fn the_kill_switch_without_a_daemon_says_so() {
             ),
         "{error}"
     );
+}
+
+/// The store of `data` with the runs of [`stocked`] and three more of the
+/// scratch repository, each of which a retry refuses: one that a hit of the
+/// literal-token scan stopped (SEC-13), one in `needs-human` (7.5), and one
+/// that waits in `human_review`.
+fn refusing(data: &Data) -> SqliteStore {
+    let store = stocked(data);
+    let scratch = |number| IssueKey {
+        repo: SCRATCH_ID,
+        number,
+    };
+    let mut hit = row(4, scratch(21), Stage::Verify, None);
+    hit.hit = Some("the candidate, at src/lib.rs".to_owned());
+    claim(&store, hit);
+    let mut escalated = row(5, scratch(22), Stage::Implement, None);
+    escalated.engine.escalation = Some(EscalationCategory::Clarification);
+    claim(&store, escalated);
+    claim(&store, row(6, scratch(23), Stage::HumanReview, None));
+    store
+}
+
+/// The status and the body of a POST on `path`.
+async fn post(data: &Data, path: &str) -> (u16, Value) {
+    let (code, body) = control::fetch(&data.socket(), Method::POST, path)
+        .await
+        .unwrap();
+    (code, serde_json::from_slice(&body).unwrap())
+}
+
+/// CLI-2, CLI-4: `POST /v1/runs/{id}/cancel` and `POST /v1/runs/{id}/retry`
+/// hand the request to the daemon, which makes it on its next turn, and
+/// answer `202` with the run as it then is. The request cuts the drive of
+/// the run where one is under way, and no other. A terminal run takes
+/// neither request, and a retry is refused for a run that a hit stopped,
+/// one in `needs-human` and one in `human_review`. Neither writes to the
+/// store.
+#[tokio::test]
+async fn a_cancel_and_a_retry_are_handed_to_the_daemon() {
+    let data = Data::new("asks");
+    let store = refusing(&data);
+    let shutdown = CancellationToken::new();
+    let switch = Arc::new(Switch::new(None, shutdown.clone(), timer()));
+    let asks = Arc::new(Asks::default());
+    let taken = Arc::clone(&asks);
+    // The drives of runs 2 and 3, under way.
+    let two = asks.admit(RunId(2), &Tokens::default());
+    let three = asks.admit(RunId(3), &Tokens::default());
+    let journal = || {
+        Reader::open(&data.0)
+            .unwrap()
+            .events(RunId(2), 0, 100)
+            .unwrap()
+            .len()
+    };
+    let before = journal();
+
+    serving_with(
+        &data,
+        names(),
+        (switch, asks, shutdown),
+        async |refresh, _| {
+            let id = run_id_text(RunId(2));
+            let (code, body) = post(&data, &format!("/v1/runs/{id}/cancel")).await;
+            assert_eq!(code, 202, "{body}");
+            assert_eq!(body["cancel"], "requested");
+            assert_eq!(body["run"]["run"], id);
+            assert_eq!(body["run"]["stage"], "implement");
+            assert_eq!(body["run"]["status"], "active");
+            assert!(two.cut.is_cancelled() && !three.cut.is_cancelled());
+            assert_eq!(taken.cut_by(RunId(2)), Some(Ask::Cancel));
+            // The daemon is woken for its next turn.
+            tokio::time::timeout(Duration::from_secs(5), refresh.notified())
+                .await
+                .unwrap();
+
+            let (code, body) =
+                post(&data, &format!("/v1/runs/{}/retry", run_id_text(RunId(3)))).await;
+            assert_eq!(code, 202, "{body}");
+            assert_eq!(body["retry"], "requested");
+            assert_eq!(body["run"]["stage"], "verify");
+            assert!(three.cut.is_cancelled());
+            assert_eq!(
+                taken.take(),
+                [(RunId(2), Ask::Cancel), (RunId(3), Ask::Retry)]
+            );
+            assert_eq!(taken.take(), []);
+
+            // 409: what neither request, or a retry, may be made of.
+            for (run, ask, why) in [
+                (1, "cancel", "is `done` already"),
+                (1, "retry", "is `done` already"),
+                (4, "retry", "a hit of the literal-token scan stopped it"),
+                (5, "retry", "`needs-human`"),
+                (6, "retry", "`human_review`"),
+            ] {
+                let path = format!("/v1/runs/{}/{ask}", run_id_text(RunId(run)));
+                let (code, body) = post(&data, &path).await;
+                assert_eq!(code, 409, "{path}: {body}");
+                let error = body["error"].as_str().unwrap();
+                assert!(error.contains(why), "{path}: {error}");
+            }
+            assert_eq!(taken.take(), []);
+            // A run that `needs-human` or a hit holds is cancelled still.
+            for run in [4, 5, 6] {
+                let path = format!("/v1/runs/{}/cancel", run_id_text(RunId(run)));
+                assert_eq!(post(&data, &path).await.0, 202, "{path}");
+            }
+            assert_eq!(taken.take().len(), 3);
+
+            let (code, _) = post(
+                &data,
+                &format!("/v1/runs/{}/cancel", run_id_text(RunId(99))),
+            )
+            .await;
+            assert_eq!(code, 404);
+            let (code, _) = post(&data, "/v1/runs/nine/retry").await;
+            assert_eq!(code, 400);
+            let (code, _) = control::fetch(
+                &data.socket(),
+                Method::GET,
+                &format!("/v1/runs/{id}/cancel"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(code, 405);
+        },
+    )
+    .await;
+    // The daemon writes what the request asks for, and the API nothing.
+    assert_eq!(journal(), before);
+    drop(store);
+}
+
+/// CLI-4: `sf cancel` and `sf retry` print what they handed to the daemon,
+/// or the answer as data; a refusal and a daemon that does not listen fail
+/// with what they say.
+#[tokio::test]
+async fn sf_cancel_and_sf_retry_say_what_they_handed_to_the_daemon() {
+    let data = Data::new("ask-text");
+    drop(refusing(&data));
+    let id = run_id_text(RunId(2));
+    let none = status::ask(&data.0, Ask::Cancel, &id, false)
+        .await
+        .unwrap_err();
+    assert!(
+        none.starts_with("no daemon listens on the socket ")
+            && none.ends_with(
+                ", so the run is not cancelled: `sf cancel` asks the daemon alone (CLI-2)"
+            ),
+        "{none}"
+    );
+
+    serving(&data, names(), async |_, _| {
+        let text = status::ask(&data.0, Ask::Cancel, &id, false).await.unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "The cancel of run {id} of {SCRATCH}#7, at the stage `implement`, is handed to \
+                 the daemon, which makes it on its next turn; `sf status` shows the run until \
+                 it is cancelled (CLI-4)\n"
+            )
+        );
+        let json = status::ask(&data.0, Ask::Retry, &id, true).await.unwrap();
+        let answer: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(answer["retry"], "requested");
+        let text = status::ask(&data.0, Ask::Retry, &id, false).await.unwrap();
+        assert!(
+            text.starts_with(&format!("The retry of run {id} of {SCRATCH}#7, at the stage `implement`, is handed to the daemon")),
+            "{text}"
+        );
+        let refused = status::ask(&data.0, Ask::Retry, &run_id_text(RunId(1)), false)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.starts_with("the daemon answered 409: ") && refused.contains("`done` already"),
+            "{refused}"
+        );
+    })
+    .await;
 }
 
 /// The stream of a run: the entries of its journal, then each that is
@@ -747,12 +938,14 @@ fn status_main_fails_where_there_is_no_operator_configuration() {
     if let Some(which) = std::env::var_os(MAIN) {
         let code = if which == "pause" {
             status::turn_main(Turn::Pause, false)
+        } else if which == "cancel" {
+            status::ask_main(Ask::Cancel, &run_id_text(RunId(2)), false)
         } else {
             status::main(false)
         };
         std::process::exit(i32::from(code != std::process::ExitCode::SUCCESS));
     }
-    for which in ["status", "pause"] {
+    for which in ["status", "pause", "cancel"] {
         assert_eq!(exited(which), Some(1), "{which}");
     }
 }

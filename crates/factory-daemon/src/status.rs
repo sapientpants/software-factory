@@ -4,7 +4,9 @@
 //! with its repository, its issue and its stage, and the enforcement mode
 //! of each repository; with `--json`, the answer as data. `sf pause`,
 //! `sf drain` and `sf resume` send the request of the kill switch, and
-//! print what the daemon's dispatch then is.
+//! print what the daemon's dispatch then is. `sf cancel` and `sf retry`
+//! hand their request for one run to the daemon, and print what they
+//! handed (CLI-4).
 //!
 //! Each reads nothing but the socket: no store, no lock and no GitHub.
 //! Where no daemon listens it says so and exits with a failure, and with
@@ -19,8 +21,9 @@ use factory_core::enforcement::Mode;
 use factory_core::engine::Timestamp;
 use serde_json::{Value, json};
 
+use crate::asks::Ask;
 use crate::control;
-use crate::run::system_time_of;
+use crate::run::{run_id_text, system_time_of};
 use crate::sandbox_exec;
 
 /// What `sf status` writes to its standard output, where it got an answer;
@@ -31,10 +34,9 @@ use crate::sandbox_exec;
 /// Where no daemon listens on the socket of `data_dir`, the exchange fails,
 /// or the daemon answers with an error.
 pub async fn status(data_dir: &Path, json: bool) -> Result<String, String> {
-    let state = ask(
+    let state = request(
         data_dir,
-        Method::GET,
-        control::STATE,
+        (Method::GET, control::STATE, 200),
         "there is no state to show: `sf status`",
     )
     .await?;
@@ -46,9 +48,13 @@ pub async fn status(data_dir: &Path, json: bool) -> Result<String, String> {
 }
 
 /// The answer of the daemon on the socket of `data_dir` to `method` on
-/// `path`, where its status is `200`. Where no daemon listens, the error
-/// says that `what` asks the daemon alone.
-async fn ask(data_dir: &Path, method: Method, path: &str, what: &str) -> Result<Value, String> {
+/// `path`, where its status is `expected`. Where no daemon listens, the
+/// error says that `what` asks the daemon alone.
+async fn request(
+    data_dir: &Path,
+    (method, path, expected): (Method, &str, u16),
+    what: &str,
+) -> Result<Value, String> {
     let socket = control::socket(data_dir);
     let (code, body) =
         control::fetch(&socket, method, path)
@@ -61,7 +67,7 @@ async fn ask(data_dir: &Path, method: Method, path: &str, what: &str) -> Result<
             })?;
     let answer: Value = serde_json::from_slice(&body)
         .map_err(|error| format!("the daemon's answer is no JSON: {error}"))?;
-    if code != 200 {
+    if code != expected {
         let why = answer["error"].as_str().unwrap_or("no reason given");
         return Err(format!("the daemon answered {code}: {why}"));
     }
@@ -110,12 +116,46 @@ impl Turn {
 /// As [`status`].
 pub async fn turn(data_dir: &Path, turn: Turn, json: bool) -> Result<String, String> {
     let what = format!("dispatch is not changed: `{}`", turn.command());
-    let answer = ask(data_dir, Method::POST, turn.path(), &what).await?;
+    let answer = request(data_dir, (Method::POST, turn.path(), 200), &what).await?;
     Ok(if json {
         format!("{answer}\n")
     } else {
         format!("{}\n", dispatch_text(&answer["dispatch"]))
     })
+}
+
+/// What the command of `asked` for the run that `run` names writes to its
+/// standard output, where the daemon took the request (CLI-4): what it
+/// handed, or with `json` the answer as data.
+///
+/// # Errors
+///
+/// Where `run` is no run id, and as [`status`], a refusal of the daemon
+/// among them.
+pub async fn ask(data_dir: &Path, asked: Ask, run: &str, json: bool) -> Result<String, String> {
+    let Some(id) = control::parse_run_id(run) else {
+        return Err(format!("`{run}` is no run id (CLI-2)"));
+    };
+    let id = run_id_text(id);
+    let what = format!("the run is not {}: `{}`", asked.done(), asked.command());
+    let path = format!("/v1/runs/{id}/{}", asked.name());
+    let answer = request(data_dir, (Method::POST, &path, 202), &what).await?;
+    if json {
+        return Ok(format!("{answer}\n"));
+    }
+    let run = &answer["run"];
+    let repository = run["repository"].as_str().map_or_else(
+        || format!("repository {}", run["repository_id"]),
+        ToOwned::to_owned,
+    );
+    let stage = run["stage"].as_str().unwrap_or("unknown");
+    let follow = asked.shown();
+    Ok(format!(
+        "The {} of run {id} of {repository}#{}, at the stage `{stage}`, is handed to the \
+         daemon, which makes it on its next turn; {follow} (CLI-4)\n",
+        asked.name(),
+        run["issue"],
+    ))
 }
 
 /// The object `dispatch` of the control API as one line of text (13.7):
@@ -205,6 +245,15 @@ pub fn main(json: bool) -> ExitCode {
 pub fn turn_main(which: Turn, json: bool) -> ExitCode {
     client(which.command(), json, async |data_dir| {
         turn(data_dir, which, json).await
+    })
+}
+
+/// The command of `asked` for the run that `run` names: hands its request
+/// to the daemon, prints what it handed and exits with 0, or says why the
+/// daemon did not take it and exits with a failure (CLI-4).
+pub fn ask_main(asked: Ask, run: &str, json: bool) -> ExitCode {
+    client(asked.command(), json, async |data_dir| {
+        ask(data_dir, asked, run, json).await
     })
 }
 

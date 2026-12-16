@@ -40,6 +40,11 @@ impl<'f> Flights<'f> {
         self.flights.iter().map(|(run, _, _)| *run).collect()
     }
 
+    /// How many drives are in flight.
+    pub(super) fn len(&self) -> usize {
+        self.flights.len()
+    }
+
     /// Whether no drive is in flight.
     pub(super) fn is_empty(&self) -> bool {
         self.flights.is_empty()

@@ -2,7 +2,8 @@
 //! on the socket of the data directory, because there is none or because a
 //! killed daemon left it, the command says so and exits with a failure, as
 //! text on stderr and with `--json` as a JSON object with an `error` on
-//! stdout. It creates nothing in the data directory.
+//! stdout. It creates nothing in the data directory. So do `sf pause`,
+//! `sf drain` and `sf resume` (13.7).
 
 #![expect(
     clippy::unwrap_used,
@@ -126,4 +127,37 @@ fn a_socket_that_a_killed_daemon_left_is_no_daemon() {
         "{stderr}"
     );
     assert_eq!(names(&home), ["sf.sock"]);
+}
+
+/// 13.7, CLI-2: `sf pause`, `sf drain` and `sf resume` send their request
+/// to the daemon alone. Where none listens, each says so and that dispatch
+/// is not changed, and exits with a failure; with `--json` as an object
+/// with an `error`. Each creates nothing in the data directory.
+#[test]
+fn where_no_daemon_listens_the_kill_switch_says_so_and_fails() {
+    let home = Home::new("switch");
+    for command in ["pause", "drain", "resume"] {
+        let (code, stdout, stderr) = sf(&home.0, &[command]);
+        assert_eq!(code, Some(1), "{command}");
+        assert_eq!(stdout, "", "{command}");
+        assert!(
+            stderr.starts_with(&format!("sf {command}: no daemon listens on the socket "))
+                && stderr.contains(&format!(
+                    "so dispatch is not changed: `sf {command}` asks the daemon alone (CLI-2)"
+                )),
+            "{stderr}"
+        );
+
+        let (code, stdout, _) = sf(&home.0, &[command, "--json"]);
+        assert_eq!(code, Some(1), "{command}");
+        let answer: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+        assert!(
+            answer["error"]
+                .as_str()
+                .unwrap()
+                .starts_with("no daemon listens on the socket "),
+            "{answer}"
+        );
+    }
+    assert!(names(&home).is_empty(), "{:?}", names(&home));
 }

@@ -159,9 +159,20 @@
 //!   place of one that a killed daemon left, as the module `control` says,
 //!   and serves it beside the ticks and the drives in its one task. What it
 //!   answers is read from the store and changes nothing that the daemon
-//!   does; `POST /v1/refresh` ends the wait between two ticks. At the
+//!   does, but for the kill switch below; `POST /v1/refresh` ends the wait
+//!   between two ticks. At the
 //!   shutdown it takes no more connections, and the socket is removed once
 //!   every connection has ended.
+//! - **The kill switch** (13.7). `sf pause`, `sf drain` and `sf resume`
+//!   turn the switch of the module `switch` through the control API. While
+//!   dispatch is stopped the daemon claims no issue and starts no stage,
+//!   and the reconcile goes on. A pause interrupts each stage execution
+//!   under way through the stop sequence (AG-12), as a shutdown does, and
+//!   each run keeps its stage with nothing counted. A drain lets each reach
+//!   its checkpoint: a drive starts no next stage once its stage execution
+//!   has ended, and a wait at `ci` ends at once. Each change is recorded in
+//!   the store, and a daemon that starts finds the stop there. After
+//!   `sf resume` each run goes on from its stage.
 //! - **The shutdown** (19.3). SIGINT and SIGTERM cancel
 //!   [`Inputs::shutdown`]. No activity is live during the reconcile or the
 //!   claim, so either is dropped as a kill would end it, and the next start
@@ -204,6 +215,7 @@ use crate::run::implement::{self, Agent, Sessions};
 use crate::run::{self, Found, Outcome, Settled, SystemClock, Uuid7, reap, run_id_text};
 use crate::sandbox_exec;
 use crate::session::PlanLimit;
+use crate::switch::{Switch, Tokens};
 
 /// The interval of the tick: that of the poll of GH-18, 30 s *(tunable)*.
 pub const INTERVAL: Duration = Duration::from_secs(30);
@@ -329,6 +341,11 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         }
         Err(error) => return Ended::Refused(error.to_string()),
     }
+    // 13.7: a stop of the dispatch outlasts a restart.
+    let stopped = match store.dispatch() {
+        Ok(stopped) => stopped,
+        Err(error) => return Ended::Refused(error.to_string()),
+    };
     let scan = match &token {
         None => Ok(Scan::default()),
         Some(token) => Scan::new([token.value()]),
@@ -375,6 +392,10 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
              and the reconcile go on (SEC-7)"
         ));
     }
+    let switch = Arc::new(Switch::new(stopped, shutdown.clone(), Arc::clone(&timer)));
+    if let Some(stop) = stopped {
+        log(&switch_line(Some(stop), "as the store records it"));
+    }
     let dispatch = Dispatch {
         driver: &driver,
         app: &app,
@@ -386,6 +407,7 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         log,
         advisory: tokio::sync::Mutex::new(()),
         plan: &plan,
+        switch: &switch,
     };
     let mut ticks = Ticks::new(config);
     // 8.4, step 3: every run that the store holds now, before anything is
@@ -422,7 +444,7 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         config,
         reader,
         driver.names(),
-        Arc::clone(&refresh),
+        (Arc::clone(&refresh), Arc::clone(&switch)),
         shutdown.clone(),
         control::FOLLOW,
     );
@@ -445,6 +467,9 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         'ticks: loop {
             let flying = flights.runs();
             let mut landed = Vec::new();
+            // 13.7: a change of the switch during the tick, `sf resume` among
+            // them, skips the wait that follows it.
+            let mut switched = false;
             let started = {
                 let tick = async {
                     // One time for the whole tick: a backoff that its reconcile
@@ -452,8 +477,8 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
                     let now = timer.wall();
                     ticks.tick(&dispatch, now, &flying).await;
                     // No activity is live during the claim, so a shutdown
-                    // drops it.
-                    if sessions.is_some() {
+                    // drops it. 13.7: nor while the kill switch stops it.
+                    if sessions.is_some() && ticks.dispatches(&switch, log) {
                         ticks.dispatch(&dispatch, &mut *ids, &flying, now).await
                     } else {
                         Vec::new()
@@ -466,18 +491,34 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
                         biased;
                         () = shutdown.cancelled() => break 'ticks,
                         started = &mut tick => break started,
-                        flight = flights.next() => landed.push(flight),
+                        flight = flights.next() => {
+                            landed.push(flight);
+                            switch.set_drives(flights.len());
+                        }
+                        // 13.7: a stop is recorded at once, also in a tick.
+                        () = switch.changed() => {
+                            record(&dispatch, &switch);
+                            switched = true;
+                        }
                     }
                 }
             };
             for flight in landed {
                 ticks.landed(&dispatch, flight);
             }
+            // 13.7: a stop that came during the tick starts no drive.
             if let Some(sessions) = &sessions {
                 for (run, target) in started {
-                    let drive = dispatch.drive(run, target.clone(), sessions, data_dir, &shutdown);
+                    let Some(tokens) = switch.admit() else {
+                        break;
+                    };
+                    let drive = dispatch.drive(run, target.clone(), sessions, data_dir, tokens);
                     flights.launch(run, target, drive);
                 }
+                switch.set_drives(flights.len());
+            }
+            if switched {
+                continue;
             }
             let mut wait = std::pin::pin!(tokio::time::sleep(interval));
             loop {
@@ -487,7 +528,15 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
                     () = &mut wait => break,
                     // CLI-2: `POST /v1/refresh`.
                     () = refresh.notified() => break,
-                    flight = flights.next() => ticks.landed(&dispatch, flight),
+                    flight = flights.next() => {
+                        ticks.landed(&dispatch, flight);
+                        switch.set_drives(flights.len());
+                    }
+                    // 13.7: recorded, and `sf resume` dispatches at once.
+                    () = switch.changed() => {
+                        record(&dispatch, &switch);
+                        break;
+                    }
                 }
             }
         }
@@ -496,11 +545,14 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         while !flights.is_empty() {
             let flight = flights.next().await;
             ticks.landed(&dispatch, flight);
+            switch.set_drives(flights.len());
         }
     };
     tokio::join!(ticking, serving);
     // CLI-2: no client finds a socket that nothing listens on.
     let _ = std::fs::remove_file(&socket);
+    // 13.7: a change of the stop that came since the last record.
+    record(&dispatch, &switch);
     // 8.3: a report of the plan's limit that came since the last dispatch
     // is recorded, for the next start.
     ticks.plan.read(&store, &plan, clock.now(), log);
@@ -572,6 +624,9 @@ struct Ticks {
     held: HashSet<RunId>,
     /// What the plan-limit pause holds of the dispatch (8.3).
     plan: plan::Plan,
+    /// Whether the stop of the kill switch was logged as holding the
+    /// dispatch (13.7).
+    switched: bool,
 }
 
 impl Ticks {
@@ -597,7 +652,30 @@ impl Ticks {
             daily: daily::Daily::default(),
             held: HashSet::new(),
             plan: plan::Plan::default(),
+            switched: false,
         }
+    }
+
+    /// Whether the dispatch of this tick goes on: no stop of the kill switch
+    /// holds it (13.7). The first tick that a stop holds logs it, once for
+    /// each stop.
+    fn dispatches(&mut self, switch: &Switch, log: &dyn Fn(&str)) -> bool {
+        if switch.dispatches() {
+            self.switched = false;
+            return true;
+        }
+        if !self.switched
+            && let Some(stop) = switch.view().stop
+        {
+            self.switched = true;
+            log(&format!(
+                "sf daemon: dispatch is {} since {}, so no issue is claimed and no stage \
+                 starts until `sf resume`; the reconcile goes on (13.7)",
+                stop.stopped.key(),
+                plan::when(stop.since),
+            ));
+        }
+        false
     }
 
     /// Takes `runs`, the non-terminal runs of the store at the start, as
@@ -892,6 +970,8 @@ struct Dispatch<'a, 'b> {
     advisory: tokio::sync::Mutex<()>,
     /// The plan-limit pause that every session shares (8.3).
     plan: &'b PlanLimit,
+    /// The kill switch, which a request of the control API turns (13.7).
+    switch: &'b Switch,
 }
 
 /// Whether the run `run` released its slot although its stage holds one:
@@ -1132,6 +1212,10 @@ impl Ticks {
     ) {
         let log = dispatch.log;
         for target in self.intake.ready() {
+            // 13.7: a stop that came during the tick claims no further issue.
+            if !dispatch.switch.dispatches() {
+                return;
+            }
             let issue = target.to_string();
             // 8.3: kept among the issues to claim, with nothing read or
             // written, until the plan-limit pause ends. A report that came
@@ -1481,9 +1565,11 @@ impl Dispatch<'_, '_> {
         target: String,
         sessions: &Sessions<'_>,
         data_dir: &std::path::Path,
-        shutdown: &CancellationToken,
+        tokens: Tokens,
     ) {
         let log = self.log;
+        // 13.7: the cut of the kill switch, which a shutdown cancels too.
+        let shutdown = &tokens.cut;
         let fetched = {
             // VAL-1a: one clone, fetched by one run at a time.
             let _fetching = self.advisory.lock().await;
@@ -1497,12 +1583,15 @@ impl Dispatch<'_, '_> {
             advisory::Fetched::Recent | advisory::Fetched::Updated => {}
         }
         let (went, exhausted) = counted(async {
-            let mut going = Going::on_deadlines(self.timer.wall());
+            let mut going = Going {
+                switch: Some(tokens.clone()),
+                ..Going::on_deadlines(self.timer.wall())
+            };
             let mut went = run::go_on(self.driver, run, &mut going).await;
             // 8.2: a claim that the drive completed goes on at `implement`.
             if let Ok(Outcome::Claimed { stage, branch, .. }) = &went {
                 log(&claimed_line(&target, run, *stage, branch));
-                if shutdown.is_cancelled() {
+                if self.driver.shut_down() {
                     return None;
                 }
                 went = run::go_on(self.driver, run, &mut going).await;
@@ -1510,14 +1599,29 @@ impl Dispatch<'_, '_> {
             Some(went)
         })
         .await;
+        let shut = self.driver.shut_down();
         match went {
             None => {}
+            // 13.7: `sf pause` interrupted it, or the drain stopped it at its
+            // checkpoint.
+            Some(Ok(Outcome::Interrupted {
+                run: Some(run),
+                stage: Some(stage),
+                ..
+            })) if !shut && tokens.halted() => {
+                log(&switched_line(
+                    &target,
+                    run,
+                    stage,
+                    tokens.cut.is_cancelled(),
+                ));
+            }
             // 8.3: no shutdown, so the plan-limit pause interrupted it.
             Some(Ok(Outcome::Interrupted {
                 run: Some(run),
                 stage: Some(stage),
                 ..
-            })) if !shutdown.is_cancelled() => {
+            })) if !shut => {
                 log(&plan::interrupted_line(&target, run, stage.name()));
             }
             Some(Ok(outcome)) => log(&outcome_line(&target, &outcome)),
@@ -1564,6 +1668,70 @@ impl Dispatch<'_, '_> {
             )),
         }
     }
+}
+
+/// Records in the store the change of the kill switch `switch` that it
+/// does not record yet, and logs it (13.7). A record that fails is logged,
+/// and tried again at the next change and at the shutdown.
+fn record(dispatch: &Dispatch<'_, '_>, switch: &Switch) {
+    let Some((change, stop)) = switch.unrecorded() else {
+        return;
+    };
+    let log = dispatch.log;
+    match dispatch.store.record_dispatch(stop) {
+        Ok(()) => {
+            switch.recorded(change);
+            log(&switch_line(stop, "and the store records it"));
+        }
+        Err(error) => log(&format!(
+            "sf daemon: the stop of the dispatch cannot be recorded in the store, so a restart \
+             would not find it: {error} (13.7)"
+        )),
+    }
+}
+
+/// The line that says what the kill switch holds, `stop`, `how` it is
+/// known (13.7).
+fn switch_line(stop: Option<factory_store::DispatchStop>, how: &str) -> String {
+    match stop {
+        None => {
+            format!("sf daemon: dispatch resumes, {how}: each run goes on from its stage (13.7)")
+        }
+        Some(stop) => {
+            let what = match stop.stopped {
+                factory_store::Stopped::Paused => {
+                    "each stage execution under way is interrupted through the stop sequence"
+                }
+                factory_store::Stopped::Draining => {
+                    "each stage execution under way goes on to its checkpoint"
+                }
+            };
+            format!(
+                "sf daemon: dispatch is {} since {}, {how}: no issue is claimed and no stage \
+                 starts until `sf resume`, {what}, and the reconcile goes on (13.7)",
+                stop.stopped.key(),
+                plan::when(stop.since),
+            )
+        }
+    }
+}
+
+/// The line that says that the kill switch stopped the drive of run `run`
+/// of the issue `target` at the stage `stage`: `sf pause` interrupted it
+/// where `paused`, and a drain stopped it at its checkpoint otherwise
+/// (13.7).
+fn switched_line(target: &str, run: RunId, stage: Stage, paused: bool) -> String {
+    let how = if paused {
+        "`sf pause` interrupted it at the stage"
+    } else {
+        "the drain stopped it at its checkpoint, at the start of the stage"
+    };
+    format!(
+        "sf daemon: run {} of {target}: {how} `{}`, which it keeps with no round and no failure \
+         counted, and it goes on from there after `sf resume` (13.7)",
+        run_id_text(run),
+        stage.name(),
+    )
 }
 
 /// The line that says that the issue `target` is passed over for what

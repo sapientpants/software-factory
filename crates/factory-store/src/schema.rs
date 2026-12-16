@@ -7,15 +7,15 @@
 //! the enforcement mode (DEP-1), the count of the size budget (11.3) and
 //! the id of the review that last started a round (ORCH-10). Milestone M2
 //! gives it what the engine keeps of a run beyond those columns (ORCH-6),
-//! and adds `outbox` (ORCH-3) and `pauses` (8.3). `etags` and `probes`
-//! arrive each with a migration of its own.
+//! and adds `outbox` (ORCH-3), `pauses` (8.3) and `dispatch` (13.7).
+//! `etags` and `probes` arrive each with a migration of its own.
 
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::StoreError;
 
 /// The migrations, in order; the store's version is the count it has run.
-const MIGRATIONS: &[&str] = &[M1, M2, M3, M4, M5, M6, M7];
+const MIGRATIONS: &[&str] = &[M1, M2, M3, M4, M5, M6, M7, M8];
 
 /// The four tables of M1a (ORCH-6).
 ///
@@ -193,6 +193,18 @@ CREATE TABLE pauses (
     at INTEGER NOT NULL,
     until INTEGER NOT NULL,
     info TEXT NOT NULL
+) STRICT;
+";
+
+/// The stop of the daemon's dispatch by `sf pause` or `sf drain` (13.7,
+/// 18.1): one row at most, with whether dispatch is paused or draining and
+/// since when. No row is a daemon that dispatches. A daemon that starts
+/// reads it, so that the stop outlasts a restart.
+const M8: &str = "
+CREATE TABLE dispatch (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    state TEXT NOT NULL CHECK (state IN ('paused', 'draining')),
+    since INTEGER NOT NULL
 ) STRICT;
 ";
 

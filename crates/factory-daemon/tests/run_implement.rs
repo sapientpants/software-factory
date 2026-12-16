@@ -50,6 +50,7 @@ use factory_core::status::Marker;
 use factory_daemon::run::driver::{Driver, Going, Parts};
 use factory_daemon::run::implement::{Agent, RunDir, Sessions};
 use factory_daemon::run::{self, Halt, Inputs, Made, Outcome, Report, SessionReport, Target};
+use factory_daemon::status::Turn;
 use factory_daemon::{control, status};
 use factory_git::{GitCli, Remote};
 use factory_github::permissions::TABLE;
@@ -708,21 +709,22 @@ impl World {
         done: impl Fn(&[String]) -> bool,
     ) -> (factory_daemon::daemon::Ended, Vec<String>) {
         let (ended, lines, ()) = self
-            .daemon_beside(config, (timer, clock, first), done, async {})
+            .daemon_beside(config, (timer, clock, first), done, async |_| {})
             .await;
         (ended, lines)
     }
 
     /// [`World::daemon_with`] with `beside` going on beside the daemon, as
-    /// a client of its control API would (CLI-2): the daemon is shut down
-    /// once `done` holds of its log and `beside` is done, and what `beside`
-    /// came to is given with how it ended and its log.
+    /// a client of its control API would (CLI-2), given the daemon's log as
+    /// it grows: the daemon is shut down once `done` holds of its log and
+    /// `beside` is done, and what `beside` came to is given with how it
+    /// ended and its log.
     async fn daemon_beside<T>(
         &self,
         config: &OperatorConfig,
         (timer, clock, first): (Arc<dyn Timer>, &dyn Clock, RunId),
         done: impl Fn(&[String]) -> bool,
-        beside: impl Future<Output = T>,
+        beside: impl AsyncFnOnce(&std::sync::Mutex<Vec<String>>) -> T,
     ) -> (factory_daemon::daemon::Ended, Vec<String>, T) {
         let fake = DaemonAgent {
             fake: FakeAgent {
@@ -783,7 +785,7 @@ impl World {
             },
         );
         let watch = async {
-            let beside = beside.await;
+            let beside = beside(&lines).await;
             while !done(&lines.lock().unwrap()) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -7131,7 +7133,7 @@ async fn answered(world: &World, ask: bool) -> Answered {
                     .iter()
                     .any(|line| line.contains("The run stands at the stage `human_review`"))
             },
-            client,
+            async |_| client.await,
         )
         .await;
 
@@ -7198,6 +7200,395 @@ fn sf_status_reads_a_run_at_its_stage_and_asks_nothing_of_the_run() {
             asked.lines, unasked.lines
         );
         assert!(unasked.asked.is_none());
+    });
+}
+
+/// The stage executions of the store of a running daemon, each by its kind,
+/// its state and its outcome, read from its file as [`activities_now`]
+/// reads them.
+fn executions_now(world: &World) -> Vec<(String, String, Option<String>)> {
+    let Ok(db) = rusqlite::Connection::open_with_flags(
+        world.data_dir().join(factory_store::STORE_FILE),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ) else {
+        return Vec::new();
+    };
+    let Ok(mut statement) = db.prepare("SELECT kind, state, outcome FROM activities") else {
+        return Vec::new();
+    };
+    statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Waits until `holds` holds of the log `lines` of a daemon that runs in
+/// `world`, whose clocks it keeps together.
+async fn until(
+    world: &World,
+    lines: &std::sync::Mutex<Vec<String>>,
+    holds: impl Fn(&[String]) -> bool,
+) {
+    loop {
+        world.sync_clocks();
+        if holds(&lines.lock().unwrap()) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Waits until a stage execution of `implement` is live in `world`.
+async fn until_live(world: &World) {
+    while !executions_now(world)
+        .iter()
+        .any(|(kind, state, _)| kind == "implement" && state == "live")
+    {
+        world.sync_clocks();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The object `dispatch` that `sf status --json` gives from the daemon of
+/// `world`, once one answers (13.7, CLI-2).
+async fn dispatch_now(world: &World) -> Value {
+    loop {
+        if let Ok(json) = status::status(&world.data_dir(), true).await {
+            let state: Value = serde_json::from_str(&json).unwrap();
+            return state["dispatch"].clone();
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Waits until three more ticks of the daemon of `world` have opened, each
+/// with a listing of the issues (GH-18).
+async fn three_ticks(world: &World) {
+    let opened = listings(world);
+    while listings(world) < opened + 3 {
+        world.sync_clocks();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The row "End to end" of 19.4 from the daemon, 13.7, CLI-2, AG-12: the
+/// kill switch `sf pause`. Sent while the session of `implement` runs, it
+/// interrupts it through the stop sequence, the run keeps its stage with
+/// no round counted, and the stop is recorded. A daemon that starts again
+/// finds it: it starts no stage of the run that waits for one and claims no
+/// issue approved meanwhile, tick after tick, while `sf status` shows the
+/// pause since the time that it began. After `sf resume` the stage starts
+/// again with a fresh session, and both runs reach `human_review`.
+fn sf_pause_stops_the_dispatch_across_a_restart_until_sf_resume() {
+    within(async {
+        let world = World::new("daemon-pause", &[APPEND_LINE]);
+        let config = repositories(&world, &[], "global = 4\n");
+        world.script(&[
+            echo(),
+            "!pause 60000".to_owned(),
+            result(&implemented("success", &[])),
+        ]);
+        let first = world.approved_with("Paused", BODY);
+        let interrupted =
+            format!("{SCRATCH}#{first}: `sf pause` interrupted it at the stage `implement`");
+
+        let (ended, lines, paused) = world
+            .daemon_beside(
+                &config,
+                (world.timer.clone(), &FixedClock, RUN),
+                |_| true,
+                async |lines| {
+                    until_live(&world).await;
+                    let answer = status::turn(&world.data_dir(), Turn::Pause, true)
+                        .await
+                        .unwrap();
+                    until(&world, lines, |lines| {
+                        lines.iter().any(|line| line.contains(&interrupted))
+                    })
+                    .await;
+                    // No drive is under way once the session is stopped.
+                    while dispatch_now(&world).await["drives"] != 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    serde_json::from_str::<Value>(&answer).unwrap()["dispatch"].clone()
+                },
+            )
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        assert_eq!(paused["state"], "paused", "{paused}");
+        let since = paused["since"].as_u64().unwrap();
+        assert_eq!(holding(&lines, &interrupted).len(), 1, "{lines:#?}");
+        assert_eq!(
+            holding(&lines, "dispatch is paused since").len(),
+            2,
+            "recorded, and then holding the dispatch: {lines:#?}"
+        );
+        assert_eq!(
+            executions_now(&world),
+            [(
+                "implement".to_owned(),
+                "ended".to_owned(),
+                Some("interrupted".to_owned())
+            )]
+        );
+        {
+            let store = world.store();
+            assert_eq!(
+                store.dispatch().unwrap(),
+                Some(factory_store::DispatchStop {
+                    stopped: factory_store::Stopped::Paused,
+                    since: Timestamp(since),
+                })
+            );
+            let row = store.run(RUN).unwrap().unwrap();
+            assert_eq!(row.stage, Stage::Implement);
+            assert_eq!(row.rounds, factory_core::engine::Rounds::default());
+        }
+
+        // A restart during the pause, whose sessions would complete.
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let later = world.approved_with("Approved during the pause", BODY);
+        let (ended, lines, shown) = world
+            .daemon_beside(
+                &config,
+                (world.timer.clone(), &FixedClock, RunId(RUN.0 + 10)),
+                |lines| {
+                    [first, later]
+                        .iter()
+                        .all(|issue| rested_in(lines, SCRATCH, *issue))
+                },
+                async |lines| {
+                    until(&world, lines, |lines| {
+                        lines.iter().any(|line| {
+                            line.contains("dispatch is paused since")
+                                && line.contains("so no issue is claimed")
+                        })
+                    })
+                    .await;
+                    three_ticks(&world).await;
+                    // 13.7: no stage started, and nothing claimed.
+                    assert_eq!(executions_now(&world).len(), 1);
+                    assert!(!written_to(&world.fake, later));
+                    assert_eq!(world.fake.issue_labels(SCRATCH, later), ["state:ready"]);
+                    let json = status::status(&world.data_dir(), true).await.unwrap();
+                    let state: Value = serde_json::from_str(&json).unwrap();
+                    let text = status::status(&world.data_dir(), false).await.unwrap();
+                    let resumed = status::turn(&world.data_dir(), Turn::Resume, false)
+                        .await
+                        .unwrap();
+                    (state["dispatch"].clone(), text, resumed)
+                },
+            )
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let (dispatch, text, resumed) = shown;
+        assert_eq!(
+            dispatch,
+            json!({ "state": "paused", "since": since, "drives": 0 })
+        );
+        let at = factory_github::app::iso(run::system_time_of(Timestamp(since)));
+        assert!(
+            text.starts_with(&format!(
+                "Dispatch: paused since {at}, until `sf resume`; no stage execution is under \
+                 way (13.7)\n"
+            )),
+            "{text}"
+        );
+        assert_eq!(resumed, "Dispatch: dispatching\n");
+        let found = position(&lines, "as the store records it");
+        assert!(lines[found].contains(&format!("dispatch is paused since {at}")));
+        let resumes = position(
+            &lines,
+            "sf daemon: dispatch resumes, and the store records it",
+        );
+        for number in [first, later] {
+            assert!(
+                resumes < rests_at(&lines, SCRATCH, number).unwrap(),
+                "{lines:#?}"
+            );
+        }
+        // No round and no failure counted: the stage started again with a
+        // fresh session, after the one that the pause interrupted.
+        let store = world.store();
+        assert_eq!(store.dispatch().unwrap(), None);
+        let row = store.run(RUN).unwrap().unwrap();
+        assert_eq!(row.stage, Stage::HumanReview);
+        assert_eq!(row.rounds, factory_core::engine::Rounds::default());
+        let sessions: Vec<_> = store
+            .activities(RUN)
+            .unwrap()
+            .into_iter()
+            .filter(|activity| activity.kind == Stage::Implement)
+            .collect();
+        assert_eq!(sessions.len(), 2, "{sessions:?}");
+    });
+}
+
+/// The row "End to end" of 19.4 from the daemon, 13.7, CLI-2, 18.1: the
+/// kill switch `sf drain`. Sent while the session of `implement` runs, it
+/// lets the session complete and its result be committed, and the drive
+/// stops at that checkpoint: the run stands at `capture`, which does not
+/// start, tick after tick. The caller can tell that the drain is complete:
+/// `sf status` shows no drive under way and no activity is live. After
+/// `sf resume` the run goes on from `capture` to `human_review`, with the
+/// one session that it had.
+fn sf_drain_lets_the_stage_under_way_reach_its_checkpoint_until_sf_resume() {
+    within(async {
+        let world = World::new("daemon-drain", &[APPEND_LINE]);
+        let config = repositories(&world, &[], "global = 4\n");
+        world.script(&[
+            echo(),
+            "!pause 1000".to_owned(),
+            result(&implemented("success", &[])),
+        ]);
+        let first = world.approved_with("Drained", BODY);
+        let checkpoint = format!(
+            "{SCRATCH}#{first}: the drain stopped it at its checkpoint, at the start of the \
+             stage `capture`"
+        );
+
+        let (ended, lines, seen) = world
+            .daemon_beside(
+                &config,
+                (world.timer.clone(), &FixedClock, RUN),
+                |lines| rested_in(lines, SCRATCH, first),
+                async |lines| {
+                    until_live(&world).await;
+                    let drained = status::turn(&world.data_dir(), Turn::Drain, true)
+                        .await
+                        .unwrap();
+                    let drained =
+                        serde_json::from_str::<Value>(&drained).unwrap()["dispatch"].clone();
+                    until(&world, lines, |lines| {
+                        lines.iter().any(|line| line.contains(&checkpoint))
+                    })
+                    .await;
+                    // 13.7, 18.1: the drain is complete once no drive is
+                    // under way, and then no activity is live.
+                    let mut complete = dispatch_now(&world).await;
+                    while complete["drives"] != 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        complete = dispatch_now(&world).await;
+                    }
+                    let text = status::status(&world.data_dir(), false).await.unwrap();
+                    three_ticks(&world).await;
+                    let executions = executions_now(&world);
+                    let row = row_state(&world);
+                    status::turn(&world.data_dir(), Turn::Resume, true)
+                        .await
+                        .unwrap();
+                    (drained, complete, text, executions, row)
+                },
+            )
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let (drained, complete, text, executions, row) = seen;
+        assert_eq!(drained["state"], "draining", "{drained}");
+        assert_eq!(drained["drives"], 1, "{drained}");
+        assert_eq!(
+            complete,
+            json!({ "state": "draining", "since": drained["since"], "drives": 0 })
+        );
+        assert!(
+            text.contains("; the drain is complete: no stage execution is under way (13.7)\n"),
+            "{text}"
+        );
+        // The session reached its checkpoint, and no next stage started.
+        assert_eq!(
+            executions,
+            [(
+                "implement".to_owned(),
+                "ended".to_owned(),
+                Some("succeeded".to_owned())
+            )]
+        );
+        assert_eq!(row, Some(("capture".to_owned(), "active".to_owned())));
+        assert_eq!(holding(&lines, &checkpoint).len(), 1, "{lines:#?}");
+        let resumes = position(&lines, "sf daemon: dispatch resumes");
+        assert!(
+            resumes < rests_at(&lines, SCRATCH, first).unwrap(),
+            "{lines:#?}"
+        );
+        let store = world.store();
+        assert_eq!(store.dispatch().unwrap(), None);
+        let sessions = store
+            .activities(RUN)
+            .unwrap()
+            .into_iter()
+            .filter(|activity| activity.kind == Stage::Implement)
+            .count();
+        assert_eq!(sessions, 1);
+    });
+}
+
+/// 13.7, 8.2, ORCH-3: a drain during the wait at `ci`, a checkpoint that
+/// holds no activity, ends the wait at once, and the drain is complete: no
+/// drive is under way and the run keeps `ci` with the deadline on its row.
+/// After `sf resume` the run waits on to that deadline, which is armed
+/// once, and the wait ends there with the check still missing.
+fn sf_drain_ends_the_ci_wait_and_sf_resume_waits_on_to_its_deadline() {
+    within(async {
+        let world = World::new("daemon-drain-ci", &[APPEND_LINE]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let number = world.approved();
+        let mut config = world.config(REQUIRED);
+        config.sandbox.level = SandboxLevel::None;
+        let timer = Arc::new(Pausing::new(world.timer.clone()));
+        let polled = timer.polled.clone();
+        let checkpoint = format!(
+            "{SCRATCH}#{number}: the drain stopped it at its checkpoint, at the start of the \
+             stage `ci`"
+        );
+
+        let (ended, lines, seen) = world
+            .daemon_beside(
+                &config,
+                (timer.clone(), &FixedClock, RUN),
+                |lines| lines.iter().any(|line| line.contains("still missing")),
+                async |lines| {
+                    polled.cancelled().await;
+                    status::turn(&world.data_dir(), Turn::Drain, true)
+                        .await
+                        .unwrap();
+                    until(&world, lines, |lines| {
+                        lines.iter().any(|line| line.contains(&checkpoint))
+                    })
+                    .await;
+                    let mut complete = dispatch_now(&world).await;
+                    while complete["drives"] != 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        complete = dispatch_now(&world).await;
+                    }
+                    let row = row_state(&world);
+                    // Past the deadline, which the resumed wait reads.
+                    world.timer.advance(Duration::from_secs(CI_TIMEOUT));
+                    world.sync_clocks();
+                    timer.resume.cancel();
+                    status::turn(&world.data_dir(), Turn::Resume, true)
+                        .await
+                        .unwrap();
+                    (complete, row)
+                },
+            )
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let (complete, row) = seen;
+        assert_eq!(complete["state"], "draining", "{complete}");
+        assert_eq!(row, Some(("ci".to_owned(), "active".to_owned())));
+        assert_eq!(holding(&lines, &checkpoint).len(), 1, "{lines:#?}");
+        let resumes = position(&lines, "sf daemon: dispatch resumes");
+        assert!(resumes < position(&lines, "still missing"), "{lines:#?}");
+        let armed: Vec<_> = events(&world)
+            .into_iter()
+            .filter(|(kind, _)| kind == "deadline_armed")
+            .collect();
+        assert_eq!(armed.len(), 1, "{armed:?}");
+        assert_eq!(event(&world, "checks_concluded")["conclusion"], "missing");
     });
 }
 
@@ -11290,6 +11681,18 @@ const TESTS: &[(&str, fn())] = &[
     (
         "sf_status_reads_a_run_at_its_stage_and_asks_nothing_of_the_run",
         sf_status_reads_a_run_at_its_stage_and_asks_nothing_of_the_run,
+    ),
+    (
+        "sf_pause_stops_the_dispatch_across_a_restart_until_sf_resume",
+        sf_pause_stops_the_dispatch_across_a_restart_until_sf_resume,
+    ),
+    (
+        "sf_drain_lets_the_stage_under_way_reach_its_checkpoint_until_sf_resume",
+        sf_drain_lets_the_stage_under_way_reach_its_checkpoint_until_sf_resume,
+    ),
+    (
+        "sf_drain_ends_the_ci_wait_and_sf_resume_waits_on_to_its_deadline",
+        sf_drain_ends_the_ci_wait_and_sf_resume_waits_on_to_its_deadline,
     ),
     (
         "a_shutdown_stops_the_live_session_of_every_run",

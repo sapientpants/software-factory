@@ -10,10 +10,10 @@ use factory_core::engine::{
     Timestamp, Write, step,
 };
 use factory_store::{
-    ActivityEnd, ActivityState, ActivityWrite, Candidate, Completion, EngineRun, NewActivity,
-    NewEvent, OutboxWrite, PendingWrite, PlanPause, ProcessRecord, Reader, Retry, RunRow, RunWrite,
-    STORE_FILE, SpendKind, SpendRecord, SqliteStore, Store, StoreError, StoredSnapshot, Transition,
-    UnknownRun, Usage,
+    ActivityEnd, ActivityState, ActivityWrite, Candidate, Completion, DispatchStop, EngineRun,
+    NewActivity, NewEvent, OutboxWrite, PendingWrite, PlanPause, ProcessRecord, Reader, Retry,
+    RunRow, RunWrite, STORE_FILE, SpendKind, SpendRecord, SqliteStore, Stopped, Store, StoreError,
+    StoredSnapshot, Transition, UnknownRun, Usage,
 };
 
 /// A fresh directory for one test, removed when the value is dropped.
@@ -56,7 +56,15 @@ fn opening_creates_the_tables_of_the_store_in_wal_mode() {
 
     assert_eq!(
         tables(scratch.path()).unwrap(),
-        ["activities", "events", "outbox", "pauses", "runs", "spend"]
+        [
+            "activities",
+            "dispatch",
+            "events",
+            "outbox",
+            "pauses",
+            "runs",
+            "spend"
+        ]
     );
     let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
     let mode: String = db
@@ -66,7 +74,7 @@ fn opening_creates_the_tables_of_the_store_in_wal_mode() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, 8);
 }
 
 #[test]
@@ -77,7 +85,15 @@ fn opening_again_keeps_the_schema() {
 
     assert_eq!(
         tables(scratch.path()).unwrap(),
-        ["activities", "events", "outbox", "pauses", "runs", "spend"]
+        [
+            "activities",
+            "dispatch",
+            "events",
+            "outbox",
+            "pauses",
+            "runs",
+            "spend"
+        ]
     );
 }
 
@@ -708,6 +724,59 @@ fn the_latest_plan_limit_pause_is_found_again_after_a_restart() {
     );
 }
 
+/// 13.7: the store keeps the stop of the daemon's dispatch, one at most,
+/// so that a stop outlasts a restart: a drain that a pause replaces, read
+/// by another store opened on the same directory, and none once dispatch
+/// resumes. A stop that the build does not know is refused.
+#[test]
+fn the_stop_of_dispatch_is_found_again_after_a_restart() {
+    let scratch = Scratch::new("dispatch");
+    let stop = |stopped, since| DispatchStop {
+        stopped,
+        since: Timestamp(since),
+    };
+    {
+        let store = SqliteStore::open(scratch.path()).unwrap();
+        assert_eq!(store.dispatch().unwrap(), None);
+        store
+            .record_dispatch(Some(stop(Stopped::Draining, 1_000)))
+            .unwrap();
+        assert_eq!(
+            store.dispatch().unwrap(),
+            Some(stop(Stopped::Draining, 1_000))
+        );
+        store
+            .record_dispatch(Some(stop(Stopped::Paused, 2_000)))
+            .unwrap();
+    }
+    {
+        let store = SqliteStore::open(scratch.path()).unwrap();
+        assert_eq!(
+            store.dispatch().unwrap(),
+            Some(stop(Stopped::Paused, 2_000))
+        );
+        store.record_dispatch(None).unwrap();
+        assert_eq!(store.dispatch().unwrap(), None);
+        store.record_dispatch(None).unwrap();
+    }
+    {
+        let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
+        db.execute_batch(
+            "DROP TABLE dispatch; CREATE TABLE dispatch (id INTEGER PRIMARY KEY, state TEXT, \
+             since INTEGER); INSERT INTO dispatch VALUES (1, 'halted', 3);",
+        )
+        .unwrap();
+    }
+    let error = SqliteStore::open(scratch.path())
+        .unwrap()
+        .dispatch()
+        .unwrap_err();
+    assert!(
+        matches!(&error, StoreError::Corrupt(what) if what.contains("`halted`")),
+        "{error:?}"
+    );
+}
+
 #[test]
 fn run_state_is_read_from_the_row_and_never_from_events() {
     let scratch = Scratch::new("no-replay");
@@ -871,7 +940,7 @@ fn a_store_of_version_2_gains_the_size_strikes_at_0() {
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
         db.execute_batch(
-            "DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
+            "DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
              ALTER TABLE runs DROP COLUMN engine; \
              UPDATE runs SET state_version = 1; \
              ALTER TABLE runs DROP COLUMN review_id; ALTER TABLE runs DROP COLUMN size_strikes; \
@@ -912,7 +981,7 @@ fn a_store_of_version_3_gains_the_review_as_none() {
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
         db.execute_batch(
-            "DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
+            "DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
              ALTER TABLE runs DROP COLUMN engine; \
              UPDATE runs SET state_version = 1; \
              ALTER TABLE runs DROP COLUMN review_id; PRAGMA user_version = 3;",
@@ -965,7 +1034,7 @@ fn a_store_of_m1b_opens_and_its_runs_go_on_at_their_recorded_stage() {
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
         db.execute_batch(
-            "DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
+            "DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
              ALTER TABLE runs DROP COLUMN engine; \
              UPDATE runs SET state_version = 1; \
              PRAGMA user_version = 4;",
@@ -1067,12 +1136,12 @@ fn a_store_migrated_by_a_newer_release_is_refused() {
     drop(SqliteStore::open(scratch.path()).unwrap());
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
-        db.pragma_update(None, "user_version", 8).unwrap();
+        db.pragma_update(None, "user_version", 9).unwrap();
     }
 
     let error = SqliteStore::open(scratch.path()).unwrap_err();
     assert!(
-        matches!(error, StoreError::NewerSchema { found: 8, known: 7 }),
+        matches!(error, StoreError::NewerSchema { found: 9, known: 8 }),
         "{error:?}"
     );
 }

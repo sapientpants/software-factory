@@ -21,8 +21,10 @@ use factory_core::enforcement::Mode;
 use factory_core::engine::{IssueKey, RepoId, Rounds, RunId, RunStatus, Sha, Stage, Timestamp};
 use factory_daemon::control::{self, Api, ClientError, Names};
 use factory_daemon::run::run_id_text;
-use factory_daemon::status;
+use factory_daemon::status::{self, Turn};
+use factory_daemon::switch::Switch;
 use factory_github::app::Repository;
+use factory_github::timer::{SystemTimer, Timer};
 use factory_store::{
     EngineRun, NewEvent, Reader, RunRow, RunWrite, SqliteStore, Store as _, StoredSnapshot,
     Transition, Usage,
@@ -184,14 +186,31 @@ async fn serving<T>(
     names: Names,
     test: impl AsyncFnOnce(Arc<Notify>, CancellationToken) -> T,
 ) -> T {
+    let shutdown = CancellationToken::new();
+    let switch = Arc::new(Switch::new(None, shutdown.clone(), timer()));
+    serving_with(data, names, (switch, shutdown), test).await
+}
+
+/// The timer of a switch.
+fn timer() -> Arc<dyn Timer> {
+    Arc::new(SystemTimer::default())
+}
+
+/// [`serving`] with `switch` as the kill switch of the daemon (13.7), and
+/// `shutdown` as its shutdown.
+async fn serving_with<T>(
+    data: &Data,
+    names: Names,
+    (switch, shutdown): (Arc<Switch>, CancellationToken),
+    test: impl AsyncFnOnce(Arc<Notify>, CancellationToken) -> T,
+) -> T {
     let listener = control::bind(&data.0).unwrap();
     let refresh = Arc::new(Notify::new());
-    let shutdown = CancellationToken::new();
     let api = Api::new(
         &config(data),
         Reader::open(&data.0).unwrap(),
         names,
-        Arc::clone(&refresh),
+        (Arc::clone(&refresh), switch),
         shutdown.clone(),
         Duration::from_millis(10),
     );
@@ -281,12 +300,14 @@ async fn the_state_holds_every_non_terminal_run_and_the_mode_of_each_repository(
                 { "repository": OTHER, "enforcement_mode": null },
                 { "repository": "sapientpants/unread", "enforcement_mode": null },
             ],
+            "dispatch": { "state": "dispatching", "since": null, "drives": 0 },
         })
     );
     assert_eq!(
         status::text(&state),
         format!(
-            "Runs that are not terminal: 2\n  \
+            "Dispatch: dispatching\n\
+             Runs that are not terminal: 2\n  \
              {SCRATCH}#7  stage implement  run {}\n  \
              repository {}#12  stage verify  run {}\n\
              Enforcement mode of each repository (DEP-1):\n  \
@@ -331,7 +352,8 @@ async fn an_empty_store_has_no_run_to_show() {
 
     assert_eq!(state["runs"], json!([]));
     assert!(
-        status::text(&state).starts_with("Runs that are not terminal: none\n"),
+        status::text(&state)
+            .starts_with("Dispatch: dispatching\nRuns that are not terminal: none\n"),
         "{state}"
     );
 }
@@ -419,6 +441,95 @@ async fn a_refresh_wakes_the_daemon_for_its_next_tick() {
         );
     })
     .await;
+}
+
+/// 13.7, CLI-2: `POST /v1/pause`, `/v1/drain` and `/v1/resume` turn the
+/// kill switch of the daemon, and each answers with the dispatch as it then
+/// is, which `GET /v1/state` gives too, with the drives under way. A drain
+/// leaves a pause as it is, a pause replaces a drain, and a resume lets
+/// the drives to come go on. Each takes a POST alone.
+#[tokio::test]
+async fn the_kill_switch_stops_and_resumes_the_dispatch() {
+    let data = Data::new("switch");
+    drop(SqliteStore::open(&data.0).unwrap());
+    let shutdown = CancellationToken::new();
+    let switch = Arc::new(Switch::new(None, shutdown.clone(), timer()));
+    let before = switch.tokens();
+    let turned = Arc::clone(&switch);
+
+    serving_with(&data, Names::default(), (turned, shutdown), async |_, _| {
+        let post = async |turn: Turn| {
+            let text = status::turn(&data.0, turn, false).await.unwrap();
+            let json = status::turn(&data.0, turn, true).await.unwrap();
+            let answer: Value = serde_json::from_str(&json).unwrap();
+            (text, answer["dispatch"].clone())
+        };
+        let (text, drained) = post(Turn::Drain).await;
+        assert_eq!(drained["state"], "draining");
+        let since = drained["since"].as_u64().unwrap();
+        assert!(
+            text.starts_with("Dispatch: draining since ")
+                && text.ends_with(
+                    ", until `sf resume`; the drain is complete: no stage execution is under \
+                     way (13.7)\n"
+                ),
+            "{text}"
+        );
+        assert!(before.drain.is_cancelled() && !before.cut.is_cancelled());
+
+        // The drives under way, which the daemon counts.
+        switch.set_drives(2);
+        let (_, state) = get(&data, control::STATE).await;
+        assert_eq!(
+            state["dispatch"],
+            json!({ "state": "draining", "since": since, "drives": 2 })
+        );
+        assert!(
+            status::text(&state).starts_with("Dispatch: draining since ")
+                && status::text(&state).contains("; 2 drive(s) still under way (13.7)\n"),
+            "{}",
+            status::text(&state)
+        );
+
+        let (text, paused) = post(Turn::Pause).await;
+        assert_eq!(paused["state"], "paused");
+        assert!(paused["since"].as_u64().unwrap() >= since);
+        assert!(text.starts_with("Dispatch: paused since "), "{text}");
+        assert!(before.cut.is_cancelled());
+        let (_, again) = post(Turn::Drain).await;
+        assert_eq!(again, paused);
+
+        let (text, resumed) = post(Turn::Resume).await;
+        assert_eq!(text, "Dispatch: dispatching\n");
+        assert_eq!(
+            resumed,
+            json!({ "state": "dispatching", "since": null, "drives": 2 })
+        );
+        assert!(!switch.tokens().halted());
+
+        for path in [control::PAUSE, control::DRAIN, control::RESUME] {
+            let (code, _) = control::fetch(&data.socket(), Method::GET, path)
+                .await
+                .unwrap();
+            assert_eq!(code, 405, "{path}");
+        }
+    })
+    .await;
+}
+
+/// 13.7, CLI-2: where no daemon listens, a command of the kill switch says
+/// so and that dispatch is not changed.
+#[tokio::test]
+async fn the_kill_switch_without_a_daemon_says_so() {
+    let data = Data::new("switch-none");
+    let error = status::turn(&data.0, Turn::Pause, false).await.unwrap_err();
+    assert!(
+        error.starts_with("no daemon listens on the socket ")
+            && error.ends_with(
+                ", so dispatch is not changed: `sf pause` asks the daemon alone (CLI-2)"
+            ),
+        "{error}"
+    );
 }
 
 /// The stream of a run: the entries of its journal, then each that is
@@ -559,7 +670,7 @@ async fn a_stuck_client_holds_the_server_no_longer_than_the_drain() {
     .await;
 
     let took = started.elapsed();
-    assert!(took < control::DRAIN + Duration::from_secs(3), "{took:?}");
+    assert!(took < control::LINGER + Duration::from_secs(3), "{took:?}");
 }
 
 /// A store that cannot be read is answered with `500` and the reason, which
@@ -627,15 +738,27 @@ async fn a_store_that_cannot_be_read_is_answered_with_its_reason() {
 /// Set where the test binary runs [`status::main`] as a process of its own.
 const MAIN: &str = "SF_TEST_STATUS_MAIN";
 
-/// `sf status` exits with a failure where it cannot read the operator
-/// configuration: the test binary runs [`status::main`] again as a process
-/// of its own, with an empty `HOME`.
+/// `sf status`, and `sf pause` with it (13.7), exit with a failure where
+/// they cannot read the operator configuration: the test binary runs
+/// [`status::main`] or [`status::turn_main`] again as a process of its own,
+/// with an empty `HOME`.
 #[test]
 fn status_main_fails_where_there_is_no_operator_configuration() {
-    if std::env::var_os(MAIN).is_some() {
-        let code = status::main(false);
+    if let Some(which) = std::env::var_os(MAIN) {
+        let code = if which == "pause" {
+            status::turn_main(Turn::Pause, false)
+        } else {
+            status::main(false)
+        };
         std::process::exit(i32::from(code != std::process::ExitCode::SUCCESS));
     }
+    for which in ["status", "pause"] {
+        assert_eq!(exited(which), Some(1), "{which}");
+    }
+}
+
+/// The exit code of the test binary run again with [`MAIN`] set to `which`.
+fn exited(which: &str) -> Option<i32> {
     let home = Path::new("/tmp").join(format!("sf-control-{}-main", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
@@ -648,12 +771,12 @@ fn status_main_fails_where_there_is_no_operator_configuration() {
                 "--exact",
             ])
             .env("HOME", &home)
-            .env(MAIN, "1")
+            .env(MAIN, which)
             .env("PATH", std::env::var_os("PATH").unwrap_or_default());
         let mut process = command.spawn(tokio::io::sink()).await.unwrap();
         while process.next_line().await.unwrap().is_some() {}
         process.wait().await.unwrap().code()
     });
     let _ = std::fs::remove_dir_all(&home);
-    assert_eq!(code, Some(1));
+    code
 }

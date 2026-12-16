@@ -42,6 +42,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
 use crate::session::PlanLimit;
+use crate::switch::Tokens;
 
 use super::execute::{Executor, resumed_claim};
 use super::implement::{self, Context, Sessions};
@@ -103,6 +104,11 @@ pub struct Going {
     /// (ORCH-12). The daemon keeps the deadline that the row holds, so that
     /// a restart does not move it (8.2, ORCH-3).
     pub once_more: bool,
+    /// The tokens of the daemon's kill switch that the drive took at its
+    /// start (13.7), or `None` for `sf run`. The cut stands in for the
+    /// shutdown in each stage execution, and once either is cancelled the
+    /// next advance starts nothing: the run rests at its stage.
+    pub switch: Option<Tokens>,
 }
 
 impl Going {
@@ -116,6 +122,7 @@ impl Going {
             reviews: Vec::new(),
             published: None,
             once_more: true,
+            switch: None,
         }
     }
 
@@ -190,6 +197,11 @@ impl<'a> Driver<'a> {
             parts,
             known: crate::control::Names::default(),
         }
+    }
+
+    /// Whether the shutdown has begun (19.3).
+    pub(crate) fn shut_down(&self) -> bool {
+        self.parts.shutdown.is_cancelled()
     }
 
     /// The repository of each id read so far, as the driver goes on to
@@ -311,7 +323,13 @@ impl<'a> Driver<'a> {
         let (row, _) = stored_run(self.parts.store, run)?;
         let (repository, entry) = self.repository_of(&row).await?;
         // 8.4: the writes that an earlier advance left, before the read.
-        let context = self.context(&repository, entry, (self.parts.timer.wall(), false));
+        let shutdown = self.parts.shutdown;
+        let context = self.context(
+            &repository,
+            entry,
+            (self.parts.timer.wall(), false),
+            (shutdown, None),
+        );
         self.executor(&repository, context.as_ref())
             .recover(run)
             .await?;
@@ -334,12 +352,15 @@ impl<'a> Driver<'a> {
 
     /// What a stage execution of a run of `repository`, whose entry of
     /// `[[repository]]` is `entry`, runs with, where the driver was given
-    /// it, with `started` as the start of the `ci` wait (ORCH-12).
+    /// it, with `started` as the start of the `ci` wait (ORCH-12), and
+    /// `shutdown` and `drain` as what interrupts it and ends the wait (19.3,
+    /// 13.7).
     fn context<'c>(
         &'c self,
         repository: &'c Repository,
         entry: &'a config::Repository,
         (started, once_more): (SystemTime, bool),
+        (shutdown, drain): (&'c CancellationToken, Option<&'c CancellationToken>),
     ) -> Option<Context<'c>> {
         let parts = &self.parts;
         parts.sessions.map(|sessions| Context {
@@ -352,7 +373,8 @@ impl<'a> Driver<'a> {
             triple: parts.triple,
             token: parts.token,
             sessions,
-            shutdown: parts.shutdown,
+            shutdown,
+            drain,
             plan: parts.plan,
             timer: parts.timer,
             started,
@@ -419,7 +441,24 @@ impl<'a> Driver<'a> {
     ) -> Result<Advanced, String> {
         let parts = &self.parts;
         let run = row.id;
-        let context = self.context(repository, entry, (going.since, going.once_more));
+        // 13.7: the kill switch stopped the drive at this checkpoint, and the
+        // run rests at its stage, which the next drive starts.
+        if going.switch.as_ref().is_some_and(Tokens::halted) {
+            return Ok(Advanced::Rests(Box::new(Outcome::Interrupted {
+                run: Some(run),
+                stage: Some(row.stage),
+                seq: None,
+            })));
+        }
+        let switch = going.switch.clone();
+        let shutdown = switch.as_ref().map_or(parts.shutdown, |tokens| &tokens.cut);
+        let drain = switch.as_ref().map(|tokens| &tokens.drain);
+        let context = self.context(
+            repository,
+            entry,
+            (going.since, going.once_more),
+            (shutdown, drain),
+        );
         let executor = self.executor(repository, context.as_ref());
         // 8.2: a claim whose writes an earlier advance left. The create is
         // a replay where the attempt is on the row (ORCH-7).

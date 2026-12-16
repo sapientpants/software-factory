@@ -320,8 +320,12 @@ pub(super) struct Context<'a> {
     pub(super) triple: Option<HostTriple>,
     pub(super) token: Option<&'a Token>,
     pub(super) sessions: &'a Sessions<'a>,
-    /// Cancelled when SIGINT or SIGTERM reaches `sf run` (19.3, ORCH-8).
+    /// Cancelled when SIGINT or SIGTERM reaches `sf run` (19.3, ORCH-8), and
+    /// in the daemon by `sf pause` too (13.7).
     pub(super) shutdown: &'a CancellationToken,
+    /// Cancelled in the daemon by `sf drain` and `sf pause`, which end a
+    /// wait at `ci` (13.7), or `None` for `sf run`.
+    pub(super) drain: Option<&'a CancellationToken>,
     /// The plan-limit pause that the sessions of `sf daemon` share (8.3),
     /// or `None` for `sf run` (BUD-9).
     pub(super) plan: Option<&'a PlanLimit>,

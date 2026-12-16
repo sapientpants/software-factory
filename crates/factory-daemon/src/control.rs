@@ -10,12 +10,13 @@
 //!   lock says that no daemon listens on it.
 //! - **What it answers** is read from the store with a [`Reader`] of its
 //!   own, which takes no lock and writes nothing, and from the repositories
-//!   that the daemon has read. It changes nothing that the daemon does, but
-//!   for `POST /v1/refresh`, which starts the next tick at once: the daemon
-//!   is correct without any client.
+//!   that the daemon has read, and the kill switch of 13.7. It changes
+//!   nothing that the daemon does, but for `POST /v1/refresh`, which starts
+//!   the next tick at once, and the kill switch, which [`PAUSE`], [`DRAIN`]
+//!   and [`RESUME`] turn: the daemon is correct without any client.
 //! - **The answers** are those of CLI-2: [`STATE`], `GET /v1/runs/{id}`,
-//!   its stream of events, and [`REFRESH`]. An error is a JSON object with
-//!   an `error`.
+//!   its stream of events, [`REFRESH`], and the three of the kill switch.
+//!   An error is a JSON object with an `error`.
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
@@ -44,6 +45,7 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::run::run_id_text;
+use crate::switch::Switch;
 
 /// The name of the socket in the data directory (9.1).
 pub const SOCKET: &str = "sf.sock";
@@ -54,6 +56,16 @@ pub const STATE: &str = "/v1/state";
 
 /// Starts the next tick of the daemon at once.
 pub const REFRESH: &str = "/v1/refresh";
+
+/// Stops dispatch, and interrupts each stage execution under way (13.7).
+pub const PAUSE: &str = "/v1/pause";
+
+/// Stops dispatch, and lets each stage execution under way reach its
+/// checkpoint (13.7).
+pub const DRAIN: &str = "/v1/drain";
+
+/// Lets the daemon dispatch again (13.7).
+pub const RESUME: &str = "/v1/resume";
 
 /// How often the stream of a run's events reads the journal for more
 /// *(tunable)*.
@@ -66,7 +78,7 @@ const BATCH: u32 = 100;
 
 /// How long the server waits at a shutdown for its connections to end
 /// before it drops them *(tunable)*, well within the 30 s of 19.3.
-pub const DRAIN: Duration = Duration::from_secs(5);
+pub const LINGER: Duration = Duration::from_secs(5);
 
 /// How long the client waits for a whole answer *(tunable)*.
 pub const PATIENCE: Duration = Duration::from_secs(10);
@@ -108,21 +120,22 @@ pub struct Api {
     /// The repositories of `[[repository]]`, in their order (16.4).
     repositories: Vec<String>,
     refresh: Arc<Notify>,
+    switch: Arc<Switch>,
     shutdown: CancellationToken,
     follow: Duration,
 }
 
 impl Api {
     /// The API of a daemon of `config` that reads the store with `reader`,
-    /// names repositories by `names`, is woken for a tick by `refresh`, and
-    /// ends each stream at `shutdown`. A stream reads the journal for more
-    /// every `follow`.
+    /// names repositories by `names`, is woken for a tick by `refresh`,
+    /// stops and resumes its dispatch with `switch`, and ends each stream at
+    /// `shutdown`. A stream reads the journal for more every `follow`.
     #[must_use]
     pub fn new(
         config: &OperatorConfig,
         reader: Reader,
         names: Names,
-        refresh: Arc<Notify>,
+        (refresh, switch): (Arc<Notify>, Arc<Switch>),
         shutdown: CancellationToken,
         follow: Duration,
     ) -> Self {
@@ -135,6 +148,7 @@ impl Api {
                 .map(|entry| entry.name.clone())
                 .collect(),
             refresh,
+            switch,
             shutdown,
             follow,
         }
@@ -210,7 +224,7 @@ pub fn parse_run_id(text: &str) -> Option<RunId> {
 }
 
 /// Serves the API `api` on `listener` until `shutdown`, and then until
-/// every connection has ended, for [`DRAIN`] at most: a stream of events
+/// every connection has ended, for [`LINGER`] at most: a stream of events
 /// ends at `shutdown`, and a connection that has not ended by then is
 /// dropped.
 ///
@@ -227,6 +241,9 @@ pub async fn serve(
         .route("/v1/runs/{id}", get(run))
         .route("/v1/runs/{id}/events", get(events))
         .route(REFRESH, post(refresh))
+        .route(PAUSE, post(pause))
+        .route(DRAIN, post(drain))
+        .route(RESUME, post(resume))
         .fallback(no_such)
         .method_not_allowed_fallback(no_such_method)
         .with_state(api);
@@ -238,7 +255,7 @@ pub async fn serve(
         served = served => served,
         () = async {
             shutdown.cancelled().await;
-            tokio::time::sleep(DRAIN).await;
+            tokio::time::sleep(LINGER).await;
         } => Ok(()),
     }
 }
@@ -308,7 +325,11 @@ async fn state(State(api): State<Arc<Api>>) -> Response {
     let runs: Vec<Value> = runs.iter().map(|run| api.run(run)).collect();
     answer(
         StatusCode::OK,
-        &json!({ "runs": runs, "repositories": repositories }),
+        &json!({
+            "runs": runs,
+            "repositories": repositories,
+            "dispatch": api.switch.view().json(),
+        }),
     )
 }
 
@@ -363,6 +384,24 @@ async fn events(State(api): State<Arc<Api>>, Segment(id): Segment<String>) -> Re
 async fn refresh(State(api): State<Arc<Api>>) -> Response {
     api.refresh.notify_one();
     answer(StatusCode::ACCEPTED, &json!({ "refresh": "requested" }))
+}
+
+/// `POST /v1/pause`.
+async fn pause(State(api): State<Arc<Api>>) -> Response {
+    let view = api.switch.pause();
+    answer(StatusCode::OK, &json!({ "dispatch": view.json() }))
+}
+
+/// `POST /v1/drain`.
+async fn drain(State(api): State<Arc<Api>>) -> Response {
+    let view = api.switch.drain();
+    answer(StatusCode::OK, &json!({ "dispatch": view.json() }))
+}
+
+/// `POST /v1/resume`.
+async fn resume(State(api): State<Arc<Api>>) -> Response {
+    let view = api.switch.resume();
+    answer(StatusCode::OK, &json!({ "dispatch": view.json() }))
 }
 
 /// Where the stream of a run's events has come to.

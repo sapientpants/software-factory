@@ -47,7 +47,9 @@
 //!   the same pull request (7.6).
 //! - **A shutdown.** SIGINT or SIGTERM ends the wait as a kill would, since
 //!   no activity is live: the run keeps `ci`, and the next `sf run` waits
-//!   again (ORCH-8).
+//!   again (ORCH-8). In the daemon `sf pause` and `sf drain` end it so too,
+//!   since the wait is a checkpoint, and the drive after `sf resume` waits
+//!   on to the deadline on the row (13.7).
 
 use std::time::Duration;
 
@@ -87,13 +89,21 @@ pub(super) async fn wait(
     run: RunId,
     published: Outcome,
 ) -> Result<Outcome, String> {
+    let drained = async {
+        match context.drain {
+            Some(drain) => drain.cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
+    let interrupted = Outcome::Interrupted {
+        run: Some(run),
+        stage: Some(Stage::Ci),
+        seq: None,
+    };
     tokio::select! {
         biased;
-        () = context.shutdown.cancelled() => Ok(Outcome::Interrupted {
-            run: Some(run),
-            stage: Some(Stage::Ci),
-            seq: None,
-        }),
+        () = context.shutdown.cancelled() => Ok(interrupted),
+        () = drained => Ok(interrupted),
         outcome = polls(context, run, published) => outcome,
     }
 }

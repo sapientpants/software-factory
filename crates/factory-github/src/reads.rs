@@ -266,9 +266,10 @@ impl App {
     /// The issues of `repository` that changed since `since`, of every
     /// state, read to the last page: the poll of GH-18, `GET
     /// /repos/{o}/{r}/issues` with `state=all`, `sort=updated` and `since`,
-    /// sent without the ETag that GH-14 has a read send from M2 (22). GitHub's order is the newest change
-    /// first, so that an issue that changes during the read moves onto a
-    /// page that was read already and pushes none off one that is not.
+    /// with the ETag of GH-14 where the gateway's cache holds one. GitHub's
+    /// order is the newest change first, so that an issue that changes
+    /// during the read moves onto a page that was read already and pushes
+    /// none off one that is not.
     ///
     /// # Errors
     ///

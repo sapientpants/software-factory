@@ -7,15 +7,15 @@
 //! the enforcement mode (DEP-1), the count of the size budget (11.3) and
 //! the id of the review that last started a round (ORCH-10). Milestone M2
 //! gives it what the engine keeps of a run beyond those columns (ORCH-6),
-//! and adds `outbox` (ORCH-3), `pauses` (8.3) and `dispatch` (13.7).
-//! `etags` and `probes` arrive each with a migration of its own.
+//! and adds `outbox` (ORCH-3), `pauses` (8.3), `dispatch` (13.7) and
+//! `etags` (GH-14). `probes` arrives with a migration of its own.
 
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::StoreError;
 
 /// The migrations, in order; the store's version is the count it has run.
-const MIGRATIONS: &[&str] = &[M1, M2, M3, M4, M5, M6, M7, M8];
+const MIGRATIONS: &[&str] = &[M1, M2, M3, M4, M5, M6, M7, M8, M9];
 
 /// The four tables of M1a (ORCH-6).
 ///
@@ -206,6 +206,22 @@ CREATE TABLE dispatch (
     state TEXT NOT NULL CHECK (state IN ('paused', 'draining')),
     since INTEGER NOT NULL
 ) STRICT;
+";
+
+/// The conditional-request cache of the gateway (GH-14, 18.1): one row for
+/// each read whose last answer was a 200 with an `ETag`, by the path and
+/// query of the request, with the `ETag`, the `Link` of the answer and its
+/// body, and when it was stored, from which 18.2 removes it.
+const M9: &str = "
+CREATE TABLE etags (
+    key TEXT PRIMARY KEY NOT NULL,
+    etag TEXT NOT NULL,
+    link TEXT,
+    body BLOB NOT NULL,
+    stored_at INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX etags_stored ON etags (stored_at);
 ";
 
 /// Sets the connection up and runs every migration the store has not run.

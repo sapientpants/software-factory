@@ -149,7 +149,7 @@ use factory_core::readiness::{
 use factory_core::snapshot::{Content, Removed, Sanitised, Snapshot, SnapshotComment, snapshot};
 use factory_github::app::{App, Repository};
 use factory_github::commit::PolicyFault;
-use factory_github::gateway::{Backoff, Failure, Gateway, Scope};
+use factory_github::gateway::{Backoff, Cache, Cached, Failure, Gateway, Scope};
 use factory_github::key::AppKey;
 use factory_github::reads::{BranchRule, work_branch};
 use factory_github::timer::{SystemTimer, Timer};
@@ -2468,6 +2468,7 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
             api,
             timer,
             scan,
+            &store,
         )
     });
     let app = match app {
@@ -2693,8 +2694,9 @@ pub(crate) async fn fetch_advisory(
 }
 
 /// The App `id` with the private key in the file `key`, as `[github]` names
-/// them (16.4), through a gateway to `api` with the retries of GH-14, and
-/// with `scan` the literal-token scan of what it writes (SEC-13).
+/// them (16.4), through a gateway to `api` with the retries of GH-14, its
+/// reads cached in the table `etags` of `store` (GH-14, 18.1), and with `scan` the literal-token scan of what it writes
+/// (SEC-13).
 ///
 /// # Errors
 ///
@@ -2706,13 +2708,46 @@ pub fn app(
     api: &str,
     timer: Arc<dyn Timer>,
     scan: Scan,
+    store: &SqliteStore,
 ) -> Result<App, String> {
     let bytes =
         std::fs::read(key).map_err(|error| format!("cannot read {}: {error}", key.display()))?;
     let key = AppKey::from_pem(&bytes)
         .map_err(|error| format!("{} holds no key of an App: {error}", key.display()))?;
-    let gateway = Gateway::new(api, timer, Backoff::DEFAULT).map_err(|error| error.to_string())?;
+    let gateway = Gateway::new(api, timer, Backoff::DEFAULT)
+        .map_err(|error| error.to_string())?
+        .cached(Arc::new(StoreCache(store.etags())));
     Ok(App::new(id, key, Arc::new(gateway), scan))
+}
+
+/// The gateway's cache in the table `etags` of the store (GH-14, 18.1). A
+/// store that fails holds nothing for the gateway: the read is sent whole,
+/// and the answer is not kept, so that a read answers as it would without
+/// the cache.
+struct StoreCache(factory_store::Etags);
+
+impl Cache for StoreCache {
+    fn get(&self, key: &str) -> Option<Cached> {
+        let row = self.0.get(key).ok().flatten()?;
+        Some(Cached {
+            etag: row.etag,
+            link: row.link,
+            body: row.body,
+        })
+    }
+
+    fn put(&self, key: &str, cached: Cached, now: SystemTime) {
+        let row = factory_store::EtagRow {
+            etag: cached.etag,
+            link: cached.link,
+            body: cached.body,
+        };
+        let _ = self.0.put(key, &row, timestamp_of(now));
+    }
+
+    fn remove(&self, key: &str) {
+        let _ = self.0.remove(key);
+    }
 }
 
 /// The run of the issue as the store holds it, or the claim. The other
@@ -3716,4 +3751,32 @@ pub fn main(target: &str, json: bool) -> ExitCode {
         print!("{}", report.text());
     }
     report.exit_code()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cache, Cached, SqliteStore, StoreCache};
+
+    /// GH-14: the gateway's cache keeps, replaces and removes a row of the
+    /// table `etags` of the store, and reads it back as it was kept.
+    #[test]
+    fn the_cache_in_the_store_keeps_and_removes_an_answer() {
+        let dir = std::env::temp_dir().join(format!("sf-run-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap_or_else(|error| panic!("{error}"));
+        let store = SqliteStore::open(&dir).unwrap_or_else(|error| panic!("{error}"));
+        let cache = StoreCache(store.etags());
+        let cached = Cached {
+            etag: "\"e\"".to_owned(),
+            link: Some("</x?page=2>; rel=\"next\"".to_owned()),
+            body: b"[1]".to_vec(),
+        };
+        assert_eq!(cache.get("/x"), None);
+        cache.put("/x", cached.clone(), std::time::SystemTime::now());
+        assert_eq!(cache.get("/x"), Some(cached));
+        cache.remove("/x");
+        assert_eq!(cache.get("/x"), None);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -17,7 +17,7 @@ use base64::engine::general_purpose::STANDARD;
 
 use factory_core::literal_scan::Scan;
 use factory_github::app::{App, Repository};
-use factory_github::gateway::{Auth, Backoff, Gateway, Request, Response};
+use factory_github::gateway::{Auth, Backoff, Cache, Cached, Gateway, Request, Response};
 use factory_github::key::AppKey;
 use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_github::{Actor, Change, Entry, FakeGitHub, iso};
@@ -1052,4 +1052,106 @@ async fn the_matching_refs_are_the_branches_of_the_prefix() {
             ("refs/heads/factory/issue-9001".to_owned(), head),
         ]
     );
+}
+
+/// A cache in memory for the gateway (GH-14).
+#[derive(Default)]
+struct Memory(std::sync::Mutex<std::collections::HashMap<String, Cached>>);
+
+impl Cache for Memory {
+    fn get(&self, key: &str) -> Option<Cached> {
+        self.0.lock().unwrap().get(key).cloned()
+    }
+
+    fn put(&self, key: &str, cached: Cached, _now: std::time::SystemTime) {
+        self.0.lock().unwrap().insert(key.to_owned(), cached);
+    }
+
+    fn remove(&self, key: &str) {
+        self.0.lock().unwrap().remove(key);
+    }
+}
+
+/// P-53: a `GET` answered 200 carries an ETag, and the same `GET` that
+/// names it is answered 304 with no `Link`, which the gateway's cache turns
+/// back into the answer with its `Link`. A changed answer has another ETag;
+/// so has the answer to a later token, which is answered 200; and a JSON Web
+/// Token of the App is no part of it.
+#[tokio::test]
+async fn a_read_is_answered_304_to_the_token_that_read_it() {
+    let key = MadeUpKey::generate();
+    let fake = FakeGitHub::start().unwrap();
+    fake.add_app(1, "app-a", &key, &[]);
+    fake.install(1, &[SCRATCH], &[]);
+    fake.add_label(SCRATCH, "a");
+    fake.add_label(SCRATCH, "b");
+    let gateway = Arc::new(
+        Gateway::new(fake.url(), Arc::new(FakeTimer::new(0.0)), Backoff::DEFAULT)
+            .unwrap()
+            .cached(Arc::new(Memory::default())),
+    );
+    let app = |gateway: &Arc<Gateway>| {
+        let pem = AppKey::from_pem(key.private_pem.as_bytes()).unwrap();
+        App::new(1, pem, Arc::clone(gateway), Scan::default())
+    };
+    let scratch = Repository::parse(SCRATCH).unwrap();
+    let path = "/repos/sapientpants/sf-scratch/labels?per_page=1&page=1";
+    let read = |token: Auth| {
+        let gateway = Arc::clone(&gateway);
+        async move { gateway.send(&Request::get(path, token)).await.unwrap() }
+    };
+    let answered_304 = |at: &str| {
+        fake.requests()
+            .iter()
+            .filter(|request| request.not_modified && request.path == at)
+            .count()
+    };
+    let first = app(&gateway).token(&scratch).await.unwrap().auth();
+
+    // Only a `GET` answered 200 carries one: no 404 and no write.
+    let missing = Request::get("/repos/sapientpants/sf-scratch/issues/999", first.clone());
+    let missing = gateway.send(&missing).await.unwrap();
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    assert!(missing.headers.get(http::header::ETAG).is_none());
+    let comment = Request::post(
+        "/repos/sapientpants/sf-scratch/issues/999/comments",
+        first.clone(),
+        json!({ "body": "x" }),
+        factory_github::gateway::Scope::none(factory_github::gateway::Priority::Transition)
+            .class(factory_github::gateway::Content::Creates),
+    );
+    let comment = gateway.send(&comment).await.unwrap();
+    assert!(comment.headers.get(http::header::ETAG).is_none());
+
+    let whole = read(first.clone()).await;
+    let again = read(first.clone()).await;
+    assert_eq!(answered_304(path), 1);
+    assert_eq!(again.status, StatusCode::OK);
+    assert_eq!(again.body, whole.body);
+    assert!(again.headers.get(http::header::LINK).is_some());
+
+    fake.add_label(SCRATCH, "c");
+    let changed = read(first.clone()).await;
+    assert_eq!(answered_304(path), 1);
+    assert_ne!(
+        changed.headers.get(http::header::LINK),
+        whole.headers.get(http::header::LINK)
+    );
+
+    let later = app(&gateway).token(&scratch).await.unwrap().auth();
+    assert_ne!(later, first);
+    read(later.clone()).await;
+    assert_eq!(answered_304(path), 1);
+    read(later).await;
+    assert_eq!(answered_304(path), 2);
+
+    // The second token's mint read the installation again with a JSON Web
+    // Token of its own.
+    assert_eq!(
+        answered_304("/repos/sapientpants/sf-scratch/installation"),
+        1
+    );
+    app(&gateway).info().await.unwrap();
+    app(&gateway).info().await.unwrap();
+    assert_eq!(answered_304("/app"), 1);
 }

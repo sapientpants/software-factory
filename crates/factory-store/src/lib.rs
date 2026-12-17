@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 
 pub use factory_core::usage::{SpendKind, Usage};
 pub use reader::{EventRow, Reader};
-pub use sqlite::{STORE_FILE, SqliteStore};
+pub use sqlite::{Etags, STORE_FILE, SqliteStore};
 
 /// The version of the form in which this release writes a `runs` row
 /// (18.1). Version 1 is the row of M1a and M1b, which held no
@@ -616,6 +616,24 @@ pub enum StoreError {
     /// The writer thread is gone; it panicked (ORCH-5).
     #[error("the store's writer thread has stopped")]
     WriterGone,
+}
+
+/// How long a row of `etags` is kept after it was stored (18.2)
+/// *(tunable)*: an installation token lasts about an hour (13.5), and
+/// GitHub answers a 304 only to the token whose answer gave the `ETag`
+/// (P-53), so an older row is of a token that has expired.
+pub const ETAG_RETENTION: std::time::Duration = std::time::Duration::from_secs(3_600);
+
+/// A row of `etags`, the gateway's cache (GH-14, 18.1): the last answer to
+/// a read, a 200 with an `ETag`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EtagRow {
+    /// The `ETag` of the answer, as GitHub sent it.
+    pub etag: String,
+    /// Its `Link`, where it had one: GitHub sends none with a 304 (P-53).
+    pub link: Option<String>,
+    /// Its body.
+    pub body: Vec<u8>,
 }
 
 /// The store of the journal (19.1).

@@ -12,7 +12,9 @@
 //! the status comment that the claim creates and later writes edit (5.4),
 //! the read of the check runs of a head that the `ci` wait makes (VAL-8),
 //! and the factory's own checks that `publish` reports (5.5). The writes of
-//! `done` close the issue and delete the work branch (12.3).
+//! `done` close the issue and delete the work branch (12.3). `sf rebuild`
+//! reads the work branches, the ancestry of a commit and the factory checks
+//! of a run (8.4).
 
 pub mod app;
 pub mod blockers;
@@ -26,6 +28,7 @@ pub mod key;
 pub mod permissions;
 pub mod pulls;
 pub mod reads;
+pub mod rebuild;
 pub mod status;
 pub mod text;
 pub mod timer;

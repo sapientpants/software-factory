@@ -441,6 +441,60 @@ async fn the_store_lock_admits_one_process() {
     .await;
 }
 
+/// 8.4, step 4: a store that cannot be read ends the daemon at its start,
+/// which names `sf rebuild` and sends nothing to GitHub, and `sf rebuild`
+/// does not write into it either: each says to move it aside.
+#[tokio::test]
+async fn a_store_that_cannot_be_read_names_sf_rebuild_and_is_not_written() {
+    within(async {
+        let world = World::new("corrupt");
+        std::fs::create_dir_all(world.data_dir()).unwrap();
+        let file = world.data_dir().join(factory_store::STORE_FILE);
+        std::fs::write(
+            &file,
+            "no database, but a file of text that fills a page ".repeat(100),
+        )
+        .unwrap();
+        let log = Log::default();
+
+        let ended = world
+            .daemon(
+                Ok(&Reaps),
+                world.timer.clone(),
+                CancellationToken::new(),
+                &log,
+            )
+            .await;
+
+        let Ended::Refused(error) = &ended else {
+            panic!("{ended:?}");
+        };
+        assert!(error.contains("sf rebuild"), "{error}");
+        assert!(error.contains("move it aside"), "{error}");
+        assert!(world.fake.requests().is_empty());
+
+        let refused = factory_daemon::rebuild::rebuild(
+            &world.config(),
+            factory_daemon::rebuild::Inputs {
+                api: world.fake.url(),
+                timer: world.timer.clone(),
+                clock: &FixedClock,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(refused.contains("cannot be read"), "{refused}");
+        assert!(refused.contains("move it aside"), "{refused}");
+        assert!(world.fake.requests().is_empty());
+        assert!(
+            std::fs::read_to_string(&file)
+                .unwrap()
+                .starts_with("no database")
+        );
+    })
+    .await;
+}
+
 /// Commits a live activity of `run`, the `seq`-th, as a `sf run` that was
 /// killed leaves it (ORCH-8).
 fn left_live(world: &World, run: RunId, seq: u64) {
@@ -1052,6 +1106,39 @@ fn main_fails_where_there_is_no_operator_configuration() {
             ])
             .env("HOME", &home)
             .env(MAIN, "1")
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default());
+        let mut process = command.spawn(tokio::io::sink()).await.unwrap();
+        while process.next_line().await.unwrap().is_some() {}
+        process.wait().await.unwrap().code()
+    });
+    let _ = std::fs::remove_dir_all(&home);
+    assert_eq!(code, Some(1));
+}
+
+/// The variable that has this test binary run `rebuild::main`.
+const REBUILD_MAIN: &str = "SF_TEST_REBUILD_MAIN";
+
+/// `sf rebuild` without an operator configuration reads nothing and fails
+/// (8.4).
+#[test]
+fn rebuild_main_fails_where_there_is_no_operator_configuration() {
+    if std::env::var_os(REBUILD_MAIN).is_some() {
+        let code = factory_daemon::rebuild::main(true);
+        std::process::exit(i32::from(code != std::process::ExitCode::SUCCESS));
+    }
+    let home = std::env::temp_dir().join(format!("sf-daemon-{}-rebuild-main", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let code = runtime.block_on(async {
+        let mut command = factory_daemon::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "rebuild_main_fails_where_there_is_no_operator_configuration",
+                "--exact",
+            ])
+            .env("HOME", &home)
+            .env(REBUILD_MAIN, "1")
             .env("PATH", std::env::var_os("PATH").unwrap_or_default());
         let mut process = command.spawn(tokio::io::sink()).await.unwrap();
         while process.next_line().await.unwrap().is_some() {}

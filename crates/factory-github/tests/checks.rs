@@ -389,3 +389,48 @@ async fn a_redirect_elsewhere_is_not_followed_and_a_failure_is_reported() {
         Error::Status { .. }
     ));
 }
+
+/// 8.4, GH-9: a head carries a factory check of a run only where this App
+/// reported the check with the run id as its `external_id`.
+#[tokio::test]
+async fn a_head_carries_a_check_of_a_run_by_its_name_app_and_external_id() {
+    let (fake, app) = world();
+    let repository = Repository::parse(SCRATCH).unwrap();
+    let head = Sha(HEAD.to_owned());
+    // Another App's run of the same name counts for nothing.
+    fake.add_check_run(
+        SCRATCH,
+        HEAD,
+        run("factory/integrity", "completed", Some("success")),
+    );
+    let carries = async |check, run: &str| {
+        app.carries_check_of(&repository, &head, check, run)
+            .await
+            .unwrap()
+    };
+    assert!(!carries(FactoryCheck::Integrity, "run-1").await);
+
+    report(
+        &app,
+        FactoryCheck::Integrity,
+        "run-1",
+        "success",
+        &Text::new("Passed"),
+    )
+    .await
+    .unwrap();
+
+    assert!(carries(FactoryCheck::Integrity, "run-1").await);
+    assert!(!carries(FactoryCheck::Integrity, "run-2").await);
+    assert!(!carries(FactoryCheck::Verify, "run-1").await);
+    assert!(
+        !app.carries_check_of(
+            &repository,
+            &Sha("2222222222222222222222222222222222222222".to_owned()),
+            FactoryCheck::Integrity,
+            "run-1",
+        )
+        .await
+        .unwrap()
+    );
+}

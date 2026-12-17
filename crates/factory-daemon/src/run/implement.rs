@@ -47,6 +47,7 @@ use factory_core::issue::{self, Criterion, SectionName};
 use factory_core::usage::{SpendKind, UsageBatch};
 use factory_git::{Branch, Git as _, GitCli, Oid, Remote};
 use factory_github::app::{App, Repository};
+use factory_github::reads::work_branch;
 use factory_github::timer::Timer;
 use factory_net::proxy::{self, Allowlist, Denial, Failure, Proxy};
 use factory_proc::{Process, Signalled};
@@ -743,9 +744,30 @@ async fn repositories(context: &Context<'_>, row: &RunRow, dirs: &RunDir) -> Res
     if !workspace.exists() {
         let new = dirs.root.join("workspace.new");
         remove(&new);
-        git.create_workspace(&mirror, &default, &base, &new)
-            .await
-            .map_err(|error| format!("the workspace cannot be created at {}: {error}", base))?;
+        match &row.pushed_head {
+            // 8.4: a run that published, whose workspace is gone, as after
+            // `sf rebuild`, goes on from the head that the factory pushed,
+            // which the work branch holds (WS-10).
+            Some(head) => {
+                let head = Oid::parse(&head.0).map_err(|error| error.to_string())?;
+                let branch = Branch::new(&work_branch(row.issue.number))
+                    .map_err(|error| error.to_string())?;
+                git.fetch_into_host(&host_git, &mirror, std::slice::from_ref(&branch))
+                    .await
+                    .map_err(|error| {
+                        format!("the work branch cannot be fetched into `host.git`: {error}")
+                    })?;
+                git.create_workspace_at(&host_git, &head, &new)
+                    .await
+                    .map_err(|error| {
+                        format!("the workspace cannot be created at {head}: {error}")
+                    })?;
+            }
+            None => git
+                .create_workspace(&mirror, &default, &base, &new)
+                .await
+                .map_err(|error| format!("the workspace cannot be created at {}: {error}", base))?,
+        }
         rename(&new, &workspace)?;
     }
     Ok(())

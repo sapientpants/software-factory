@@ -72,6 +72,10 @@ pub(super) struct Git {
     /// The bare repository that the branches live in, where a test gave
     /// one.
     bare: Option<PathBuf>,
+    /// Every commit that the default branch was set to, the oldest first:
+    /// the history that `compare` reads, since the fake's commits hold no
+    /// parents.
+    history: Vec<String>,
 }
 
 impl Git {
@@ -180,6 +184,9 @@ impl Git {
 
     /// Makes `branch` a branch at `sha`, whatever was there.
     pub(super) fn set_branch(&mut self, branch: &str, sha: &str) {
+        if branch == self.default_branch() {
+            self.history.push(sha.to_owned());
+        }
         self.branches.insert(branch.to_owned(), sha.to_owned());
         if let Some(bare) = &self.bare {
             let file = bare.join("refs/heads").join(branch);
@@ -232,6 +239,38 @@ impl Git {
         }
         self.set_branch(branch, sha);
         Ok(())
+    }
+
+    /// `GET /repos/{o}/{r}/git/matching-refs/heads/{prefix}`: each branch
+    /// whose name starts with `prefix`, with its head, in the order of the
+    /// names, as P-1 saw GitHub list a branch of the prefix.
+    pub(super) fn matching(&self, base: &str, prefix: &str) -> Vec<Value> {
+        let mut heads: BTreeMap<String, String> = match &self.bare {
+            None => self.branches.clone(),
+            Some(bare) => bare_heads(bare),
+        };
+        heads.retain(|name, _| name.starts_with(prefix));
+        heads
+            .keys()
+            .filter_map(|name| self.reference(base, name))
+            .collect()
+    }
+
+    /// The `status` of `GET /repos/{o}/{r}/compare/{base}...{head}`, as
+    /// GitHub documents it, which was not observed. The fake's commits hold
+    /// no parents, and each was the head of the default branch once, so
+    /// their order there stands for their ancestry: `ahead` where the
+    /// branch was at `base` before it was at `head`, `behind` for the other
+    /// way, and `identical` for one commit. GitHub's `diverged` is never
+    /// answered. `None` where either was never the head of the default
+    /// branch, which GitHub answers with a `404` for a commit it lacks.
+    pub(super) fn compare(&self, base: &str, head: &str) -> Option<&'static str> {
+        let at = |sha: &str| self.history.iter().position(|seen| seen == sha);
+        Some(match at(base)?.cmp(&at(head)?) {
+            std::cmp::Ordering::Less => "ahead",
+            std::cmp::Ordering::Equal => "identical",
+            std::cmp::Ordering::Greater => "behind",
+        })
     }
 
     /// Whether `sha` is a commit.
@@ -331,6 +370,41 @@ impl Git {
             "encoding": "base64",
         }))
     }
+}
+
+/// Every branch of the bare repository `bare` with its head: the files
+/// below `refs/heads/`, and the lines of `packed-refs` that no file
+/// overrides.
+fn bare_heads(bare: &Path) -> BTreeMap<String, String> {
+    let mut heads = BTreeMap::new();
+    if let Ok(packed) = std::fs::read_to_string(bare.join("packed-refs")) {
+        for line in packed.lines() {
+            if let Some((sha, name)) = line.split_once(' ')
+                && let Some(name) = name.strip_prefix("refs/heads/")
+            {
+                heads.insert(name.to_owned(), sha.to_owned());
+            }
+        }
+    }
+    let root = bare.join("refs/heads");
+    let mut directories = vec![root.clone()];
+    while let Some(directory) = directories.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                directories.push(path);
+            } else if let (Ok(name), Ok(text)) =
+                (path.strip_prefix(&root), std::fs::read_to_string(&path))
+                && let Some(name) = name.to_str()
+            {
+                heads.insert(name.to_owned(), text.trim().to_owned());
+            }
+        }
+    }
+    heads
 }
 
 /// The head of `branch` in the bare repository `bare`: its file below

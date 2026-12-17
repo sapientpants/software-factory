@@ -13,10 +13,15 @@
 //!   with CI among its gates. Its text takes the way of `factory-github`, so
 //!   a value of the literal-token scan stops the run with nothing written
 //!   (SEC-13). The open pull request of the work branch is read first, and
-//!   a body that it holds already is not sent again (8.5).
+//!   a body that it holds already is not sent again (8.5). A run that
+//!   `sf rebuild` made has no stage execution in the store, whose results
+//!   the manifest is written from: its pull request keeps the body that it
+//!   holds, the manifest of `publish` (8.4).
 //! - **The mark of ready, as VAL-14 says.** Before the mark the host holds
 //!   the head to VAL-14 again: every criterion that is not `manual` passed
-//!   in the evaluation of 11.6, and the three factory checks of this App and
+//!   in the evaluation of 11.6, which for a run that `sf rebuild` made is the
+//!   one at the end of `implement` that brought it here (8.4), and the three
+//!   factory checks of this App and
 //!   the required CI checks are satisfied on it, as a read of its check runs
 //!   finds them. 7.3 has the stage unable to fail, since its preconditions
 //!   are checked before it; one that does not hold all the same ends `sf
@@ -74,6 +79,16 @@ fn manifest(context: &Context<'_>, row: &RunRow, head: &Sha) -> Result<Manifest,
     })
 }
 
+/// Whether `sf rebuild` made the run of `row`: the store records no stage
+/// execution of it, which every other run at `ready` has (8.4).
+fn rebuilt(context: &Context<'_>, row: &RunRow) -> Result<bool, String> {
+    Ok(context
+        .store
+        .activities(row.id)
+        .map_err(|error| error.to_string())?
+        .is_empty())
+}
+
 /// The body of the pull request written again: the manifest of the head.
 pub(super) async fn write_manifest(
     context: &Context<'_>,
@@ -81,6 +96,12 @@ pub(super) async fn write_manifest(
     scope: Scope,
 ) -> Result<Written, String> {
     let (head, number) = head(row)?;
+    // 8.4: what the manifest reads is gone with the store.
+    if rebuilt(context, row)? {
+        return Ok(Written::succeeded(
+            json!({ "pull_request": number, "head": head.0, "kept": "rebuilt" }),
+        ));
+    }
     let text = manifest(context, row, &head)?.text(row)?;
     // 8.5: the body is read first, and a body that the pull request holds
     // already is not sent again, as after a kill that followed the write.
@@ -137,7 +158,7 @@ pub(super) async fn mark_ready(
              stage `ready`"
         )
     };
-    if !manifest(context, row, &head)?.criteria_pass(row)? {
+    if !rebuilt(context, row)? && !manifest(context, row, &head)?.criteria_pass(row)? {
         return Err(refused(
             "a criterion that is not `manual` did not pass".to_owned(),
         ));

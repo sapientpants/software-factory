@@ -358,6 +358,21 @@ pub fn approval<'a>(
     }
 }
 
+/// The approval of a run that `sf rebuild` finds (8.4, step 4): the latest
+/// `labeled` event of `state:ready`, whatever `unlabeled` event follows it,
+/// since the claim removes the label (8.2, step 4), where SEC-1 authorises
+/// its actor. `None` where the issue has no such event, or its actor is no
+/// authorised one.
+#[must_use]
+pub fn rebuilt_approval<'a>(issue: &'a Issue, authority: &Authority) -> Option<Approval<'a>> {
+    let event = issue.label_events(READY).find(|event| event.adds())?;
+    let approver = event.actor.as_ref()?;
+    authority.authorises(Some(approver)).then_some(Approval {
+        approver,
+        at: &event.at,
+    })
+}
+
 /// Rule 6 of 5.3, for an approval at `approved`. An edit in its second
 /// counts as made since it.
 fn edited_since(issue: &Issue, approved: &Timestamp) -> Vec<Refusal> {

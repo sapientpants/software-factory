@@ -23,6 +23,8 @@
 //! | `PATCH /repos/{o}/{r}/issues/comments/{id}` | `issues: write` | `200` with the comment, its `body` the one that the request names, as GitHub documents it, which was not observed; `404 Not Found` for a comment that the repository's issues do not hold, and `422` for a request without a `body` |
 //! | `GET /repos/{o}/{r}` | | the repository, with its `id`, the one that its installation lists, and its `default_branch`, `main` unless a test named another, as in P-47 |
 //! | `GET /repos/{o}/{r}/git/ref/heads/{branch}` | | the ref, with the SHA of the commit at its head, as in P-47; `404 Not Found` for a branch that is not there, which was not observed. Of a repository that a test gave a bare repository ([`FakeGitHub::attach_git`]), the head is that repository's, where a push moves it |
+//! | `GET /repos/{o}/{r}/git/matching-refs/heads/{prefix}` | | every branch whose name starts with the prefix, each as the ref of the call above, in the order of the names, in pages, as P-1 saw GitHub list a branch of the prefix |
+//! | `GET /repos/{o}/{r}/compare/{base}...{head}` | | the comparison with its `status`: `identical` for one commit, `ahead` where the default branch was at `base` before it was at `head`, and `behind` the other way, since the fake's commits hold no parents and each was the head of the default branch once; never `diverged`; `404 Not Found` where either was never that head. GitHub documents the `status`, which was not observed |
 //! | `GET /repos/{o}/{r}/git/trees/{sha}` | | the tree, or that of a commit with the commit's SHA, each entry with its `mode` and `type`, and a blob with its `size`, which the read of `AGENTS.md` takes (AG-2b), as in P-47; `404 Not Found` for any other SHA, as in P-47. With `recursive`, every entry below it too, each by its path from the tree, as GitHub documents the parameter, which was not observed |
 //! | `GET /repos/{o}/{r}/git/blobs/{sha}` | | the blob in base64, with a line break after every 60 characters, as in P-47; `404 Not Found` for any other SHA, which was not observed |
 //! | `POST /repos/{o}/{r}/git/refs` | an installation token that holds `contents: write`, as for each write below | `201` with the ref; a `422` with the message that P-1 saw for each fault: `Object does not exist` before anything else, `Reference already exists`, and `Reference update failed` for a tree or a blob and for a name that collides with another branch's. Under a rule of type `creation`, or `required_status_checks` without `do_not_enforce_on_create`, `422 Reference update failed` whether the ref exists or not, as in P-45. A token without the permission gets `403 Resource not accessible by integration`, and a request without a credential `401 Requires authentication` (P-1) |
@@ -678,6 +680,20 @@ impl FakeGitHub {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Replaces the body of the comment `id` of `repository` with `body`,
+    /// as its author's edit would, where the fake holds such a comment.
+    pub fn rewrite_comment(&self, repository: &str, id: u64, body: &str) {
+        let mut state = lock(&self.state);
+        if let Some(comment) = state
+            .repository(repository)
+            .issues
+            .values_mut()
+            .find_map(|issue| issue.comment_mut(id))
+        {
+            body.clone_into(&mut comment.body);
+        }
     }
 
     /// Each change of a label of the issue `number`, the oldest first.
@@ -1361,6 +1377,17 @@ fn read(
         }
         ["git", "ref", "heads", branch @ ..] => {
             found(repository.git.reference(&base, &branch.join("/")))
+        }
+        ["git", "matching-refs", "heads", prefix @ ..] => (
+            StatusCode::OK,
+            repository.git.matching(&base, &prefix.join("/")).into(),
+        ),
+        ["compare", basehead] => {
+            let compared = basehead.split_once("...").and_then(|(from, to)| {
+                let status = repository.git.compare(from, to)?;
+                Some(json!({ "status": status, "base_commit": { "sha": from } }))
+            });
+            found(compared)
         }
         ["git", "trees", sha] => {
             // GitHub documents that any value of `recursive` asks for it.

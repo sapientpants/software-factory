@@ -1817,3 +1817,65 @@ fn a_reader_creates_no_store() {
     assert!(Reader::open(scratch.path()).is_err());
     assert!(!scratch.path().join(STORE_FILE).exists());
 }
+
+/// 8.4, GH-5b: a row that `sf rebuild` inserts keeps the spend that it was
+/// given, the marker's as a lower bound, and a later `spend` row adds to
+/// it; the daily sums of the `spend` rows leave it out. A store holds runs
+/// once a row is in it.
+#[test]
+fn a_rebuilt_row_keeps_its_spend_and_later_spend_adds_to_it() {
+    let scratch = Scratch::new("rebuilt-spend");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    assert!(!store.holds_runs().unwrap());
+    let rebuilt = RunRow {
+        spend: usage(0, 0, 3_410_000),
+        ..claimed(1)
+    };
+
+    // 8.4: the rows go in together, or none does.
+    let twice = |row: &RunRow| {
+        vec![
+            Transition::event(event(1, "rebuild")).with_run(RunWrite::Rebuild(row.clone())),
+            Transition::event(event(1, "rebuild")).with_run(RunWrite::Rebuild(row.clone())),
+        ]
+    };
+    assert!(store.commit_all(twice(&rebuilt)).is_err());
+    assert!(!store.holds_runs().unwrap());
+    store
+        .commit_all(vec![
+            Transition::event(event(1, "rebuild")).with_run(RunWrite::Rebuild(rebuilt)),
+        ])
+        .unwrap();
+
+    assert!(store.holds_runs().unwrap());
+    assert_eq!(
+        store.run(RunId(1)).unwrap().unwrap().spend.micro_usd,
+        3_410_000
+    );
+    let activity = session(1, 0);
+    let id = activity.id;
+    store
+        .commit(
+            Transition::event(event(1, "activity_started"))
+                .with_activity(ActivityWrite::Start(activity)),
+        )
+        .unwrap();
+    store
+        .commit(
+            Transition::event(event(1, "usage_batch")).with_spend(vec![SpendRecord {
+                activity: id,
+                at: Timestamp(4_000),
+                model: "claude-opus-5-5".to_owned(),
+                kind: SpendKind::Call,
+                usage: usage(10, 1, 90_000),
+            }]),
+        )
+        .unwrap();
+    assert_eq!(store.issue_spend(ISSUE).unwrap().micro_usd, 3_500_000);
+    assert_eq!(
+        store
+            .spend_by_repository(Timestamp(0), Timestamp(10_000))
+            .unwrap(),
+        [(ISSUE.repo, 90_000)]
+    );
+}

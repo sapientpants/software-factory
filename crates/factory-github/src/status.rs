@@ -26,6 +26,8 @@ pub struct Found {
     pub id: u64,
     /// The marker that starts its body, where it reads as one.
     pub marker: Option<Marker>,
+    /// When it was created, as REST gives it, which the claim did (8.2).
+    pub created_at: Option<String>,
 }
 
 /// A comment of the REST list.
@@ -34,6 +36,8 @@ struct Listed {
     id: u64,
     body: Option<String>,
     user: Option<Author>,
+    #[serde(default)]
+    created_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -137,6 +141,7 @@ impl App {
             .map(|comment| Found {
                 id: comment.id,
                 marker: comment.body.as_deref().and_then(Marker::read),
+                created_at: comment.created_at,
             })
             .next_back())
     }

@@ -324,3 +324,29 @@ async fn a_path_links_to_its_issue_and_a_url_with_more_after_its_reference_is_on
          href=\"https://github.com/sapientpants/sf-scratch/pull/47/files\">https://github.com/sapientpants/sf-scratch/pull/47/files</a></p>"
     );
 }
+
+/// A test rewrites a comment as its author's edit would (8.4), and leaves
+/// every other comment alone.
+#[tokio::test]
+async fn a_rewritten_comment_holds_its_new_body() {
+    let world = world();
+    let scratch = Repository::parse(SCRATCH).unwrap();
+    for body in ["One.", "Two."] {
+        world
+            .app
+            .comment(SCOPE, &scratch, world.issue, &Text::new(body))
+            .await
+            .unwrap();
+    }
+    let id = world.fake.comments(SCRATCH, world.issue)[0].id;
+
+    world.fake.rewrite_comment(SCRATCH, id, "Edited.");
+
+    let bodies: Vec<String> = world
+        .fake
+        .comments(SCRATCH, world.issue)
+        .into_iter()
+        .map(|comment| comment.body)
+        .collect();
+    assert_eq!(bodies, ["Edited.", "Two."]);
+}

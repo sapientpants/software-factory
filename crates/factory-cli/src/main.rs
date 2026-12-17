@@ -136,6 +136,18 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Makes the store again from GitHub after it was lost (8.4, step 4):
+    /// takes the store lock, reads the status-comment markers, the work
+    /// branches and the pull requests of each repository of the allowlist,
+    /// and writes a run for each marker at `ci`, `ready`, `human_review` or
+    /// `merge`. Names each run that it does not rebuild, with the stage of
+    /// its marker. Writes only into a store that holds no run, and exits
+    /// with a failure where the store holds one or cannot be read.
+    Rebuild {
+        /// The report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Sandbox instances outside any run (CLI-6).
     Sandbox {
         #[command(subcommand)]
@@ -263,6 +275,7 @@ fn main() -> ExitCode {
         Some(Command::Retry { run, json }) => {
             factory_daemon::status::ask_main(Ask::Retry, &run, json)
         }
+        Some(Command::Rebuild { json }) => factory_daemon::rebuild::main(json),
         Some(Command::Sandbox {
             command: SandboxCommand::Exec(exec),
         }) => {
@@ -393,6 +406,24 @@ mod tests {
             &["sf", "daemon", "o/r#1"][..],
             &["sf", "daemon", "--json"],
             &["sf", "daemon", "--", "true"],
+        ] {
+            assert!(parsed(refused).is_none(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn rebuild_takes_json_and_no_argument() {
+        assert!(matches!(
+            parsed(&["sf", "rebuild"]),
+            Some(Command::Rebuild { json: false })
+        ));
+        assert!(matches!(
+            parsed(&["sf", "rebuild", "--json"]),
+            Some(Command::Rebuild { json: true })
+        ));
+        for refused in [
+            &["sf", "rebuild", "o/r#1"][..],
+            &["sf", "rebuild", "--", "true"],
         ] {
             assert!(parsed(refused).is_none(), "{refused:?}");
         }

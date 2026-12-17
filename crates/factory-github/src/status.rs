@@ -17,6 +17,7 @@ use serde_json::json;
 
 use crate::app::{App, Repository};
 use crate::gateway::{Content, Error, Request, Scope};
+use crate::queue::Object;
 use crate::text::{Surface, Text};
 
 /// A status comment that the lookup of GH-5 found: its id and its marker.
@@ -101,7 +102,8 @@ impl App {
             auth,
             json!({ "body": body }),
             scope.class(Content::Creates),
-        );
+        )
+        .writes(Object::Comment);
         self.gateway()
             .send(&request)
             .await?

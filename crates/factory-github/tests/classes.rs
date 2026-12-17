@@ -18,6 +18,7 @@ use factory_github::checks::CheckReport;
 use factory_github::gateway::{Backoff, Class, Content, Gateway, Priority, Request, Scope};
 use factory_github::key::AppKey;
 use factory_github::permissions::TABLE;
+use factory_github::queue::Object;
 use factory_github::text::Text;
 use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_github::{Actor, Entry, FakeGitHub};
@@ -35,6 +36,7 @@ struct Seen {
     mutation: bool,
     class: Option<Class>,
     content: bool,
+    object: Option<Object>,
 }
 
 struct World {
@@ -66,6 +68,7 @@ impl World {
                     mutation: request.is_mutation(),
                     class: request.class(),
                     content: request.creates_content(),
+                    object: request.object(),
                 });
             })
         };
@@ -98,6 +101,12 @@ impl World {
     /// and every other mutation has `scope` and creates content where
     /// `content` says.
     fn written(&self, scope: Scope, content: Content) -> usize {
+        self.writes(scope, content, None)
+    }
+
+    /// As [`World::written`], where each mutation but the mint writes the
+    /// whole of `object`, or none (GH-13).
+    fn writes(&self, scope: Scope, content: Content, object: Option<Object>) -> usize {
         let mutations = self.mutations();
         let mut written = 0;
         for mutation in &mutations {
@@ -106,6 +115,7 @@ impl World {
                 .unwrap_or_else(|| panic!("a mutation of the adapter has no class: {mutation:?}"));
             if mutation.path.ends_with("/access_tokens") {
                 assert_eq!(class, MINT);
+                assert_eq!(mutation.object, None);
                 continue;
             }
             assert_eq!(class, scope.class(content), "{mutation:?}");
@@ -114,6 +124,7 @@ impl World {
                 content == Content::Creates,
                 "{mutation:?}"
             );
+            assert_eq!(mutation.object, object, "{mutation:?}");
             written += 1;
         }
         written
@@ -159,7 +170,9 @@ async fn no_call_of_the_adapter_is_without_its_class() {
         .unwrap();
     assert_eq!(w.written(transition, Content::None), 1);
 
-    // The comments: a create and an edit each create content (GH-16, P-10).
+    // The comments: a create and an edit each create content (GH-16, P-10),
+    // and the edit writes the comment whole, so that a newer edit
+    // supersedes it while it waits (GH-13).
     let id = w
         .app
         .create_status_comment(claim, &repository, issue, &Text::new("status"))
@@ -170,7 +183,10 @@ async fn no_call_of_the_adapter_is_without_its_class() {
         .update_status_comment(transition, &repository, issue, id, &Text::new("again"))
         .await
         .unwrap();
-    assert_eq!(w.written(transition, Content::Creates), 1);
+    assert_eq!(
+        w.writes(transition, Content::Creates, Some(Object::Comment)),
+        1
+    );
     w.app
         .comment(transition, &repository, issue, &Text::new("a comment"))
         .await
@@ -197,8 +213,9 @@ async fn no_call_of_the_adapter_is_without_its_class() {
         .unwrap();
     assert_eq!(w.written(transition, Content::Creates), 1);
 
-    // The check runs: a create, then an update of the same run.
-    for _ in 0..2 {
+    // The check runs: a create, then an update of the same run, which writes
+    // it whole (GH-13).
+    for object in [None, Some(Object::CheckRun)] {
         w.app
             .report_check(
                 check,
@@ -214,7 +231,7 @@ async fn no_call_of_the_adapter_is_without_its_class() {
             )
             .await
             .unwrap();
-        assert_eq!(w.written(check, Content::None), 1);
+        assert_eq!(w.writes(check, Content::None, object), 1);
     }
 
     // `ready`, a cancel and `done`.

@@ -22,6 +22,7 @@ tokio = { workspace = true, features = ["rt", "sync", "time"] }
 [dev-dependencies]
 base64.workspace = true
 factory-testkit = { path = "../factory-testkit" }
+proptest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wiremock.workspace = true
 

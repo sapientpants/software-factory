@@ -290,8 +290,8 @@ impl Scope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Content {
     /// It creates content: a pull request or a comment, or an edit of a
-    /// comment or of the body of a pull request, which counts as one until
-    /// probe P-10 is answered.
+    /// comment or of the body of a pull request, which counts as one: P-10
+    /// left open the limit of an hour that GH-16 keeps under.
     Creates,
     /// It creates none.
     None,

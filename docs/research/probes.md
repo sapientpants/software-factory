@@ -5696,3 +5696,315 @@ At 13:58:04 UTC, after A and B had expired at 13:54, the script minted token C a
 1. The row of P-53 in 23.2, with the mark of M2 and GH-14 and 18.2 as its design impact.
 2. GH-14: the bound, the cache and what GitHub answers to it, with what the cache therefore saves.
 3. 18.1: what a row of `etags` holds. 18.2: when one is removed.
+
+## P-10: comment edits and the content-creation limit
+
+Answered on 2026-12-17 for #345, from 19:47:37 to 19:50:36 UTC, on issue 167 of `sapientpants/sf-scratch`, which the script opened for it and closed at its end. GitHub's documentation was not read. Every request went out under `X-GitHub-Api-Version: 2026-03-10`, the version GH-17 pins.
+
+- **The scratch App** made every request. Its one installation token was minted in the development VM `sf-dev` from the key at `/etc/sf/app-key.pem` (GH-11a, DEV-4), restricted to the scratch repository and revoked at the end of the script (204). The script was Python 3.13 with its standard library and `openssl` 3.5.10, which alone read the key, run as `python3 -I limit.py` in the VM by the session. It is below, as it ran.
+- **The requests.** The script sent one request every 0.6 s from the start of one to the start of the next, or right after the last answer where that came later. Each took about 0.7 s, so the rate was set by the answers: about 87 a minute for the creations and 82 for the edits. Each request is one JSON line in `~/probe-p10/requests.jsonl` in the VM, with the time it was sent, the time it took, the status, the headers of the rate limit and, for a refusal, the body. No line holds a token or a JSON Web Token: the script asserts it of each. The log stayed in the VM.
+
+### Answer
+
+**An edit of a comment does not count toward the limit of a minute.** The limit of an hour was not reached, so GH-16 goes on counting an edit (below).
+
+| Phase | Requests | Sent from, to | Answers |
+|---|---|---|---|
+| The issue | 1, `POST …/issues` | 19:47:37 | 201 |
+| Creations, `POST …/issues/167/comments` | 80 | 19:47:38.6 to 19:48:33.2 | 79 of 201, then one 403 |
+| The wait | | 19:48:33.7 to 19:49:34.7 | 61 s |
+| Edits, `PATCH …/issues/comments/{id}`, of the 79 comments in turn | 80 | 19:49:34.7 to 19:50:33.0 | 80 of 200 |
+| One creation | 1 | 19:50:33.7 | 201 |
+| The close of the issue | 1 | 19:50:34.4 | 200 |
+
+- **The creations were refused at the 81st.** The issue and 79 comments, 80 creations, were sent within 55 s and accepted. The 81st, sent 56 s after the first, got:
+
+| Field | Value |
+|---|---|
+| Status | 403 |
+| `message` | `You have exceeded a secondary rate limit and have been temporarily blocked from content creation. Please retry your request again later. For more on scraping GitHub and how it may affect your rights, please review our Terms of Service (https://docs.github.com/en/site-policy/github-terms/github-terms-of-service)` |
+| `documentation_url` | `https://docs.github.com/rest/overview/rate-limits-for-the-rest-api#about-secondary-rate-limits` |
+| `status`, in the body | `"403"` |
+| `retry-after` | Absent |
+| `x-ratelimit-resource`, `-limit`, `-used`, `-remaining`, `-reset` | `core`, 5000, 80, 4920, 1797540457 (20:47:37 UTC, an hour after the first request) |
+| `x-accepted-github-permissions` | `issues=write; pull_requests=write` |
+| `date` | `Thu, 17 Dec 2026 19:48:33 GMT` |
+
+  The answer names no wait, and the primary limit had 4920 requests left, so the script waited a minute and a second, as GH-14 has it wait for a secondary limit that names none.
+- **The edits were all accepted.** 80 edits, as many requests as the creations, were sent within 58 s at about the same rate, and each got a 200. The creation that followed, 59 s after the first edit, was accepted too. Had the edits counted toward the limit that refused the creations, that creation would have been the 81st in a minute, as the refused one was.
+- **When the App could write again.** Its first edit was accepted 61 s after the refusal, at the end of the wait, and its next creation, at 19:50:33.7, 120 s after it. Whether a creation would have been accepted sooner was not tried: the script sent nothing during the wait (GH-14), and none between the edits.
+- **GitHub shows the count only by refusing.** No header of any answer, accepted or refused, says how many creations the App had left. The headers of the rate limit are the primary limit's.
+
+### Found on the way
+
+- **The window is not the minute of the clock.** The 80 accepted creations fell 32 in the minute of 19:47 and 48 in that of 19:48, by the `Date` of their answers, and the 81st was refused all the same. The window is a minute from some request before it, and the edits and the creation after them fell within one minute however it is placed. **(inference)** from the times; how GitHub draws the window was not looked into.
+- **A refusal costs no point of the primary limit.** `x-ratelimit-used` was 80 on the last accepted creation and on the refusal, and rose by one for each request after it, to 162 at the close.
+- **What a write of a comment accepts.** The App's issue answered with `x-accepted-github-permissions: issues=write`, and every request on a comment with `issues=write; pull_requests=write`.
+
+### Not observed
+
+- **The limit of an hour.** The App created 81 items and edited 80 in three minutes, far from the 500 an hour that GH-16 names after GitHub's documentation. Whether edits count toward that limit was not tried, and it is the one that GH-16's budget keeps under.
+- **The edit of a pull request's body.** None was sent.
+- **Other rates.** Creations and edits ran at the one rate that the answers set, about 85 a minute. Edits sent faster, or for longer than a minute, were not tried.
+- **The factory's App.** The two Apps hold the same permissions (5.7).
+
+### What changed in the spec
+
+1. The row of P-10 in 23.2 states the answer for a comment and the limit of a minute, and says what stays open.
+2. GH-16 says what P-10 showed and what it left open. The budget it keeps is one of an hour, which P-10 did not reach, so an edit still counts as one, and the adapter's classes do not change.
+
+### The script
+
+```python
+# The probe of #345 (P-10): whether an edit of a comment counts toward
+# GitHub's secondary limit on requests that create content. Run in the
+# development VM as the scratch App (GH-11a, DEV-4), on the scratch repository
+# alone (BOOT-2). Throwaway code.
+#
+# 1. The App opens one issue.
+# 2. Creations: it comments on that issue, one request every PERIOD seconds,
+#    until GitHub answers with a secondary rate limit, or CAP requests.
+# 3. It waits for the whole of the wait that the answer names (GH-14).
+# 4. Edits: it edits the comments of step 2, at the same rate, as many
+#    requests as step 2 sent. A refusal is waited for whole, and the phase ends.
+# 5. It sends one creation, waiting for every refusal, to see when the App can
+#    write again; then closes the issue and revokes every token.
+#
+# Every request is one JSON line in ~/probe-p10/requests.jsonl. No line holds
+# a token or a JSON Web Token: the script asserts it of each.
+#
+#   python3 -I limit.py
+import base64, json, os, subprocess, sys, time, urllib.request, urllib.error
+
+OWNER, REPO = "sapientpants", "sf-scratch"
+R = f"{OWNER}/{REPO}"
+API = "https://api.github.com"
+APP_ID = 5926866
+INSTALLATION_ID = 185898834
+KEY = "/etc/sf/app-key.pem"
+V = "2026-03-10"  # GH-17
+OUT = os.path.expanduser("~/probe-p10")
+PERIOD = 0.6   # seconds from the start of one request to the start of the next
+CAP = 600      # creations at most, above the documented 500 an hour
+KEEP = ("date", "retry-after", "x-github-request-id",
+        "x-ratelimit-resource", "x-ratelimit-limit", "x-ratelimit-used",
+        "x-ratelimit-remaining", "x-ratelimit-reset",
+        "x-accepted-github-permissions")
+SECRETS = []
+TOKENS = []    # [(name, token, expires_epoch)]
+LOG = None
+SEQ = [0]
+
+
+def now_iso(t=None):
+    t = time.time() if t is None else t
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(t)) + f".{int((t % 1) * 1000):03d}Z"
+
+
+def b64url(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def app_jwt():
+    now = int(time.time())
+    h = b64url(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
+    p = b64url(json.dumps({"iat": now - 60, "exp": now + 300, "iss": str(APP_ID)}).encode())
+    sig = subprocess.run(["openssl", "dgst", "-sha256", "-sign", KEY, "-binary"],
+                         input=f"{h}.{p}".encode(), capture_output=True, check=True).stdout
+    jwt = f"{h}.{p}.{b64url(sig)}"
+    SECRETS.append(jwt)
+    return jwt
+
+
+def raw(method, url, auth, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Authorization", auth)
+    req.add_header("Accept", "application/vnd.github+json")
+    req.add_header("X-GitHub-Api-Version", V)
+    req.add_header("User-Agent", "sf-probe")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+
+
+def record(entry):
+    SEQ[0] += 1
+    s = json.dumps({"seq": SEQ[0], **entry})
+    for secret in SECRETS:
+        assert secret not in s
+    LOG.write(s + "\n")
+    LOG.flush()
+
+
+def mint():
+    name = chr(ord("A") + len(TOKENS))
+    st, hd, b = raw("POST", f"{API}/app/installations/{INSTALLATION_ID}/access_tokens",
+                    f"Bearer {app_jwt()}", {"repositories": [REPO]})
+    j = json.loads(b)
+    if st != 201:
+        record({"mint": name, "status": st, "body": j})
+        sys.exit(f"mint {name}: {st} {j}")
+    token = j.pop("token")
+    SECRETS.append(token)
+    TOKENS.append((name, token, time.time() + 55 * 60))
+    record({"mint": name, "at": now_iso(), "status": st, "expires_at": j.get("expires_at"),
+            "repositories": [x["full_name"] for x in j.get("repositories", [])]})
+    print(f"token {name}: {st}, expires {j.get('expires_at')}", flush=True)
+
+
+def token():
+    # A token is used for 55 minutes at most, so that none expires mid-phase.
+    if not TOKENS or time.time() > TOKENS[-1][2]:
+        mint()
+    return TOKENS[-1][1]
+
+
+def send(phase, method, path, body):
+    t0 = time.time()
+    st, hd, b = raw(method, f"{API}/{path}", f"token {token()}", body)
+    t1 = time.time()
+    try:
+        j = json.loads(b) if b else None
+    except ValueError:
+        j = None
+    entry = {"phase": phase, "method": method, "path": path, "sent": now_iso(t0),
+             "seconds": round(t1 - t0, 3), "status": st,
+             "headers": {k: hd[k] for k in KEEP if k in hd}}
+    if isinstance(j, dict):
+        if "id" in j:
+            entry["id"] = j["id"]
+        if "number" in j:
+            entry["number"] = j["number"]
+        if st >= 300:
+            entry["body"] = j
+    record(entry)
+    msg = j.get("message", "") if isinstance(j, dict) else ""
+    print(f"{phase} {SEQ[0]} {st} {method} {path} {entry['seconds']}s "
+          f"used={hd.get('x-ratelimit-used')} retry-after={hd.get('retry-after')} {msg[:120]}",
+          flush=True)
+    return st, hd, j
+
+
+def is_secondary(st, j):
+    msg = (j or {}).get("message", "") if isinstance(j, dict) else ""
+    return st in (403, 429) and "secondary rate limit" in msg.lower()
+
+
+def wait_for(hd, attempt):
+    # GH-14: a wait that the headers name is waited for whole; a secondary
+    # limit that names none is waited for a minute at least.
+    if "retry-after" in hd:
+        w = float(hd["retry-after"])
+        why = "retry-after"
+    elif hd.get("x-ratelimit-remaining") == "0" and "x-ratelimit-reset" in hd:
+        w = max(0.0, float(hd["x-ratelimit-reset"]) - time.time())
+        why = "x-ratelimit-reset"
+    else:
+        w = 60.0 * (2 ** attempt)
+        why = "none named"
+    w += 1.0
+    record({"wait": round(w, 3), "why": why, "from": now_iso(), "until": now_iso(time.time() + w)})
+    print(f"waiting {w:.0f}s ({why})", flush=True)
+    time.sleep(w)
+
+
+def paced(phase, requests):
+    """Send each (method, path, body) PERIOD seconds apart; stop at the first
+    refusal. Returns (sent, accepted, refusal-or-None, first, last)."""
+    sent = accepted = 0
+    first = last = None
+    nxt = time.time()
+    for method, path, body in requests:
+        d = nxt - time.time()
+        if d > 0:
+            time.sleep(d)
+        nxt = max(nxt + PERIOD, time.time())
+        t = time.time()
+        first = first or t
+        st, hd, j = send(phase, method, path, body)
+        last = time.time()
+        sent += 1
+        if 200 <= st < 300:
+            accepted += 1
+            yield ("ok", j)
+            continue
+        yield ("refused" if is_secondary(st, j) else "error", (st, hd, j))
+        break
+    record({"phase_end": phase, "sent": sent, "accepted": accepted,
+            "first": now_iso(first) if first else None, "last": now_iso(last) if last else None,
+            "span_seconds": round(last - first, 3) if first else None})
+
+
+def write_again(phase, method, path, body):
+    attempt = 0
+    while True:
+        st, hd, j = send(phase, method, path, body)
+        if 200 <= st < 300:
+            record({"wrote_again": phase, "at": now_iso()})
+            return
+        if not is_secondary(st, j) or attempt >= 4:
+            sys.exit(f"{phase}: {st} {j}")
+        wait_for(hd, attempt)
+        attempt += 1
+
+
+def main():
+    global LOG
+    os.makedirs(OUT, exist_ok=True)
+    LOG = open(os.path.join(OUT, "requests.jsonl"), "a")
+    record({"start": now_iso(), "period": PERIOD, "cap": CAP})
+    try:
+        st, hd, j = send("issue", "POST", f"repos/{R}/issues",
+                         {"title": "P-10: comment edits and the content-creation limit (#345)",
+                          "body": "Probe P-10 of `sapientpants/software-factory`, issue 345. "
+                                  "The scratch App comments here until GitHub limits it, "
+                                  "then edits those comments."})
+        if st != 201:
+            sys.exit(f"issue: {st} {j}")
+        n = j["number"]
+
+        # Creations alone.
+        created = []
+        refusal = None
+        reqs = (("POST", f"repos/{R}/issues/{n}/comments", {"body": f"P-10 creation {i}"})
+                for i in range(1, CAP + 1))
+        for kind, x in paced("create", reqs):
+            if kind == "ok":
+                created.append(x["id"])
+            elif kind == "refused":
+                refusal = x
+            else:
+                sys.exit(f"create: unexpected {x[0]} {x[2]}")
+        sent_c = len(created) + (1 if refusal else 0)
+        if refusal:
+            wait_for(refusal[1], 0)
+
+        # Edits alone, at the same rate and as many.
+        reqs = (("PATCH", f"repos/{R}/issues/comments/{created[k % len(created)]}",
+                 {"body": f"P-10 edit {k + 1}"}) for k in range(sent_c))
+        for kind, x in paced("edit", reqs):
+            if kind == "refused":
+                wait_for(x[1], 0)
+            elif kind == "error":
+                sys.exit(f"edit: unexpected {x[0]} {x[2]}")
+
+        # When can the App create again?
+        write_again("create-again", "POST", f"repos/{R}/issues/{n}/comments",
+                    {"body": "P-10: the last creation"})
+        send("close", "PATCH", f"repos/{R}/issues/{n}", {"state": "closed"})
+    finally:
+        for name, t, _ in TOKENS:
+            st, _, _ = raw("DELETE", f"{API}/installation/token", f"token {t}")
+            record({"revoke": name, "status": st})
+            print(f"token {name} revoked: {st}", flush=True)
+        record({"end": now_iso()})
+
+
+if __name__ == "__main__":
+    main()
+```

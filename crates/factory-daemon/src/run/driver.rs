@@ -32,9 +32,10 @@ use factory_agent::session::Token;
 use factory_core::config::{self, OperatorConfig};
 use factory_core::ecosystem::HostTriple;
 use factory_core::engine::{self, Clock, Effect, Event, RepoId, Rest, RunId, Stage, State};
+use factory_core::labels::TRIAGE;
 use factory_core::policy;
 use factory_github::app::{App, Repository};
-use factory_github::gateway::Error;
+use factory_github::gateway::{Error, Priority, Scope};
 use factory_github::pulls::Review;
 use factory_github::timer::Timer;
 use factory_store::{RunRow, SqliteStore};
@@ -348,6 +349,34 @@ impl<'a> Driver<'a> {
             boundary(self.parts.store, run, from);
         }
         Ok(settled)
+    }
+
+    /// Applies `state:triage` to the issue of the run `run`, where it does
+    /// not carry it already, after a read of its labels (8.5): the label of
+    /// `sf cancel`, which the read of ORCH-9 then answers as a human's
+    /// (CLI-4). Whether the label was added.
+    ///
+    /// # Errors
+    ///
+    /// A run whose repository no `[[repository]]` names, or a read or a write
+    /// of GitHub that failed.
+    pub(crate) async fn triage(&self, run: RunId) -> Result<bool, String> {
+        let (row, _) = stored_run(self.parts.store, run)?;
+        let (repository, _) = self.repository_of(&row).await?;
+        let app = self.parts.app;
+        let number = row.issue.number;
+        let carried = app
+            .issue_labels(&repository, number)
+            .await
+            .map_err(|error| format!("the labels of issue #{number} cannot be read: {error}"))?;
+        if carried.iter().any(|label| label == TRIAGE) {
+            return Ok(false);
+        }
+        let scope = Scope::of(run, Priority::Transition);
+        app.add_labels(scope, &repository, number, &[TRIAGE])
+            .await
+            .map_err(|error| format!("`{TRIAGE}` cannot be applied to issue #{number}: {error}"))?;
+        Ok(true)
     }
 
     /// What a stage execution of a run of `repository`, whose entry of

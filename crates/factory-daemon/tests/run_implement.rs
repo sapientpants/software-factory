@@ -47,6 +47,7 @@ use factory_core::engine::{
 use factory_core::labels::{HOLD, IN_PROGRESS, IN_REVIEW, LABELS};
 use factory_core::literal_scan::Scan;
 use factory_core::status::Marker;
+use factory_daemon::asks::Ask;
 use factory_daemon::run::driver::{Driver, Going, Parts};
 use factory_daemon::run::implement::{Agent, RunDir, Sessions};
 use factory_daemon::run::{self, Halt, Inputs, Made, Outcome, Report, SessionReport, Target};
@@ -7272,6 +7273,275 @@ async fn three_ticks(world: &World) {
     }
 }
 
+/// What `sf cancel` or `sf retry` of [`RUN`] answers from the daemon of
+/// `world` (CLI-4).
+async fn asked(world: &World, ask: Ask) -> Value {
+    let json = status::ask(&world.data_dir(), ask, &run::run_id_text(RUN), true)
+        .await
+        .unwrap();
+    serde_json::from_str(&json).unwrap()
+}
+
+/// The kinds of the journal of [`RUN`] that `kinds` names, in its order.
+fn journalled(world: &World, kinds: &[&str]) -> Vec<(String, Value)> {
+    events(world)
+        .into_iter()
+        .filter(|(kind, _)| kinds.contains(&kind.as_str()))
+        .collect()
+}
+
+/// The row "End to end" of 19.4 from the daemon, CLI-4, 7.7, 13.8:
+/// `sf cancel` while the session of `implement` runs. The session is
+/// interrupted through the stop sequence, and the run is cancelled as one
+/// whose issue a human labelled `state:triage`: the issue stays open and
+/// carries `state:triage` alone, the run's state label taken, the status
+/// comment shows `cancelled`, and the work branch stays (18.2). The first
+/// read after the label fails: the run starts no stage meanwhile, and the
+/// next tick's read cancels it. The journal holds the request and the
+/// cancel.
+fn sf_cancel_during_a_stage_leaves_github_as_state_triage_does() {
+    within(async {
+        let world = World::new("daemon-cancel", &[APPEND_LINE]);
+        let config = repositories(&world, &[], "global = 4\n");
+        world.script(&[
+            echo(),
+            "!pause 60000".to_owned(),
+            result(&implemented("success", &[])),
+        ]);
+        let number = world.approved_with("Cancelled", BODY);
+        let cancelled = format!(
+            "{SCRATCH}#{number} is cancelled at the stage `implement`: the issue carries \
+             `state:triage`"
+        );
+
+        let (ended, lines, answer) = world
+            .daemon_beside(
+                &config,
+                (world.timer.clone(), &FixedClock, RUN),
+                |lines| lines.iter().any(|line| line.contains(&cancelled)),
+                async |_| {
+                    until_live(&world).await;
+                    // The read of ORCH-9 is the first query after the cut.
+                    world.fake.refuse_once(
+                        "POST",
+                        "/graphql",
+                        &Refusal::new(403, &[], "Forbidden"),
+                    );
+                    asked(&world, Ask::Cancel).await
+                },
+            )
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        assert_eq!(answer["cancel"], "requested", "{answer}");
+        assert_eq!(answer["run"]["stage"], "implement");
+        let failed = position(
+            &lines,
+            "keeps the stage `implement`, and nothing is written",
+        );
+        assert!(failed < position(&lines, &cancelled), "{lines:#?}");
+        assert_eq!(
+            holding(
+                &lines,
+                "`sf cancel` interrupted it at the stage `implement`"
+            )
+            .len(),
+            1,
+            "{lines:#?}"
+        );
+        assert_eq!(
+            executions_now(&world),
+            [(
+                "implement".to_owned(),
+                "ended".to_owned(),
+                Some("interrupted".to_owned())
+            )]
+        );
+        let row = run_row(&world);
+        assert_eq!(row.status, factory_core::engine::RunStatus::Cancelled);
+        assert_eq!(row.stage, Stage::Implement);
+        // 7.7: as the row of `state:triage` leaves it.
+        assert_eq!(world.fake.issue_open(SCRATCH, number), Some(true));
+        assert_eq!(world.fake.issue_labels(SCRATCH, number), ["state:triage"]);
+        assert_eq!(status_comment(&world, number).1.stage, "cancelled");
+        assert!(world.fake.pull_requests(SCRATCH).is_empty());
+        assert!(world.fake.branch(SCRATCH, &work_branch(number)).is_some());
+        // 13.8: the request and the cancel, with the run.
+        let journal = journalled(&world, &["cancel_requested", "cancel"]);
+        let kinds: Vec<&str> = journal.iter().map(|(kind, _)| kind.as_str()).collect();
+        assert_eq!(kinds, ["cancel_requested", "cancel"]);
+        assert_eq!(journal[0].1["command"], "sf cancel");
+        assert_eq!(journal[0].1["stage"], "implement");
+        assert_eq!(journal[0].1["label_added"], true);
+        assert_eq!(journal[1].1["cause"], "triage_applied");
+    });
+}
+
+/// The row "End to end" of 19.4 from the daemon, CLI-4, 7.7: `sf cancel`
+/// of a run that waits in `human_review`, whose drive is over. The pull
+/// request is closed without a merge, the issue stays open with
+/// `state:triage` in the place of `state:in-review`, the status comment
+/// shows `cancelled`, and the branch stays (18.2).
+fn sf_cancel_in_human_review_closes_the_pull_request_and_keeps_the_issue_open() {
+    within(async {
+        let world = World::new("daemon-cancel-review", &[APPEND_LINE]);
+        let config = repositories(&world, &[], "global = 4\n");
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let number = world.approved_with("Reviewed, then cancelled", BODY);
+        let cancelled = format!(
+            "{SCRATCH}#{number} is cancelled at the stage `human_review`: the issue carries \
+             `state:triage`"
+        );
+
+        let (ended, lines, labels) = world
+            .daemon_beside(
+                &config,
+                (world.timer.clone(), &FixedClock, RUN),
+                |lines| lines.iter().any(|line| line.contains(&cancelled)),
+                async |lines| {
+                    until(&world, lines, |lines| rested_in(lines, SCRATCH, number)).await;
+                    let labels = world.fake.issue_labels(SCRATCH, number);
+                    let answer = asked(&world, Ask::Cancel).await;
+                    assert_eq!(answer["run"]["stage"], "human_review", "{answer}");
+                    labels
+                },
+            )
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        assert_eq!(labels, ["state:in-review"], "{lines:#?}");
+        let row = run_row(&world);
+        assert_eq!(row.status, factory_core::engine::RunStatus::Cancelled);
+        let pulls = world.fake.pull_requests(SCRATCH);
+        assert_eq!(pulls.len(), 1);
+        assert_eq!(
+            pulls[0].state,
+            factory_testkit::fake_github::PullState::Closed
+        );
+        assert_eq!(Some(pulls[0].number), row.pull_request);
+        assert_eq!(world.fake.issue_open(SCRATCH, number), Some(true));
+        assert_eq!(world.fake.issue_labels(SCRATCH, number), ["state:triage"]);
+        assert_eq!(status_comment(&world, number).1.stage, "cancelled");
+        assert!(world.fake.branch(SCRATCH, &work_branch(number)).is_some());
+        let journal = journalled(&world, &["cancel_requested", "cancel"]);
+        assert_eq!(journal.len(), 2, "{journal:?}");
+        assert_eq!(journal[0].1["stage"], "human_review");
+    });
+}
+
+/// The row "End to end" of 19.4 from the daemon, CLI-4, 8.6, 13.8: a run
+/// that ORCH-10 returned to `implement` stays there, holding its slot, until
+/// `sf retry`. Its counts of restarts and of abandoned stage executions,
+/// which the store holds at 1 and 2, are then cleared, as the journal says,
+/// and no other counter moves: its verify round and its `size_strikes`
+/// stay. The stage runs
+/// once more as a new stage execution, with a fresh session, and the run
+/// goes on to `human_review`. The journal holds the retry with what it
+/// cleared.
+fn sf_retry_starts_the_stage_again_with_its_stall_and_poison_counters_cleared() {
+    within(async {
+        let world = World::new("daemon-retry", &[APPEND_LINE]);
+        let config = repositories(&world, &[], "global = 4\n");
+        world.script(&[echo(), result(&implemented("failed", &[]))]);
+        let number = world.approved_with("Retried", BODY);
+        let parked = format!(
+            "{SCRATCH}#{number} stays at the stage `implement`, where ORCH-10 or ORCH-11 left it"
+        );
+
+        let (ended, lines, ()) = world
+            .daemon_beside(
+                &config,
+                (world.timer.clone(), &FixedClock, RUN),
+                |lines| lines.iter().any(|line| line.contains(&parked)),
+                async |_| {},
+            )
+            .await;
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown, "{lines:#?}");
+        // The counters that a restart and Poison count (8.6), and two that
+        // the retry leaves.
+        {
+            let store = world.store();
+            let mut row = store.run(RUN).unwrap().unwrap();
+            assert_eq!(row.engine.rest, Some(factory_core::engine::Rest::Returned));
+            row.engine.restarts = 1;
+            row.engine.abandoned = 2;
+            row.rounds.verify = 2;
+            row.size_strikes = 1;
+            store
+                .commit(
+                    factory_store::Transition::event(factory_store::NewEvent {
+                        run: RUN,
+                        at: Timestamp(1),
+                        kind: "test".to_owned(),
+                        detail: "{}".to_owned(),
+                    })
+                    .with_run(factory_store::RunWrite::Update(row)),
+                )
+                .unwrap();
+        }
+
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let (ended, lines, answer) = world
+            .daemon_beside(
+                &config,
+                (world.timer.clone(), &FixedClock, RunId(RUN.0 + 10)),
+                |lines| rested_in(lines, SCRATCH, number),
+                async |lines| {
+                    until(&world, lines, |lines| {
+                        lines.iter().any(|line| line.contains(&parked))
+                    })
+                    .await;
+                    three_ticks(&world).await;
+                    // Parked: no stage started.
+                    assert_eq!(
+                        executions_now(&world)
+                            .iter()
+                            .filter(|(kind, _, _)| kind == "implement")
+                            .count(),
+                        1
+                    );
+                    asked(&world, Ask::Retry).await
+                },
+            )
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        assert_eq!(answer["retry"], "requested", "{answer}");
+        let retried = position(&lines, "`sf retry` starts the stage `implement` again");
+        assert!(
+            retried < rests_at(&lines, SCRATCH, number).unwrap(),
+            "{lines:#?}"
+        );
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::HumanReview);
+        // Each advance of the foreground engine counts no restart and no
+        // abandoned execution (ORCH-8), so the journal holds what the retry
+        // cleared; the unit tests of the module `asked` hold the row.
+        assert_eq!(row.rounds.verify, 2);
+        assert_eq!(row.size_strikes, 1);
+        let sessions: Vec<_> = world
+            .store()
+            .activities(RUN)
+            .unwrap()
+            .into_iter()
+            .filter(|activity| activity.kind == Stage::Implement)
+            .collect();
+        assert_eq!(sessions.len(), 2, "{sessions:?}");
+        let retry = event(&world, "retry");
+        assert_eq!(
+            retry,
+            json!({
+                "command": "sf retry",
+                "stage": "implement",
+                "rest": "returned",
+                "restarts": 1,
+                "abandoned": 2,
+                "deadline": null,
+            })
+        );
+    });
+}
+
 /// The row "End to end" of 19.4 from the daemon, 13.7, CLI-2, AG-12: the
 /// kill switch `sf pause`. Sent while the session of `implement` runs, it
 /// interrupts it through the stop sequence, the run keeps its stage with
@@ -11693,6 +11963,18 @@ const TESTS: &[(&str, fn())] = &[
     (
         "sf_drain_ends_the_ci_wait_and_sf_resume_waits_on_to_its_deadline",
         sf_drain_ends_the_ci_wait_and_sf_resume_waits_on_to_its_deadline,
+    ),
+    (
+        "sf_cancel_during_a_stage_leaves_github_as_state_triage_does",
+        sf_cancel_during_a_stage_leaves_github_as_state_triage_does,
+    ),
+    (
+        "sf_cancel_in_human_review_closes_the_pull_request_and_keeps_the_issue_open",
+        sf_cancel_in_human_review_closes_the_pull_request_and_keeps_the_issue_open,
+    ),
+    (
+        "sf_retry_starts_the_stage_again_with_its_stall_and_poison_counters_cleared",
+        sf_retry_starts_the_stage_again_with_its_stall_and_poison_counters_cleared,
     ),
     (
         "a_shutdown_stops_the_live_session_of_every_run",

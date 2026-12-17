@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
+use factory_daemon::asks::Ask;
 use factory_daemon::sandbox_exec::{self, Form, Request};
 use factory_daemon::status::Turn;
 
@@ -75,8 +76,8 @@ enum Command {
     /// the issues that carry `state:ready` and drives each run under the
     /// limits of 8.3, unless `sf pause` or `sf drain` stopped its dispatch
     /// (13.7). It serves the control API on the socket `sf.sock` of the data
-    /// directory, which `sf status`, `sf pause`, `sf drain` and `sf resume`
-    /// ask (CLI-2). Its log goes to stderr. It exits with 0 after a shutdown and with a
+    /// directory, which `sf status`, `sf pause`, `sf drain`, `sf resume`,
+    /// `sf cancel` and `sf retry` ask (CLI-2, CLI-4). Its log goes to stderr. It exits with 0 after a shutdown and with a
     /// failure where it cannot start.
     Daemon,
     /// Asks the daemon on the socket of the data directory what the factory
@@ -110,6 +111,27 @@ enum Command {
     /// Lets the daemon dispatch again after `sf pause` or `sf drain` (13.7):
     /// each run goes on from its stage.
     Resume {
+        /// The answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Hands the daemon the cancel of a run (CLI-4), as a human applying
+    /// `state:triage`: the daemon interrupts the stage execution under way,
+    /// applies the label, closes the pull request and takes the state label
+    /// that the run set, and the issue stays open.
+    Cancel {
+        /// The run, as `sf status` names it.
+        run: String,
+        /// The answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Hands the daemon the retry of a run (CLI-4): its recorded stage
+    /// starts again as a new stage execution, with its stall and poison
+    /// counters cleared.
+    Retry {
+        /// The run, as `sf status` names it.
+        run: String,
         /// The answer as JSON.
         #[arg(long)]
         json: bool,
@@ -235,6 +257,12 @@ fn main() -> ExitCode {
         Some(Command::Pause { json }) => factory_daemon::status::turn_main(Turn::Pause, json),
         Some(Command::Drain { json }) => factory_daemon::status::turn_main(Turn::Drain, json),
         Some(Command::Resume { json }) => factory_daemon::status::turn_main(Turn::Resume, json),
+        Some(Command::Cancel { run, json }) => {
+            factory_daemon::status::ask_main(Ask::Cancel, &run, json)
+        }
+        Some(Command::Retry { run, json }) => {
+            factory_daemon::status::ask_main(Ask::Retry, &run, json)
+        }
         Some(Command::Sandbox {
             command: SandboxCommand::Exec(exec),
         }) => {
@@ -410,6 +438,29 @@ mod tests {
                 assert_eq!(found, Some((turn, json)), "{words:?}");
             }
             for refused in [&["sf", word, "o/r#1"][..], &["sf", word, "--", "true"]] {
+                assert!(parsed(refused).is_none(), "{refused:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn cancel_and_retry_take_one_run_and_json() {
+        const RUN: &str = "0193d1c2-0000-7000-8000-000000000001";
+        for (word, ask) in [("cancel", Ask::Cancel), ("retry", Ask::Retry)] {
+            for json in [false, true] {
+                let words: &[&str] = if json {
+                    &["sf", word, RUN, "--json"]
+                } else {
+                    &["sf", word, RUN]
+                };
+                let found = match parsed(words) {
+                    Some(Command::Cancel { run, json }) => Some((Ask::Cancel, run, json)),
+                    Some(Command::Retry { run, json }) => Some((Ask::Retry, run, json)),
+                    _ => None,
+                };
+                assert_eq!(found, Some((ask, RUN.to_owned(), json)), "{words:?}");
+            }
+            for refused in [&["sf", word][..], &["sf", word, RUN, RUN]] {
                 assert!(parsed(refused).is_none(), "{refused:?}");
             }
         }

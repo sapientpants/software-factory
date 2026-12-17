@@ -80,8 +80,8 @@
 //!   it at the default-branch head where no claim has yet. Each run that
 //!   holds a slot is driven where no drive of it is in flight. A run that
 //!   ORCH-10 returned to `implement` or that ORCH-11 stopped keeps its slot
-//!   and is not driven: it stays there, and is logged once, until a person
-//!   takes it on with `sf run`. While the limits leave room, the issues of
+//!   and is not driven: it stays there, and is logged once, until `sf retry`
+//!   takes it on, or `sf cancel` ends it. While the limits leave room, the issues of
 //!   the intake that the dispatch may claim, open and carrying
 //!   `state:ready`, are sorted as 5.3 orders dispatch and claimed as 8.2
 //!   says, in that order, each run that a claim makes holding a slot; an
@@ -173,6 +173,15 @@
 //!   has ended, and a wait at `ci` ends at once. Each change is recorded in
 //!   the store, and a daemon that starts finds the stop there. After
 //!   `sf resume` each run goes on from its stage.
+//! - **`sf cancel` and `sf retry`** (CLI-4). The control API hands their
+//!   requests to the daemon, and cuts the drive of the run where one is
+//!   under way. Each tick first makes them, as its module `asked` says: a
+//!   cancel applies `state:triage`, which the reconcile then answers as a
+//!   human's label, and a retry clears the rest and the stall and poison
+//!   counters of the run, which the reconcile reads before the dispatch
+//!   drives it again. The landing of a drive that a request cut ends the
+//!   wait between two ticks; one that lands during a tick has its request
+//!   made by the next.
 //! - **The shutdown** (19.3). SIGINT and SIGTERM cancel
 //!   [`Inputs::shutdown`]. No activity is live during the reconcile or the
 //!   claim, so either is dropped as a kill would end it, and the next start
@@ -181,6 +190,7 @@
 //!   `sf run`, and each run keeps its stage. The store, and with it the lock, is released before [`daemon`]
 //!   returns.
 
+mod asked;
 mod backoff;
 mod daily;
 mod flights;
@@ -209,6 +219,7 @@ use tokio_util::sync::CancellationToken;
 
 use self::flights::{Flights, Landed};
 use crate::advisory;
+use crate::asks::{Ask, Asks};
 use crate::control;
 use crate::run::driver::{Advanced, Driver, Going, Parts};
 use crate::run::implement::{self, Agent, Sessions};
@@ -393,6 +404,8 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         ));
     }
     let switch = Arc::new(Switch::new(stopped, shutdown.clone(), Arc::clone(&timer)));
+    // CLI-4: what the control API hands the daemon of its runs.
+    let asks = Arc::new(Asks::default());
     if let Some(stop) = stopped {
         log(&switch_line(Some(stop), "as the store records it"));
     }
@@ -408,6 +421,7 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         advisory: tokio::sync::Mutex::new(()),
         plan: &plan,
         switch: &switch,
+        asks: &asks,
     };
     let mut ticks = Ticks::new(config);
     // 8.4, step 3: every run that the store holds now, before anything is
@@ -444,7 +458,7 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         config,
         reader,
         driver.names(),
-        (Arc::clone(&refresh), Arc::clone(&switch)),
+        (Arc::clone(&refresh), Arc::clone(&switch), Arc::clone(&asks)),
         shutdown.clone(),
         control::FOLLOW,
     );
@@ -512,6 +526,8 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
                     let Some(tokens) = switch.admit() else {
                         break;
                     };
+                    // CLI-4: a cut of its own, which a request cuts alone.
+                    let tokens = asks.admit(run, &tokens);
                     let drive = dispatch.drive(run, target.clone(), sessions, data_dir, tokens);
                     flights.launch(run, target, drive);
                 }
@@ -529,8 +545,13 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
                     // CLI-2: `POST /v1/refresh`.
                     () = refresh.notified() => break,
                     flight = flights.next() => {
+                        let run = flight.0;
                         ticks.landed(&dispatch, flight);
                         switch.set_drives(flights.len());
+                        // CLI-4: the request waited for this drive.
+                        if ticks.asked.contains_key(&run) {
+                            break;
+                        }
                     }
                     // 13.7: recorded, and `sf resume` dispatches at once.
                     () = switch.changed() => {
@@ -627,6 +648,16 @@ struct Ticks {
     /// Whether the stop of the kill switch was logged as holding the
     /// dispatch (13.7).
     switched: bool,
+    /// The requests of `sf cancel` and `sf retry` that wait for the drive
+    /// of their run to land, or to be tried again (CLI-4).
+    asked: HashMap<RunId, Ask>,
+    /// The runs whose cancel `sf cancel` asked for, whose issue carries
+    /// `state:triage` and which the read of ORCH-9 has not cancelled yet:
+    /// none is driven (CLI-4).
+    cancelling: HashSet<RunId>,
+    /// The runs at `claim` whose cancel was logged as waiting for the claim
+    /// to complete (CLI-4).
+    claim_waits: HashSet<RunId>,
 }
 
 impl Ticks {
@@ -653,6 +684,9 @@ impl Ticks {
             held: HashSet::new(),
             plan: plan::Plan::default(),
             switched: false,
+            asked: HashMap::new(),
+            cancelling: HashSet::new(),
+            claim_waits: HashSet::new(),
         }
     }
 
@@ -712,8 +746,12 @@ impl Ticks {
                 return;
             }
         };
+        // CLI-4: the requests of the control API, before the runs are read.
+        self.take_asks(dispatch, &runs, flying).await;
         let polled = self.intake.read(driver, dispatch.app, now, log).await;
         let active = |run: &RunId| runs.iter().any(|row| row.id == *run);
+        self.cancelling.retain(active);
+        self.claim_waits.retain(active);
         self.reported.retain(|run, _| active(run));
         self.backing.retain(|run, _| active(run));
         self.left.retain(active);
@@ -838,6 +876,7 @@ impl Ticks {
         dispatch: &Dispatch<'_, '_>,
         (run, target, landed): (RunId, String, Landed),
     ) {
+        dispatch.asks.landed(run);
         if let Err(panic) = landed {
             self.panicked(dispatch, run, &target, &panic);
         }
@@ -972,6 +1011,9 @@ struct Dispatch<'a, 'b> {
     plan: &'b PlanLimit,
     /// The kill switch, which a request of the control API turns (13.7).
     switch: &'b Switch,
+    /// The requests of `sf cancel` and `sf retry`, and the cut of each
+    /// drive (CLI-4).
+    asks: &'b Asks,
 }
 
 /// Whether the run `run` released its slot although its stage holds one:
@@ -988,7 +1030,7 @@ fn released(run: RunId, reported: &HashMap<RunId, Outcome>) -> bool {
 
 /// Whether the run of `row` stays where ORCH-10 returned it or ORCH-11
 /// stopped it, or where `reported`, the stops that the reconcile found,
-/// holds it: it is not driven until a person takes it on. A run whose stage
+/// holds it: it is not driven until `sf retry` takes it on (CLI-4). A run whose stage
 /// execution an interrupt ended, a shutdown or the plan-limit pause, is no
 /// such run: its drive starts the stage again, with no round and no failure
 /// counted (ORCH-8, 8.3).
@@ -1168,7 +1210,8 @@ impl Ticks {
                 if self.parked.insert(row.id) {
                     log(&format!(
                         "sf daemon: run {} of {} stays at the stage `{}`, where ORCH-10 or \
-                         ORCH-11 left it, until a person takes it on, and holds its slot (7.3)",
+                         ORCH-11 left it, until `sf retry` or `sf cancel` takes it on, and \
+                         holds its slot (7.3, CLI-4)",
                         run_id_text(row.id),
                         dispatch.target(row),
                         row.stage.name(),
@@ -1176,7 +1219,11 @@ impl Ticks {
                 }
                 continue;
             }
-            if self.held.contains(&row.id) {
+            // CLI-4: a request waits to be made, or the read to cancel it.
+            if self.held.contains(&row.id)
+                || self.asked.contains_key(&row.id)
+                || self.cancelling.contains(&row.id)
+            {
                 continue;
             }
             if let Some(due) = self.due(dispatch, row, now) {
@@ -1602,6 +1649,22 @@ impl Dispatch<'_, '_> {
         let shut = self.driver.shut_down();
         match went {
             None => {}
+            // CLI-4: `sf cancel` or `sf retry` cut it.
+            Some(Ok(Outcome::Interrupted {
+                run: Some(run),
+                stage: Some(stage),
+                ..
+            })) if !shut && let Some(ask) = self.asks.cut_by(run) => {
+                log(&format!(
+                    "sf daemon: run {} of {target}: `{}` interrupted it at the stage `{}`, which \
+                     it keeps with no round and no failure counted, and the daemon makes the {} \
+                     on its next turn (CLI-4)",
+                    run_id_text(run),
+                    ask.command(),
+                    stage.name(),
+                    ask.name(),
+                ));
+            }
             // 13.7: `sf pause` interrupted it, or the drain stopped it at its
             // checkpoint.
             Some(Ok(Outcome::Interrupted {

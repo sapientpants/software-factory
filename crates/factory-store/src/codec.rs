@@ -1,6 +1,11 @@
 //! The forms in which the store writes the values of `factory-core`.
 
+use std::collections::BTreeSet;
+
 use factory_core::engine::{ActivityOutcome, EffectId, RunId, RunStatus, Sha, Stage, Write};
+use factory_core::labels::{LABELS, Missing};
+use factory_core::probe::Feature;
+use serde_json::json;
 
 use crate::{SpendKind, StoreError};
 
@@ -146,6 +151,55 @@ pub(crate) fn read_outcome(text: &str) -> Result<ActivityOutcome, StoreError> {
         "interrupted" => ActivityOutcome::Interrupted,
         other => return Err(StoreError::Corrupt(format!("the outcome `{other}`"))),
     })
+}
+
+/// The labels that a probe found missing, as the JSON list of `probes`:
+/// each an object with its `name` and its `spelled` (4.3, GH-3a).
+pub(crate) fn missing_labels(missing: &[Missing]) -> String {
+    let list: Vec<serde_json::Value> = missing
+        .iter()
+        .map(|missing| json!({ "name": missing.name, "spelled": missing.spelled }))
+        .collect();
+    serde_json::Value::from(list).to_string()
+}
+
+pub(crate) fn read_missing_labels(text: &str) -> Result<Vec<Missing>, StoreError> {
+    #[derive(serde::Deserialize)]
+    struct Stored {
+        name: String,
+        spelled: Option<String>,
+    }
+    let corrupt = |what: String| StoreError::Corrupt(format!("the labels of a probe: {what}"));
+    let stored: Vec<Stored> =
+        serde_json::from_str(text).map_err(|error| corrupt(error.to_string()))?;
+    stored
+        .into_iter()
+        .map(|stored| {
+            let name = LABELS
+                .into_iter()
+                .find(|label| *label == stored.name)
+                .ok_or_else(|| corrupt(format!("`{}` is no label of 5.2", stored.name)))?;
+            Ok(Missing {
+                name,
+                spelled: stored.spelled,
+            })
+        })
+        .collect()
+}
+
+/// The features that a probe found, as the JSON list of their keys.
+pub(crate) fn features(found: &BTreeSet<Feature>) -> String {
+    let keys: Vec<&str> = found.iter().map(|feature| feature.key()).collect();
+    serde_json::Value::from(keys).to_string()
+}
+
+pub(crate) fn read_features(text: &str) -> Result<BTreeSet<Feature>, StoreError> {
+    let corrupt = |what: String| StoreError::Corrupt(format!("the features of a probe: {what}"));
+    let keys: Vec<String> =
+        serde_json::from_str(text).map_err(|error| corrupt(error.to_string()))?;
+    keys.iter()
+        .map(|key| Feature::from_key(key).ok_or_else(|| corrupt(format!("`{key}`"))))
+        .collect()
 }
 
 #[cfg(test)]

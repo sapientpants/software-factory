@@ -3,7 +3,9 @@
 //! The store is SQLite in WAL mode, which one writer thread reads and writes
 //! (18.1). M1a created four tables of 18.1, in the form that they have
 //! there (ORCH-6): `runs`, `events`, `activities` and `spend`, and M2 adds
-//! `outbox`, the external writes that a transition records (ORCH-3).
+//! `outbox`, the external writes that a transition records (ORCH-3), with
+//! the other tables of 18.1, `probes` among them, the last capability probe
+//! of each repository (4.3).
 //!
 //! The `runs` row is the authoritative run state (ORCH-2), and `events` is an
 //! audit record: the [`Store`] has no call that reads an event back. One
@@ -37,6 +39,7 @@ use factory_core::engine::{
     IssueKey, RepoId, Rest, Returned, ReviewId, Rounds, RunId, RunStatus, Sha, Stage, Timestamp,
     Write,
 };
+use factory_core::probe::{self, Probe};
 use serde::{Deserialize, Serialize};
 
 pub use factory_core::usage::{SpendKind, Usage};
@@ -815,4 +818,31 @@ pub trait Store {
     /// As [`Store::activity`], and [`StoreError::Corrupt`] for a stop that
     /// this build does not know.
     fn dispatch(&self) -> Result<Option<DispatchStop>, StoreError>;
+
+    /// Records `probe` as the last capability probe of `repo`, in place of
+    /// the one recorded (4.3).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::activity`].
+    fn record_probe(&self, repo: RepoId, probe: &Probe) -> Result<(), StoreError>;
+
+    /// The last capability probe of `repo`, or `None` where the store
+    /// records none (4.3).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::activity`], and [`StoreError::Corrupt`] for a label or
+    /// a feature that this build does not know.
+    fn probe(&self, repo: RepoId) -> Result<Option<Probe>, StoreError>;
+
+    /// Whether the capability probe of `repo` is due at `now`: where the
+    /// store records none, and where the last is a day old (4.3).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::probe`].
+    fn probe_due(&self, repo: RepoId, now: Timestamp) -> Result<bool, StoreError> {
+        Ok(probe::due(self.probe(repo)?.map(|probe| probe.at), now))
+    }
 }

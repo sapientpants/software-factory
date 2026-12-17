@@ -14,8 +14,9 @@
 //!   until the sweep is empty, and what was reaped is reported first.
 //! - Every other non-terminal run of the store is named, with its issue and
 //!   its stage (ORCH-12), from the store alone.
-//! - The labels of the repository are read (GH-3a), which `sf run` does at
-//!   its start.
+//! - The capability probe of the repository is made and recorded in the
+//!   store (4.3), which reads its labels (GH-3a), as `sf run` does at its
+//!   start. A label that is missing ends the claim.
 //! - Where the store holds a non-terminal run of the issue at the stage
 //!   `claim`, the claim is completed (ORCH-8, step 3). Where it holds one at
 //!   another stage, nothing is claimed anew.
@@ -136,13 +137,14 @@ use factory_core::ecosystem::HostTriple;
 use factory_core::enforcement::Detection;
 use factory_core::engine::{
     self, CancelCause, CiConclusion, Clock, Effect, EngineConfig, Event, IdGen, IssueKey, Mode,
-    Rest, Return, RunId, RunStatus, Sha, Stage, State, Timestamp, WriteOutcome,
+    RepoId, Rest, Return, RunId, RunStatus, Sha, Stage, State, Timestamp, WriteOutcome,
 };
 use factory_core::integrity::Listing;
 use factory_core::issue::{ClaimRule, IdFault, Reason, claim_rules};
-use factory_core::labels::{self, IN_PROGRESS, Missing as MissingLabel};
+use factory_core::labels::{IN_PROGRESS, Missing as MissingLabel};
 use factory_core::literal_scan::Scan;
 use factory_core::policy::{self, EcosystemName, SessionStage};
+use factory_core::probe::Probe;
 use factory_core::readiness::{
     Account, Authority, Classes, Place, Refusal, Risk, Tier, accounts, approval, classes,
 };
@@ -2050,15 +2052,20 @@ impl Found {
     }
 }
 
-fn label_item(missing: &MissingLabel) -> Item {
-    let text = match &missing.spelled {
+/// What `sf run` and `sf doctor` say of a label of 5.2 that a repository
+/// lacks, with the spelling that differs only in letter case (GH-3a).
+pub(crate) fn missing_label(missing: &MissingLabel) -> String {
+    match &missing.spelled {
         Some(spelled) => format!(
             "`{}` is missing: the repository has `{spelled}`, which differs only in letter case",
             missing.name
         ),
         None => format!("`{}` is missing", missing.name),
-    };
-    let mut item = Item::new("label", text);
+    }
+}
+
+fn label_item(missing: &MissingLabel) -> Item {
+    let mut item = Item::new("label", missing_label(missing));
     item.data["name"] = json!(missing.name);
     item.data["spelled"] = json!(missing.spelled);
     item
@@ -2504,7 +2511,7 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
                 &store,
                 config,
                 target,
-                (triple, clock, ids),
+                (triple, clock, ids, Probing::Always),
                 (&mut others, &mut existed, &mut None),
             )
             .await;
@@ -2762,7 +2769,7 @@ pub(crate) async fn claim(
     store: &SqliteStore,
     config: &OperatorConfig,
     target: &Target,
-    (triple, clock, ids): (Option<HostTriple>, &dyn Clock, &mut dyn IdGen),
+    (triple, clock, ids, probing): (Option<HostTriple>, &dyn Clock, &mut dyn IdGen, Probing),
     (others, existed, limits): (&mut Vec<OtherRun>, &mut bool, &mut Option<policy::Limits>),
 ) -> Result<Outcome, String> {
     // ORCH-12: from the store alone, so that they are named whatever GitHub
@@ -2795,15 +2802,11 @@ pub(crate) async fn claim(
         clock,
         host: None,
     };
-    // GH-3a: `sf run` reads the labels at its start, whether it claims or
-    // goes on with a run.
-    let names = app
-        .labels(repository)
-        .await
-        .map_err(|error| format!("the labels of {repository} cannot be read: {error}"))?;
-    let missing = labels::missing(&names);
-    if !missing.is_empty() {
-        return Ok(Outcome::Ended(Ended::Labels(missing)));
+    // 4.3, GH-3a: the labels are read through the capability probe, which
+    // `sf run` makes at its start, whether it claims or goes on with a run.
+    let probe = probe(app, store, repo, repository, clock, probing).await?;
+    if !probe.missing.is_empty() {
+        return Ok(Outcome::Ended(Ended::Labels(probe.missing)));
     }
     if let Some(row) = store.active_run(issue).map_err(stored)? {
         *existed = true;
@@ -2983,6 +2986,45 @@ fn engine_run(row: &RunRow, next_seq: u64) -> engine::Run {
         // stage, whichever transaction of the stage commits in between.
         backoff: row.engine.backoff,
     }
+}
+
+/// When a claim makes the capability probe of its repository (4.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Probing {
+    /// Each time: `sf run` at its start, and the daemon on the first claim
+    /// of a repository after it started.
+    Always,
+    /// Where the store says that it is due, and where the last found a label
+    /// missing, which the operator adds before the next claim: the daemon's
+    /// later claims.
+    WhenDue,
+}
+
+/// The capability probe of `repository`, made and recorded in the store
+/// where `probing` asks for one, and otherwise the last that the store
+/// records (4.3).
+async fn probe(
+    app: &App,
+    store: &SqliteStore,
+    repo: RepoId,
+    repository: &Repository,
+    clock: &dyn Clock,
+    probing: Probing,
+) -> Result<Probe, String> {
+    let stored = |error: factory_store::StoreError| error.to_string();
+    if probing == Probing::WhenDue
+        && let Some(last) = store.probe(repo).map_err(stored)?
+        && last.missing.is_empty()
+        && !last.due(clock.now())
+    {
+        return Ok(last);
+    }
+    let probe = app
+        .probe(repository, clock.now())
+        .await
+        .map_err(|error| format!("the capability probe of {repository} failed: {error}"))?;
+    store.record_probe(repo, &probe).map_err(stored)?;
+    Ok(probe)
 }
 
 /// The labels that step 4 of 8.2 removes from an issue that carries

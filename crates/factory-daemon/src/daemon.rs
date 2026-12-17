@@ -671,6 +671,9 @@ struct Ticks {
     /// The runs at `claim` whose cancel was logged as waiting for the claim
     /// to complete (CLI-4).
     claim_waits: HashSet<RunId>,
+    /// The repositories whose capability probe a claim made or read since
+    /// the daemon started: a later claim makes it where it is due (4.3).
+    probed: HashSet<RepoId>,
 }
 
 impl Ticks {
@@ -700,6 +703,7 @@ impl Ticks {
             asked: HashMap::new(),
             cancelling: HashSet::new(),
             claim_waits: HashSet::new(),
+            probed: HashSet::new(),
         }
     }
 
@@ -1364,16 +1368,26 @@ impl Ticks {
             let mut others = Vec::new();
             let mut existed = false;
             let mut policy = None;
+            // 4.3: at the daemon's start, and then where it is due.
+            let probing = if self.probed.contains(&repo) {
+                run::Probing::WhenDue
+            } else {
+                run::Probing::Always
+            };
             let claimed = flights::caught(run::claim(
                 dispatch.driver,
                 dispatch.app,
                 dispatch.store,
                 dispatch.config,
                 &target,
-                (dispatch.triple, dispatch.clock, &mut *ids),
+                (dispatch.triple, dispatch.clock, &mut *ids, probing),
                 (&mut others, &mut existed, &mut policy),
             ))
             .await;
+            // Every claim that ends with an outcome made or read the probe.
+            if matches!(claimed, Ok(Ok(_))) {
+                self.probed.insert(repo);
+            }
             // 8.3: the policy that this claim read holds from the next.
             if let Some(limits) = policy {
                 self.policies.insert(repo, limits);

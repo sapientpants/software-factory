@@ -9,6 +9,7 @@ use factory_core::enforcement::Mode;
 use factory_core::engine::{
     ActivityId, EffectId, IssueKey, RepoId, ReviewId, Rounds, RunId, Sha, Timestamp,
 };
+use factory_core::probe::Probe;
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Row, ToSql, Transaction, TransactionBehavior,
     named_params,
@@ -543,6 +544,44 @@ impl Store for SqliteStore {
                 Ok(DispatchStop {
                     stopped,
                     since: Timestamp(since),
+                })
+            })
+            .transpose()
+        })
+    }
+
+    fn record_probe(&self, repo: RepoId, probe: &Probe) -> Result<(), StoreError> {
+        let (at, missing, features) = (
+            probe.at.0,
+            codec::missing_labels(&probe.missing),
+            codec::features(&probe.found),
+        );
+        self.call(move |db| {
+            db.execute(
+                "INSERT INTO probes (repo_id, probed_at, missing_labels, features) \
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT (repo_id) DO UPDATE SET \
+                 probed_at = excluded.probed_at, missing_labels = excluded.missing_labels, \
+                 features = excluded.features",
+                (repo.0, at, missing, features),
+            )?;
+            Ok(())
+        })
+    }
+
+    fn probe(&self, repo: RepoId) -> Result<Option<Probe>, StoreError> {
+        self.call(move |db| {
+            let row: Option<(u64, String, String)> = db
+                .query_row(
+                    "SELECT probed_at, missing_labels, features FROM probes WHERE repo_id = ?1",
+                    [repo.0],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            row.map(|(at, missing, features)| {
+                Ok(Probe {
+                    at: Timestamp(at),
+                    missing: codec::read_missing_labels(&missing)?,
+                    found: codec::read_features(&features)?,
                 })
             })
             .transpose()

@@ -1193,3 +1193,191 @@ mod repositories {
         );
     }
 }
+
+mod probes {
+    //! The capability probe of each repository of the M2 row of CLI-1
+    //! against `fake-github` (4.3, GH-3a): a missing label fails the check,
+    //! a feature that is not found fails none, and a read that fails is
+    //! sent with the bounds of the App check.
+
+    use std::sync::Arc;
+
+    use factory_core::engine::Timestamp;
+    use factory_core::labels::LABELS;
+    use factory_daemon::doctor::{self, Check};
+    use factory_testkit::app_key::MadeUpKey;
+    use factory_testkit::fake_github::{FakeGitHub, Refusal};
+    use factory_testkit::timer::FakeTimer;
+
+    use super::{MINIMAL, Scratch, block_on};
+
+    const APP: u64 = 5_926_866;
+    const SCRATCH: &str = "sapientpants/sf-scratch";
+    const OTHER: &str = "sapientpants/sf-other";
+
+    /// The checks of the scratch repository and of another, each holding
+    /// `labels`, with `setup` made on the fake first, and the count of the
+    /// queries that the fake was sent.
+    fn probed(test: &str, labels: &[&str], setup: impl Fn(&FakeGitHub)) -> (Vec<Check>, usize) {
+        let scratch = Scratch::new(test);
+        let key = MadeUpKey::generate();
+        let file = scratch.write("app-key.pem", &key.private_pem, 0o600);
+        let fake = FakeGitHub::start().unwrap();
+        fake.add_app(APP, "sf-scratch-app", &key, &[]);
+        fake.install(APP, &[SCRATCH, OTHER], &[]);
+        for repository in [SCRATCH, OTHER] {
+            for label in labels {
+                fake.add_label(repository, label);
+            }
+        }
+        setup(&fake);
+        let text = format!(
+            "{MINIMAL}[github]\napp_id = {APP}\nprivate_key_file = {file:?}\n\
+             [[repository]]\nname = \"{SCRATCH}\"\n[[repository]]\nname = \"{OTHER}\"\n"
+        );
+        let config = doctor::config(&scratch.write("config.toml", &text, 0o644));
+        let config = config.1.unwrap_or_else(|| panic!("{:?}", config.0));
+        let checks = block_on(doctor::probes(
+            &config,
+            fake.url(),
+            Arc::new(FakeTimer::new(0.5)),
+            Timestamp(0),
+        ));
+        let queries = fake
+            .requests()
+            .iter()
+            .filter(|request| request.path == "/graphql")
+            .count();
+        (checks, queries)
+    }
+
+    #[test]
+    fn each_repository_is_reported_with_each_feature_found_or_not() {
+        let (checks, queries) = probed("every", &LABELS, |fake| {
+            fake.offer_every_feature(OTHER);
+        });
+        let names: Vec<&str> = checks.iter().map(|check| check.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "sapientpants/sf-scratch: capability probe",
+                "sapientpants/sf-other: capability probe",
+            ]
+        );
+        assert!(checks.iter().all(|check| check.ok), "{checks:#?}");
+        assert_eq!(
+            checks[0].text,
+            "every label of 5.2 is there; found: rulesets, issue types, sub-issues, issue \
+             dependencies; not found: native merge queue, issue fields (each has a fallback, 4.3)"
+        );
+        assert_eq!(
+            checks[1].text,
+            "every label of 5.2 is there; found: rulesets, native merge queue, issue types, \
+             issue fields, sub-issues, issue dependencies; not found: none (each has a \
+             fallback, 4.3)"
+        );
+        assert_eq!(queries, 2);
+    }
+
+    #[test]
+    fn a_feature_that_is_not_found_fails_no_check() {
+        let (checks, _) = probed("none", &LABELS, |fake| fake.offer_no_feature(SCRATCH));
+        assert!(checks[0].ok, "{checks:#?}");
+        assert!(
+            checks[0].text.ends_with(
+                "found: none; not found: rulesets, native merge queue, issue types, \
+                            issue fields, sub-issues, issue dependencies (each has a fallback, 4.3)"
+            ),
+            "{}",
+            checks[0].text
+        );
+    }
+
+    #[test]
+    fn a_missing_label_fails_the_check_with_both_spellings_of_one_in_another_case() {
+        let labels: Vec<&str> = LABELS
+            .into_iter()
+            .filter(|label| *label != "risk:low" && *label != "state:ready")
+            .chain(["State:Ready"])
+            .collect();
+        let (checks, _) = probed("labels", &labels, |_| {});
+        assert!(!checks[0].ok);
+        assert!(
+            checks[0].text.starts_with(
+                "`state:ready` is missing: the repository has `State:Ready`, which differs \
+                 only in letter case; `risk:low` is missing, and the factory claims no issue \
+                 there (GH-3a); found: rulesets, "
+            ),
+            "{}",
+            checks[0].text
+        );
+    }
+
+    #[test]
+    fn a_query_that_fails_fails_the_check_with_the_bounds_of_the_app_check() {
+        let (checks, queries) = probed("fails", &LABELS, |fake| {
+            for _ in 0..3 {
+                fake.refuse_once("POST", "/graphql", &Refusal::new(502, &[], "Bad Gateway"));
+            }
+        });
+        assert!(!checks[0].ok);
+        assert!(
+            checks[0].text.starts_with("the probe cannot be made: "),
+            "{}",
+            checks[0].text
+        );
+        // Three to the first repository, and one to the second.
+        assert_eq!(queries, 4);
+        assert!(checks[1].ok, "{checks:#?}");
+    }
+
+    #[test]
+    fn without_github_the_probe_is_not_made_and_the_check_passes() {
+        let scratch = Scratch::new("probe-without-github");
+        let text = format!("{MINIMAL}[[repository]]\nname = \"{SCRATCH}\"\n");
+        let config = doctor::config(&scratch.write("config.toml", &text, 0o644));
+        let config = config.1.unwrap();
+        let checks = block_on(doctor::probes(
+            &config,
+            "http://127.0.0.1:9",
+            Arc::new(FakeTimer::new(0.5)),
+            Timestamp(0),
+        ));
+        assert_eq!(checks.len(), 1);
+        assert!(checks[0].ok);
+        assert!(
+            checks[0].text.starts_with("not made: "),
+            "{}",
+            checks[0].text
+        );
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_read_fails_each_check_and_no_repository_makes_none() {
+        let scratch = Scratch::new("probe-no-key");
+        let missing = scratch.0.join("no-key.pem");
+        let github = format!("{MINIMAL}[github]\napp_id = {APP}\nprivate_key_file = {missing:?}\n");
+        let probes = |text: &str| {
+            let config = doctor::config(&scratch.write("config.toml", text, 0o644));
+            block_on(doctor::probes(
+                &config.1.unwrap(),
+                "http://127.0.0.1:9",
+                Arc::new(FakeTimer::new(0.5)),
+                Timestamp(0),
+            ))
+        };
+        let checks = probes(&format!(
+            "{github}[[repository]]\nname = \"{SCRATCH}\"\n[[repository]]\nname = \"{OTHER}\"\n"
+        ));
+        assert_eq!(checks.len(), 2);
+        for check in &checks {
+            assert!(!check.ok);
+            assert!(
+                check.text.starts_with("not made: cannot read "),
+                "{}",
+                check.text
+            );
+        }
+        assert_eq!(probes(&github), []);
+    }
+}

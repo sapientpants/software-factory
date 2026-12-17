@@ -23,6 +23,7 @@ pub mod outbound;
 pub mod path_form;
 pub mod path_pattern;
 pub mod policy;
+pub mod probe;
 pub mod readiness;
 pub mod role;
 pub mod snapshot;

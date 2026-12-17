@@ -8,14 +8,14 @@
 //! the id of the review that last started a round (ORCH-10). Milestone M2
 //! gives it what the engine keeps of a run beyond those columns (ORCH-6),
 //! and adds `outbox` (ORCH-3), `pauses` (8.3), `dispatch` (13.7) and
-//! `etags` (GH-14). `probes` arrives with a migration of its own.
+//! `etags` (GH-14), and `probes` (4.3).
 
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::StoreError;
 
 /// The migrations, in order; the store's version is the count it has run.
-const MIGRATIONS: &[&str] = &[M1, M2, M3, M4, M5, M6, M7, M8, M9];
+const MIGRATIONS: &[&str] = &[M1, M2, M3, M4, M5, M6, M7, M8, M9, M10];
 
 /// The four tables of M1a (ORCH-6).
 ///
@@ -222,6 +222,20 @@ CREATE TABLE etags (
 ) STRICT;
 
 CREATE INDEX etags_stored ON etags (stored_at);
+";
+
+/// The results of the capability probe (4.3, 18.1): one row for each
+/// repository, the last probe made of it, with its time, the labels of 5.2
+/// that the repository lacks as a JSON list of objects with `name` and
+/// `spelled` (GH-3a), and the keys of the features that it found as a JSON
+/// list. Each feature of 4.3 that the list does not hold was not found.
+const M10: &str = "
+CREATE TABLE probes (
+    repo_id INTEGER PRIMARY KEY NOT NULL,
+    probed_at INTEGER NOT NULL,
+    missing_labels TEXT NOT NULL,
+    features TEXT NOT NULL
+) STRICT;
 ";
 
 /// Sets the connection up and runs every migration the store has not run.

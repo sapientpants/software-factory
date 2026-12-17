@@ -54,6 +54,7 @@ use factory_daemon::run::{self, Halt, Inputs, Made, Outcome, Report, SessionRepo
 use factory_daemon::status::Turn;
 use factory_daemon::{control, status};
 use factory_git::{GitCli, Remote};
+use factory_github::gateway::Budget;
 use factory_github::permissions::TABLE;
 use factory_github::timer::{Timer, Wait as TimerWait};
 use factory_proc::StopTimes;
@@ -292,6 +293,9 @@ struct World {
     /// The text of a prompt whose session panics as it starts, in the
     /// daemon, in the place of a step that panics (ORCH-5).
     panics_on: Option<&'static str>,
+    /// The content budget of the daemon's gateway (GH-16,
+    /// [`World::with_budget`]).
+    budget: Budget,
 }
 
 impl Drop for World {
@@ -351,7 +355,14 @@ impl World {
             others: Vec::new(),
             per_run: false,
             panics_on: None,
+            budget: Budget::DEFAULT,
         }
+    }
+
+    /// The world, whose daemon has `budget` as the content budget of GH-16.
+    fn with_budget(mut self, budget: Budget) -> Self {
+        self.budget = budget;
+        self
     }
 
     /// The world with `repository`, of the operator's, fit for the factory as
@@ -781,6 +792,7 @@ impl World {
                     advisory: None,
                 }),
                 interval: Duration::from_millis(10),
+                budget: self.budget,
                 shutdown: shutdown.clone(),
                 log: &log,
             },
@@ -1777,6 +1789,7 @@ fn a_driver_advances_the_runs_of_two_repositories_of_one_store() {
             world.fake.url(),
             world.timer.clone(),
             scan,
+            Budget::DEFAULT,
             &store,
         )
         .unwrap();
@@ -6682,6 +6695,7 @@ fn the_daemon_finishes_a_run_whose_pull_request_is_merged() {
                 sandbox: Ok(&Unisolated),
                 sessions: None,
                 interval: Duration::from_millis(10),
+                budget: Budget::DEFAULT,
                 shutdown: shutdown.clone(),
                 log: &log,
             },
@@ -7561,7 +7575,7 @@ fn sf_retry_starts_the_stage_again_with_its_stall_and_poison_counters_cleared() 
 /// again with a fresh session, and both runs reach `human_review`.
 fn sf_pause_stops_the_dispatch_across_a_restart_until_sf_resume() {
     within(async {
-        let world = World::new("daemon-pause", &[APPEND_LINE]);
+        let world = World::new("daemon-pause", &[APPEND_LINE]).with_pids_per_run();
         let config = repositories(&world, &[], "global = 4\n");
         world.script(&[
             echo(),
@@ -8893,6 +8907,82 @@ fn a_repository_at_its_daily_limit_claims_again_on_the_next_utc_day() {
     });
 }
 
+/// GH-16, 8.3, the row "End to end" of 19.4: the content budget of the
+/// daemon's gateway is nearly used from two requests that create content,
+/// which the claim of the first issue and the edits of its status comment
+/// pass. An issue approved once the first rests in `human_review` is passed
+/// over: it keeps `state:ready` and nothing is written to it, though the
+/// first run's writes were sent. When the test moves the clock on by an
+/// hour, the budget is free again, and the issue is claimed with no command.
+fn an_installation_whose_budget_is_nearly_used_claims_again_an_hour_later() {
+    within(async {
+        let world = World::new("daemon-budget", &[APPEND_LINE]).with_budget(Budget {
+            per_hour: 100,
+            nearly_used: 2,
+        });
+        world.script(&[echo(), turn("msg_1"), result(&implemented("success", &[]))]);
+        let first = world.approved_in(SCRATCH, "Creates content");
+        let config = repositories(&world, &[], "global = 4\nper_repository = 2\n");
+        // The issue approved while the budget is nearly used, and how far
+        // the test has come.
+        let step = std::sync::Mutex::new((None::<u64>, 0_u8));
+
+        let (ended, lines) = world
+            .daemon_clocked(&config, RUN, |lines| {
+                world.sync_clocks();
+                let mut step = step.lock().unwrap();
+                match step.1 {
+                    0 if rested_in(lines, SCRATCH, first) => {
+                        step.0 = Some(world.approved_in(SCRATCH, "Waits for the hour"));
+                        step.1 = 1;
+                    }
+                    1 => {
+                        let later = step.0.unwrap();
+                        let passed = format!("{SCRATCH}#{later} is passed over");
+                        if lines.iter().any(|line| line.contains(&passed)) {
+                            // GH-16: nothing written, `state:ready` kept.
+                            assert!(!written_in(&world.fake, SCRATCH, later), "{lines:#?}");
+                            assert_eq!(world.fake.issue_labels(SCRATCH, later), ["state:ready"]);
+                            world.timer.advance(Duration::from_secs(3_600));
+                            world.sync_clocks();
+                            step.1 = 2;
+                        }
+                    }
+                    _ => {}
+                }
+                step.0.is_some_and(|later| rested_in(lines, SCRATCH, later))
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let later = step.into_inner().unwrap().0.unwrap();
+        let passed = format!("{SCRATCH}#{later} is passed over");
+        let passes = holding(&lines, &passed);
+        assert_eq!(passes.len(), 1, "{lines:#?}");
+        assert!(
+            passes[0].contains(
+                "the content budget of the installation of its repository is nearly used"
+            ) && passes[0].contains("keeps `state:ready`"),
+            "{}",
+            passes[0]
+        );
+        let claimed = position(&lines, &format!("{SCRATCH}#{later} is claimed as run "));
+        assert!(position(&lines, &passed) < claimed, "{lines:#?}");
+        let mut runs: Vec<(u64, Stage)> = world
+            .store()
+            .active_runs()
+            .unwrap()
+            .iter()
+            .map(|row| (row.issue.number, row.stage))
+            .collect();
+        runs.sort_unstable();
+        assert_eq!(
+            runs,
+            [(first, Stage::HumanReview), (later, Stage::HumanReview)]
+        );
+    });
+}
+
 /// BUD-2, 8.3, 8.4, the rows "End to end" and "Process crash" of 19.4: a
 /// daemon is killed with SIGKILL while the `implement` session of a run is
 /// live, after that session's calls spent $0.002, the global daily limit,
@@ -8905,7 +8995,7 @@ fn a_repository_at_its_daily_limit_claims_again_on_the_next_utc_day() {
 /// the run goes on to `human_review`, and the issue is claimed and follows.
 fn the_global_daily_limit_holds_a_run_at_implement_across_a_restart() {
     within(async {
-        let world = World::new("daemon-global", &[APPEND_LINE]);
+        let world = World::new("daemon-global", &[APPEND_LINE]).with_pids_per_run();
         world.script(&spending(0));
         let first = world.approved();
         world.for_sf_run(first);
@@ -11878,6 +11968,7 @@ fn be_sf_daemon(dir: &Path) -> ExitCode {
             sandbox: Ok(&parts.backend),
             sessions: Some(parts.sessions(&remote)),
             interval: Duration::from_millis(10),
+            budget: Budget::DEFAULT,
             shutdown: CancellationToken::new(),
             log: &log,
         },
@@ -12418,6 +12509,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_repository_at_its_daily_limit_claims_again_on_the_next_utc_day",
         a_repository_at_its_daily_limit_claims_again_on_the_next_utc_day,
+    ),
+    (
+        "an_installation_whose_budget_is_nearly_used_claims_again_an_hour_later",
+        an_installation_whose_budget_is_nearly_used_claims_again_an_hour_later,
     ),
     (
         "the_global_daily_limit_holds_a_run_at_implement_across_a_restart",

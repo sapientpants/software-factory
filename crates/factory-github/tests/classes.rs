@@ -37,6 +37,7 @@ struct Seen {
     class: Option<Class>,
     content: bool,
     object: Option<Object>,
+    installation: Option<u64>,
 }
 
 struct World {
@@ -44,6 +45,8 @@ struct World {
     app: App,
     seen: Arc<Mutex<Vec<Seen>>>,
     head: Sha,
+    /// The installation on the scratch repository.
+    installation: u64,
 }
 
 impl World {
@@ -57,7 +60,7 @@ impl World {
         let key = MadeUpKey::generate();
         let fake = FakeGitHub::start().unwrap();
         fake.add_app(APP, "sf-scratch-app", &key, &table);
-        fake.install(APP, &[SCRATCH], &table);
+        let installation = fake.install(APP, &[SCRATCH], &table);
         let head = Sha(fake.commit(SCRATCH, &[("README.md", Entry::File(b"x\n"))]));
         let seen = Arc::new(Mutex::new(Vec::new()));
         let witness = {
@@ -69,6 +72,7 @@ impl World {
                     class: request.class(),
                     content: request.creates_content(),
                     object: request.object(),
+                    installation: request.auth.installation(),
                 });
             })
         };
@@ -82,6 +86,7 @@ impl World {
             app: App::new(APP, key, Arc::new(gateway), Scan::default()),
             seen,
             head,
+            installation,
         }
     }
 
@@ -116,6 +121,8 @@ impl World {
             if mutation.path.ends_with("/access_tokens") {
                 assert_eq!(class, MINT);
                 assert_eq!(mutation.object, None);
+                // The mint is made with the App's token, of no installation.
+                assert_eq!(mutation.installation, None);
                 continue;
             }
             assert_eq!(class, scope.class(content), "{mutation:?}");
@@ -125,6 +132,13 @@ impl World {
                 "{mutation:?}"
             );
             assert_eq!(mutation.object, object, "{mutation:?}");
+            // Each is made with the installation's token, so that a request
+            // that creates content counts for its budget (GH-16).
+            assert_eq!(
+                mutation.installation,
+                Some(self.installation),
+                "{mutation:?}"
+            );
             written += 1;
         }
         written

@@ -28,6 +28,7 @@ use factory_daemon::run::implement::{self, Agent, Sessions};
 use factory_daemon::run::{self, Inputs, Outcome, Target};
 use factory_git::GitCli;
 use factory_github::app::Repository;
+use factory_github::gateway::Budget;
 use factory_github::permissions::TABLE;
 use factory_github::timer::{SystemTimer, Timer};
 use factory_sandbox::{
@@ -340,6 +341,7 @@ impl World {
                 sandbox,
                 sessions: None,
                 interval: INTERVAL,
+                budget: Budget::DEFAULT,
                 shutdown,
                 log: &push,
             },
@@ -784,6 +786,7 @@ async fn at_none_with_the_claude_agent_nothing_is_dispatched() {
                     advisory: None,
                 }),
                 interval: INTERVAL,
+                budget: Budget::DEFAULT,
                 shutdown: shutdown.clone(),
                 log: &push,
             },
@@ -893,6 +896,7 @@ async fn sigterm_during_a_tick_ends_the_daemon_in_time() {
                 sandbox: Ok(&Reaps),
                 sessions: None,
                 interval: INTERVAL,
+                budget: Budget::DEFAULT,
                 shutdown: CancellationToken::new(),
                 log: &push,
             },

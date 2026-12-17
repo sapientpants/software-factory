@@ -1,15 +1,15 @@
 //! The GitHub gateway of 5.8 (22, D-39): every request passes through it, a
 //! mutation through its one serial queue (GH-13), a read within the bound of
 //! GH-14 and, with a cache, as a conditional request; it alone retries
-//! (GH-14, 8.6), and it pins the API version (GH-17). The priorities of
-//! GH-15 and the content budget of GH-16 are M2's still.
+//! (GH-14, 8.6), and it pins the API version (GH-17). It sends the mutations
+//! that wait by the priorities of GH-15 between runs. The content budget of
+//! GH-16 is M2's still.
 //!
 //! - **The class (GH-15, GH-16).** Every mutation carries its [`Class`]: the
 //!   run that it is for, or none, one of the three priorities of GH-15, and
 //!   whether it creates content as GH-16 counts it. A mutation cannot be
-//!   built without one, and a read has none and creates no content. Nothing
-//!   reads the class yet: the queue sends every mutation in the order it
-//!   came, whatever its class says.
+//!   built without one, and a read has none and creates no content. The
+//!   queue reads the run and the priority; nothing reads the content yet.
 //!
 //! The HTTP client is octocrab's, built without its retry and without
 //! following a redirect, and with no credential of its own: the gateway
@@ -17,10 +17,19 @@
 //!
 //! - **The queue (GH-13).** Every request that is not a `GET`, a `HEAD` or a
 //!   GraphQL query ([`Request::query`]) is a mutation, a GraphQL mutation
-//!   ([`Request::mutation`]) among them. Mutations are sent one at a time, in the order they came,
-//!   with at least [`MUTATION_SPACING`] between two sends, a retry included.
-//!   Nothing in the queue is dropped. A mutation waits for the one before it
-//!   to end, its retries included.
+//!   ([`Request::mutation`]) among them. Mutations are sent one at a time,
+//!   with at least [`MUTATION_SPACING`] between two sends, a retry included,
+//!   and a mutation waits for the one being sent to end, its retries
+//!   included. Of those that wait, [`crate::queue`] says which goes next:
+//!   by the priority of GH-15 between runs, in the order they came within
+//!   one, and none without bound. Nothing in the queue is dropped but a
+//!   write of the whole of a comment or a check run ([`Request::writes`])
+//!   that a newer write to the same object supersedes while it waits: its
+//!   sender is given the answer to the newer write, marked
+//!   [`Response::superseded`], and no failure. A sender that gives up leaves
+//!   its mutation to be sent by the sender of one that it superseded, where
+//!   there is one, and holds up no other; a mutation that no sender waits
+//!   for any longer is withdrawn, and not sent.
 //! - **The retries (GH-14, 8.6).** A network error and a 5xx are transient:
 //!   they are sent again after an exponential backoff with jitter, capped at
 //!   [`Backoff::cap`]. A rate limit is followed by its headers: a
@@ -60,9 +69,10 @@ use http::{Method, StatusCode};
 use http_body_util::BodyExt as _;
 use octocrab::Octocrab;
 use serde::de::DeserializeOwned;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Semaphore, oneshot};
 use tokio::time::Instant;
 
+use crate::queue::{Mutation, Object, Supersede, Waiting};
 use crate::timer::Timer;
 
 /// The REST API that the factory talks to.
@@ -336,6 +346,9 @@ pub struct Request {
     write: bool,
     /// The class of a mutation; a read has none.
     class: Option<Class>,
+    /// The object that a mutation writes whole, which a newer write to it
+    /// supersedes it for while it waits (GH-13).
+    object: Option<Object>,
 }
 
 impl Request {
@@ -350,6 +363,7 @@ impl Request {
             query: false,
             write: false,
             class: None,
+            object: None,
         }
     }
 
@@ -369,6 +383,7 @@ impl Request {
             query: false,
             write: false,
             class: Some(class),
+            object: None,
         }
     }
 
@@ -425,6 +440,25 @@ impl Request {
         }
     }
 
+    /// The request, as a write of the whole of `object` at its path: a
+    /// newer write to that object supersedes it while it waits in the queue
+    /// (GH-13). It is for a mutation that sends the whole state of a comment
+    /// or a check run, which no other write needs: one that sends a part of
+    /// it would lose the rest, and a read never waits in the queue.
+    #[must_use]
+    pub fn writes(self, object: Object) -> Self {
+        Self {
+            object: Some(object),
+            ..self
+        }
+    }
+
+    /// The object that the request writes whole, where it names one.
+    #[must_use]
+    pub fn object(&self) -> Option<Object> {
+        self.object
+    }
+
     /// Whether the cache of GH-14 holds the answer: a REST `GET` that
     /// carries a credential.
     fn cacheable(&self) -> bool {
@@ -469,6 +503,11 @@ pub struct Response {
     /// failure (8.6): a mutation may then have taken effect unseen, as 8.2
     /// says of the create of the ref.
     pub after_transient: bool,
+    /// Whether the request was superseded in the queue by a newer write to
+    /// the same object, and this is the answer to that write (GH-13). Its
+    /// effect is in that answer: the request is not sent again, and it did
+    /// not fail.
+    pub superseded: bool,
 }
 
 impl Response {
@@ -582,9 +621,9 @@ pub struct Gateway {
     base: String,
     timer: Arc<dyn Timer>,
     backoff: Backoff,
-    /// The serial queue of GH-13: held by a mutation from before its first
-    /// send to after its last, with the time of the last send.
-    queue: Mutex<Option<Instant>>,
+    /// The serial queue of GH-13: the mutations that wait, whether one is
+    /// being sent, and when the last was sent.
+    queue: std::sync::Mutex<Queue>,
     /// The turns of the reads in flight (GH-14).
     reads: Semaphore,
     /// The cache of GH-14, where the gateway has one.
@@ -654,7 +693,7 @@ impl Gateway {
             base: base.trim_end_matches('/').to_owned(),
             timer,
             backoff,
-            queue: Mutex::new(None),
+            queue: std::sync::Mutex::new(Queue::default()),
             reads: Semaphore::new(READS_IN_FLIGHT),
             cache: None,
             witness: None,
@@ -717,13 +756,12 @@ impl Gateway {
             witness(request);
         }
         if request.is_mutation() {
-            let mut last = self.queue.lock().await;
-            return self.attempts(request, Some(&mut last), None).await;
+            return self.mutate(request).await;
         }
         let cache = self.cache.as_deref().filter(|_| request.cacheable());
         let cached = cache.and_then(|cache| cache.get(&request.path));
         let etag = cached.as_ref().map(|cached| cached.etag.as_str());
-        let response = self.attempts(request, None, etag).await?;
+        let response = self.attempts(request, false, etag).await?;
         Ok(match cache {
             Some(cache) => self.conditional(cache, &request.path, cached, response),
             None => response,
@@ -778,27 +816,90 @@ impl Gateway {
         response
     }
 
+    /// The serial queue of GH-13.
+    fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Sends the mutation `request` through the queue, when its turn comes
+    /// (GH-13, GH-15); or ends with the answer to the newer write that
+    /// superseded it while it waited.
+    async fn mutate(&self, request: &Request) -> Result<Response, Error> {
+        let (sender, receiver) = oneshot::channel();
+        {
+            let mut queue = self.queue();
+            let ticket = Ticket {
+                request: request.clone(),
+                senders: vec![sender],
+            };
+            queue.waiting.push(request.queued(), ticket);
+            if !queue.busy {
+                queue.grant_next();
+            }
+            // A sender holds the turn, this one where no other did.
+            debug_assert!(queue.busy, "a mutation waits with the queue free");
+        }
+        let mut waiter = Waiter {
+            gateway: self,
+            receiver,
+        };
+        let grant = (&mut waiter.receiver).await;
+        let (request, superseded, followers) = match grant {
+            Ok(Grant::Turn {
+                request,
+                superseded,
+                followers,
+            }) => (request, superseded, followers),
+            Ok(Grant::Ended(result)) => return result.map(Response::into_superseded),
+            // Every sender in the queue is handed the turn or the answer, or
+            // has given up, and the queue lives as long as `self`.
+            Err(_) => {
+                return Err(Error::Invalid(format!(
+                    "{} {} was given neither its turn nor an answer by the queue",
+                    request.method, request.path
+                )));
+            }
+        };
+        let mut holder = Holder {
+            gateway: self,
+            request,
+            followers: Some(followers),
+        };
+        let result = self.attempts(&holder.request, true, None).await;
+        holder.finish(&result);
+        if superseded {
+            result.map(Response::into_superseded)
+        } else {
+            result
+        }
+    }
+
     async fn attempts(
         &self,
         request: &Request,
-        mut queue: Option<&mut Option<Instant>>,
+        mutation: bool,
         etag: Option<&str>,
     ) -> Result<Response, Error> {
         let attempts = self.backoff.attempts.max(1);
         let mut ended = (0, Failure::Transient, String::new());
         let mut after_transient = false;
         for attempt in 1..=attempts {
-            if let Some(last) = queue.as_deref_mut() {
-                if let Some(sent) = *last {
+            if mutation {
+                // GH-13: only the sender that holds the turn reads and sets
+                // the time of the last send.
+                let last = self.queue().last;
+                if let Some(sent) = last {
                     let next = sent + MUTATION_SPACING;
                     let now = self.timer.now();
                     if next > now {
                         self.timer.sleep(next - now).await;
                     }
                 }
-                *last = Some(self.timer.now());
+                self.queue().last = Some(self.timer.now());
             }
-            let outcome = if queue.is_some() {
+            let outcome = if mutation {
                 self.once(request, attempt, etag).await?
             } else {
                 // GH-14: the turn of a read, for this attempt alone.
@@ -887,6 +988,7 @@ impl Gateway {
             headers: parts.headers,
             body,
             after_transient: false,
+            superseded: false,
         };
         Ok(self.classify(response, request.query, attempt))
     }
@@ -942,6 +1044,177 @@ impl Gateway {
     fn jittered(&self, attempt: u32) -> Duration {
         let delay = self.backoff.delay(attempt);
         delay / 2 + (delay / 2).mul_f64(self.timer.jitter().clamp(0.0, 1.0))
+    }
+}
+
+impl Response {
+    /// The answer, as the answer to a write that superseded the one that
+    /// asked (GH-13).
+    fn into_superseded(self) -> Self {
+        Self {
+            superseded: true,
+            ..self
+        }
+    }
+}
+
+impl Request {
+    /// What the queue of GH-13 reads of the request, a mutation: its run,
+    /// its priority (GH-15), and the object that it writes whole, at its
+    /// path.
+    fn queued(&self) -> Mutation {
+        Mutation {
+            run: self.class.and_then(|class| class.run),
+            priority: self
+                .class
+                .map_or(Priority::Transition, |class| class.priority),
+            object: self.object.map(|object| (object, self.path.clone())),
+        }
+    }
+}
+
+/// The serial queue of GH-13.
+#[derive(Default)]
+struct Queue {
+    /// The mutations that wait (GH-15).
+    waiting: Waiting<Ticket>,
+    /// Whether a sender holds the turn: from when it is given it until its
+    /// mutation ended, its retries included.
+    busy: bool,
+    /// When the last mutation was sent, a retry included.
+    last: Option<Instant>,
+}
+
+impl Queue {
+    /// Passes on the turn to send `request`, which a sender gave up, to the
+    /// first of `followers` that still waits, or else to the next mutation.
+    /// A follower sends it again where it may have reached GitHub already:
+    /// only a write of a whole object has followers, so the second send
+    /// changes nothing (GH-13).
+    fn pass_on(&mut self, request: Request, followers: Vec<oneshot::Sender<Grant>>) {
+        if !hand_over(request, followers, true) {
+            self.grant_next();
+        }
+    }
+
+    /// Gives the turn to the next mutation that a sender still waits for, or
+    /// leaves the queue free where there is none.
+    fn grant_next(&mut self) {
+        while let Some(ticket) = self.waiting.pop() {
+            if hand_over(ticket.request, ticket.senders, false) {
+                self.waiting.sent();
+                self.busy = true;
+                return;
+            }
+        }
+        self.busy = false;
+    }
+}
+
+/// What a sender that waits in the queue is given.
+enum Grant {
+    /// The turn: send `request` and hand its result to `followers`. It is
+    /// the newer write that superseded the sender's own where `superseded`.
+    Turn {
+        request: Request,
+        superseded: bool,
+        followers: Vec<oneshot::Sender<Grant>>,
+    },
+    /// The result of the newer write that superseded the sender's own.
+    Ended(Result<Response, Error>),
+}
+
+/// A mutation that waits: the request, and the senders that wait for it,
+/// its own first and then those of the writes that it superseded.
+struct Ticket {
+    request: Request,
+    senders: Vec<oneshot::Sender<Grant>>,
+}
+
+impl Supersede for Ticket {
+    fn absorb(&mut self, older: Self) {
+        self.senders.extend(older.senders);
+    }
+}
+
+/// Gives the turn to send `request` to the first of `senders` that still
+/// waits, with the others as its followers; `false` where none does. The
+/// first is the request's own sender unless `superseded`.
+fn hand_over(
+    mut request: Request,
+    mut senders: Vec<oneshot::Sender<Grant>>,
+    mut superseded: bool,
+) -> bool {
+    while !senders.is_empty() {
+        let first = senders.remove(0);
+        let grant = Grant::Turn {
+            request,
+            superseded,
+            followers: senders,
+        };
+        match first.send(grant) {
+            Ok(()) => return true,
+            Err(Grant::Turn {
+                request: back,
+                followers,
+                ..
+            }) => {
+                request = back;
+                senders = followers;
+                superseded = true;
+            }
+            Err(Grant::Ended(_)) => return false,
+        }
+    }
+    false
+}
+
+/// A sender that waits for its turn. One that gives up passes on a turn
+/// that it was given and did not take.
+struct Waiter<'a> {
+    gateway: &'a Gateway,
+    receiver: oneshot::Receiver<Grant>,
+}
+
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) {
+        self.receiver.close();
+        if let Ok(Grant::Turn {
+            request, followers, ..
+        }) = self.receiver.try_recv()
+        {
+            self.gateway.queue().pass_on(request, followers);
+        }
+    }
+}
+
+/// The sender that holds the turn. Where it gives up before its mutation
+/// ended, a follower sends the mutation in its place, or the next mutation
+/// gets the turn.
+struct Holder<'a> {
+    gateway: &'a Gateway,
+    request: Request,
+    /// The senders of the writes that the request superseded; `None` once
+    /// the mutation ended and the turn went on.
+    followers: Option<Vec<oneshot::Sender<Grant>>>,
+}
+
+impl Holder<'_> {
+    /// Hands `result` to the followers and the turn to the next mutation.
+    fn finish(&mut self, result: &Result<Response, Error>) {
+        for follower in self.followers.take().into_iter().flatten() {
+            let _ = follower.send(Grant::Ended(result.clone()));
+        }
+        self.gateway.queue().grant_next();
+    }
+}
+
+impl Drop for Holder<'_> {
+    fn drop(&mut self) {
+        if let Some(followers) = self.followers.take() {
+            let request = self.request.clone();
+            self.gateway.queue().pass_on(request, followers);
+        }
     }
 }
 

@@ -3,7 +3,9 @@
 //! M1a begins it with App authentication (GH-12) and the part of the gateway
 //! of 5.8 that M1a builds: the serial queue for mutations (GH-13), the
 //! retries (GH-14) and the pinned API version (GH-17), with the class that
-//! every mutation carries for M2's priorities and budget (GH-15, GH-16).
+//! every mutation carries for the priorities between runs and the budget
+//! (GH-15, GH-16). M2 ranks the mutations that wait by that class, and
+//! supersedes a waiting write to a comment or a check run (GH-13).
 //! The reads that the claim makes of a repository and of an issue follow
 //! (8.2), with the policy at a default-branch commit (INV-10), and the one
 //! way that every written text takes, with the search of the literal-token
@@ -27,6 +29,7 @@ pub mod issue;
 pub mod key;
 pub mod permissions;
 pub mod pulls;
+pub mod queue;
 pub mod reads;
 pub mod rebuild;
 pub mod status;

@@ -676,6 +676,7 @@ dependencies = [
  "http",
  "http-body-util",
  "octocrab",
+ "proptest",
  "ring",
  "serde",
  "serde_json",

@@ -41,6 +41,7 @@ use factory_core::engine::{FactoryCheck, Sha};
 use crate::app::{App, Repository};
 use crate::gateway::{Auth, Content, Error, Request, Scope};
 use crate::pulls::query_value;
+use crate::queue::Object;
 use crate::text::{Surface, Text};
 
 /// The entries that a page is asked for.
@@ -212,7 +213,8 @@ impl App {
                         "output": output,
                     }),
                     scope.class(Content::None),
-                ),
+                )
+                .writes(Object::CheckRun),
                 false,
             ),
             None => (

@@ -10,10 +10,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use factory_core::engine::RunId;
 use factory_github::gateway::{
     self, API_VERSION, Auth, Backoff, Class, Content, Error, Exhausted, Failure, Gateway, Priority,
     Request, SECONDARY_WAIT, Scope,
 };
+use factory_github::queue::{AGED_AFTER, Object};
 use factory_testkit::timer::FakeTimer;
 use http::StatusCode;
 use serde_json::json;
@@ -21,7 +23,7 @@ use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// The class of a mutation that these tests send through the gateway
-/// themselves; nothing in M1 reads it (GH-15, GH-16).
+/// themselves (GH-15, GH-16).
 const CLASS: Class = Scope::none(Priority::Transition).class(Content::None);
 
 /// A gateway to `server`, with a timer whose jitter is always `jitter`.
@@ -692,4 +694,280 @@ fn a_graphql_mutation_goes_through_the_queue_and_a_query_does_not() {
     assert!(Request::mutation("mutation { x }", json!({}), auth(), CLASS).is_mutation());
     assert!(write("/x").is_mutation());
     assert!(!read("/x").is_mutation());
+}
+
+/// Sends `request`, which the future owns.
+async fn send(gateway: &Gateway, request: Request) -> Result<gateway::Response, Error> {
+    gateway.send(&request).await
+}
+
+/// Awaits `test`, which fails where a turn that is lost holds it up.
+async fn bounded<F: std::future::Future<Output = ()>>(test: F) {
+    let ended = tokio::time::timeout(Duration::from_secs(20), test).await;
+    assert!(
+        ended.is_ok(),
+        "the test was held up: a turn of the queue was lost"
+    );
+}
+
+/// An edit of the whole of comment 9 by run 1, to `body`.
+fn edit(body: &str) -> Request {
+    Request::patch(
+        "/comments/9",
+        Auth::Bearer("t".to_owned()),
+        json!({ "body": body }),
+        Scope::of(RunId(1), Priority::Transition).class(Content::Creates),
+    )
+    .writes(Object::Comment)
+}
+
+/// A mutation of `run` at `priority`, to `path`.
+fn ranked(path: &str, run: u128, priority: Priority) -> Request {
+    let class = Scope::of(RunId(run), priority).class(Content::None);
+    Request::post(path, Auth::Bearer("t".to_owned()), json!({}), class)
+}
+
+/// The paths of the requests that `server` received, in order.
+async fn paths(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| request.url.path().to_owned())
+        .collect()
+}
+
+/// A server that answers every request after `delay`, so that the queue is
+/// busy while later mutations come.
+async fn slow(delay: Duration) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_delay(delay))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "id": 1 }))
+                .set_delay(delay),
+        )
+        .mount(&server)
+        .await;
+    server
+}
+
+/// GH-15: of the mutations that wait, a merge goes before another run's
+/// state transition, and that before a third run's check run; a run's own
+/// claim waits for its check run that came before it.
+#[tokio::test]
+async fn the_mutations_that_wait_are_sent_by_priority_between_runs() {
+    let server = slow(Duration::from_millis(100)).await;
+    let (gateway, _) = gateway(&server, 0.5);
+    let (busy, check, transition, merge, later) = tokio::join!(
+        biased;
+        send(&gateway, ranked("/busy", 9, Priority::CheckRun)),
+        send(&gateway, ranked("/check", 1, Priority::CheckRun)),
+        send(&gateway, ranked("/transition", 2, Priority::Transition)),
+        send(&gateway, ranked("/merge", 3, Priority::ClaimMerge)),
+        send(&gateway, ranked("/later", 1, Priority::ClaimMerge)),
+    );
+    for response in [busy, check, transition, merge, later] {
+        assert!(!response.unwrap().superseded);
+    }
+    assert_eq!(
+        paths(&server).await,
+        ["/busy", "/merge", "/transition", "/check", "/later"]
+    );
+}
+
+/// GH-13: a newer edit of a comment supersedes the one that waits. One edit
+/// is sent, with the newer body, and the sender of the older one is given
+/// its answer, marked as superseded, and no failure.
+#[tokio::test]
+async fn a_newer_edit_of_a_comment_supersedes_the_one_that_waits() {
+    let server = slow(Duration::from_millis(100)).await;
+    let (gateway, timer) = gateway(&server, 0.5);
+    let (busy, older, newer) = tokio::join!(
+        biased;
+        send(&gateway, ranked("/busy", 2, Priority::ClaimMerge)),
+        send(&gateway, edit("older")),
+        send(&gateway, edit("newer")),
+    );
+    assert!(!busy.unwrap().superseded);
+    let older = older.unwrap();
+    let newer = newer.unwrap();
+    assert!(older.superseded);
+    assert!(!newer.superseded);
+    assert_eq!(older.status, 200);
+    assert_eq!(older.body, newer.body);
+    let received = server.received_requests().await.unwrap();
+    assert_eq!(received.len(), 2);
+    assert_eq!(
+        received[1].body_json::<serde_json::Value>().unwrap(),
+        json!({ "body": "newer" })
+    );
+    // GH-13: the two sends were spaced.
+    assert_eq!(timer.sleeps(), [gateway::MUTATION_SPACING]);
+}
+
+/// A write that names no object, or a write to another object, supersedes
+/// nothing: each is sent.
+#[tokio::test]
+async fn writes_to_other_objects_are_each_sent() {
+    let server = slow(Duration::from_millis(50)).await;
+    let (gateway, _) = gateway(&server, 0.5);
+    let edit = |path: &str, object: Object| {
+        Request::patch(
+            path,
+            Auth::Bearer("t".to_owned()),
+            json!({}),
+            Scope::of(RunId(1), Priority::Transition).class(Content::None),
+        )
+        .writes(object)
+    };
+    let (_, _, _, _, _) = tokio::join!(
+        biased;
+        send(&gateway, ranked("/busy", 2, Priority::ClaimMerge)),
+        send(&gateway, edit("/comments/9", Object::Comment)),
+        send(&gateway, edit("/check-runs/9", Object::CheckRun)),
+        send(&gateway, edit("/comments/8", Object::Comment)),
+        send(&gateway, ranked("/comments/9", 1, Priority::Transition)),
+    );
+    assert_eq!(
+        paths(&server).await,
+        [
+            "/busy",
+            "/comments/9",
+            "/check-runs/9",
+            "/comments/8",
+            "/comments/9"
+        ]
+    );
+}
+
+/// A sender that gives up while its mutation waits holds up none of the
+/// others, and a newer edit whose sender gave up is still sent, by the
+/// sender of the edit that it superseded.
+#[tokio::test]
+async fn a_sender_that_gives_up_holds_up_no_other() {
+    bounded(async {
+        let server = slow(Duration::from_secs(1)).await;
+        let (gateway, _) = gateway(&server, 0.5);
+        let given_up = Duration::from_millis(50);
+        let (busy, abandoned, older, newer, after) = tokio::join!(
+            biased;
+            send(&gateway, ranked("/busy", 2, Priority::ClaimMerge)),
+            tokio::time::timeout(given_up, send(&gateway, ranked("/abandoned", 3, Priority::ClaimMerge))),
+            send(&gateway, edit("older")),
+            tokio::time::timeout(given_up, send(&gateway, edit("newer"))),
+            send(&gateway, ranked("/after", 4, Priority::CheckRun)),
+        );
+        assert!(busy.is_ok() && abandoned.is_err() && newer.is_err());
+        assert!(older.unwrap().superseded);
+        assert!(after.is_ok());
+        let received = server.received_requests().await.unwrap();
+        let sent: Vec<_> = received.iter().map(|r| r.url.path().to_owned()).collect();
+        assert_eq!(sent, ["/busy", "/comments/9", "/after"]);
+        assert_eq!(
+            received[1].body_json::<serde_json::Value>().unwrap(),
+            json!({ "body": "newer" })
+        );
+    })
+    .await;
+}
+
+/// A sender that gives up while its mutation is being sent passes the turn
+/// on, and the spacing of GH-13 still holds before the next.
+#[tokio::test]
+async fn a_sender_that_gives_up_while_it_sends_passes_the_turn_on() {
+    bounded(async {
+        let server = slow(Duration::from_secs(1)).await;
+        let (gateway, timer) = gateway(&server, 0.5);
+        let given_up = Duration::from_millis(50);
+        let (sending, next) = tokio::join!(
+            biased;
+            tokio::time::timeout(given_up, send(&gateway, ranked("/sending", 1, Priority::ClaimMerge))),
+            send(&gateway, ranked("/next", 2, Priority::CheckRun)),
+        );
+        assert!(sending.is_err());
+        assert!(next.is_ok());
+        assert_eq!(timer.sleeps(), [gateway::MUTATION_SPACING]);
+    })
+    .await;
+}
+
+/// Awaits each of `futures`, polled in their order, and gives their outputs.
+async fn all<F: std::future::Future>(futures: Vec<F>) -> Vec<F::Output> {
+    let mut futures: Vec<_> = futures.into_iter().map(Box::pin).collect();
+    let mut outputs: Vec<Option<F::Output>> = futures.iter().map(|_| None).collect();
+    std::future::poll_fn(|context| {
+        let mut pending = false;
+        for (future, output) in futures.iter_mut().zip(outputs.iter_mut()) {
+            if output.is_none() {
+                match future.as_mut().poll(context) {
+                    std::task::Poll::Ready(ready) => *output = Some(ready),
+                    std::task::Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    })
+    .await;
+    outputs.into_iter().flatten().collect()
+}
+
+/// GH-15: a check run that the claims of other runs keep passing is sent
+/// once it has waited while `AGED_AFTER` others were sent.
+#[tokio::test]
+async fn a_check_run_passed_by_claims_waits_a_bounded_time() {
+    let server = slow(Duration::from_millis(10)).await;
+    let (gateway, _) = gateway(&server, 0.5);
+    let mut requests = vec![
+        ranked("/busy", 99, Priority::ClaimMerge),
+        ranked("/check", 0, Priority::CheckRun),
+    ];
+    for run in 1..=40 {
+        requests.push(ranked(&format!("/claim-{run}"), run, Priority::ClaimMerge));
+    }
+    let sends = requests.into_iter().map(|request| send(&gateway, request));
+    for response in all(sends.collect()).await {
+        response.unwrap();
+    }
+    let sent = paths(&server).await;
+    let check = sent.iter().position(|path| path == "/check").unwrap();
+    // The busy one, then AGED_AFTER claims, and then the check run.
+    assert_eq!(u64::try_from(check).unwrap(), 1 + AGED_AFTER);
+}
+
+/// A sender that is handed the turn and gives up before it takes it passes
+/// the turn on: its mutation is withdrawn, and the next one is sent.
+#[tokio::test]
+async fn a_sender_given_the_turn_that_gives_up_passes_it_on() {
+    bounded(async {
+        let server = slow(Duration::from_millis(50)).await;
+        let (gateway, _) = gateway(&server, 0.5);
+        let mut first = Box::pin(send(&gateway, ranked("/first", 1, Priority::ClaimMerge)));
+        let mut given = Box::pin(send(&gateway, ranked("/given", 2, Priority::Transition)));
+        let mut next = Box::pin(send(&gateway, ranked("/next", 3, Priority::CheckRun)));
+        // One poll each: the first is sent, and the two others wait.
+        std::future::poll_fn(|context| {
+            assert!(first.as_mut().poll(context).is_pending());
+            assert!(given.as_mut().poll(context).is_pending());
+            assert!(next.as_mut().poll(context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // The first ends and hands its turn to the one given it, which is
+        // not polled again before it is dropped.
+        first.await.unwrap();
+        drop(given);
+        next.await.unwrap();
+        assert_eq!(paths(&server).await, ["/first", "/next"]);
+    })
+    .await;
 }

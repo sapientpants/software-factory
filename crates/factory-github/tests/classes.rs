@@ -2,7 +2,7 @@
 //! the run and the priority that its caller gave it, the mint of an
 //! installation token belongs to no run and goes first, a read has no class,
 //! and the writes that create content are a pull request and a comment, an
-//! edit of either's text among them until probe P-10 is answered.
+//! edit of either's text among them, as P-10 left GH-16 counting it.
 
 #![expect(
     clippy::unwrap_used,

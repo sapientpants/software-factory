@@ -748,6 +748,16 @@ async fn a_second_run_finds_the_row_past_its_claim_and_claims_nothing_anew() {
         .count();
     assert_eq!(queries, 1);
     assert_eq!(json(&report)["outcome"], "exists");
+    // GH-14, P-53: the store's cache outlives the first `sf run`. The second
+    // mints a token of its own, to which GitHub answers each read whole,
+    // and its read of the installation, with the App's JSON Web Token, is
+    // answered 304.
+    let answered_304: Vec<String> = world.fake.requests()[requests..]
+        .iter()
+        .filter(|request| request.not_modified)
+        .map(|request| request.path.clone())
+        .collect();
+    assert_eq!(answered_304, [format!("/repos/{SCRATCH}/installation")]);
 }
 
 #[tokio::test]

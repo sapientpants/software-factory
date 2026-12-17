@@ -380,6 +380,7 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
             api,
             Arc::clone(&timer),
             scan,
+            &store,
         )
     });
     let app = match app {

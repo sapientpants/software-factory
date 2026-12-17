@@ -1771,7 +1771,15 @@ fn a_driver_advances_the_runs_of_two_repositories_of_one_store() {
         let store = world.store();
         let token = Token::read(&world.dir.join("token")).unwrap();
         let scan = Scan::new([token.value()]).unwrap();
-        let app = run::app(APP, &world.key, world.fake.url(), world.timer.clone(), scan).unwrap();
+        let app = run::app(
+            APP,
+            &world.key,
+            world.fake.url(),
+            world.timer.clone(),
+            scan,
+            &store,
+        )
+        .unwrap();
         let git = GitCli::new(git_program());
         let remotes = [
             (SCRATCH, Remote::path(&world.upstream).unwrap()),

@@ -10,10 +10,10 @@ use factory_core::engine::{
     Timestamp, Write, step,
 };
 use factory_store::{
-    ActivityEnd, ActivityState, ActivityWrite, Candidate, Completion, DispatchStop, EngineRun,
-    NewActivity, NewEvent, OutboxWrite, PendingWrite, PlanPause, ProcessRecord, Reader, Retry,
-    RunRow, RunWrite, STORE_FILE, SpendKind, SpendRecord, SqliteStore, Stopped, Store, StoreError,
-    StoredSnapshot, Transition, UnknownRun, Usage,
+    ActivityEnd, ActivityState, ActivityWrite, Candidate, Completion, DispatchStop, ETAG_RETENTION,
+    EngineRun, EtagRow, NewActivity, NewEvent, OutboxWrite, PendingWrite, PlanPause, ProcessRecord,
+    Reader, Retry, RunRow, RunWrite, STORE_FILE, SpendKind, SpendRecord, SqliteStore, Stopped,
+    Store, StoreError, StoredSnapshot, Transition, UnknownRun, Usage,
 };
 
 /// A fresh directory for one test, removed when the value is dropped.
@@ -59,6 +59,7 @@ fn opening_creates_the_tables_of_the_store_in_wal_mode() {
         [
             "activities",
             "dispatch",
+            "etags",
             "events",
             "outbox",
             "pauses",
@@ -74,7 +75,7 @@ fn opening_creates_the_tables_of_the_store_in_wal_mode() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 8);
+    assert_eq!(version, 9);
 }
 
 #[test]
@@ -88,6 +89,7 @@ fn opening_again_keeps_the_schema() {
         [
             "activities",
             "dispatch",
+            "etags",
             "events",
             "outbox",
             "pauses",
@@ -940,7 +942,7 @@ fn a_store_of_version_2_gains_the_size_strikes_at_0() {
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
         db.execute_batch(
-            "DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
+            "DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
              ALTER TABLE runs DROP COLUMN engine; \
              UPDATE runs SET state_version = 1; \
              ALTER TABLE runs DROP COLUMN review_id; ALTER TABLE runs DROP COLUMN size_strikes; \
@@ -981,7 +983,7 @@ fn a_store_of_version_3_gains_the_review_as_none() {
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
         db.execute_batch(
-            "DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
+            "DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
              ALTER TABLE runs DROP COLUMN engine; \
              UPDATE runs SET state_version = 1; \
              ALTER TABLE runs DROP COLUMN review_id; PRAGMA user_version = 3;",
@@ -1034,7 +1036,7 @@ fn a_store_of_m1b_opens_and_its_runs_go_on_at_their_recorded_stage() {
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
         db.execute_batch(
-            "DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
+            "DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
              ALTER TABLE runs DROP COLUMN engine; \
              UPDATE runs SET state_version = 1; \
              PRAGMA user_version = 4;",
@@ -1136,12 +1138,18 @@ fn a_store_migrated_by_a_newer_release_is_refused() {
     drop(SqliteStore::open(scratch.path()).unwrap());
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
-        db.pragma_update(None, "user_version", 9).unwrap();
+        db.pragma_update(None, "user_version", 10).unwrap();
     }
 
     let error = SqliteStore::open(scratch.path()).unwrap_err();
     assert!(
-        matches!(error, StoreError::NewerSchema { found: 9, known: 8 }),
+        matches!(
+            error,
+            StoreError::NewerSchema {
+                found: 10,
+                known: 9
+            }
+        ),
         "{error:?}"
     );
 }
@@ -1878,4 +1886,84 @@ fn a_rebuilt_row_keeps_its_spend_and_later_spend_adds_to_it() {
             .unwrap(),
         [(ISSUE.repo, 90_000)]
     );
+}
+
+fn etag_row(etag: &str, body: &str) -> EtagRow {
+    EtagRow {
+        etag: format!("\"{etag}\""),
+        link: Some("<https://api.github.com/x?page=2>; rel=\"next\"".to_owned()),
+        body: body.as_bytes().to_vec(),
+    }
+}
+
+/// GH-14, 18.1: the gateway's cache keeps the last answer of a read, by its
+/// path, across a restart; a newer answer replaces it, and a removed row is
+/// gone. A row without a `Link` is kept as such.
+#[test]
+fn the_cache_of_the_gateway_outlives_the_process() {
+    let scratch = Scratch::new("etags");
+    let at = Timestamp(1_000_000);
+    {
+        let store = SqliteStore::open(scratch.path()).unwrap();
+        let etags = store.etags();
+        assert_eq!(etags.get("/a").unwrap(), None);
+        etags.put("/a", &etag_row("1", "[1]"), at).unwrap();
+        etags.put("/a", &etag_row("2", "[2]"), at).unwrap();
+        let unlinked = EtagRow {
+            link: None,
+            ..etag_row("3", "{}")
+        };
+        etags.put("/b", &unlinked, at).unwrap();
+        etags.put("/c", &etag_row("4", "[]"), at).unwrap();
+        etags.remove("/c").unwrap();
+        etags.remove("/none").unwrap();
+    }
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    let etags = store.etags();
+    assert_eq!(etags.get("/a").unwrap(), Some(etag_row("2", "[2]")));
+    assert_eq!(etags.get("/b").unwrap().unwrap().link, None);
+    assert_eq!(etags.get("/c").unwrap(), None);
+}
+
+/// 18.2: a row stored more than [`ETAG_RETENTION`] before a later row is
+/// stored is removed then, and one within it is kept.
+#[test]
+fn a_row_of_the_cache_is_removed_an_hour_after_it_was_stored() {
+    let scratch = Scratch::new("etags-retention");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    let etags = store.etags();
+    let hour = u64::try_from(ETAG_RETENTION.as_millis()).unwrap();
+    etags
+        .put("/old", &etag_row("1", "[]"), Timestamp(0))
+        .unwrap();
+    etags
+        .put("/kept", &etag_row("2", "[]"), Timestamp(1))
+        .unwrap();
+    assert!(etags.get("/old").unwrap().is_some());
+    etags
+        .put("/new", &etag_row("3", "[]"), Timestamp(hour + 1))
+        .unwrap();
+    assert_eq!(etags.get("/old").unwrap(), None);
+    assert!(etags.get("/kept").unwrap().is_some());
+    assert!(etags.get("/new").unwrap().is_some());
+    assert_eq!(ETAG_RETENTION.as_secs(), 3_600);
+}
+
+/// The handle of the cache does not keep the store open: once the store is
+/// dropped, its lock is free and the handle fails as a store whose writer
+/// is gone.
+#[test]
+fn the_handle_of_the_cache_does_not_hold_the_store() {
+    let scratch = Scratch::new("etags-handle");
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    let etags = store.etags();
+    drop(store);
+    let again = SqliteStore::open(scratch.path()).unwrap();
+    assert!(matches!(etags.get("/a"), Err(StoreError::WriterGone)));
+    assert!(matches!(
+        etags.put("/a", &etag_row("1", "[]"), Timestamp(0)),
+        Err(StoreError::WriterGone)
+    ));
+    assert!(matches!(etags.remove("/a"), Err(StoreError::WriterGone)));
+    drop(again);
 }

@@ -2,7 +2,7 @@
 //! which every call reaches through a channel.
 
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::{Arc, Weak, mpsc};
 use std::thread::JoinHandle;
 
 use factory_core::enforcement::Mode;
@@ -19,9 +19,9 @@ use crate::lock::DataDirLock;
 use crate::schema;
 use crate::{
     ActivityEnd, ActivityRow, ActivityState, ActivityWrite, Candidate, Completion, DispatchStop,
-    EngineRun, NewActivity, NewEvent, OutboxWrite, PendingWrite, PlanPause, ProcessRecord, Retry,
-    RunRow, RunWrite, STATE_VERSION, SpendRecord, Stopped, Store, StoreError, StoredSnapshot,
-    Transition, UnknownRun, Usage,
+    ETAG_RETENTION, EngineRun, EtagRow, NewActivity, NewEvent, OutboxWrite, PendingWrite,
+    PlanPause, ProcessRecord, Retry, RunRow, RunWrite, STATE_VERSION, SpendRecord, Stopped, Store,
+    StoreError, StoredSnapshot, Transition, UnknownRun, Usage,
 };
 
 /// The columns of a `runs` row as it is read, with `next_seq`: the
@@ -38,7 +38,9 @@ type Job = Box<dyn FnOnce(&mut Connection) + Send>;
 /// The store of a data directory, which holds its lock while it is open.
 #[derive(Debug)]
 pub struct SqliteStore {
-    jobs: Option<mpsc::Sender<Job>>,
+    /// The one strong reference: an [`Etags`] holds a weak one, so that
+    /// dropping the store closes the channel and ends the writer.
+    jobs: Option<Arc<mpsc::Sender<Job>>>,
     writer: Option<JoinHandle<()>>,
     // Dropped after the writer has closed the database.
     _lock: DataDirLock,
@@ -69,7 +71,7 @@ impl SqliteStore {
                 source,
             })?;
         Ok(Self {
-            jobs: Some(jobs),
+            jobs: Some(Arc::new(jobs)),
             writer: Some(writer),
             _lock: lock,
         })
@@ -105,21 +107,122 @@ impl SqliteStore {
         })
     }
 
+    /// The table `etags`, the gateway's cache (GH-14), through a handle
+    /// that does not keep the store open: once the store is dropped, every
+    /// call of the handle fails with [`StoreError::WriterGone`].
+    #[must_use]
+    pub fn etags(&self) -> Etags {
+        Etags {
+            jobs: self.jobs.as_ref().map_or_else(Weak::new, Arc::downgrade),
+        }
+    }
+
     /// Runs `work` on the writer thread and waits for its answer.
     fn call<T, F>(&self, work: F) -> Result<T, StoreError>
     where
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
     {
-        let (answer, reply) = mpsc::sync_channel(1);
-        self.jobs
-            .as_ref()
-            .ok_or(StoreError::WriterGone)?
-            .send(Box::new(move |db| {
-                let _ = answer.send(work(db));
-            }))
-            .map_err(|_| StoreError::WriterGone)?;
-        reply.recv().map_err(|_| StoreError::WriterGone)?
+        call(self.jobs.as_ref().ok_or(StoreError::WriterGone)?, work)
+    }
+}
+
+/// Runs `work` on the writer thread of `jobs` and waits for its answer.
+fn call<T, F>(jobs: &mpsc::Sender<Job>, work: F) -> Result<T, StoreError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+{
+    let (answer, reply) = mpsc::sync_channel(1);
+    jobs.send(Box::new(move |db| {
+        let _ = answer.send(work(db));
+    }))
+    .map_err(|_| StoreError::WriterGone)?;
+    reply.recv().map_err(|_| StoreError::WriterGone)?
+}
+
+/// The table `etags` of a store: the gateway's conditional-request cache
+/// (GH-14, 18.1), by the path and query of a read. A row is removed
+/// [`ETAG_RETENTION`] after it was stored, by the next row stored (18.2).
+#[derive(Debug, Clone)]
+pub struct Etags {
+    jobs: Weak<mpsc::Sender<Job>>,
+}
+
+impl Etags {
+    /// The row of `key`, where there is one.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::WriterGone`] once the store is closed, and what failed
+    /// in SQLite.
+    pub fn get(&self, key: &str) -> Result<Option<EtagRow>, StoreError> {
+        let key = key.to_owned();
+        self.call(move |db| {
+            Ok(db
+                .query_row(
+                    "SELECT etag, link, body FROM etags WHERE key = ?1",
+                    [key],
+                    |row| {
+                        Ok(EtagRow {
+                            etag: row.get(0)?,
+                            link: row.get(1)?,
+                            body: row.get(2)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+    }
+
+    /// Stores `row` as the row of `key` at `now`, in the place of the one
+    /// before it, and removes every row stored more than [`ETAG_RETENTION`]
+    /// before `now` (18.2).
+    ///
+    /// # Errors
+    ///
+    /// As [`Etags::get`].
+    pub fn put(&self, key: &str, row: &EtagRow, now: Timestamp) -> Result<(), StoreError> {
+        let key = key.to_owned();
+        let row = row.clone();
+        let retention = u64::try_from(ETAG_RETENTION.as_millis()).unwrap_or(u64::MAX);
+        self.call(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "DELETE FROM etags WHERE stored_at < ?1",
+                [now.0.saturating_sub(retention)],
+            )?;
+            tx.execute(
+                "INSERT INTO etags (key, etag, link, body, stored_at) VALUES (?1, ?2, ?3, ?4, ?5) \
+                 ON CONFLICT (key) DO UPDATE SET etag = excluded.etag, link = excluded.link, \
+                 body = excluded.body, stored_at = excluded.stored_at",
+                (key, row.etag, row.link, row.body, now.0),
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Removes the row of `key`, where there is one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Etags::get`].
+    pub fn remove(&self, key: &str) -> Result<(), StoreError> {
+        let key = key.to_owned();
+        self.call(move |db| {
+            db.execute("DELETE FROM etags WHERE key = ?1", [key])?;
+            Ok(())
+        })
+    }
+
+    fn call<T, F>(&self, work: F) -> Result<T, StoreError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
+    {
+        let jobs = self.jobs.upgrade().ok_or(StoreError::WriterGone)?;
+        call(&jobs, work)
     }
 }
 

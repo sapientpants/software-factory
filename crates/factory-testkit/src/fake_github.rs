@@ -61,8 +61,12 @@
 //! minutes GitHub accepts. Every response names the API version that the
 //! request named, in `X-GitHub-Api-Version-Selected`, as GitHub did in P-5.
 //! Every answer carries a `Date`, the fake's clock to the second, as
-//! GitHub's carries its own. Every request is recorded, credentials as their
-//! kind alone. A test may
+//! GitHub's carries its own. A `GET` answered 200 carries an `ETag` of its
+//! answer and of the installation token that read it, and a `GET` whose
+//! `If-None-Match` names it is answered `304` with no body and no `Link`,
+//! as in P-53; another token's ETag is no match, and the App's JSON Web
+//! Token is no part of it. Every request is recorded, credentials as their
+//! kind alone, with whether it was answered `304`. A test may
 //! give one request of a method and a path an answer in place of its own
 //! ([`FakeGitHub::refuse_once`]), also one that follows a number of such
 //! requests ([`FakeGitHub::refuse_after`]), or the next requests whatever
@@ -155,6 +159,9 @@ pub struct Recorded {
     pub credential: Credential,
     /// The body, where it was JSON.
     pub body: Option<Value>,
+    /// Whether it was answered `304 Not Modified`: a `GET` whose
+    /// `If-None-Match` named the ETag of its answer (P-53).
+    pub not_modified: bool,
 }
 
 /// An installation token that the fake issued.
@@ -923,6 +930,7 @@ async fn answer(request: Request<Incoming>, state: &Mutex<State>) -> Answer {
         api_version: version.clone(),
         credential: credential.clone(),
         body: body.clone(),
+        not_modified: false,
     });
     let bare = path.split('?').next().unwrap_or(&path);
     let targeted = state
@@ -977,9 +985,36 @@ async fn answer(request: Request<Incoming>, state: &Mutex<State>) -> Answer {
         Some(_) => Bytes::new(),
         None => Bytes::from(value.to_string()),
     };
+    // P-53: a `GET` that is answered 200 carries an ETag of its answer and
+    // of the installation token that read it, and of no JSON Web Token; a
+    // request that names it in `If-None-Match` is answered 304, without a
+    // body and without a `Link`.
+    let etag = (parts.method == Method::GET && status == StatusCode::OK).then(|| {
+        let token = bearer
+            .as_deref()
+            .filter(|_| credential == Credential::Token);
+        etag(&body, link.as_deref(), token)
+    });
+    let matched = etag.as_deref().is_some_and(|etag| {
+        parts
+            .headers
+            .get(hyper::header::IF_NONE_MATCH)
+            .is_some_and(|sent| sent.as_bytes() == etag.as_bytes())
+    });
+    let (status, body, link) = if matched {
+        if let Some(recorded) = state.requests.last_mut() {
+            recorded.not_modified = true;
+        }
+        (StatusCode::NOT_MODIFIED, Bytes::new(), None)
+    } else {
+        (status, body, link)
+    };
     let mut response = Response::new(Full::new(body));
     *response.status_mut() = status;
     let headers = response.headers_mut();
+    if let Some(etag) = etag.and_then(|etag| hyper::header::HeaderValue::from_str(&etag).ok()) {
+        headers.insert(hyper::header::ETAG, etag);
+    }
     if let Some(location) =
         location.and_then(|location| hyper::header::HeaderValue::from_str(&location).ok())
     {
@@ -1011,6 +1046,26 @@ async fn answer(request: Request<Incoming>, state: &Mutex<State>) -> Answer {
     response
 }
 
+/// The ETag of an answer of `body` and `link` to `token`, quoted, as P-53
+/// saw GitHub give one: it changes with the answer and with the token.
+fn etag(body: &[u8], link: Option<&str>, token: Option<&str>) -> String {
+    let digest = ring::digest::digest(
+        &ring::digest::SHA256,
+        &[
+            body,
+            link.unwrap_or_default().as_bytes(),
+            token.unwrap_or_default().as_bytes(),
+        ]
+        .join(&0_u8),
+    );
+    let hex: String = digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("\"{hex}\"")
+}
+
 /// A request of the Git transport ([`transport`]): recorded as any other,
 /// with the kind of its credential, and served where the repository has a
 /// bare repository and, for a push, the credential may write to it.
@@ -1035,6 +1090,7 @@ async fn git_transport(
             api_version: None,
             credential,
             body: None,
+            not_modified: false,
         });
         let bare = state
             .repositories
@@ -1103,6 +1159,7 @@ fn job_log(
         api_version: None,
         credential,
         body: None,
+        not_modified: false,
     });
     let log = rest.rsplit_once('/').and_then(|(name, id)| {
         let id = id.parse::<u64>().ok()?;

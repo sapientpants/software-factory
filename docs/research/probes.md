@@ -5647,3 +5647,52 @@ The `updated_at` of #157 moved to 08:23:47. The list was asked at 08:23:53, `sin
 3. 5.3: the paragraph on rules 2, 3 and 5 no longer says that no probe has seen what GitHub returns of a blocker. It names the two facts of P-52 that the dispatch of M2 has to answer.
 
 GH-18 does not change. The list that left #157 out is one case, not explained, and GH-19 already holds the hourly resync for what the poll misses.
+
+## P-53: `If-None-Match` under a later installation token
+
+Answered on 2026-12-17 for #343, from 12:54:15 to 12:54:28 UTC, by reads of `sapientpants/sf-scratch`. GitHub's documentation was not read. Every request went out under `X-GitHub-Api-Version: 2026-03-10`, the version GH-17 pins.
+
+- **The scratch App** made every request. Its installation tokens were minted in the development VM `sf-dev` from the key at `/etc/sf/app-key.pem` (GH-11a, DEV-4), each restricted to the scratch repository and revoked at the end of the script (204 each time). The script was Python 3.13 with its standard library and `openssl` 3.5.10, which alone read the key, run as `python3 -I` in the VM. It made no write but the mint and the revoke of its tokens.
+- **The reads**, each as the gateway sends a read: the first and second page of `GET /repos/{o}/{r}/issues?state=all&sort=updated&per_page=5`, `GET /repos/{o}/{r}/labels?per_page=100&page=1`, `GET /repos/{o}/{r}/issues/154` and `GET /repos/{o}/{r}` with an installation token, and `GET /app` and `GET /repos/{o}/{r}/installation` with a JSON Web Token of the App.
+
+The script and its responses stayed in the VM, in `~/probe-p53`, as throwaway code. Each response is one JSON line with the status, the `If-None-Match` that was sent, the headers of the cache and of the rate limit, the `Link` and a summary of the body. No line holds a token or a JSON Web Token: the script asserts it of each line.
+
+### Answer
+
+Token A was minted, and each of the five reads was made with it without `If-None-Match`, then again with the `ETag` of its answer. Token B was then minted, while A was valid, and each read was made with B and A's `ETag`, then with B and none.
+
+| Request | Status | `ETag` of the answer | `x-ratelimit-used` |
+|---|---|---|---|
+| A, none sent | 200, with the body and, for the list, the `Link` | `E_A`, one for each read | 1 to 5 |
+| A, `E_A` | 304, no body, no `Link` | `E_A` again | 5, for each of the five |
+| B, `E_A` | 200, the same body to the byte | `E_B`, another for each read | 6 to 10 |
+| B, none sent | 200 | `E_B` again | 11 to 15 |
+| A, `E_A` of the issue, after B was minted | 304 | `E_A` | below |
+| B, `W/"000…0"`, an `ETag` that no answer gave | 200 | `E_B` | below |
+
+- **A 304 is the token's.** GitHub answers a 304 only to the token whose answer gave the `ETag`. A later token gets a 200 with an `ETag` of its own, while the first is still valid, and the first still gets its 304 after the second was minted. The answers carry `Vary: Accept, Authorization, Cookie, X-GitHub-OTP, Accept-Encoding, Accept, X-Requested-With` and `Cache-Control: private, max-age=60, s-maxage=60`.
+- **A JSON Web Token is no part of it.** A second JSON Web Token, signed after the first, got a 304 to the `ETag` of the first one's answer, for `GET /app` and for the installation. Those answers carry `Vary: Accept, Accept-Encoding, Accept, X-Requested-With` and `Cache-Control: public, max-age=60, s-maxage=60`, and no header of the rate limit.
+- **A 304 costs no point.** `x-ratelimit-used` stayed at 5 through the five 304s, and rose by one for each 200.
+- **What a 304 carries.** `Date`, `ETag`, `Vary`, `Cache-Control`, the version selected, the request id and the headers of the rate limit. It carries no `Link`: the first page of the list had one, `rel="next"`, and its 304 had none.
+- **The `ETag`** was strong, a quoted string of 64 hexadecimal digits, for every answer. The script's request without the weak mark was not sent, since there was none to take off.
+
+### The second pass
+
+At 13:58:04 UTC, after A and B had expired at 13:54, the script minted token C and sent each of the five reads with the `ETag` that A's answer had given, then with none, and `GET /app` with a third JSON Web Token and the `ETag` of the first one's answer. Each read with C got a 200, the same body to the byte as an hour before, and an `ETag` of C's own, both times. `GET /app` got a 304, an hour after the `ETag` was given. C was revoked (204). A token minted after the first expired is answered as one minted while it was valid.
+
+### Found on the way
+
+- **The `Link` of a list of issues** names the next page by a cursor, `…&page=2&after=Y3Vyc29yOnYy…`, and not by `page=2` alone. The gateway asks a page by its number and reads the `Link` only for whether there is a next one, so nothing here depends on it.
+- **The window of the rate limit.** A's reads and B's shared one count, 1 to 15, under one `x-ratelimit-reset`, an hour after the first request. A's read after B's showed `x-ratelimit-used` 0 and a reset ten seconds later than before, and B's last read 1 under that reset. Why the count started again was not looked into.
+
+### Not observed
+
+- **A write between two reads.** The answers did not change during the script, so a 200 to the same token with an `ETag` that changed with the answer was not seen. GitHub's documentation was not read for it, and the gateway treats any 200 alike.
+- **GraphQL.** A query is a `POST`, and none was sent with `If-None-Match`.
+- **The factory's App.** The two Apps hold the same permissions (5.7).
+
+### What changed in the spec
+
+1. The row of P-53 in 23.2, with the mark of M2 and GH-14 and 18.2 as its design impact.
+2. GH-14: the bound, the cache and what GitHub answers to it, with what the cache therefore saves.
+3. 18.1: what a row of `etags` holds. 18.2: when one is removed.

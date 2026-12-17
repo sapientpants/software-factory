@@ -1,8 +1,8 @@
-//! The GitHub gateway of 5.8, as M1a builds it (22, D-39): every request
-//! passes through it, a mutation through its one serial queue (GH-13), it
-//! alone retries (GH-14, 8.6), and it pins the API version (GH-17). The
-//! bounded reads and the ETag cache of GH-14, the priorities of GH-15 and the
-//! content budget of GH-16 are M2's.
+//! The GitHub gateway of 5.8 (22, D-39): every request passes through it, a
+//! mutation through its one serial queue (GH-13), a read within the bound of
+//! GH-14 and, with a cache, as a conditional request; it alone retries
+//! (GH-14, 8.6), and it pins the API version (GH-17). The priorities of
+//! GH-15 and the content budget of GH-16 are M2's still.
 //!
 //! - **The class (GH-15, GH-16).** Every mutation carries its [`Class`]: the
 //!   run that it is for, or none, one of the three priorities of GH-15, and
@@ -33,18 +33,34 @@
 //!   gets no connection within [`CONNECT_TIMEOUT`], or no answer within
 //!   [`READ_TIMEOUT`], is a network error. Any other status,
 //!   a 401 among them, is the response: nothing sends it again.
+//! - **The bound (GH-14).** No more than [`READS_IN_FLIGHT`] reads are in
+//!   flight at once, a GraphQL query among them. A read takes its turn for
+//!   each attempt, and gives it back for the wait of a retry; one that waits
+//!   for its turn is sent once a read before it ends, in the order in which
+//!   the attempts asked for their turns. A mutation takes no turn.
+//! - **The cache (GH-14).** A gateway that is given a [`Cache`] keeps the
+//!   last answer to each REST `GET` that carries a credential, by its path
+//!   and query, where it was a 200 with an `ETag`. The next such read is
+//!   sent with `If-None-Match`, each attempt of it, and a 304 gives the
+//!   caller the answer that the cache holds, as a 200, with the `Link` that
+//!   it had where the 304 has none, and the other headers of the 304. Any
+//!   other answer that is no such 200 removes the row. GitHub answers a 304
+//!   only to the installation token whose answer gave the `ETag`, and a
+//!   later token a 200 with an `ETag` of its own (P-53).
 
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use factory_core::engine::RunId;
-use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
+use http::header::{
+    ACCEPT, AUTHORIZATION, CONTENT_TYPE, ETAG, HeaderMap, HeaderValue, IF_NONE_MATCH, LINK,
+};
 use http::{Method, StatusCode};
 use http_body_util::BodyExt as _;
 use octocrab::Octocrab;
 use serde::de::DeserializeOwned;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::time::Instant;
 
 use crate::timer::Timer;
@@ -68,6 +84,9 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long an attempt waits for GitHub to answer, or to take what it
 /// sends; a longer wait is a network error (GH-14) *(tunable)*.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How many reads are in flight at once at most (GH-14).
+pub const READS_IN_FLIGHT: usize = 8;
 
 /// The least time between two mutations (GH-13).
 pub const MUTATION_SPACING: Duration = Duration::from_secs(1);
@@ -406,6 +425,12 @@ impl Request {
         }
     }
 
+    /// Whether the cache of GH-14 holds the answer: a REST `GET` that
+    /// carries a credential.
+    fn cacheable(&self) -> bool {
+        self.method == Method::GET && !self.query && matches!(self.auth, Auth::Bearer(_))
+    }
+
     /// Whether the request goes through the serial queue (GH-13).
     #[must_use]
     pub fn is_mutation(&self) -> bool {
@@ -519,6 +544,33 @@ fn message(body: &[u8]) -> String {
         .unwrap_or_else(|_| String::from_utf8_lossy(body).into_owned())
 }
 
+/// An answer that the cache of GH-14 holds: a 200 with an `ETag`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cached {
+    /// The `ETag`, as GitHub sent it.
+    pub etag: String,
+    /// The `Link`, where there was one: GitHub sends none with a 304
+    /// (P-53).
+    pub link: Option<String>,
+    /// The body.
+    pub body: Vec<u8>,
+}
+
+/// The conditional-request cache of GH-14, by the path and query of a
+/// read: the table `etags` of the store outside a test (18.1). A cache that
+/// fails holds nothing: a read that it cannot find is sent whole, and an
+/// answer that it cannot keep is not kept.
+pub trait Cache: Send + Sync {
+    /// The answer that the cache holds for `key`.
+    fn get(&self, key: &str) -> Option<Cached>;
+
+    /// Keeps `cached` for `key` in the place of what it held, at `now`.
+    fn put(&self, key: &str, cached: Cached, now: SystemTime);
+
+    /// Removes what the cache holds for `key`.
+    fn remove(&self, key: &str);
+}
+
 /// What sees each request that the gateway is given, before it is sent: the
 /// tests of 19.4 that hold the class of every call of the adapter.
 pub type Witness = Arc<dyn Fn(&Request) + Send + Sync>;
@@ -533,6 +585,10 @@ pub struct Gateway {
     /// The serial queue of GH-13: held by a mutation from before its first
     /// send to after its last, with the time of the last send.
     queue: Mutex<Option<Instant>>,
+    /// The turns of the reads in flight (GH-14).
+    reads: Semaphore,
+    /// The cache of GH-14, where the gateway has one.
+    cache: Option<Arc<dyn Cache>>,
     witness: Option<Witness>,
     /// The requests that ended in a Transient failure or a rate limit after
     /// their last attempt, which the caller backs off from (8.6).
@@ -599,6 +655,8 @@ impl Gateway {
             timer,
             backoff,
             queue: Mutex::new(None),
+            reads: Semaphore::new(READS_IN_FLIGHT),
+            cache: None,
             witness: None,
             exhausted: std::sync::Mutex::new(Exhausted::default()),
         })
@@ -625,6 +683,15 @@ impl Gateway {
         }
     }
 
+    /// The gateway, with `cache` the cache of its reads (GH-14).
+    #[must_use]
+    pub fn cached(self, cache: Arc<dyn Cache>) -> Self {
+        Self {
+            cache: Some(cache),
+            ..self
+        }
+    }
+
     /// The base of the REST API, without a trailing `/`.
     #[must_use]
     pub fn base(&self) -> &str {
@@ -637,8 +704,8 @@ impl Gateway {
         self.timer.as_ref()
     }
 
-    /// Sends `request`, a mutation through the serial queue, and retries it
-    /// as GH-14 says.
+    /// Sends `request`, a mutation through the serial queue and a read
+    /// within the bound and through the cache, and retries it as GH-14 says.
     ///
     /// # Errors
     ///
@@ -651,16 +718,71 @@ impl Gateway {
         }
         if request.is_mutation() {
             let mut last = self.queue.lock().await;
-            self.attempts(request, Some(&mut last)).await
-        } else {
-            self.attempts(request, None).await
+            return self.attempts(request, Some(&mut last), None).await;
         }
+        let cache = self.cache.as_deref().filter(|_| request.cacheable());
+        let cached = cache.and_then(|cache| cache.get(&request.path));
+        let etag = cached.as_ref().map(|cached| cached.etag.as_str());
+        let response = self.attempts(request, None, etag).await?;
+        Ok(match cache {
+            Some(cache) => self.conditional(cache, &request.path, cached, response),
+            None => response,
+        })
+    }
+
+    /// What the answer to a read sent through `cache` with what it held,
+    /// `cached`, comes to: the answer of the cache where it is a 304, and
+    /// the answer itself, kept where it is a 200 with an `ETag` (GH-14).
+    fn conditional(
+        &self,
+        cache: &dyn Cache,
+        key: &str,
+        cached: Option<Cached>,
+        mut response: Response,
+    ) -> Response {
+        if response.status == StatusCode::NOT_MODIFIED
+            && let Some(cached) = cached
+        {
+            if !response.headers.contains_key(LINK)
+                && let Some(link) = cached
+                    .link
+                    .and_then(|link| HeaderValue::from_str(&link).ok())
+            {
+                response.headers.insert(LINK, link);
+            }
+            response.status = StatusCode::OK;
+            response.body = cached.body;
+            return response;
+        }
+        let etag = response
+            .headers
+            .get(ETAG)
+            .and_then(|etag| etag.to_str().ok());
+        if response.status == StatusCode::OK
+            && let Some(etag) = etag
+        {
+            let link = response
+                .headers
+                .get(LINK)
+                .and_then(|link| link.to_str().ok())
+                .map(str::to_owned);
+            let kept = Cached {
+                etag: etag.to_owned(),
+                link,
+                body: response.body.clone(),
+            };
+            cache.put(key, kept, self.timer.wall());
+        } else if cached.is_some() {
+            cache.remove(key);
+        }
+        response
     }
 
     async fn attempts(
         &self,
         request: &Request,
         mut queue: Option<&mut Option<Instant>>,
+        etag: Option<&str>,
     ) -> Result<Response, Error> {
         let attempts = self.backoff.attempts.max(1);
         let mut ended = (0, Failure::Transient, String::new());
@@ -676,7 +798,15 @@ impl Gateway {
                 }
                 *last = Some(self.timer.now());
             }
-            let (wait, failure, last) = match self.once(request, attempt).await? {
+            let outcome = if queue.is_some() {
+                self.once(request, attempt, etag).await?
+            } else {
+                // GH-14: the turn of a read, for this attempt alone.
+                // The semaphore is never closed, so the turn always comes.
+                let _turn = self.reads.acquire().await.ok();
+                self.once(request, attempt, etag).await?
+            };
+            let (wait, failure, last) = match outcome {
                 Outcome::Done(response) => {
                     return Ok(Response {
                         after_transient,
@@ -722,8 +852,13 @@ impl Gateway {
     }
 
     /// One attempt.
-    async fn once(&self, request: &Request, attempt: u32) -> Result<Outcome, Error> {
-        let built = build(request)?;
+    async fn once(
+        &self,
+        request: &Request,
+        attempt: u32,
+        etag: Option<&str>,
+    ) -> Result<Outcome, Error> {
+        let built = build(request, etag)?;
         let response = match self.client.execute(built).await {
             Ok(response) => response,
             Err(error) => {
@@ -827,8 +962,9 @@ fn client(base: &str) -> Result<Octocrab, Error> {
         .map_err(|error| Error::Invalid(format!("the HTTP client cannot be built: {error}")))
 }
 
-/// The request that octocrab sends, with the version of GH-17.
-fn build(request: &Request) -> Result<http::Request<Vec<u8>>, Error> {
+/// The request that octocrab sends, with the version of GH-17, and with
+/// `If-None-Match` where the cache holds `etag` (GH-14).
+fn build(request: &Request, etag: Option<&str>) -> Result<http::Request<Vec<u8>>, Error> {
     let invalid = |error: String| {
         Error::Invalid(format!(
             "{} {} cannot be built: {error}",
@@ -845,6 +981,11 @@ fn build(request: &Request) -> Result<http::Request<Vec<u8>>, Error> {
             .map_err(|_| invalid("the credential is no header value".to_owned()))?;
         value.set_sensitive(true);
         builder = builder.header(AUTHORIZATION, value);
+    }
+    if let Some(etag) = etag {
+        let value = HeaderValue::from_str(etag)
+            .map_err(|_| invalid("the cached ETag is no header value".to_owned()))?;
+        builder = builder.header(IF_NONE_MATCH, value);
     }
     let body = match &request.body {
         Some(body) => {
@@ -867,7 +1008,7 @@ fn build(request: &Request) -> Result<http::Request<Vec<u8>>, Error> {
 #[doc(hidden)]
 pub async fn send_once(base: &str, request: &Request) -> Result<StatusCode, Error> {
     let response = client(base)?
-        .execute(build(request)?)
+        .execute(build(request, None)?)
         .await
         .map_err(|error| Error::Invalid(error.to_string()))?;
     Ok(response.status())

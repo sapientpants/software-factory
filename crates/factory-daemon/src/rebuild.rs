@@ -291,6 +291,7 @@ pub async fn rebuild(config: &OperatorConfig, inputs: Inputs<'_>) -> Result<Repo
         api,
         timer,
         Scan::default(),
+        &store,
     )?;
     let mut report = Report::default();
     let mut rows = Vec::new();

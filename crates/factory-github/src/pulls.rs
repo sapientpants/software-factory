@@ -64,6 +64,8 @@ pub struct PullRequestRead {
     pub open: bool,
     /// Whether it is merged.
     pub merged: bool,
+    /// Whether it is a draft.
+    pub draft: bool,
     /// Its head: the head of its branch while it is open, and the one that
     /// it had when it was closed or merged after.
     pub head: Option<Sha>,
@@ -213,6 +215,7 @@ impl App {
             number: pull.number,
             open: pull.state == "open",
             merged: pull.merged,
+            draft: pull.draft,
             head: pull.head.sha.map(Sha),
         })
     }

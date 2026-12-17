@@ -280,6 +280,12 @@ impl RunRow {
 pub enum RunWrite {
     /// The claim inserts the row (step 2 of 8.2).
     Insert(RunRow),
+    /// `sf rebuild` inserts the row of a run that it rebuilt from GitHub
+    /// (8.4, step 4), with the sums of spend that the row holds, the spend
+    /// of the marker as their lower bound (GH-5b). No `spend` row stands
+    /// behind them, so the daily sums of 8.3, which the `spend` rows give,
+    /// leave them out.
+    Rebuild(RunRow),
     /// Every other transition updates it. The issue, the claim time and the
     /// sums of spend are not changed.
     Update(RunRow),

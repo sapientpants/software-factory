@@ -269,3 +269,69 @@ async fn a_refused_push_prints_the_lines_of_the_test_once() {
     let again = world.push(Some(&writer), "factory/issue-1").await;
     assert!(again.ok, "{}", again.stderr);
 }
+
+/// Where the branches live in a bare repository, `git/matching-refs` lists
+/// those of its loose refs and of its `packed-refs` whose names start with
+/// the prefix, a loose ref over a packed one of its name (8.4, P-1).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_matching_refs_of_a_bare_repository_are_its_loose_and_packed_branches() {
+    let world = world("matching").await;
+    let bare = world.dir.join("upstream.git");
+    let bare_path = bare.to_str().unwrap();
+    let first = git(&bare, &["rev-parse", "main"])
+        .await
+        .stdout
+        .trim()
+        .to_owned();
+    let second = world.head().await;
+    for branch in ["factory/issue-3", "factory/issue-40", "factory/other"] {
+        let refspec = format!("HEAD~1:refs/heads/{branch}");
+        assert!(
+            git(&world.work, &["push", "-q", bare_path, &refspec])
+                .await
+                .ok
+        );
+    }
+    assert!(git(&bare, &["pack-refs", "--all"]).await.ok);
+    // A loose ref over the packed one of its name, and one only loose.
+    for branch in ["factory/issue-40", "factory/issue-7"] {
+        let refspec = format!("HEAD:refs/heads/{branch}");
+        assert!(
+            git(&world.work, &["push", "-q", bare_path, &refspec])
+                .await
+                .ok
+        );
+    }
+    let token = world.token("read").await;
+
+    let response = world
+        .gateway
+        .send(&Request::get(
+            format!("/repos/{SCRATCH}/git/matching-refs/heads/factory/issue-"),
+            Auth::Bearer(token),
+        ))
+        .await
+        .unwrap();
+
+    let listed: Vec<(String, String)> = serde_json::from_slice::<Value>(&response.body)
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|reference| {
+            (
+                reference["ref"].as_str().unwrap().to_owned(),
+                reference["object"]["sha"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    let named = |branch: &str, sha: &str| (format!("refs/heads/{branch}"), sha.to_owned());
+    assert_eq!(
+        listed,
+        [
+            named("factory/issue-3", &first),
+            named("factory/issue-40", &second),
+            named("factory/issue-7", &second),
+        ]
+    );
+}

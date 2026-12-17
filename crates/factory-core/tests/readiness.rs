@@ -9,6 +9,7 @@
 use factory_core::readiness::{
     Account, AccountKind, Authority, Change, Comments, DispatchKey, Edit, Event, Issue,
     IssueComment, Place, Refusal, Risk, Tier, Timestamp, accounts, approval, classes,
+    rebuilt_approval,
 };
 
 const BOT: u64 = 361_295_021;
@@ -149,6 +150,33 @@ fn a_label_with_no_event_or_a_later_unlabeled_one_is_no_approval() {
     assert_eq!(refusals(&issue), [Refusal::NoApprovalEvent]);
     issue.events.clear();
     assert_eq!(refusals(&issue), [Refusal::NoApprovalEvent]);
+}
+
+/// 8.4, step 4: on a rebuild the approver is the actor of the latest
+/// `labeled` event of `state:ready`, also where the claim removed the label
+/// after it, where SEC-1 authorises it.
+#[test]
+fn a_rebuild_reads_the_approver_from_the_latest_labeled_event_whatever_follows() {
+    let mut issue = issue();
+    issue.labels = vec!["state:in-review".to_owned()];
+    issue.events = vec![
+        labeled(10, &stranger(), "state:ready"),
+        unlabeled(11, &operator(), "state:ready"),
+        labeled(12, &operator(), "state:ready"),
+        labeled(13, &operator(), "tier:1"),
+        unlabeled(14, &bot(BOT), "state:ready"),
+    ];
+    let authority = authority();
+    let approved = rebuilt_approval(&issue, &authority).expect("an approval");
+    assert_eq!(approved.approver, &operator());
+    assert_eq!(approved.at, &at(12));
+
+    issue.events.push(labeled(15, &stranger(), "state:ready"));
+    assert_eq!(rebuilt_approval(&issue, &authority), None);
+    issue
+        .events
+        .retain(|event| event.change == Change::Labeled("tier:1".to_owned()));
+    assert_eq!(rebuilt_approval(&issue, &authority), None);
 }
 
 #[test]

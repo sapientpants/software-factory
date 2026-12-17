@@ -3426,7 +3426,13 @@ fn classes_json(classes: &Classes) -> Value {
 /// the tier, the risk and the type that the claim recorded (8.2), which
 /// ORCH-9 compares with the labels that the issue carries later.
 fn encode(claim: &Claim) -> Value {
-    let snapshot = &claim.snapshot;
+    encode_snapshot(&claim.snapshot, &claim.classes, &claim.approver)
+}
+
+/// The bytes of the snapshot on the run row, as [`encode`] writes them, of
+/// `snapshot` with `classes` and `approver`: also those of a run that
+/// `sf rebuild` makes (8.4).
+pub(crate) fn encode_snapshot(snapshot: &Snapshot, classes: &Classes, approver: &Account) -> Value {
     let comments: Vec<Value> = snapshot
         .comments
         .iter()
@@ -3450,10 +3456,10 @@ fn encode(claim: &Claim) -> Value {
         "body": sanitised(&snapshot.body),
         "comments": comments,
         "left_out": snapshot.left_out,
-        "classes": classes_json(&claim.classes),
+        "classes": classes_json(classes),
         "approver": {
-            "login": claim.approver.login,
-            "id": claim.approver.id,
+            "login": approver.login,
+            "id": approver.id,
         },
     })
 }

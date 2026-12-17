@@ -10149,6 +10149,328 @@ fn the_daemon_killed_during_the_ci_wait_waits_on_after_its_start() {
     });
 }
 
+/// The run of the `n`th issue of [`the_store_rebuilt_from_github_lets_a_daemon_finish_each_run`].
+fn nth_run(n: u128) -> RunId {
+    RunId(RUN.0 + n)
+}
+
+/// Runs `sf run` on the issue `number` as a process of its own, claiming
+/// it as the run `run`, with `extra` in the operator configuration, killed
+/// at `failpoint` where there is one.
+async fn sf_run_as(
+    world: &World,
+    number: u64,
+    run: RunId,
+    extra: &str,
+    failpoint: Option<&str>,
+) -> std::process::ExitStatus {
+    world.for_sf_run_with(number, extra);
+    std::fs::write(world.dir.join("run_id"), run.0.to_string()).unwrap();
+    world.sf_run_process(failpoint).await
+}
+
+/// The row "End to end" of 19.4, 8.4 step 4, GH-5b: a store that holds a run
+/// at each of `ci`, `ready`, `human_review` and `merge`, and one at the
+/// boundary of `claim`, is deleted. `sf rebuild` writes a store from the
+/// markers, the branches and the pull requests, and names the run of the
+/// other stage. A daemon on it then brings the runs at `ci` and `ready` to
+/// `human_review`, and finishes all four once the human merges each pull
+/// request, while `fake-github` receives no second pull request, comment,
+/// label change or review request.
+fn the_store_rebuilt_from_github_lets_a_daemon_finish_each_run() {
+    within(async {
+        let world = World::new("rebuild", &[APPEND_LINE]);
+        let issues: Vec<u64> = (0..5).map(|_| world.approved()).collect();
+        let [review, merge, ready, ci, claim] = issues[..] else {
+            unreachable!()
+        };
+        // `human_review`: `sf run` rests there (ORCH-12).
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let status = sf_run_as(&world, review, nth_run(0), "", None).await;
+        assert!(status.success(), "{status:?}");
+        // `merge`, which a build of this milestone does not enter: the marker
+        // as a build that merges would leave it.
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let status = sf_run_as(&world, merge, nth_run(1), "", None).await;
+        assert!(status.success(), "{status:?}");
+        let (body, mut marker) = status_comment(&world, merge);
+        marker.stage = "merge".to_owned();
+        // GH-5b: the spend of the marker, which the fake agent does not make.
+        marker.spend_usd = 3.41;
+        let rest = &body[body.find("\n-->\n").unwrap() + 5..];
+        let comment = world
+            .fake
+            .comments(SCRATCH, merge)
+            .into_iter()
+            .find(|comment| comment.body == body)
+            .unwrap();
+        world
+            .fake
+            .rewrite_comment(SCRATCH, comment.id, &format!("{}{rest}", marker.block()));
+        // `ready`, cut off after the manifest.
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let status = sf_run_as(&world, ready, nth_run(2), "", Some("ready-manifest")).await;
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(9),
+            "{status:?}"
+        );
+        // `ci`, cut off while it waits for a required check.
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let status = sf_run_as(&world, ci, nth_run(3), REQUIRED, Some("ci-wait")).await;
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(9),
+            "{status:?}"
+        );
+        // A run of another stage, cut off as it leaves `claim`.
+        let status = sf_run_as(&world, claim, nth_run(4), "", Some("stage-claim-implement")).await;
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(9),
+            "{status:?}"
+        );
+        // A review of the run at `human_review` on an earlier head, as one
+        // that a round answered (ORCH-10).
+        let (_, reviewed) = status_comment(&world, review);
+        let head = reviewed.head_sha.clone().unwrap();
+        world.fake.set_branch(
+            SCRATCH,
+            &work_branch(review),
+            reviewed.base_sha.as_deref().unwrap(),
+        );
+        world.fake.change_pull_request(
+            SCRATCH,
+            reviewed.pr.unwrap(),
+            PullChange::Review(&world.operator, "COMMENTED"),
+        );
+        world.fake.set_branch(SCRATCH, &work_branch(review), &head);
+        let marked: Vec<Option<String>> = issues
+            .iter()
+            .map(|number| marker_stage(&world, *number))
+            .collect();
+        assert_eq!(
+            marked,
+            ["human_review", "merge", "ready", "ci", "claim"].map(|stage| Some(stage.to_owned()))
+        );
+        let spent: Vec<u64> = (0..4)
+            .map(|n| {
+                world
+                    .store()
+                    .run(nth_run(n))
+                    .unwrap()
+                    .unwrap()
+                    .spend
+                    .micro_usd
+            })
+            .collect();
+        let pulls: Vec<u64> = issues[..4]
+            .iter()
+            .map(|number| status_comment(&world, *number).1.pr.unwrap())
+            .collect();
+        let comments: Vec<usize> = issues
+            .iter()
+            .map(|number| world.fake.comments(SCRATCH, *number).len())
+            .collect();
+        // The store is lost.
+        for file in ["", "-wal", "-shm"] {
+            let path = world
+                .data_dir()
+                .join(format!("{}{file}", factory_store::STORE_FILE));
+            let _ = std::fs::remove_file(path);
+        }
+        // The run cut off at `claim`, as one at `ci` whose pull request is
+        // not there.
+        let (body, mut marker) = status_comment(&world, claim);
+        marker.stage = "ci".to_owned();
+        marker.pr = Some(999);
+        marker.head_sha.clone_from(&marker.base_sha);
+        let rest = &body[body.find("\n-->\n").unwrap() + 5..];
+        let comment = world
+            .fake
+            .comments(SCRATCH, claim)
+            .into_iter()
+            .find(|comment| comment.body == body)
+            .unwrap();
+        world
+            .fake
+            .rewrite_comment(SCRATCH, comment.id, &format!("{}{rest}", marker.block()));
+        let config = at_level_none(&world);
+        world.sync_clocks();
+        // A read that fails leaves the store empty (8.4).
+        for _ in 0..6 {
+            world.fake.refuse_once(
+                "GET",
+                &format!("/repos/{SCRATCH}/pulls/{}", pulls[0]),
+                &Refusal::new(502, &[], "Bad Gateway"),
+            );
+        }
+        let failed = factory_daemon::rebuild::rebuild(
+            &config,
+            factory_daemon::rebuild::Inputs {
+                api: world.fake.url(),
+                timer: world.timer.clone(),
+                clock: &FixedClock,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(failed.contains(&format!("issue #{review}")), "{failed}");
+        assert!(!world.store().holds_runs().unwrap());
+
+        let report = factory_daemon::rebuild::rebuild(
+            &config,
+            factory_daemon::rebuild::Inputs {
+                api: world.fake.url(),
+                timer: world.timer.clone(),
+                clock: &FixedClock,
+            },
+        )
+        .await
+        .unwrap();
+
+        let rebuilt: Vec<(u64, RunId, Stage, Stage)> = report
+            .rebuilt
+            .iter()
+            .map(|rebuilt| (rebuilt.number, rebuilt.run, rebuilt.marked, rebuilt.stage))
+            .collect();
+        assert_eq!(
+            rebuilt,
+            [
+                (review, nth_run(0), Stage::HumanReview, Stage::HumanReview),
+                (merge, nth_run(1), Stage::Merge, Stage::Merge),
+                (ready, nth_run(2), Stage::Ready, Stage::Ready),
+                (ci, nth_run(3), Stage::Ci, Stage::Ci),
+            ]
+        );
+        assert_eq!(report.left.len(), 1, "{report:?}");
+        assert_eq!(report.left[0].number, claim);
+        assert_eq!(report.left[0].marked.as_deref(), Some("ci"));
+        assert!(
+            report.left[0]
+                .why
+                .contains("pull request #999 is not there"),
+            "{report:?}"
+        );
+        assert!(report.text().contains("not rebuilt"), "{}", report.text());
+        {
+            let store = world.store();
+            for (n, number) in issues[..4].iter().enumerate() {
+                let row = store.run(nth_run(n as u128)).unwrap().unwrap();
+                assert_eq!(row.issue.number, *number);
+                assert_eq!(row.pull_request, Some(pulls[n]));
+                let head = row.pushed_head.clone().unwrap();
+                // ORCH-6: the engine's value holds what the columns do.
+                assert_eq!(row.engine.head.as_ref(), Some(&head));
+                assert_eq!(row.engine.pushed, std::iter::once(head).collect());
+                assert!(row.engine.pull_request && row.engine.status_comment);
+                assert_eq!(row.engine.reviews, row.review.into_iter().collect());
+                assert_eq!(row.review.is_some(), *number == review, "{number}");
+                // GH-5b: the spend of the marker, to the cent below.
+                let spend = if *number == merge {
+                    3_410_000
+                } else {
+                    spent[n] / 10_000 * 10_000
+                };
+                assert_eq!(row.spend.micro_usd, spend);
+            }
+            assert_eq!(store.active_runs().unwrap().len(), 4);
+        }
+        // A store that holds runs is not written again.
+        let again = factory_daemon::rebuild::rebuild(
+            &config,
+            factory_daemon::rebuild::Inputs {
+                api: world.fake.url(),
+                timer: world.timer.clone(),
+                clock: &FixedClock,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(again.contains("move it aside"), "{again}");
+        let labels: Vec<_> = issues
+            .iter()
+            .map(|number| world.fake.label_changes(SCRATCH, *number))
+            .collect();
+
+        let first = nth_run(10);
+        let (ended, lines, ()) = world
+            .daemon_beside(
+                &config,
+                (world.timer.clone(), &FixedClock, first),
+                |_: &[String]| {
+                    issues[..4]
+                        .iter()
+                        .all(|number| marker_stage(&world, *number).as_deref() == Some("done"))
+                },
+                async |_| {
+                    for number in [ready, ci] {
+                        while marker_stage(&world, number).as_deref() != Some("human_review") {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                    }
+                    for pull in &pulls {
+                        world.fake.change_pull_request(
+                            SCRATCH,
+                            *pull,
+                            PullChange::Review(&world.operator, "APPROVED"),
+                        );
+                        world
+                            .fake
+                            .change_pull_request(SCRATCH, *pull, PullChange::Merge);
+                    }
+                },
+            )
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown, "{lines:#?}");
+        let store = world.store();
+        for n in 0..4 {
+            let row = store.run(nth_run(n)).unwrap().unwrap();
+            assert_eq!(
+                (row.stage, row.status),
+                (Stage::Done, factory_core::engine::RunStatus::Done),
+                "{lines:#?}"
+            );
+        }
+        // No run was claimed.
+        assert_eq!(store.run(first).unwrap(), None);
+        // INV-7: no second pull request, comment, review request or label
+        // change. The runs at `ready` and `ci` took `state:in-review` once.
+        assert_eq!(world.fake.pull_requests(SCRATCH).len(), 4);
+        for (n, number) in issues.iter().enumerate() {
+            assert_eq!(
+                world.fake.comments(SCRATCH, *number).len(),
+                comments[n],
+                "{number}"
+            );
+            let changes = world.fake.label_changes(SCRATCH, *number);
+            let later = &changes[labels[n].len()..];
+            let expected: &[(&str, bool)] = if *number == ready || *number == ci {
+                &[(IN_REVIEW, true), (IN_PROGRESS, false)]
+            } else {
+                &[]
+            };
+            let later: Vec<(&str, bool)> = later
+                .iter()
+                .map(|change| (change.label.as_str(), change.added))
+                .collect();
+            assert_eq!(later, expected, "{number}");
+        }
+        for pull in &pulls {
+            assert_eq!(
+                requests_to(
+                    &world,
+                    "POST",
+                    &format!("/pulls/{pull}/requested_reviewers")
+                ),
+                1,
+                "{pull}"
+            );
+        }
+    });
+}
+
 /// The pull request's create, refused `times` times with a 502: the gateway
 /// sends a request six times (GH-14), so each six end one drive with a
 /// Transient failure (8.6).
@@ -11424,6 +11746,12 @@ fn be_sf_run(dir: &Path) -> ExitCode {
         .enable_all()
         .build()
         .unwrap();
+    // The id of the run that it claims: [`RUN`], or the one that the world
+    // names, so that several runs share a store.
+    let mut ids: Box<dyn IdGen> = match std::fs::read_to_string(dir.join("run_id")) {
+        Ok(first) => Box::new(Rising(first.trim().parse::<u128>().unwrap() - 1)),
+        Err(_) => Box::new(OneId),
+    };
     let report = runtime.block_on(run::signalled(
         &parts.config,
         &target,
@@ -11432,7 +11760,7 @@ fn be_sf_run(dir: &Path) -> ExitCode {
             timer: Arc::new(FakeTimer::new(0.5)),
             triple: Some(HOST),
             clock: &FixedClock,
-            ids: &mut OneId,
+            ids: ids.as_mut(),
             sessions: Some(parts.sessions(&remote)),
             shutdown: CancellationToken::new(),
         },
@@ -12051,6 +12379,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "the_daemon_killed_during_the_ci_wait_waits_on_after_its_start",
         the_daemon_killed_during_the_ci_wait_waits_on_after_its_start,
+    ),
+    (
+        "the_store_rebuilt_from_github_lets_a_daemon_finish_each_run",
+        the_store_rebuilt_from_github_lets_a_daemon_finish_each_run,
     ),
     (
         "a_transient_failure_backs_off_and_the_run_goes_on_when_the_call_succeeds",

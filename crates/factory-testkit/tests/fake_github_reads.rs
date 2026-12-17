@@ -981,3 +981,75 @@ async fn a_commit_under_a_given_sha_is_the_head_and_names_its_tree() {
     );
     assert_eq!(tree["tree"][0]["path"], "README.md");
 }
+
+/// `compare` orders commits as the default branch was at them, and answers
+/// `404` for a commit that it never was at, or for no `...` (8.4).
+#[tokio::test]
+async fn a_comparison_follows_the_heads_of_the_default_branch() {
+    let world = world().await;
+    let first = world.fake.commit(SCRATCH, &[("a", Entry::File(b"1\n"))]);
+    let second = world.fake.commit(SCRATCH, &[("a", Entry::File(b"2\n"))]);
+    // Another branch at a commit leaves the order alone.
+    world.fake.set_branch(SCRATCH, "factory/issue-3", &first);
+    let unknown = "9".repeat(40);
+    let compare = async |base: &str, head: &str| {
+        let response = world
+            .get(&format!("/repos/{SCRATCH}/compare/{base}...{head}"))
+            .await;
+        (response.status, body(&response))
+    };
+
+    for (base, head, status) in [
+        (&first, &second, "ahead"),
+        (&second, &first, "behind"),
+        (&second, &second, "identical"),
+    ] {
+        let (code, answer) = compare(base, head).await;
+        assert_eq!(code, StatusCode::OK);
+        assert_eq!(answer["status"], status, "{base} {head}");
+        assert_eq!(answer["base_commit"]["sha"], base.as_str());
+    }
+    assert_eq!(compare(&unknown, &second).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(compare(&first, &unknown).await.0, StatusCode::NOT_FOUND);
+    let response = world
+        .get(&format!("/repos/{SCRATCH}/compare/{first}..{second}"))
+        .await;
+    assert_eq!(response.status, StatusCode::NOT_FOUND);
+}
+
+/// `git/matching-refs` lists each branch whose name starts with the prefix,
+/// in the order of the names, as P-1 saw (8.4).
+#[tokio::test]
+async fn the_matching_refs_are_the_branches_of_the_prefix() {
+    let world = world().await;
+    let head = world.fake.commit(SCRATCH, &[("a", Entry::File(b"1\n"))]);
+    for branch in ["factory/issue-9001", "factory/issue-12", "factory/other"] {
+        world.fake.set_branch(SCRATCH, branch, &head);
+    }
+
+    let response = world
+        .get(&format!(
+            "/repos/{SCRATCH}/git/matching-refs/heads/factory/issue-"
+        ))
+        .await;
+
+    assert_eq!(response.status, StatusCode::OK);
+    let listed: Vec<(String, String)> = body(&response)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|reference| {
+            (
+                reference["ref"].as_str().unwrap().to_owned(),
+                reference["object"]["sha"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("refs/heads/factory/issue-12".to_owned(), head.clone()),
+            ("refs/heads/factory/issue-9001".to_owned(), head),
+        ]
+    );
+}

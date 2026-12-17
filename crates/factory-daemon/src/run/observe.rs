@@ -674,6 +674,7 @@ mod tests {
                 number: 8,
                 open: true,
                 merged: false,
+                draft: false,
                 head: Some(sha("pushed")),
             }),
             reviews: Vec::new(),

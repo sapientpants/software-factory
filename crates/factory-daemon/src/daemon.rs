@@ -8,7 +8,10 @@
 //!   command (SEC-13), as it ends `sf run`. The store lock is taken: a
 //!   `sf run` or a second `sf daemon` on the same store is refused while
 //!   the daemon runs, and the daemon is refused while either holds it
-//!   (CLI-3). Every activity that the store records as live, of whichever
+//!   (CLI-3). A store that cannot be read ends the command, which names
+//!   `sf rebuild` (8.4, step 4); a data directory that holds none gets a
+//!   new one, as at a first start, since nothing tells a lost store from a
+//!   new installation. Every activity that the store records as live, of whichever
 //!   run, is then reaped as [`reap`] says (AG-18), and each is logged. One
 //!   that cannot be reaped ends the daemon, since no stage may start until
 //!   the sweep is empty. A run whose row is of a version that the build
@@ -213,7 +216,7 @@ use factory_github::app::{App, Repository};
 use factory_github::gateway::counted;
 use factory_github::timer::{SystemTimer, Timer};
 use factory_sandbox::{Level, Sandbox};
-use factory_store::{Reader, RunRow, SqliteStore, Store as _};
+use factory_store::{Reader, RunRow, SqliteStore, Store as _, StoreError};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -315,9 +318,18 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
             data_dir.display()
         ));
     }
-    // 8.4, step 1.
+    // 8.4, step 1. A store that cannot be read is no cache that the daemon
+    // can go on from, and it rebuilds none itself (8.4, step 4).
     let store = match SqliteStore::open(data_dir) {
         Ok(store) => store,
+        Err(error @ (StoreError::Sqlite(_) | StoreError::NotWal(_))) => {
+            return Ended::Refused(format!(
+                "the store {} cannot be read: {error}; move it aside, which keeps what of its \
+                 journal can be read (13.8), and run `sf rebuild` before `sf daemon` again \
+                 (8.4)",
+                data_dir.join(factory_store::STORE_FILE).display()
+            ));
+        }
         Err(error) => return Ended::Refused(error.to_string()),
     };
     // 8.4, step 2: whatever a shutdown says, since a live row is the one

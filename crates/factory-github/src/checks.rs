@@ -135,6 +135,33 @@ impl App {
             .collect())
     }
 
+    /// Whether `head` carries the check `check` from this App whose
+    /// `external_id` is `run`, the run id (GH-9): what 8.4 accepts a head
+    /// by on a rebuild, read as [`App::report_check`] reads its key (8.5).
+    ///
+    /// # Errors
+    ///
+    /// As [`App::check_runs`].
+    pub async fn carries_check_of(
+        &self,
+        repository: &Repository,
+        head: &Sha,
+        check: FactoryCheck,
+        run: &str,
+    ) -> Result<bool, Error> {
+        let name = check.name();
+        let filter = format!("&check_name={}&app_id={}", query_value(name), self.id());
+        Ok(self
+            .list_check_runs(repository, head, &filter)
+            .await?
+            .iter()
+            .any(|seen| {
+                seen.name == name
+                    && seen.app.as_ref().is_some_and(|app| app.id == self.id())
+                    && seen.external_id.as_deref() == Some(run)
+            }))
+    }
+
     /// Reports `report` on its head under the key of 8.5: the newest check
     /// run of its name from this App whose `external_id` is the run id is
     /// updated, and where there is none a run is created.

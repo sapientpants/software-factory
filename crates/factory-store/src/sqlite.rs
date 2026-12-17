@@ -75,6 +75,36 @@ impl SqliteStore {
         })
     }
 
+    /// Whether the store holds a run, terminal or not: `sf rebuild` writes
+    /// only into a store that holds none (8.4).
+    ///
+    /// # Errors
+    ///
+    /// What failed in SQLite.
+    pub fn holds_runs(&self) -> Result<bool, StoreError> {
+        self.call(
+            |db| Ok(db.query_row("SELECT EXISTS (SELECT 1 FROM runs)", [], |row| row.get(0))?),
+        )
+    }
+
+    /// Commits every transition of `transitions` in one transaction, so that
+    /// either all of them are in the store or none is: the rows of
+    /// `sf rebuild` (8.4).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::commit`] for any of them.
+    pub fn commit_all(&self, transitions: Vec<Transition>) -> Result<(), StoreError> {
+        self.call(move |db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for transition in &transitions {
+                commit(&tx, transition, None)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     /// Runs `work` on the writer thread and waits for its answer.
     fn call<T, F>(&self, work: F) -> Result<T, StoreError>
     where
@@ -442,6 +472,10 @@ fn commit(
     let run = transition.event.run;
     match &transition.run {
         Some(RunWrite::Insert(row)) => insert_run(tx, run, row)?,
+        Some(RunWrite::Rebuild(row)) => {
+            insert_run(tx, run, row)?;
+            rebuilt_spend(tx, run, row)?;
+        }
         Some(RunWrite::Update(row)) => update_run(tx, run, row)?,
         None => {}
     }
@@ -650,6 +684,28 @@ fn insert_run(tx: &Transaction<'_>, run: RunId, row: &RunRow) -> Result<(), Stor
             :enforcement_mode, :size_strikes, :review_id, :engine
         )",
         row,
+    )?;
+    Ok(())
+}
+
+/// The sums of spend of a rebuilt row, as the row holds them (GH-5b).
+fn rebuilt_spend(tx: &Transaction<'_>, run: RunId, row: &RunRow) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE runs SET
+            spend_input_tokens = :input_tokens,
+            spend_output_tokens = :output_tokens,
+            spend_cache_read_tokens = :cache_read_tokens,
+            spend_cache_write_tokens = :cache_write_tokens,
+            spend_micro_usd = :micro_usd
+        WHERE run_id = :run_id",
+        named_params! {
+            ":run_id": codec::run_id(run),
+            ":input_tokens": row.spend.input_tokens,
+            ":output_tokens": row.spend.output_tokens,
+            ":cache_read_tokens": row.spend.cache_read_tokens,
+            ":cache_write_tokens": row.spend.cache_write_tokens,
+            ":micro_usd": row.spend.micro_usd,
+        },
     )?;
     Ok(())
 }

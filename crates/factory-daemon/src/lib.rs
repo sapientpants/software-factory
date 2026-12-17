@@ -10,6 +10,7 @@ pub mod doctor;
 pub mod failpoint;
 pub mod host;
 pub mod logging;
+pub mod rebuild;
 pub mod run;
 pub mod sandbox_exec;
 pub mod sandbox_init;

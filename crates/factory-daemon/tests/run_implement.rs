@@ -8211,6 +8211,61 @@ fn the_daemon_probes_at_its_start_and_again_once_a_day_has_passed() {
     });
 }
 
+/// 4.1, DEP-4, GH-20: between two daily detections, what tells the daemon
+/// of a changed ruleset is the detection of its next claim. The second
+/// claim, on the day of the first, makes no probe, and its detection
+/// records the `updated_at` that moved.
+fn a_claim_between_two_probes_records_a_ruleset_that_changed() {
+    within(async {
+        const START: u64 = 1_764_000_000_000;
+        let world = World::new("daemon-mode", &[APPEND_LINE]);
+        recommended_rules(&world);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let first = world.approved_with("First", BODY);
+        let config = at_level_none(&world);
+        let clock = Moved(std::sync::atomic::AtomicU64::new(START));
+        let next = std::sync::Mutex::new(vec![first]);
+        let moved = std::sync::Mutex::new(String::new());
+
+        let (ended, lines) = world
+            .daemon_with(&config, (world.timer.clone(), &clock, RUN), |lines| {
+                let mut next = next.lock().unwrap();
+                let waited = *next.last().unwrap();
+                let claimed = format!("{SCRATCH}#{waited} is claimed as run");
+                if !lines.iter().any(|line| line.contains(&claimed)) {
+                    return false;
+                }
+                if next.len() == 2 {
+                    return true;
+                }
+                world.fake.advance(Duration::from_secs(60));
+                world.fake.change_ruleset(SCRATCH, 28_133_233);
+                *moved.lock().unwrap() = factory_testkit::fake_github::iso(world.fake.now());
+                next.push(world.approved_with("Second", BODY));
+                false
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let labels = format!("/repos/{SCRATCH}/labels");
+        let probes = world
+            .fake
+            .requests()
+            .iter()
+            .filter(|request| request.path.starts_with(&labels))
+            .count();
+        assert_eq!(probes, 1, "{lines:#?}");
+        let record = world
+            .store()
+            .mode(RepoId(world.fake.repository_id(SCRATCH)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.mode, Mode::EnforcedUnverified);
+        assert_eq!(record.rulesets.len(), 1);
+        assert_eq!(record.rulesets[0].updated_at, *moved.lock().unwrap());
+    });
+}
+
 /// Whether `fake` received a request other than a read that names the
 /// issue `number` of the scratch repository.
 fn written_to(fake: &FakeGitHub, number: u64) -> bool {
@@ -12497,6 +12552,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "the_daemon_probes_at_its_start_and_again_once_a_day_has_passed",
         the_daemon_probes_at_its_start_and_again_once_a_day_has_passed,
+    ),
+    (
+        "a_claim_between_two_probes_records_a_ruleset_that_changed",
+        a_claim_between_two_probes_records_a_ruleset_that_changed,
     ),
     (
         "a_blocked_issue_is_claimed_by_the_resync_after_its_blocker_closes",

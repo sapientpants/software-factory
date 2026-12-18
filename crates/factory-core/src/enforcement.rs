@@ -18,13 +18,21 @@
 //!   [`Mode::EnforcedUnverified`]. `enforced` arrives with `sf repo check`.
 //! - **What does not match.** A rule that is missing or weaker, or a read
 //!   that GitHub refuses with a 403, gives [`Mode::FactoryEnforced`].
+//! - **The contributing rulesets.** Those whose entries meet a rule of 20.3
+//!   (DEP-5). Each detection reads their `updated_at` (DEP-4), and the store
+//!   keeps them with the mode ([`Record`], 18.1), so that the next
+//!   detection sees a ruleset that changed. A change sets the mode to
+//!   `enforced (bypass list unverified)` until `sf repo check` passes, which
+//!   no build has yet: the mode that the rules give holds.
+//! - **`current_user_can_bypass`.** Read and kept with each contributing
+//!   ruleset, and it decides nothing until probe P-14 is answered (DEP-4).
 
 use std::fmt;
 
 use serde_json::Value;
 
 use crate::config::RequiredCheck;
-use crate::engine::FactoryCheck;
+use crate::engine::{FactoryCheck, Timestamp};
 
 /// The three checks that the factory reports (5.5), which 20.3 requires
 /// from the factory App.
@@ -145,6 +153,18 @@ fn list(items: &[String]) -> String {
     }
 }
 
+/// A contributing ruleset as its own read gives it (DEP-4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ruleset {
+    /// Its id.
+    pub id: u64,
+    /// When it last changed, as GitHub gives it.
+    pub updated_at: String,
+    /// `current_user_can_bypass`, where the read gave it. It decides
+    /// nothing until probe P-14 is answered (DEP-4).
+    pub current_user_can_bypass: Option<String>,
+}
+
 /// The mode, with what of 20.3 is not met.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Detection {
@@ -152,6 +172,10 @@ pub struct Detection {
     pub mode: Mode,
     /// What is not met, in the order of 20.3; empty for an enforced mode.
     pub unmet: Vec<Unmet>,
+    /// The ids of the contributing rulesets, ascending (DEP-5).
+    pub contributing: Vec<u64>,
+    /// The read of each contributing ruleset, where it was made.
+    pub rulesets: Vec<Ruleset>,
 }
 
 impl Detection {
@@ -161,7 +185,59 @@ impl Detection {
         Self {
             mode: Mode::FactoryEnforced,
             unmet: vec![Unmet::Unreadable],
+            contributing: Vec::new(),
+            rulesets: Vec::new(),
         }
+    }
+
+    /// This detection with the read of its contributing rulesets. What
+    /// `current_user_can_bypass` says changes no mode until probe P-14 is
+    /// answered (DEP-4).
+    #[must_use]
+    pub fn with(self, rulesets: Vec<Ruleset>) -> Self {
+        Self { rulesets, ..self }
+    }
+
+    /// What the store keeps of this detection, made at `at` (18.1).
+    #[must_use]
+    pub fn record(&self, at: Timestamp) -> Record {
+        Record {
+            mode: self.mode,
+            at,
+            rulesets: self.rulesets.clone(),
+        }
+    }
+}
+
+/// The last detection of a repository's mode, as the store keeps it
+/// (18.1): the mode, when it was detected, and each contributing ruleset
+/// with its `updated_at` (DEP-4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Record {
+    /// The mode.
+    pub mode: Mode,
+    /// When it was detected.
+    pub at: Timestamp,
+    /// The contributing rulesets that the detection read.
+    pub rulesets: Vec<Ruleset>,
+}
+
+impl Record {
+    /// The ids of `rulesets` that changed since this detection: each whose
+    /// `updated_at` moved, and each that did not contribute then, whose
+    /// bypass list nothing has seen either (DEP-4).
+    #[must_use]
+    pub fn changed(&self, rulesets: &[Ruleset]) -> Vec<u64> {
+        rulesets
+            .iter()
+            .filter(|now| {
+                !self
+                    .rulesets
+                    .iter()
+                    .any(|then| then.id == now.id && then.updated_at == now.updated_at)
+            })
+            .map(|now| now.id)
+            .collect()
     }
 }
 
@@ -169,10 +245,16 @@ impl Detection {
 /// factory App `factory` and the CI checks `ci` of VAL-8.
 #[must_use]
 pub fn detect(rules: &[Rule], factory: u64, ci: &[RequiredCheck]) -> Detection {
-    let any = |kind: &str, matches: &dyn Fn(&Value) -> bool| {
-        rules
-            .iter()
-            .any(|rule| rule.kind == kind && matches(&rule.parameters))
+    let mut contributing = std::collections::BTreeSet::new();
+    let mut any = |kind: &str, matches: &dyn Fn(&Value) -> bool| {
+        let mut met = false;
+        for rule in rules {
+            if rule.kind == kind && matches(&rule.parameters) {
+                met = true;
+                contributing.extend(rule.ruleset_id);
+            }
+        }
+        met
     };
     let unmet: Vec<Unmet> = [
         (Unmet::PullRequest, any("pull_request", &pull_request)),
@@ -195,6 +277,8 @@ pub fn detect(rules: &[Rule], factory: u64, ci: &[RequiredCheck]) -> Detection {
             Mode::FactoryEnforced
         },
         unmet,
+        contributing: contributing.into_iter().collect(),
+        rulesets: Vec::new(),
     }
 }
 

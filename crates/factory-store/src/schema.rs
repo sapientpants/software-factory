@@ -8,14 +8,14 @@
 //! the id of the review that last started a round (ORCH-10). Milestone M2
 //! gives it what the engine keeps of a run beyond those columns (ORCH-6),
 //! and adds `outbox` (ORCH-3), `pauses` (8.3), `dispatch` (13.7) and
-//! `etags` (GH-14), and `probes` (4.3).
+//! `etags` (GH-14), `probes` (4.3) and `modes` (4.1).
 
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::StoreError;
 
 /// The migrations, in order; the store's version is the count it has run.
-const MIGRATIONS: &[&str] = &[M1, M2, M3, M4, M5, M6, M7, M8, M9, M10];
+const MIGRATIONS: &[&str] = &[M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11];
 
 /// The four tables of M1a (ORCH-6).
 ///
@@ -235,6 +235,20 @@ CREATE TABLE probes (
     probed_at INTEGER NOT NULL,
     missing_labels TEXT NOT NULL,
     features TEXT NOT NULL
+) STRICT;
+";
+
+/// The enforcement mode of each repository between two detections (4.1,
+/// 18.1): one row for each repository, the last detection made of it, with
+/// the key of its mode, its time, and each contributing ruleset as a JSON
+/// list of objects with `id`, `updated_at` and `current_user_can_bypass`
+/// (DEP-4).
+const M11: &str = "
+CREATE TABLE modes (
+    repo_id INTEGER PRIMARY KEY NOT NULL,
+    mode TEXT NOT NULL,
+    detected_at INTEGER NOT NULL,
+    rulesets TEXT NOT NULL
 ) STRICT;
 ";
 

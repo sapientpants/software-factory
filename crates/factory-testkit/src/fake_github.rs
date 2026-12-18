@@ -16,6 +16,7 @@
 //! | `GET /installation/repositories` | an installation token | the repositories that the token was restricted to, as in P-5 |
 //! | `GET /repos/{o}/{r}/labels` | an installation token of the repository, as for each call below | its labels, as in P-25 |
 //! | `GET /repos/{o}/{r}/rules/branches/{branch}` | | the rules that a test gave the name, whether or not there is such a ref, as in P-45, each entry as the test wrote it, with its `parameters`: each rule once for each ruleset that holds it, as in P-38. Of a repository that a test gave no rulesets ([`FakeGitHub::without_rulesets`]), `403 Upgrade to GitHub Pro or make this repository public to enable this feature.`, the answer that report 07 saw to `GET /repos/{o}/{r}/rulesets` on such a repository. This call was not sent there, so the answer is an inference |
+//! | `GET /repos/{o}/{r}/rulesets/{id}` | | the ruleset where a rule that a test added names it, with its `id`, `name`, `target`, `source_type`, `source`, `enforcement`, `created_at`, `updated_at` and its rules, as GitHub documents it, and `current_user_can_bypass` `never` with no `bypass_actors`, as P-14 saw the scratch App's token read it. Its `updated_at` is `2026-11-19T10:00:00Z` until a test changes it ([`FakeGitHub::change_ruleset`]), which sets it to the fake's clock. `404 Not Found` for a ruleset that no rule names, and the 403 of the rules read on a repository without rulesets, neither of which was observed |
 //! | `GET /repos/{o}/{r}/collaborators/{username}/permission` | | the permission and the role, as in P-8: `read` for a User without a role, `none` and an empty role for a bot. An account that the fake does not know gets a 404, which was not observed |
 //! | `GET /users/{login}` | any installation token | the account, a bot under its login with `[bot]`, as in P-8 |
 //! | `POST /repos/{o}/{r}/issues/{n}/comments` | an installation token that holds `issues: write` | `201` with the comment, written by the App's bot account, as GitHub documents it; `403 Resource not accessible by integration` for a token without that permission, and `404 Not Found` for an issue that is not there. None of it was observed |
@@ -427,6 +428,17 @@ impl FakeGitHub {
         let mut state = lock(&self.state);
         let rules = &mut state.repository(repository).rules;
         rules.entry(branch.to_owned()).or_default().push(entry);
+    }
+
+    /// Changes the ruleset `id` of `repository` at the fake's clock, which
+    /// moves its `updated_at` (DEP-4).
+    pub fn change_ruleset(&self, repository: &str, id: u64) {
+        let mut state = lock(&self.state);
+        let now = iso(state.now);
+        state
+            .repository(repository)
+            .rulesets_updated
+            .insert(id, now);
     }
 
     /// Gives `repository` the plan of a private repository of a Free
@@ -1213,6 +1225,45 @@ fn json_answer((status, value): (StatusCode, Value)) -> Answer {
     response
 }
 
+/// The `updated_at` of a ruleset that no test changed.
+pub(crate) const RULESET_UPDATED: &str = "2026-11-19T10:00:00Z";
+
+/// `GET /repos/{o}/{r}/rulesets/{id}`: the ruleset `id` of `repository`
+/// where a rule that a test added names it, as GitHub documents the
+/// answer, with `current_user_can_bypass` `never` and no `bypass_actors`,
+/// as P-14 saw the scratch App's token read a ruleset of the scratch
+/// repository. Its rules are those that the tests added for any branch.
+fn ruleset(name: &str, repository: &Repository, id: &str) -> Option<Value> {
+    let id: u64 = id.parse().ok()?;
+    let rules: Vec<Value> = repository
+        .rules
+        .values()
+        .flatten()
+        .filter(|rule| rule["ruleset_id"].as_u64() == Some(id))
+        .map(|rule| json!({ "type": rule["type"], "parameters": rule["parameters"] }))
+        .collect();
+    if rules.is_empty() {
+        return None;
+    }
+    let updated_at = repository
+        .rulesets_updated
+        .get(&id)
+        .map_or(RULESET_UPDATED, String::as_str);
+    Some(json!({
+        "id": id,
+        "name": format!("ruleset {id}"),
+        "target": "branch",
+        "source_type": "Repository",
+        "source": name,
+        "enforcement": "active",
+        "current_user_can_bypass": "never",
+        "node_id": format!("RRS_fake{id}"),
+        "rules": rules,
+        "created_at": RULESET_UPDATED,
+        "updated_at": updated_at,
+    }))
+}
+
 /// The message of GitHub's 403 to a read of rulesets on a repository whose
 /// plan has none, as report 07 saw it for `GET /repos/{o}/{r}/rulesets`.
 const WITHOUT_RULESETS: &str =
@@ -1536,9 +1587,10 @@ fn read(
                 checks::list(name, &repository.checks, sha, query, slug).into(),
             )
         }
-        ["rules", "branches", ..] if repository.without_rulesets => {
+        ["rules", "branches", ..] | ["rulesets", ..] if repository.without_rulesets => {
             error(StatusCode::FORBIDDEN, WITHOUT_RULESETS)
         }
+        ["rulesets", id] => found(ruleset(name, repository, id)),
         ["rules", "branches", branch @ ..] => {
             let rules = repository.rules.get(&branch.join("/"));
             (StatusCode::OK, rules.cloned().unwrap_or_default().into())

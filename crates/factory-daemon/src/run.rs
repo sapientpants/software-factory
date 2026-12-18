@@ -2808,12 +2808,21 @@ pub(crate) async fn claim(
     };
     // 4.3, GH-3a: the labels are read through the capability probe, which
     // `sf run` makes at its start, whether it claims or goes on with a run.
-    let probe = probe(app, store, repo, repository, clock, probing).await?;
+    let (probe, due) = probe(app, store, repo, repository, clock, probing).await?;
+    // 4.1: a detection of the mode is due with the probe. The claim makes
+    // it at step 1, and where it ends before, it is made here.
+    let due_detection = || async {
+        if due {
+            detect_due(app, store, config, (repo, repository), clock).await;
+        }
+    };
     if !probe.missing.is_empty() {
+        due_detection().await;
         return Ok(Outcome::Ended(Ended::Labels(probe.missing)));
     }
     if let Some(row) = store.active_run(issue).map_err(stored)? {
         *existed = true;
+        due_detection().await;
         // ORCH-8, step 3: a run at `claim` has its claim completed first,
         // by the driver.
         return Ok(Outcome::Exists {
@@ -2823,7 +2832,20 @@ pub(crate) async fn claim(
     }
     // 8.3: `limits` takes the limits that the repository's policy gives,
     // where this claim reads it.
-    let read = match read(app, config, target, triple, limits).await? {
+    let mut detected = false;
+    let read = read(
+        app,
+        (store, repo, clock, &mut detected),
+        config,
+        target,
+        triple,
+        limits,
+    )
+    .await;
+    if !detected {
+        due_detection().await;
+    }
+    let read = match read? {
         Ok(read) => read,
         Err(ended) => return Ok(Outcome::Ended(ended)),
     };
@@ -3007,6 +3029,9 @@ pub(crate) enum Probing {
 /// The capability probe of `repository`, made and recorded in the store
 /// where `probing` asks for one, and otherwise the last that the store
 /// records (4.3).
+///
+/// The second value says whether the probe was made, and with it a
+/// detection of the enforcement mode is due (4.1).
 async fn probe(
     app: &App,
     store: &SqliteStore,
@@ -3014,21 +3039,96 @@ async fn probe(
     repository: &Repository,
     clock: &dyn Clock,
     probing: Probing,
-) -> Result<Probe, String> {
+) -> Result<(Probe, bool), String> {
     let stored = |error: factory_store::StoreError| error.to_string();
     if probing == Probing::WhenDue
         && let Some(last) = store.probe(repo).map_err(stored)?
         && last.missing.is_empty()
         && !last.due(clock.now())
     {
-        return Ok(last);
+        return Ok((last, false));
     }
     let probe = app
         .probe(repository, clock.now())
         .await
         .map_err(|error| format!("the capability probe of {repository} failed: {error}"))?;
     store.record_probe(repo, &probe).map_err(stored)?;
-    Ok(probe)
+    Ok((probe, true))
+}
+
+/// A detection of the enforcement mode of `repository` (4.1), with the CI
+/// checks `ci` of VAL-8, recorded in the store as the last of `repo`
+/// (18.1). A contributing ruleset whose `updated_at` moved since the last
+/// detection, or that did not contribute to it, is logged: its bypass list
+/// is unverified until `sf repo check` passes (DEP-4), which no build has
+/// yet, so the mode that the rules give holds.
+pub(crate) async fn detect(
+    app: &App,
+    store: &SqliteStore,
+    (repo, repository): (RepoId, &Repository),
+    ci: &[factory_core::config::RequiredCheck],
+    clock: &dyn Clock,
+) -> Result<Detection, String> {
+    let stored = |error: factory_store::StoreError| error.to_string();
+    let detection = app
+        .enforcement(repository, ci)
+        .await
+        .map_err(|error| format!("the rules of the default branch cannot be read: {error}"))?;
+    if let Some(last) = store.mode(repo).map_err(stored)? {
+        for id in last.changed(&detection.rulesets) {
+            tracing::info!(
+                repository = %repository,
+                ruleset = id,
+                mode = %detection.mode,
+                "a contributing ruleset changed since the last detection, and its bypass list \
+                 is unverified until `sf repo check` (DEP-4)"
+            );
+        }
+    }
+    store
+        .record_mode(repo, &detection.record(clock.now()))
+        .map_err(stored)?;
+    Ok(detection)
+}
+
+/// The detection that is due with the probe of `repository` (4.1), made
+/// where the claim ended before its own: with the required checks of the
+/// policy at the head of the default branch (VAL-8), as the claim reads
+/// them. Where that policy is invalid nothing names the checks, and no
+/// detection is made. A detection that fails records nothing, and the
+/// claim's outcome stands.
+async fn detect_due(
+    app: &App,
+    store: &SqliteStore,
+    config: &OperatorConfig,
+    (repo, repository): (RepoId, &Repository),
+    clock: &dyn Clock,
+) {
+    let detected = async {
+        let head = app
+            .default_head(repository)
+            .await
+            .map_err(|error| format!("the head of the default branch cannot be read: {error}"))?;
+        let at = app
+            .policy_at(repository, &head)
+            .await
+            .map_err(|error| format!("the policy at {} cannot be read: {error}", head.0))?;
+        let governing = at
+            .read
+            .map_err(|fault| format!("the policy at {} is invalid: {fault}", head.0))?;
+        let ci = factory_core::ci::of_repository(
+            config,
+            &repository.to_string(),
+            &governing.policy.ci.extra_required_checks,
+        );
+        detect(app, store, (repo, repository), &ci, clock).await
+    };
+    if let Err(error) = detected.await {
+        tracing::warn!(
+            repository = %repository,
+            "the enforcement mode was not detected: {error}"
+        );
+    }
 }
 
 /// The labels that step 4 of 8.2 removes from an issue that carries
@@ -3309,9 +3409,12 @@ impl Executor<'_> {
 }
 
 /// Step 1 of 8.2, in its order, after the read of the labels of GH-3a:
-/// what the claim read, or why it ended.
+/// what the claim read, or why it ended. `detected` says whether it came to
+/// its detection of the enforcement mode, which it records in `store` as
+/// the last of `repo` (4.1).
 async fn read(
     app: &App,
+    (store, repo, clock, detected): (&SqliteStore, RepoId, &dyn Clock, &mut bool),
     config: &OperatorConfig,
     target: &Target,
     triple: Option<HostTriple>,
@@ -3398,10 +3501,10 @@ async fn read(
         &repository.to_string(),
         &governing.policy.ci.extra_required_checks,
     );
-    let enforcement = app
-        .enforcement(repository, &ci)
-        .await
-        .map_err(failed("the rules of the default branch"))?;
+    // It is a detection of the repository's mode too, recorded as its last
+    // (4.1, DEP-4). One that fails is not made again by the claim.
+    *detected = true;
+    let enforcement = detect(app, store, (repo, repository), &ci, clock).await?;
 
     // The snapshot is sanitised (SEC-4), and the rules of WI-4 read what the
     // sanitisation left.

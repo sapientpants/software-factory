@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use factory_core::enforcement::Mode;
+use factory_core::enforcement::{Mode, Record, Ruleset};
 use factory_core::engine::{
     ActivityId, ActivityOutcome, Effect, EffectId, EngineConfig, Event, IssueKey, MergeStrategy,
     Mode as EngineMode, RepoId, ReviewId, RoundCaps, Rounds, RunId, RunStatus, Sha, Stage, State,
@@ -63,6 +63,7 @@ fn opening_creates_the_tables_of_the_store_in_wal_mode() {
             "dispatch",
             "etags",
             "events",
+            "modes",
             "outbox",
             "pauses",
             "probes",
@@ -78,7 +79,7 @@ fn opening_creates_the_tables_of_the_store_in_wal_mode() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
 }
 
 #[test]
@@ -94,6 +95,7 @@ fn opening_again_keeps_the_schema() {
             "dispatch",
             "etags",
             "events",
+            "modes",
             "outbox",
             "pauses",
             "probes",
@@ -783,6 +785,71 @@ fn the_stop_of_dispatch_is_found_again_after_a_restart() {
     );
 }
 
+/// The last enforcement mode of each repository (4.1, 18.1): none at
+/// first, then the one recorded with its time and the `updated_at` of each
+/// contributing ruleset (DEP-4), which a later detection replaces and which
+/// is found again after a restart. A mode that the build does not know is
+/// refused.
+#[test]
+fn the_last_mode_of_each_repository_is_kept_with_its_rulesets() {
+    let scratch = Scratch::new("modes");
+    let (repo, other) = (RepoId(77), RepoId(78));
+    let first = Record {
+        mode: Mode::EnforcedUnverified,
+        at: Timestamp(1_000),
+        rulesets: vec![
+            Ruleset {
+                id: 27_671_324,
+                updated_at: "2026-11-19T10:00:00Z".to_owned(),
+                current_user_can_bypass: Some("never".to_owned()),
+            },
+            Ruleset {
+                id: 28_133_233,
+                updated_at: "2026-12-09T12:00:00Z".to_owned(),
+                current_user_can_bypass: None,
+            },
+        ],
+    };
+    let second = Record {
+        mode: Mode::FactoryEnforced,
+        at: Timestamp(5_000),
+        rulesets: Vec::new(),
+    };
+    {
+        let store = SqliteStore::open(scratch.path()).unwrap();
+        assert_eq!(store.mode(repo).unwrap(), None);
+        store.record_mode(repo, &first).unwrap();
+        assert_eq!(store.mode(repo).unwrap(), Some(first.clone()));
+        assert_eq!(store.mode(other).unwrap(), None);
+        store.record_mode(repo, &second).unwrap();
+        store.record_mode(other, &first).unwrap();
+    }
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    assert_eq!(store.mode(repo).unwrap(), Some(second));
+    assert_eq!(store.mode(other).unwrap(), Some(first));
+    drop(store);
+    for (repo, column, value, what) in [
+        (other, "mode", "enforced", "`enforced`"),
+        (repo, "rulesets", "{", "the rulesets of a mode"),
+    ] {
+        let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
+        db.execute(
+            &format!("UPDATE modes SET {column} = ?1 WHERE repo_id = ?2"),
+            (value, repo.0),
+        )
+        .unwrap();
+        drop(db);
+        let error = SqliteStore::open(scratch.path())
+            .unwrap()
+            .mode(repo)
+            .unwrap_err();
+        assert!(
+            matches!(&error, StoreError::Corrupt(found) if found.contains(what)),
+            "{error:?}"
+        );
+    }
+}
+
 /// The last capability probe of each repository (4.3, 18.1): none and due
 /// at first, then the one recorded with its labels and its features, which
 /// a later probe replaces and which is found again after a restart. It is
@@ -1027,7 +1094,7 @@ fn a_store_of_version_2_gains_the_size_strikes_at_0() {
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
         db.execute_batch(
-            "DROP TABLE probes; DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
+            "DROP TABLE modes; DROP TABLE probes; DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
              ALTER TABLE runs DROP COLUMN engine; \
              UPDATE runs SET state_version = 1; \
              ALTER TABLE runs DROP COLUMN review_id; ALTER TABLE runs DROP COLUMN size_strikes; \
@@ -1068,7 +1135,7 @@ fn a_store_of_version_3_gains_the_review_as_none() {
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
         db.execute_batch(
-            "DROP TABLE probes; DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
+            "DROP TABLE modes; DROP TABLE probes; DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
              ALTER TABLE runs DROP COLUMN engine; \
              UPDATE runs SET state_version = 1; \
              ALTER TABLE runs DROP COLUMN review_id; PRAGMA user_version = 3;",
@@ -1121,7 +1188,7 @@ fn a_store_of_m1b_opens_and_its_runs_go_on_at_their_recorded_stage() {
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
         db.execute_batch(
-            "DROP TABLE probes; DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
+            "DROP TABLE modes; DROP TABLE probes; DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
              ALTER TABLE runs DROP COLUMN engine; \
              UPDATE runs SET state_version = 1; \
              PRAGMA user_version = 4;",
@@ -1223,7 +1290,7 @@ fn a_store_migrated_by_a_newer_release_is_refused() {
     drop(SqliteStore::open(scratch.path()).unwrap());
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
-        db.pragma_update(None, "user_version", 11).unwrap();
+        db.pragma_update(None, "user_version", 12).unwrap();
     }
 
     let error = SqliteStore::open(scratch.path()).unwrap_err();
@@ -1231,8 +1298,8 @@ fn a_store_migrated_by_a_newer_release_is_refused() {
         matches!(
             error,
             StoreError::NewerSchema {
-                found: 11,
-                known: 10
+                found: 12,
+                known: 11
             }
         ),
         "{error:?}"

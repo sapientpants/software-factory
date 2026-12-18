@@ -6,6 +6,7 @@ use std::sync::{Arc, Weak, mpsc};
 use std::thread::JoinHandle;
 
 use factory_core::enforcement::Mode;
+use factory_core::enforcement::Record;
 use factory_core::engine::{
     ActivityId, EffectId, IssueKey, RepoId, ReviewId, Rounds, RunId, Sha, Timestamp,
 };
@@ -582,6 +583,46 @@ impl Store for SqliteStore {
                     at: Timestamp(at),
                     missing: codec::read_missing_labels(&missing)?,
                     found: codec::read_features(&features)?,
+                })
+            })
+            .transpose()
+        })
+    }
+
+    fn record_mode(&self, repo: RepoId, record: &Record) -> Result<(), StoreError> {
+        let (mode, at, rulesets) = (
+            record.mode.key(),
+            record.at.0,
+            codec::rulesets(&record.rulesets),
+        );
+        self.call(move |db| {
+            db.execute(
+                "INSERT INTO modes (repo_id, mode, detected_at, rulesets) \
+                 VALUES (?1, ?2, ?3, ?4) ON CONFLICT (repo_id) DO UPDATE SET \
+                 mode = excluded.mode, detected_at = excluded.detected_at, \
+                 rulesets = excluded.rulesets",
+                (repo.0, mode, at, rulesets),
+            )?;
+            Ok(())
+        })
+    }
+
+    fn mode(&self, repo: RepoId) -> Result<Option<Record>, StoreError> {
+        self.call(move |db| {
+            let row: Option<(String, u64, String)> = db
+                .query_row(
+                    "SELECT mode, detected_at, rulesets FROM modes WHERE repo_id = ?1",
+                    [repo.0],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            row.map(|(mode, at, rulesets)| {
+                Ok(Record {
+                    mode: Mode::from_key(&mode).ok_or_else(|| {
+                        StoreError::Corrupt(format!("the mode `{mode}` of a repository"))
+                    })?,
+                    at: Timestamp(at),
+                    rulesets: codec::read_rulesets(&rulesets)?,
                 })
             })
             .transpose()

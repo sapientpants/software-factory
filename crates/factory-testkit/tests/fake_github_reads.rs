@@ -362,6 +362,51 @@ async fn an_answer_is_dated_and_a_delete_of_a_comment_moves_the_time_of_a_change
     );
 }
 
+/// `GET /repos/{o}/{r}/rulesets/{id}` (DEP-4): a ruleset that a rule names,
+/// with its rules, `current_user_can_bypass` `never` and no
+/// `bypass_actors`, last updated at a fixed time until a test changes it at
+/// the fake's clock; a ruleset that no rule names is not found.
+#[tokio::test]
+async fn a_ruleset_is_read_by_its_id_with_its_updated_at() {
+    let world = world().await;
+    world.fake.add_rule(
+        SCRATCH,
+        "main",
+        json!({ "type": "deletion", "ruleset_id": 7 }),
+    );
+    world.fake.add_rule(
+        SCRATCH,
+        "main",
+        json!({ "type": "creation", "ruleset_id": 8 }),
+    );
+    let path = format!("/repos/{SCRATCH}/rulesets/7");
+    let read = world.get(&path).await;
+    assert_eq!(read.status, StatusCode::OK);
+    let ruleset = body(&read);
+    assert_eq!(ruleset["id"], 7);
+    assert_eq!(ruleset["source"], SCRATCH);
+    assert_eq!(ruleset["current_user_can_bypass"], "never");
+    assert_eq!(ruleset.get("bypass_actors"), None);
+    assert_eq!(
+        ruleset["rules"],
+        json!([{ "type": "deletion", "parameters": null }])
+    );
+    assert_eq!(ruleset["updated_at"], "2026-11-19T10:00:00Z");
+
+    world.fake.advance(std::time::Duration::from_secs(60));
+    world.fake.change_ruleset(SCRATCH, 7);
+    let changed = world.get(&path).await;
+    assert_eq!(body(&changed)["updated_at"], json!(iso(world.fake.now())));
+    let other = world.get(&format!("/repos/{SCRATCH}/rulesets/8")).await;
+    assert_eq!(body(&other)["updated_at"], "2026-11-19T10:00:00Z");
+
+    let missing = world.get(&format!("/repos/{SCRATCH}/rulesets/9")).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    world.fake.without_rulesets(SCRATCH);
+    let refused = world.get(&path).await;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+}
+
 #[tokio::test]
 async fn a_repository_without_rulesets_refuses_the_rules_read_with_a_403() {
     let world = world().await;

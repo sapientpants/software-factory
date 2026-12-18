@@ -459,6 +459,10 @@ pub(super) struct Repository {
     /// The `updated_at` of each ruleset that a test changed, by its id. One
     /// that no test changed was last updated at [`super::RULESET_UPDATED`].
     pub rulesets_updated: BTreeMap<u64, String>,
+    /// The `current_user_can_bypass` of each ruleset that a test put the
+    /// App on the bypass list of, by its id. One that no test did reads
+    /// `never` (P-14).
+    pub rulesets_bypass: BTreeMap<u64, String>,
     /// Whether its default branch has a native merge queue.
     pub merge_queue: bool,
     /// Whether it has no issue types. One that has them has the three that

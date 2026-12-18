@@ -110,7 +110,32 @@ pub enum Change<'a> {
     /// The issue is closed with this `state_reason`, as the REST API closes
     /// one.
     CloseAs(&'a str),
+    /// The issue is closed by a closer of this type, as a closing keyword
+    /// closes one (P-15).
+    CloseThrough(Closer),
+    /// The issue is reopened.
+    Reopen,
 }
+
+/// What closed an issue through a closing keyword (P-15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Closer {
+    PullRequest,
+    Commit,
+}
+
+impl Closer {
+    /// Its type in GraphQL.
+    fn kind(self) -> &'static str {
+        match self {
+            Self::PullRequest => "PullRequest",
+            Self::Commit => "Commit",
+        }
+    }
+}
+
+/// The type of a `closed` event, and that of GraphQL's filter.
+const CLOSED: (&str, &str) = ("ClosedEvent", "CLOSED_EVENT");
 
 struct Edit {
     id: u64,
@@ -125,6 +150,8 @@ struct Event {
     /// The type of the event, and that of GraphQL's filter.
     kind: (&'static str, &'static str),
     label: Option<String>,
+    /// The closer of a `closed` event that names one.
+    closer: Option<Closer>,
 }
 
 /// A comment on an issue.
@@ -207,6 +234,8 @@ impl Issue {
         change: Change<'_>,
     ) {
         let carries = |label: &str| self.labels.iter().any(|name| name == label);
+        let was_open = self.open;
+        let mut closer = None;
         // Whether the change changes something, which moves `updated_at`.
         let mut changes = true;
         let event = match change {
@@ -256,12 +285,23 @@ impl Issue {
             }
             Change::Close => {
                 self.open = false;
-                None
+                was_open.then_some((CLOSED, None))
             }
             Change::CloseAs(reason) => {
                 self.open = false;
                 self.state_reason = Some(reason.to_owned());
-                None
+                was_open.then_some((CLOSED, None))
+            }
+            Change::CloseThrough(kind) => {
+                self.open = false;
+                closer = Some(kind);
+                was_open.then_some((CLOSED, None))
+            }
+            Change::Reopen => {
+                changes = !was_open;
+                self.open = true;
+                self.state_reason = None;
+                changes.then_some((("ReopenedEvent", "REOPENED_EVENT"), None))
             }
             Change::Body(_) | Change::Title(_) | Change::Label(_) | Change::Unlabel(_) => {
                 changes = false;
@@ -278,6 +318,7 @@ impl Issue {
                 actor: actor.cloned(),
                 kind,
                 label: label.map(str::to_owned),
+                closer,
             });
         }
     }
@@ -400,6 +441,12 @@ impl Issue {
                 ]);
                 if let Some(label) = &event.label {
                     fields.insert("label", label_node(label));
+                }
+                if event.kind == CLOSED {
+                    let closer = event.closer.map_or(Node::Leaf(Value::Null), |closer| {
+                        Node::Object(closer.kind(), BTreeMap::new())
+                    });
+                    fields.insert("closer", closer);
                 }
                 Item {
                     id: event.id,

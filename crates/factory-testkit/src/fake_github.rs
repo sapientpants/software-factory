@@ -107,7 +107,7 @@ pub use self::checks::{CheckRun, JobStep, StoredCheckRun};
 pub use self::git::{DEFAULT_BRANCH, Entry};
 use self::graphql::{Failed, Item, Node, Query};
 pub use self::pulls::{LineComment, PullChange, PullRequest, PullState, Submitted};
-pub use self::repository::{Actor, Change, LabelChange};
+pub use self::repository::{Actor, Change, Closer, LabelChange};
 use self::repository::{Issue, Repository};
 
 /// How long an installation token is valid, as in P-5.
@@ -593,7 +593,13 @@ impl FakeGitHub {
             (id, &comment_ids),
         );
         for issue in closed {
-            change_issue(&mut state, repository, issue, None, Change::Close);
+            change_issue(
+                &mut state,
+                repository,
+                issue,
+                None,
+                Change::CloseThrough(Closer::PullRequest),
+            );
         }
     }
 

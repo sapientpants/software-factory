@@ -20,7 +20,7 @@ use factory_github::app::{App, Repository};
 use factory_github::gateway::{Auth, Backoff, Cache, Cached, Gateway, Request, Response};
 use factory_github::key::AppKey;
 use factory_testkit::app_key::MadeUpKey;
-use factory_testkit::fake_github::{Actor, Change, Entry, FakeGitHub, iso};
+use factory_testkit::fake_github::{Actor, Change, Closer, Entry, FakeGitHub, iso};
 use factory_testkit::timer::FakeTimer;
 use http::StatusCode;
 use serde_json::{Value, json};
@@ -752,6 +752,41 @@ async fn a_change_leaves_its_trace_and_one_that_changes_nothing_leaves_none() {
     assert_eq!(
         world.issue(number, labeled).await["timelineItems"],
         json!({ "totalCount": 2, "nodes": [{ "label": { "name": "risk:low" } }] })
+    );
+}
+
+#[tokio::test]
+async fn a_close_and_a_reopen_leave_events_and_a_close_names_its_closer() {
+    let world = world().await;
+    let number = world.open();
+    for change in [
+        Change::Reopen,
+        Change::Close,
+        Change::Close,
+        Change::Reopen,
+        Change::Reopen,
+        Change::CloseThrough(Closer::PullRequest),
+        Change::Reopen,
+        Change::CloseThrough(Closer::Commit),
+        Change::Label("bug"),
+    ] {
+        world.change(number, change);
+    }
+    let selection = "state timelineItems(last: 100, itemTypes: [CLOSED_EVENT, REOPENED_EVENT]) {
+        nodes { __typename ... on ClosedEvent { closer { __typename } } }
+    }";
+    assert_eq!(
+        world.issue(number, selection).await,
+        json!({
+            "state": "CLOSED",
+            "timelineItems": { "nodes": [
+                { "__typename": "ClosedEvent", "closer": null },
+                { "__typename": "ReopenedEvent" },
+                { "__typename": "ClosedEvent", "closer": { "__typename": "PullRequest" } },
+                { "__typename": "ReopenedEvent" },
+                { "__typename": "ClosedEvent", "closer": { "__typename": "Commit" } },
+            ] },
+        })
     );
 }
 

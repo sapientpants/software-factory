@@ -16,6 +16,7 @@ pub mod sandbox_exec;
 pub mod sandbox_init;
 pub mod session;
 pub mod status;
+pub mod stop;
 pub mod supervise;
 pub mod switch;
 

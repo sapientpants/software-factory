@@ -180,6 +180,20 @@
 //!   has ended, and a wait at `ci` ends at once. Each change is recorded in
 //!   the store, and a daemon that starts finds the stop there. After
 //!   `sf resume` each run goes on from its stage.
+//! - **The stop of a repository** (13.7, item 2). Each tick first checks
+//!   the stop of each repository, as the module `stop` says. Where a stop
+//!   is in force, or the check failed, no issue of the repository is
+//!   claimed and no run of it is driven: each waits at its stage and keeps
+//!   its slot, logged once. A stop interrupts each drive of the repository
+//!   under way through the stop sequence, as `sf pause` does, and a check
+//!   that failed lets each reach its checkpoint, as a drain does, until the
+//!   third failure in a row interrupts it. A run of a stopped repository
+//!   whose read would write is not read until the stop ends: one that
+//!   stands at `claim`, whose claim the read completes, or one whose outbox
+//!   holds a write, which the read delivers first. A run whose repository
+//!   the driver has not read the id of is stopped as one whose check
+//!   failed, since no check can be told to hold it. Every other repository goes on, and the
+//!   first check that finds no stop ends it.
 //! - **`sf cancel` and `sf retry`** (CLI-4). The control API hands their
 //!   requests to the daemon, and cuts the drive of the run where one is
 //!   under way. Each tick first makes them, as its module `asked` says: a
@@ -233,6 +247,7 @@ use crate::run::implement::{self, Agent, Sessions};
 use crate::run::{self, Found, Outcome, Settled, SystemClock, Uuid7, reap, run_id_text};
 use crate::sandbox_exec;
 use crate::session::PlanLimit;
+use crate::stop::{self, Stopped, Stops};
 use crate::switch::{Switch, Tokens};
 
 /// The interval of the tick: that of the poll of GH-18, 30 s *(tunable)*.
@@ -401,6 +416,9 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
     let sessions = sessions.filter(|_| refused.is_none());
     // 8.3: the plan-limit pause that every session shares.
     let plan = PlanLimit::default();
+    // 13.7: the stop of each repository, which the driver checks once more
+    // before a publish.
+    let stops = Stops::new(log);
     let driver = Driver::new(Parts {
         app: &app,
         store: &store,
@@ -412,6 +430,7 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         shutdown: &shutdown,
         plan: Some(&plan),
         timer: timer.as_ref(),
+        stops: Some(&stops),
     });
     log(&format!(
         "sf daemon: started on the store {}, polling every {} s (GH-18)",
@@ -443,6 +462,7 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         plan: &plan,
         switch: &switch,
         asks: &asks,
+        stops: &stops,
     };
     let mut ticks = Ticks::new(config);
     // 8.4, step 3: every run that the store holds now, before anything is
@@ -549,6 +569,15 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
                     };
                     // CLI-4: a cut of its own, which a request cuts alone.
                     let tokens = asks.admit(run, &tokens);
+                    // 13.7: and one that the hold of its repository cuts,
+                    // where a check since the dispatch found none.
+                    let Some(tokens) = dispatch
+                        .repository_of(ticks.slots.get(&run).copied())
+                        .and_then(|repository| stops.admit(run, &repository, &tokens))
+                    else {
+                        asks.landed(run);
+                        continue;
+                    };
                     let drive = dispatch.drive(run, target.clone(), sessions, data_dir, tokens);
                     flights.launch(run, target, drive);
                 }
@@ -608,6 +637,54 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
 /// The line that the daemon logs of an activity that it reaped.
 fn reaped_line(reaped: &reap::Reaped) -> String {
     daemon_text(&reaped.text())
+}
+
+impl Ticks {
+    /// 13.7: checks the stop of each repository of `[[repository]]`, once
+    /// on every tick. The run of a repository is known by the id that the
+    /// poll reads of it (GH-18), before the runs are read.
+    async fn check_stops(dispatch: &Dispatch<'_, '_>) {
+        for entry in &dispatch.config.repositories {
+            if let Some(repository) = Repository::parse(&entry.name) {
+                dispatch.stops.check(dispatch.app, &repository).await;
+            }
+        }
+    }
+
+    /// Whether the run of `row`, of the issue `issue`, is not read on this
+    /// tick while a stop holds its repository (13.7): its read would write,
+    /// since it stands at `claim`, whose writes the claim completes, or its
+    /// outbox holds a write, or cannot be read, which the read delivers
+    /// first (8.4). Logged once for as long as it waits.
+    fn defers(&mut self, dispatch: &Dispatch<'_, '_>, row: &RunRow, issue: &str) -> bool {
+        let stop = dispatch.stop_of(row.issue.repo).filter(|_| {
+            let pending = dispatch.store.pending_writes(row.id).ok();
+            stop::read_writes(row.stage, pending.map(|pending| !pending.is_empty()))
+        });
+        let Some(stop) = stop else {
+            self.deferred.remove(&row.id);
+            return false;
+        };
+        if self.deferred.insert(row.id) {
+            (dispatch.log)(&format!(
+                "sf daemon: run {} of {issue} has writes to make or to deliver, which its read \
+                 would make, so it is not read while {} (13.7, 8.4)",
+                run_id_text(row.id),
+                stop.text(),
+            ));
+        }
+        true
+    }
+}
+
+/// The line that says that the issue `target` is passed over while `stop`
+/// stops its repository (13.7).
+fn stop_line(target: &str, stop: &Stopped) -> String {
+    format!(
+        "sf daemon: {target} is passed over: {} (13.7). It keeps `state:ready`, nothing is \
+         written to it, and it is claimed once the stop ends",
+        stop.text(),
+    )
 }
 
 /// What the ticks of one daemon remember of the runs that they read.
@@ -682,6 +759,12 @@ struct Ticks {
     /// The repositories whose capability probe a claim made or read since
     /// the daemon started: a later claim makes it where it is due (4.3).
     probed: HashSet<RepoId>,
+    /// The runs that wait at their stage while the stop of their repository
+    /// holds it, which were logged as waiting (13.7).
+    stopped: HashSet<RunId>,
+    /// The runs of a stopped repository whose read would write, which wait
+    /// to be read until the stop ends, logged as waiting (13.7).
+    deferred: HashSet<RunId>,
 }
 
 impl Ticks {
@@ -712,6 +795,8 @@ impl Ticks {
             cancelling: HashSet::new(),
             claim_waits: HashSet::new(),
             probed: HashSet::new(),
+            stopped: HashSet::new(),
+            deferred: HashSet::new(),
         }
     }
 
@@ -771,6 +856,9 @@ impl Ticks {
                 return;
             }
         };
+        // 13.7: the stop of each repository, before its runs are read and
+        // anything is dispatched.
+        Self::check_stops(dispatch).await;
         // CLI-4: the requests of the control API, before the runs are read.
         self.take_asks(dispatch, &runs, flying).await;
         let polled = self.intake.read(driver, dispatch.app, now, log).await;
@@ -783,6 +871,7 @@ impl Ticks {
         self.unread.retain(active);
         self.unrecovered.retain(active);
         self.panicked.retain(active);
+        self.deferred.retain(active);
         for row in runs {
             let run = row.id;
             let issue = format!(
@@ -808,6 +897,15 @@ impl Ticks {
             // 8.6: a run in its backoff makes no call, its read and the
             // delivery of its writes among them.
             if self.backs_off(dispatch, &row, now) {
+                continue;
+            }
+            // 13.7: a read that would write, a claim that it completes or a
+            // write of the outbox that it delivers, waits for the end of the
+            // stop of its repository.
+            if self.defers(dispatch, &row, &issue) {
+                if due() {
+                    self.unread.insert(run);
+                }
                 continue;
             }
             if row.stage == Stage::Claim && recovering && self.dispatches {
@@ -902,6 +1000,7 @@ impl Ticks {
         (run, target, landed): (RunId, String, Landed),
     ) {
         dispatch.asks.landed(run);
+        dispatch.stops.landed(run);
         if let Err(panic) = landed {
             self.panicked(dispatch, run, &target, &panic);
         }
@@ -1039,6 +1138,8 @@ struct Dispatch<'a, 'b> {
     /// The requests of `sf cancel` and `sf retry`, and the cut of each
     /// drive (CLI-4).
     asks: &'b Asks,
+    /// The stop of each repository (13.7).
+    stops: &'b Stops<'b>,
 }
 
 /// Whether the run `run` released its slot although its stage holds one:
@@ -1086,24 +1187,6 @@ impl Ticks {
         now: std::time::SystemTime,
     ) -> Vec<(RunId, String)> {
         let log = dispatch.log;
-        // 8.4: nothing is dispatched before step 3 is done for every run.
-        if !self.unrecovered.is_empty() {
-            if !self.waiting {
-                self.waiting = true;
-                log(&format!(
-                    "sf daemon: {} run(s) that the store held at the start are not yet compared \
-                     with GitHub, so no issue is claimed and no run is driven until they are \
-                     (8.4, step 3)",
-                    self.unrecovered.len(),
-                ));
-            }
-            return Vec::new();
-        }
-        // 8.3, 16.3: the policy of each repository, read again where the
-        // head of its default branch moved.
-        self.heads
-            .validate(dispatch.app, dispatch.config, log)
-            .await;
         let runs = match dispatch.store.active_runs() {
             Ok(runs) => runs,
             Err(error) => {
@@ -1114,6 +1197,32 @@ impl Ticks {
                 return Vec::new();
             }
         };
+        // 13.7: a stopped repository, nothing of which is dispatched.
+        let stopped = |row: &RunRow| dispatch.stop_of(row.issue.repo).is_some();
+        // 8.4: nothing is dispatched before step 3 is done for every run,
+        // but one of a stopped repository, which is compared once its stop
+        // ends, and before anything of it is dispatched.
+        let unrecovered = self
+            .unrecovered
+            .iter()
+            .filter(|run| !runs.iter().any(|row| row.id == **run && stopped(row)))
+            .count();
+        if unrecovered > 0 {
+            if !self.waiting {
+                self.waiting = true;
+                log(&format!(
+                    "sf daemon: {unrecovered} run(s) that the store held at the start are not \
+                     yet compared with GitHub, so no issue is claimed and no run is driven until \
+                     they are (8.4, step 3)",
+                ));
+            }
+            return Vec::new();
+        }
+        // 8.3, 16.3: the policy of each repository, read again where the
+        // head of its default branch moved.
+        self.heads
+            .validate(dispatch.app, dispatch.config, log)
+            .await;
         // BUD-2: the spend of the UTC day, by the clock that stamps it.
         let name = |repo: RepoId| {
             dispatch.driver.known(repo).map_or_else(
@@ -1137,6 +1246,7 @@ impl Ticks {
         self.queued.retain(active);
         self.held.retain(active);
         self.backing.retain(|run, _| active(run));
+        self.stopped.retain(active);
         // 7.3: the stage of a run says whether it holds a slot, and a run on
         // hold or in `needs-human` releases its own.
         let wants = |row: &RunRow| {
@@ -1191,10 +1301,13 @@ impl Ticks {
         }
         self.held
             .retain(|run| runs.iter().any(|row| row.id == *run && held(row)));
-        // A held run takes no slot that another repository could use.
+        // A held run takes no slot that another repository could use, nor
+        // does one of a repository that a stop holds (13.7).
         let mut waiting: Vec<&RunRow> = runs
             .iter()
-            .filter(|row| wants(row) && !held(row) && !self.slots.contains_key(&row.id))
+            .filter(|row| {
+                wants(row) && !held(row) && !stopped(row) && !self.slots.contains_key(&row.id)
+            })
             .collect();
         waiting.sort_by_key(|row| (row.claimed_at, row.id));
         for row in waiting {
@@ -1231,6 +1344,21 @@ impl Ticks {
             if !self.slots.contains_key(&row.id) || flying.contains(&row.id) {
                 continue;
             }
+            // 13.7: it waits at its stage, and keeps its slot.
+            if let Some(stop) = dispatch.stop_of(row.issue.repo) {
+                if self.stopped.insert(row.id) {
+                    log(&format!(
+                        "sf daemon: run {} of {} waits at the stage `{}` while {}; it holds its \
+                         slot, and goes on from its stage once the stop ends (13.7, 7.3)",
+                        run_id_text(row.id),
+                        dispatch.target(row),
+                        row.stage.name(),
+                        stop.text(),
+                    ));
+                }
+                continue;
+            }
+            self.stopped.remove(&row.id);
             if parked(row, &self.reported) {
                 if self.parked.insert(row.id) {
                     log(&format!(
@@ -1289,6 +1417,12 @@ impl Ticks {
                 return;
             }
             let issue = target.to_string();
+            // 13.7: kept among the issues to claim, with nothing read or
+            // written, until the hold of its repository ends.
+            if let Some(stop) = dispatch.stops.stop_of(&target.repository) {
+                self.pass_over(log, &target, stop_line(&issue, &stop));
+                continue;
+            }
             // 8.3: kept among the issues to claim, with nothing read or
             // written, until the plan-limit pause ends. A report that came
             // during this dispatch holds it too, before the next takes it in.
@@ -1641,6 +1775,21 @@ impl Ticks {
 }
 
 impl Dispatch<'_, '_> {
+    /// What stops the repository of the id `repo` (13.7): its stop, a
+    /// check of it that failed, or, where the driver has not read its id,
+    /// [`Stopped::Unknown`], since no check can then be told to hold it.
+    fn stop_of(&self, repo: RepoId) -> Option<Stopped> {
+        match self.driver.known(repo) {
+            Some(repository) => self.stops.stop_of(&repository),
+            None => Some(Stopped::Unknown),
+        }
+    }
+
+    /// The repository of the id `repo`, where the driver has read it.
+    fn repository_of(&self, repo: Option<RepoId>) -> Option<Repository> {
+        repo.and_then(|repo| self.driver.known(repo))
+    }
+
     /// The issue of the run of `row`, as the log names it: by its
     /// repository where the driver has read it.
     fn target(&self, row: &RunRow) -> String {
@@ -1716,6 +1865,20 @@ impl Dispatch<'_, '_> {
                     ask.command(),
                     stage.name(),
                     ask.name(),
+                ));
+            }
+            // 13.7: the hold of its repository cut it.
+            Some(Ok(Outcome::Interrupted {
+                run: Some(run),
+                stage: Some(stage),
+                ..
+            })) if !shut && let Some(cause) = self.stops.cut_by(run) => {
+                log(&stop::interrupted_line(
+                    &target,
+                    run,
+                    stage,
+                    cause,
+                    tokens.cut.is_cancelled(),
                 ));
             }
             // 13.7: `sf pause` interrupted it, or the drain stopped it at its

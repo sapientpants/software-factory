@@ -67,8 +67,8 @@ use factory_store::{
 use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_agent;
 use factory_testkit::fake_github::{
-    Actor, Change, CheckRun, Entry, FakeGitHub, JobStep, LineComment, PullChange, PullState,
-    Refusal, StoredCheckRun, Submitted,
+    Actor, Change, CheckRun, Closer, Entry, FakeGitHub, JobStep, LineComment, PullChange,
+    PullState, Refusal, StoredCheckRun, Submitted,
 };
 use factory_testkit::passthrough::Passthrough;
 use factory_testkit::timer::FakeTimer;
@@ -296,6 +296,8 @@ struct World {
     /// The content budget of the daemon's gateway (GH-16,
     /// [`World::with_budget`]).
     budget: Budget,
+    /// The time between two ticks of the daemon ([`World::with_interval`]).
+    interval: Duration,
 }
 
 impl Drop for World {
@@ -356,12 +358,20 @@ impl World {
             per_run: false,
             panics_on: None,
             budget: Budget::DEFAULT,
+            interval: Duration::from_millis(10),
         }
     }
 
     /// The world, whose daemon has `budget` as the content budget of GH-16.
     fn with_budget(mut self, budget: Budget) -> Self {
         self.budget = budget;
+        self
+    }
+
+    /// The world, whose daemon waits `interval` between two ticks, so that a
+    /// test knows that no tick comes until it asks for one.
+    fn with_interval(mut self, interval: Duration) -> Self {
+        self.interval = interval;
         self
     }
 
@@ -394,6 +404,43 @@ impl World {
                     && entry.metadata().is_ok_and(|metadata| metadata.len() > 0)
             })
         })
+    }
+
+    /// An issue of the operator's in the scratch repository to which `actor`
+    /// applies `factory:stop` (13.7).
+    fn stop_by(&self, actor: &Actor) -> u64 {
+        let number = self
+            .fake
+            .open_issue(SCRATCH, Some(&self.operator), "Stop the factory", BODY);
+        self.change_as(number, actor, Change::Label("factory:stop"));
+        number
+    }
+
+    /// Makes `change` to the issue `number` of the scratch repository as
+    /// `actor`, a second after the last change.
+    fn change_as(&self, number: u64, actor: &Actor, change: Change<'_>) {
+        self.fake.advance(Duration::from_secs(1));
+        self.timer.advance(Duration::from_secs(1));
+        self.fake.change_issue(SCRATCH, number, Some(actor), change);
+    }
+
+    /// Waits until a session of the fake agent has read its script, which it
+    /// does before it writes its pid, so that the script can be written
+    /// again for the next session alone.
+    async fn until_read(&self) {
+        loop {
+            let read = std::fs::read_dir(self.fake_dir()).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    entry.file_name().to_string_lossy().starts_with("pids")
+                        && entry.metadata().is_ok_and(|metadata| metadata.len() > 0)
+                })
+            });
+            if read {
+                return;
+            }
+            self.sync_clocks();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     /// An issue of the operator's in `repository` with `title`, approved.
@@ -791,7 +838,7 @@ impl World {
                     batch_interval: Duration::ZERO,
                     advisory: None,
                 }),
-                interval: Duration::from_millis(10),
+                interval: self.interval,
                 budget: self.budget,
                 shutdown: shutdown.clone(),
                 log: &log,
@@ -1838,6 +1885,7 @@ fn a_driver_advances_the_runs_of_two_repositories_of_one_store() {
             shutdown: &shutdown,
             plan: None,
             timer: world.timer.as_ref(),
+            stops: None,
         });
         let since = world.timer.wall();
         let mut going = [Going::new(since), Going::new(since)];
@@ -7987,6 +8035,476 @@ fn a_panic_in_the_step_of_one_run_leaves_every_other_run_going() {
     });
 }
 
+/// The row "End to end" of 19.4 from the daemon, 13.7, SEC-1, AG-12: a stop
+/// that the operator applies while the session of `implement` runs
+/// interrupts it through the stop sequence, and the run keeps its stage
+/// with no round counted. No issue of the repository is claimed, tick after
+/// tick, and nothing is written to it, while another repository goes on.
+/// Once the operator removes the label, the stage starts again with a fresh
+/// session and the issue that waited is claimed: both reach `human_review`.
+fn a_stop_interrupts_the_session_and_holds_its_repository_until_it_is_lifted() {
+    within(async {
+        let setup = policy(&[APPEND_LINE], (VERIFY, VERIFY_TIMEOUT));
+        let world = World::new("daemon-stop", &[APPEND_LINE]).with_repository(SECOND, &setup);
+        let config = repositories(&world, &[SECOND], "global = 4\nper_repository = 2\n");
+        world.script(&[
+            echo(),
+            "!pause 60000".to_owned(),
+            result(&implemented("success", &[])),
+        ]);
+        let first = world.approved_with("Stopped", BODY);
+        let interrupted = format!(
+            "{SCRATCH}#{first}: the stop of its repository interrupted it at the stage \
+             `implement`"
+        );
+        // The stop, the issue that waits for its end, and the issue of the
+        // other repository.
+        let numbers = std::sync::Mutex::new(None::<(u64, u64, u64)>);
+
+        let (ended, lines, ()) = world
+            .daemon_beside(
+                &config,
+                (world.timer.clone(), &FixedClock, RUN),
+                |lines| {
+                    numbers.lock().unwrap().is_some_and(|(_, later, other)| {
+                        rested_in(lines, SCRATCH, first)
+                            && rested_in(lines, SCRATCH, later)
+                            && rested_in(lines, SECOND, other)
+                    })
+                },
+                async |lines| {
+                    until_live(&world).await;
+                    world.until_read().await;
+                    world.script(&[echo(), result(&implemented("success", &[]))]);
+                    let stop = world.stop_by(&world.operator);
+                    until(&world, lines, |lines| {
+                        lines.iter().any(|line| line.contains(&interrupted))
+                    })
+                    .await;
+                    let later = world.approved_with("Approved during the stop", BODY);
+                    let other = world.approved_in(SECOND, "Of another repository");
+                    until(&world, lines, |lines| rested_in(lines, SECOND, other)).await;
+                    three_ticks(&world).await;
+                    // 13.7: no stage of the repository started, and nothing
+                    // was claimed or written there.
+                    assert_eq!(
+                        row_state(&world),
+                        Some(("implement".to_owned(), "active".to_owned()))
+                    );
+                    assert!(!written_to(&world.fake, later));
+                    assert!(!written_to(&world.fake, stop));
+                    assert_eq!(world.fake.issue_labels(SCRATCH, later), ["state:ready"]);
+                    world.change_as(stop, &world.operator, Change::Unlabel("factory:stop"));
+                    *numbers.lock().unwrap() = Some((stop, later, other));
+                },
+            )
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let (stop, later, other) = numbers.into_inner().unwrap().unwrap();
+        assert_eq!(holding(&lines, &interrupted).len(), 1, "{lines:#?}");
+        let started = format!("the stop of {SCRATCH}#{stop} is in force (13.7)");
+        assert_eq!(holding(&lines, &started).len(), 1, "{lines:#?}");
+        let passed =
+            format!("{SCRATCH}#{later} is passed over: the stop of #{stop} holds its repository");
+        assert_eq!(holding(&lines, &passed).len(), 1, "{lines:#?}");
+        // The run waits at its stage with its slot, logged once however many
+        // ticks pass, and it is read meanwhile: its read writes nothing.
+        let waits = format!(
+            "{SCRATCH}#{first} waits at the stage `implement` while the stop of #{stop} holds \
+             its repository; it holds its slot"
+        );
+        assert_eq!(holding(&lines, &waits).len(), 1, "{lines:#?}");
+        assert!(
+            holding(&lines, "has writes to make or to deliver").is_empty(),
+            "{lines:#?}"
+        );
+        let lifted = position(&lines, &format!("no stop holds {SCRATCH} any more (13.7)"));
+        assert!(position(&lines, &started) < lifted, "{lines:#?}");
+        // The other repository went on during the stop.
+        let other_claimed = position(&lines, &format!("{SECOND}#{other} is claimed as run "));
+        assert!(
+            position(&lines, &started) < other_claimed
+                && rests_at(&lines, SECOND, other).unwrap() < lifted,
+            "{lines:#?}"
+        );
+        for number in [first, later] {
+            assert!(
+                lifted < rests_at(&lines, SCRATCH, number).unwrap(),
+                "{lines:#?}"
+            );
+        }
+        // No round and no failure counted: the stage started again with a
+        // fresh session, after the one that the stop interrupted.
+        let store = world.store();
+        let row = store.run(RUN).unwrap().unwrap();
+        assert_eq!(row.stage, Stage::HumanReview);
+        assert_eq!(row.rounds, factory_core::engine::Rounds::default());
+        let sessions: Vec<_> = store
+            .activities(RUN)
+            .unwrap()
+            .into_iter()
+            .filter(|activity| activity.kind == Stage::Implement)
+            .collect();
+        assert_eq!(sessions.len(), 2, "{sessions:?}");
+        assert_eq!(world.fake.issue_labels(SCRATCH, stop), Vec::<String>::new());
+    });
+}
+
+/// 13.7, ORCH-8, 8.4, D-66: a daemon that starts while a stop is in force
+/// reads it on its first tick. A run that an earlier `sf run` left at
+/// `claim` is not read while the stop holds its repository, since its read
+/// would complete the claim: nothing is written to its issue, which is
+/// logged once, and the run keeps no other repository waiting, whose issue
+/// is claimed and reaches `human_review`. Once the operator removes the
+/// label the claim is completed, and the run reaches `human_review`.
+fn a_claim_left_incomplete_waits_for_the_end_of_the_stop() {
+    within(async {
+        let setup = policy(&[APPEND_LINE], (VERIFY, VERIFY_TIMEOUT));
+        let world = World::new("daemon-stop-claim", &[APPEND_LINE]).with_repository(SECOND, &setup);
+        let config = repositories(&world, &[SECOND], "global = 4\nper_repository = 2\n");
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let number = world.approved();
+        let issue = format!("/repos/{SCRATCH}/issues/{number}");
+        world.fake.refuse_once(
+            "POST",
+            &format!("{issue}/labels"),
+            &Refusal::new(403, &[], "Resource not accessible by integration"),
+        );
+        let target = Target::parse(&format!("{SCRATCH}#{number}")).unwrap();
+        let report = run::run(
+            &config,
+            &target,
+            Inputs {
+                api: world.fake.url(),
+                timer: world.timer.clone(),
+                triple: Some(HOST),
+                clock: &FixedClock,
+                ids: &mut OneId,
+                sessions: None,
+                shutdown: CancellationToken::new(),
+            },
+        )
+        .await;
+        let at_claim = Some(("claim".to_owned(), "active".to_owned()));
+        assert_eq!(row_state(&world), at_claim, "{}", report.text());
+        let stop = world.stop_by(&world.operator);
+        let other = world.approved_in(SECOND, "Of another repository");
+        let from = world.fake.requests().len();
+
+        let (ended, lines, ()) = world
+            .daemon_beside(
+                &config,
+                (world.timer.clone(), &FixedClock, RunId(RUN.0 + 1)),
+                |lines| rested_in(lines, SCRATCH, number) && rested_in(lines, SECOND, other),
+                async |lines| {
+                    until(&world, lines, |lines| rested_in(lines, SECOND, other)).await;
+                    three_ticks(&world).await;
+                    assert_eq!(row_state(&world), at_claim);
+                    let written = world.fake.requests()[from..].iter().any(|request| {
+                        request.method.as_str() != "GET"
+                            && (request.path == issue
+                                || request.path.starts_with(&format!("{issue}/")))
+                    });
+                    assert!(!written, "the claim was completed during the stop");
+                    world.change_as(stop, &world.operator, Change::Unlabel("factory:stop"));
+                },
+            )
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let deferred = format!(
+            "has writes to make or to deliver, which its read would make, so it is not read \
+             while the stop of #{stop} holds its repository (13.7, 8.4)"
+        );
+        assert_eq!(holding(&lines, &deferred).len(), 1, "{lines:#?}");
+        let lifted = position(&lines, &format!("no stop holds {SCRATCH} any more (13.7)"));
+        assert!(
+            rests_at(&lines, SECOND, other).unwrap() < lifted
+                && lifted < rests_at(&lines, SCRATCH, number).unwrap(),
+            "{lines:#?}"
+        );
+    });
+}
+
+/// 13.7, 12.3: a stop applied after the last tick, while the run is on its
+/// way to `publish`, is found by the check that the drive makes right before
+/// the writes. Nothing is pushed and no pull request is opened, and the run
+/// keeps `publish`. Once the operator removes the label, the next tick lets
+/// it go on to `human_review`. The daemon ticks once an hour, so no tick
+/// comes between the label and the publish.
+fn a_stop_applied_since_the_last_tick_is_found_before_the_publish() {
+    within(async {
+        let tag = "daemon-stop-publish";
+        let gate = Path::new("/tmp")
+            .join(format!("sfi-{}-{tag}", std::process::id()))
+            .join("gate");
+        let wait = format!("while [ ! -f '{}' ]; do sleep 0.01; done", gate.display());
+        let world =
+            World::new(tag, &[APPEND_LINE, &wait]).with_interval(Duration::from_secs(3_600));
+        let config = repositories(&world, &[], "global = 4\n");
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let number = world.approved();
+        let refused = format!(
+            "{SCRATCH}#{number}: the stop of its repository interrupted it at the stage `publish`"
+        );
+
+        let (ended, lines, seen) = world
+            .daemon_beside(
+                &config,
+                (world.timer.clone(), &FixedClock, RUN),
+                |lines| rested_in(lines, SCRATCH, number),
+                async |lines| {
+                    let claimed = format!("{SCRATCH}#{number} is claimed as run ");
+                    until(&world, lines, |lines| {
+                        lines.iter().any(|line| line.contains(&claimed))
+                    })
+                    .await;
+                    // After the one tick, while the setup command waits.
+                    let stop = world.stop_by(&world.operator);
+                    std::fs::write(&gate, "").unwrap();
+                    until(&world, lines, |lines| {
+                        lines.iter().any(|line| line.contains(&refused))
+                    })
+                    .await;
+                    let seen = (
+                        world.fake.pull_requests(SCRATCH).len(),
+                        world.fake.branch(SCRATCH, &work_branch(number)),
+                        row_state(&world),
+                    );
+                    world.change_as(stop, &world.operator, Change::Unlabel("factory:stop"));
+                    control::fetch(
+                        &control::socket(&world.data_dir()),
+                        Method::POST,
+                        control::REFRESH,
+                    )
+                    .await
+                    .unwrap();
+                    (stop, seen)
+                },
+            )
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let (stop, (pulls, branch, row)) = seen;
+        assert_eq!(pulls, 0);
+        assert_eq!(branch, Some(world.head.clone()), "nothing was pushed");
+        assert_eq!(row, Some(("publish".to_owned(), "active".to_owned())));
+        assert_eq!(holding(&lines, &refused).len(), 1, "{lines:#?}");
+        let started = position(
+            &lines,
+            &format!("the stop of {SCRATCH}#{stop} is in force (13.7)"),
+        );
+        let lifted = position(&lines, &format!("no stop holds {SCRATCH} any more (13.7)"));
+        assert!(started < lifted, "{lines:#?}");
+        assert!(
+            lifted < rests_at(&lines, SCRATCH, number).unwrap(),
+            "{lines:#?}"
+        );
+        assert_eq!(world.fake.pull_requests(SCRATCH).len(), 1);
+        // One session: the stop cut no stage execution.
+        let store = world.store();
+        let sessions = store
+            .activities(RUN)
+            .unwrap()
+            .into_iter()
+            .filter(|activity| activity.kind == Stage::Implement)
+            .count();
+        assert_eq!(sessions, 1);
+    });
+}
+
+/// 13.7, SEC-1: a stop applied by an account without the permission fails
+/// the check and stops nothing. It is logged once, nothing is written to its
+/// issue, and the run goes on to `human_review`.
+fn a_stop_by_an_account_without_the_permission_stops_nothing() {
+    within(async {
+        let world = World::new("daemon-stop-stranger", &[APPEND_LINE]);
+        let config = repositories(&world, &[], "global = 4\n");
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let stranger = Actor::user("octocat", 583_231);
+        let stop = world.stop_by(&stranger);
+        let number = world.approved();
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| rested_in(lines, SCRATCH, number))
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let failing = format!(
+            "{SCRATCH}#{stop} carries `factory:stop`, which fails the check of SEC-1: its last \
+             change is by `octocat`, who is no authorised actor, so it stops nothing"
+        );
+        assert_eq!(holding(&lines, &failing).len(), 1, "{lines:#?}");
+        assert!(
+            holding(&lines, "is in force (13.7)").is_empty(),
+            "{lines:#?}"
+        );
+        assert!(!written_to(&world.fake, stop));
+        assert_eq!(world.fake.issue_labels(SCRATCH, stop), ["factory:stop"]);
+    });
+}
+
+/// 13.7, SEC-1, D-65, D-66: the stop ends only by an authorised actor. A
+/// close by an account without the permission, and a close through a pull
+/// request by the operator, leave it in force, tick after tick, and the
+/// issue that waits is not claimed; the label that such an account removes
+/// is applied again, once, the only write to the issue of the stop; the
+/// operator's own close ends it, and the issue is claimed and reaches
+/// `human_review`.
+fn a_close_by_another_or_through_a_pull_request_lifts_no_stop() {
+    within(async {
+        let world = World::new("daemon-stop-close", &[APPEND_LINE]);
+        let config = repositories(&world, &[], "global = 4\n");
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let stranger = Actor::user("octocat", 583_231);
+        let stop = world.stop_by(&world.operator);
+        let number = world.approved();
+        let passed =
+            format!("{SCRATCH}#{number} is passed over: the stop of #{stop} holds its repository");
+
+        let (ended, lines, ()) = world
+            .daemon_beside(
+                &config,
+                (world.timer.clone(), &FixedClock, RUN),
+                |lines| rested_in(lines, SCRATCH, number),
+                async |lines| {
+                    until(&world, lines, |lines| {
+                        lines.iter().any(|line| line.contains(&passed))
+                    })
+                    .await;
+                    world.change_as(stop, &stranger, Change::Close);
+                    three_ticks(&world).await;
+                    world.change_as(stop, &stranger, Change::Unlabel("factory:stop"));
+                    three_ticks(&world).await;
+                    assert_eq!(world.fake.issue_labels(SCRATCH, stop), ["factory:stop"]);
+                    world.change_as(stop, &world.operator, Change::Reopen);
+                    world.change_as(
+                        stop,
+                        &world.operator,
+                        Change::CloseThrough(Closer::PullRequest),
+                    );
+                    three_ticks(&world).await;
+                    assert!(!written_to(&world.fake, number));
+                    assert_eq!(world.fake.issue_labels(SCRATCH, number), ["state:ready"]);
+                    assert_eq!(world.fake.issue_open(SCRATCH, stop), Some(false));
+                    world.change_as(stop, &world.operator, Change::Reopen);
+                    world.change_as(stop, &world.operator, Change::Close);
+                },
+            )
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        assert_eq!(holding(&lines, &passed).len(), 1, "{lines:#?}");
+        let started = format!("the stop of {SCRATCH}#{stop} is in force (13.7)");
+        assert_eq!(holding(&lines, &started).len(), 1, "{lines:#?}");
+        let lifted = format!("no stop holds {SCRATCH} any more (13.7)");
+        assert_eq!(holding(&lines, &lifted).len(), 1, "{lines:#?}");
+        assert!(
+            position(&lines, &lifted)
+                < position(&lines, &format!("{SCRATCH}#{number} is claimed as run ")),
+            "{lines:#?}"
+        );
+        let again = format!(
+            "{SCRATCH}#{stop} keeps its stop, whose label someone who is no authorised actor \
+             removed, and the label is applied again (13.7, SEC-1)"
+        );
+        assert_eq!(holding(&lines, &again).len(), 1, "{lines:#?}");
+        let issue = format!("/repos/{SCRATCH}/issues/{stop}");
+        let writes: Vec<(String, String)> = world
+            .fake
+            .requests()
+            .iter()
+            .filter(|request| {
+                request.method.as_str() != "GET"
+                    && (request.path == issue || request.path.starts_with(&format!("{issue}/")))
+            })
+            .map(|request| (request.method.to_string(), request.path.clone()))
+            .collect();
+        assert_eq!(writes, [("POST".to_owned(), format!("{issue}/labels"))]);
+    });
+}
+
+/// 13.7: a check of the stop that fails holds the repository at once, and
+/// its third failure in a row interrupts the session under way through the
+/// stop sequence; the run keeps its stage with no round counted. The first
+/// check that succeeds ends the hold, and the stage starts again with a
+/// fresh session, which reaches `human_review`.
+fn a_check_of_the_stop_that_fails_three_times_interrupts_the_session() {
+    within(async {
+        let world = World::new("daemon-stop-unchecked", &[APPEND_LINE]);
+        let config = repositories(&world, &[], "global = 4\n");
+        world.script(&[
+            echo(),
+            "!pause 60000".to_owned(),
+            result(&implemented("success", &[])),
+        ]);
+        let number = world.approved();
+        let interrupted = format!(
+            "{SCRATCH}#{number}: the check of the stop of its repository, which failed 3 times in \
+             a row, interrupted it at the stage `implement`"
+        );
+
+        let (ended, lines, ()) = world
+            .daemon_beside(
+                &config,
+                (world.timer.clone(), &FixedClock, RUN),
+                |lines| rested_in(lines, SCRATCH, number),
+                async |lines| {
+                    until_live(&world).await;
+                    world.until_read().await;
+                    world.script(&[echo(), result(&implemented("success", &[]))]);
+                    // The next six lists of the issues of the repository:
+                    // the stop's of three ticks and the polls between them,
+                    // in whichever order the tick under way leaves them, as
+                    // the two share their path.
+                    for _ in 0..6 {
+                        world.fake.refuse_once(
+                            "GET",
+                            &format!("/repos/{SCRATCH}/issues"),
+                            &Refusal::new(403, &[], "Forbidden"),
+                        );
+                    }
+                    until(&world, lines, |lines| {
+                        lines.iter().any(|line| line.contains(&interrupted))
+                    })
+                    .await;
+                },
+            )
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let failed = |times: u32| {
+            holding(
+                &lines,
+                &format!("the stop of {SCRATCH} cannot be checked, {times} time(s) in a row"),
+            )
+            .len()
+        };
+        assert_eq!((failed(1), failed(2), failed(3)), (1, 0, 1), "{lines:#?}");
+        assert_eq!(holding(&lines, &interrupted).len(), 1, "{lines:#?}");
+        let again = position(
+            &lines,
+            &format!("the stop of {SCRATCH} is checked again, and none is in force"),
+        );
+        assert!(position(&lines, &interrupted) < again, "{lines:#?}");
+        assert!(
+            again < rests_at(&lines, SCRATCH, number).unwrap(),
+            "{lines:#?}"
+        );
+        let store = world.store();
+        let row = store.run(RUN).unwrap().unwrap();
+        assert_eq!(row.rounds, factory_core::engine::Rounds::default());
+        let sessions = store
+            .activities(RUN)
+            .unwrap()
+            .into_iter()
+            .filter(|activity| activity.kind == Stage::Implement)
+            .count();
+        assert_eq!(sessions, 2);
+    });
+}
+
 /// 8.3, 5.3, 8.2, 8.8, the row "End to end" of 19.4: of three issues given
 /// `state:ready`, the daemon with one slot in the repository claims them in
 /// the dispatch order of 5.3, priority then the oldest first, one at a
@@ -9930,8 +10448,17 @@ fn row_state(world: &World) -> Option<(String, String)> {
 /// The listings of the issues of the scratch repository: one opens each
 /// tick of the daemon, a resync or a poll (GH-18, GH-19), as long as the
 /// daemon watches that repository alone and its issues fit on one page.
+/// The list of the issues that carry a stop, which each tick reads too
+/// (13.7), is not one of them.
 fn listings(world: &World) -> usize {
-    requests_to(world, "GET", &format!("/repos/{SCRATCH}/issues"))
+    let path = format!("/repos/{SCRATCH}/issues?");
+    world
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "GET")
+        .filter(|request| request.path.starts_with(&path) && !request.path.contains("labels="))
+        .count()
 }
 
 /// A done condition for [`World::daemon`]: the row of [`RUN`] is as `row`
@@ -12516,6 +13043,30 @@ const TESTS: &[(&str, fn())] = &[
     (
         "sf_drain_ends_the_ci_wait_and_sf_resume_waits_on_to_its_deadline",
         sf_drain_ends_the_ci_wait_and_sf_resume_waits_on_to_its_deadline,
+    ),
+    (
+        "a_stop_interrupts_the_session_and_holds_its_repository_until_it_is_lifted",
+        a_stop_interrupts_the_session_and_holds_its_repository_until_it_is_lifted,
+    ),
+    (
+        "a_stop_applied_since_the_last_tick_is_found_before_the_publish",
+        a_stop_applied_since_the_last_tick_is_found_before_the_publish,
+    ),
+    (
+        "a_stop_by_an_account_without_the_permission_stops_nothing",
+        a_stop_by_an_account_without_the_permission_stops_nothing,
+    ),
+    (
+        "a_close_by_another_or_through_a_pull_request_lifts_no_stop",
+        a_close_by_another_or_through_a_pull_request_lifts_no_stop,
+    ),
+    (
+        "a_claim_left_incomplete_waits_for_the_end_of_the_stop",
+        a_claim_left_incomplete_waits_for_the_end_of_the_stop,
+    ),
+    (
+        "a_check_of_the_stop_that_fails_three_times_interrupts_the_session",
+        a_check_of_the_stop_that_fails_three_times_interrupts_the_session,
     ),
     (
         "sf_cancel_during_a_stage_leaves_github_as_state_triage_does",

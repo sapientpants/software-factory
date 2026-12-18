@@ -953,8 +953,7 @@ mod repositories {
             mode(&checks).text,
             "enforced (bypass list unverified): no `sf repo check` has read the bypass list \
              (DEP-4); ruleset 1, updated at 2026-11-19T10:00:00Z, \
-             `current_user_can_bypass` `never`, which decides nothing until probe P-14 is \
-             answered"
+             `current_user_can_bypass` `never`"
         );
         for read in [
             format!("/repos/{SCRATCH}/rules/branches/main?per_page=100&page=1"),
@@ -985,6 +984,21 @@ mod repositories {
         assert_eq!(
             mode(&checks).text,
             "factory-enforced: GitHub refused the read of the rules with a 403"
+        );
+    }
+
+    #[test]
+    fn a_ruleset_that_the_app_may_bypass_makes_the_mode_factory_enforced() {
+        // DEP-4, P-14: the App's token reads its own entry on the list.
+        let (checks, _) = held_with("mode-bypass", &committed(), &EVERYTHING, |fake| {
+            recommended(fake);
+            fake.bypass_ruleset(SCRATCH, 1, "pull_requests_only");
+        });
+        assert!(mode(&checks).ok);
+        assert_eq!(
+            mode(&checks).text,
+            "factory-enforced: the factory App may bypass ruleset 1: its \
+             `current_user_can_bypass` is not `never`"
         );
     }
 

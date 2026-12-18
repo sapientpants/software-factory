@@ -6071,3 +6071,49 @@ A second query asked `mergeQueue(branch: "nope")`, a branch that is not there, a
 1. The row of P-54 in 23.2, with the mark of M2 and 4.3 as its design impact.
 2. 4.3: DEP-6, what the probe reads and how each feature is found, with what was not observed; DEP-7, when it is made and where it is kept.
 3. CLI-1: how `sf doctor` reports the probe. GH-23: the probe finds the dependencies, and the dispatch does not read the finding yet.
+
+## P-14: `current_user_can_bypass` for the App as a bypass actor
+
+Answered on 2026-12-18 for #349, from 16:05:58 to 16:06:55 UTC, the first and the last time the output holds, on `sapientpants/sf-scratch`, whose default branch is `main`. GitHub's documentation was not read. The App's requests went out under `X-GitHub-Api-Version: 2026-03-10`, the version GH-17 pins, which each of its answers named as the version selected. The operator's went through `gh api`, whose headers the output does not hold.
+
+The steps below are those of the scripts, which the output follows: their lines, and the reads that each side made.
+
+- **The operator**, with their own `gh` login on the Mac, ran `p14.sh`, which the session wrote. Putting an App on a bypass list takes the Administration permission, which the App does not hold (GH-11). The script created, read and deleted the rulesets with that login. Before the first ruleset it read the rules of `main` and the list of rulesets, and again after the last.
+- **The scratch App** made the other reads, through `app-read.py`, which `p14.sh` sent on standard input to `python3 -I` in the development VM `sf-dev` through `limactl shell`. The VM mounts nothing of the Mac, and the operator's token did not enter it. Each pass minted an installation token of App 5926866 from the key at `/etc/sf/app-key.pem` (GH-11a, DEV-4), restricted to the scratch repository. The answer of each mint named that repository alone and the seven permissions of 5.7, with no Administration. Each pass revoked its token at its end (204 each time).
+- **The reads**, the same for each token: `GET /repos/{o}/{r}`, `GET /repos/{o}/{r}/rules/branches/main?per_page=100`, `GET /repos/{o}/{r}/rulesets?per_page=100&includes_parents=true`, and `GET /repos/{o}/{r}/rulesets/{id}` for each ruleset that the rules named.
+
+The scripts and the responses are on the branch `prototype/bypass-actor-probe`, in `crates/factory-github/prototype/bypass-actor/`, as throwaway code. Each response is one JSON line. The script checked that no token is in them.
+
+### The rulesets
+
+Three, one at a time, each deleted before the next was created: one for each mode that the session knew of. GitHub's documentation was not read, so the output does not show that GitHub offers no other. Each was created with `target: branch`, `enforcement: active`, the condition `ref_name.include: ["~DEFAULT_BRANCH"]`, the one rule `non_fast_forward`, and one bypass actor: `actor_type: Integration`, `actor_id: 5926866`, the scratch App's id. GitHub accepted the App's id as the actor's, and each of the three modes: each create answered with the ruleset, its id and its bypass actor as sent. The output holds the body of each answer and not its status.
+
+| Mode | Ruleset |
+|---|---|
+| `always` | 29919711, `p14-bypass-always` |
+| `pull_request` | 29919728, `p14-bypass-pull_request` |
+| `exempt` | 29919730, `p14-bypass-exempt` |
+
+While each existed, the read of the rules of `main` listed its one entry, `non_fast_forward` with its id, to each token, and the list of rulesets held it alone.
+
+### Answer
+
+**The App's token reads `current_user_can_bypass` with the mode of its own entry on the bypass list.**
+
+| Ruleset | The App's token: `current_user_can_bypass` | `bypass_actors` key | The operator's token: `current_user_can_bypass` | `bypass_actors` key |
+|---|---|---|---|---|
+| `always` | `always` | Absent | `never` | Present, the App's entry as created |
+| `pull_request` | `pull_requests_only` | Absent | `never` | Present |
+| `exempt` | `exempt` | Absent | `never` | Present |
+
+Each read was a 200. The App's reads of a ruleset carried `X-Accepted-GitHub-Permissions: metadata=read; rulesets=read`, and its reads of the repository and of the rules of `main` `metadata=read`. The field names the mode `pull_request` as `pull_requests_only`, as P-38 saw it to the operator's token on a ruleset that named the repository-admin role in that mode. The answer of the create, read with the operator's token, held `current_user_can_bypass: never` too.
+
+With P-1 and P-45, which read `never` to the App's token on rulesets that named no actor or named the admin role, the field tells the App whether it is itself on the bypass list, and in which mode: `never` where it is not. It says nothing of any other actor. The operator's token read `never` here, where the list named the App alone, and `always` in P-45, where it named the operator's role.
+
+### After
+
+The ruleset of each mode was deleted: no delete wrote an error, and nothing was left for the script's exit to delete. The reads after the last were the same as those before, as the script compared them on the operator's token: the rules of `main` an empty list, and no ruleset on the repository. The App's read after the last gave the same empty list.
+
+### Open
+
+The probe read a ruleset of the repository. A ruleset of an organisation, which `includes_parents` would list, was not read, since the scratch repository belongs to a personal account. The field on a disabled ruleset or one in `evaluate` was not read.

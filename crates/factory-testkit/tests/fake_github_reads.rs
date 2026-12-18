@@ -407,6 +407,27 @@ async fn a_ruleset_is_read_by_its_id_with_its_updated_at() {
     assert_eq!(refused.status, StatusCode::FORBIDDEN);
 }
 
+/// A ruleset whose bypass list names the App reads the mode of its entry
+/// as `current_user_can_bypass`, and still no `bypass_actors` (P-14); the
+/// others read `never`.
+#[tokio::test]
+async fn a_ruleset_that_names_the_app_reads_the_mode_of_its_entry() {
+    let world = world().await;
+    for id in [7, 8] {
+        world.fake.add_rule(
+            SCRATCH,
+            "main",
+            json!({ "type": "deletion", "ruleset_id": id }),
+        );
+    }
+    world.fake.bypass_ruleset(SCRATCH, 7, "exempt");
+    let ruleset = body(&world.get(&format!("/repos/{SCRATCH}/rulesets/7")).await);
+    assert_eq!(ruleset["current_user_can_bypass"], "exempt");
+    assert_eq!(ruleset.get("bypass_actors"), None);
+    let other = body(&world.get(&format!("/repos/{SCRATCH}/rulesets/8")).await);
+    assert_eq!(other["current_user_can_bypass"], "never");
+}
+
 #[tokio::test]
 async fn a_repository_without_rulesets_refuses_the_rules_read_with_a_403() {
     let world = world().await;

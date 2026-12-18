@@ -341,6 +341,11 @@ fn each_unmet_rule_says_what_20_3_asks() {
         text(Unmet::Unreadable),
         "GitHub refused the read of the rules with a 403"
     );
+    assert_eq!(
+        text(Unmet::Bypass(29_919_711)),
+        "the factory App may bypass ruleset 29919711: its `current_user_can_bypass` is not \
+         `never`"
+    );
 }
 
 #[test]
@@ -409,16 +414,48 @@ fn a_ruleset_that_contributes_anew_has_changed() {
     assert_eq!(last.changed(&now), vec![3]);
 }
 
+/// The ruleset of 20.3 and a second whose `deletion` rule contributes,
+/// with `bypass` as the second's `current_user_can_bypass`.
+fn two_contributing(bypass: Option<&str>) -> Detection {
+    let mut rulesets = vec![
+        ruleset(1, "2026-12-01T10:00:00Z"),
+        ruleset(2, "2026-12-01T10:00:00Z"),
+    ];
+    rulesets[1].current_user_can_bypass = bypass.map(str::to_owned);
+    let mut rules = recommended(1);
+    rules.push(rule("deletion", 2, Value::Null));
+    detected(&rules).with(rulesets)
+}
+
 #[test]
-fn current_user_can_bypass_decides_nothing_until_p_14_is_answered() {
-    // DEP-4: the field decides the mode only once the row of P-14 states
-    // that installation tokens read it.
+fn a_ruleset_that_the_app_may_bypass_makes_the_mode_factory_enforced() {
+    // DEP-4, P-14: the App's token reads `current_user_can_bypass` as the
+    // mode of its own entry on the bypass list, and `never` without one.
+    for value in ["always", "pull_requests_only", "exempt", "a value of later"] {
+        let detection = two_contributing(Some(value));
+        assert_eq!(detection.mode, Mode::FactoryEnforced, "{value}");
+        assert_eq!(detection.unmet, vec![Unmet::Bypass(2)], "{value}");
+        assert_eq!(
+            detection.rulesets[1].current_user_can_bypass.as_deref(),
+            Some(value)
+        );
+    }
+}
+
+#[test]
+fn never_or_no_current_user_can_bypass_changes_no_mode() {
+    let detection = two_contributing(None);
+    assert_eq!(detection.mode, Mode::EnforcedUnverified);
+    assert!(detection.unmet.is_empty());
+}
+
+#[test]
+fn a_bypass_follows_the_rules_that_are_unmet() {
+    let mut rules = recommended(1);
+    rules.retain(|rule| rule.kind != "deletion");
     let mut rulesets = vec![ruleset(1, "2026-12-01T10:00:00Z")];
     rulesets[0].current_user_can_bypass = Some("always".to_owned());
-    let detection = detected(&recommended(1)).with(rulesets);
-    assert_eq!(detection.mode, Mode::EnforcedUnverified);
-    assert_eq!(
-        detection.rulesets[0].current_user_can_bypass.as_deref(),
-        Some("always")
-    );
+    let detection = detected(&rules).with(rulesets);
+    assert_eq!(detection.mode, Mode::FactoryEnforced);
+    assert_eq!(detection.unmet, vec![Unmet::Deletion, Unmet::Bypass(1)]);
 }

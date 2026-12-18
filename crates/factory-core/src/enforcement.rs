@@ -16,6 +16,10 @@
 //! - **The bypass list.** The App cannot read it (DEP-4), and nothing of
 //!   this build verifies it, so rules that match give
 //!   [`Mode::EnforcedUnverified`]. `enforced` arrives with `sf repo check`.
+//!   What the App's token reads of itself, `current_user_can_bypass`, it
+//!   reads on each contributing ruleset: the mode of its own entry on the
+//!   list, and `never` without one (P-14). Any value but `never` gives
+//!   [`Mode::FactoryEnforced`], since the App is on no bypass list (GH-11).
 //! - **What does not match.** A rule that is missing or weaker, or a read
 //!   that GitHub refuses with a 403, gives [`Mode::FactoryEnforced`].
 //! - **The contributing rulesets.** Those whose entries meet a rule of 20.3
@@ -24,8 +28,6 @@
 //!   detection sees a ruleset that changed. A change sets the mode to
 //!   `enforced (bypass list unverified)` until `sf repo check` passes, which
 //!   no build has yet: the mode that the rules give holds.
-//! - **`current_user_can_bypass`.** Read and kept with each contributing
-//!   ruleset, and it decides nothing until probe P-14 is answered (DEP-4).
 
 use std::fmt;
 
@@ -112,6 +114,10 @@ pub enum Unmet {
     Deletion,
     /// The read of the rules, which GitHub refused with a 403.
     Unreadable,
+    /// The contributing ruleset of this id, whose `current_user_can_bypass`
+    /// is a value other than `never`: the factory App is on its bypass list
+    /// (DEP-4, P-14).
+    Bypass(u64),
 }
 
 impl Unmet {
@@ -140,6 +146,10 @@ impl Unmet {
             Self::NonFastForward => "no `non_fast_forward` rule".to_owned(),
             Self::Deletion => "no `deletion` rule".to_owned(),
             Self::Unreadable => "GitHub refused the read of the rules with a 403".to_owned(),
+            Self::Bypass(id) => format!(
+                "the factory App may bypass ruleset {id}: its `current_user_can_bypass` is not \
+                 `never`"
+            ),
         }
     }
 }
@@ -160,8 +170,8 @@ pub struct Ruleset {
     pub id: u64,
     /// When it last changed, as GitHub gives it.
     pub updated_at: String,
-    /// `current_user_can_bypass`, where the read gave it. It decides
-    /// nothing until probe P-14 is answered (DEP-4).
+    /// `current_user_can_bypass`, where the read gave it: any value but
+    /// `never` puts the factory App on the bypass list (DEP-4, P-14).
     pub current_user_can_bypass: Option<String>,
 }
 
@@ -170,7 +180,8 @@ pub struct Ruleset {
 pub struct Detection {
     /// The mode.
     pub mode: Mode,
-    /// What is not met, in the order of 20.3; empty for an enforced mode.
+    /// What is not met, in the order of 20.3 and then each contributing
+    /// ruleset that the App may bypass; empty for an enforced mode.
     pub unmet: Vec<Unmet>,
     /// The ids of the contributing rulesets, ascending (DEP-5).
     pub contributing: Vec<u64>,
@@ -190,11 +201,23 @@ impl Detection {
         }
     }
 
-    /// This detection with the read of its contributing rulesets. What
-    /// `current_user_can_bypass` says changes no mode until probe P-14 is
-    /// answered (DEP-4).
+    /// This detection with the read of its contributing rulesets. One
+    /// whose `current_user_can_bypass` is a value other than `never` makes
+    /// the mode `factory-enforced` (DEP-4, P-14); one without the field
+    /// changes nothing.
     #[must_use]
-    pub fn with(self, rulesets: Vec<Ruleset>) -> Self {
+    pub fn with(mut self, rulesets: Vec<Ruleset>) -> Self {
+        let bypass = rulesets.iter().filter(|ruleset| {
+            ruleset
+                .current_user_can_bypass
+                .as_deref()
+                .is_some_and(|value| value != "never")
+        });
+        self.unmet
+            .extend(bypass.map(|ruleset| Unmet::Bypass(ruleset.id)));
+        if !self.unmet.is_empty() {
+            self.mode = Mode::FactoryEnforced;
+        }
         Self { rulesets, ..self }
     }
 

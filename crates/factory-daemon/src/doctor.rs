@@ -851,8 +851,8 @@ async fn enforcement(
 /// The state of the bypass list of each of `rulesets`, the contributing
 /// rulesets of an enforced mode (DEP-4): unverified, since no build has
 /// `sf repo check`, with when each last changed and its
-/// `current_user_can_bypass`, which decides nothing until probe P-14 is
-/// answered.
+/// `current_user_can_bypass`, which is `never` in an enforced mode or
+/// absent (DEP-4, P-14).
 fn bypass_list(rulesets: &[factory_core::enforcement::Ruleset]) -> String {
     let each: Vec<String> = rulesets
         .iter()
@@ -871,10 +871,7 @@ fn bypass_list(rulesets: &[factory_core::enforcement::Ruleset]) -> String {
     if each.is_empty() {
         return unread.to_owned();
     }
-    format!(
-        "{unread}; {}, which decides nothing until probe P-14 is answered",
-        each.join("; ")
-    )
+    format!("{unread}; {}", each.join("; "))
 }
 
 /// The capability probe of each repository of the allowlist (CLI-1, 4.3),

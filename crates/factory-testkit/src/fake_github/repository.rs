@@ -456,6 +456,9 @@ pub(super) struct Repository {
     /// Whether the plan of the repository has no rulesets, which makes
     /// GitHub refuse the rules read with a 403 (4.1).
     pub without_rulesets: bool,
+    /// The `updated_at` of each ruleset that a test changed, by its id. One
+    /// that no test changed was last updated at [`super::RULESET_UPDATED`].
+    pub rulesets_updated: BTreeMap<u64, String>,
     /// Whether its default branch has a native merge queue.
     pub merge_queue: bool,
     /// Whether it has no issue types. One that has them has the three that

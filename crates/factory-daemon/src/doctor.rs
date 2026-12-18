@@ -30,8 +30,9 @@
 //!   repository is made. Without `[github]` the checks say that the policy
 //!   is not read, and pass, as the App check does.
 //! - For each repository whose policy is valid, its enforcement mode (4.1),
-//!   with the required checks of VAL-8. Either mode passes, and a read that
-//!   fails does not.
+//!   with the required checks of VAL-8, and for an enforced mode the state
+//!   of the bypass list of each contributing ruleset (DEP-4). Either mode
+//!   passes, and a read that fails does not.
 //! - For each repository of the allowlist, whatever its policy, the
 //!   capability probe (4.3): the labels of 5.2 that it lacks, which fail
 //!   the check (GH-3a), and each feature of 4.3, found or not, which fails
@@ -833,7 +834,11 @@ async fn enforcement(
         .await
         .map_err(|error| format!("the rules of the default branch cannot be read: {error}"))?;
     if detection.unmet.is_empty() {
-        return Ok(detection.mode.to_string());
+        return Ok(format!(
+            "{}: {}",
+            detection.mode,
+            bypass_list(&detection.rulesets)
+        ));
     }
     let unmet: Vec<String> = detection
         .unmet
@@ -841,6 +846,35 @@ async fn enforcement(
         .map(|unmet| unmet.describe(app.id(), &ci))
         .collect();
     Ok(format!("{}: {}", detection.mode, unmet.join("; ")))
+}
+
+/// The state of the bypass list of each of `rulesets`, the contributing
+/// rulesets of an enforced mode (DEP-4): unverified, since no build has
+/// `sf repo check`, with when each last changed and its
+/// `current_user_can_bypass`, which decides nothing until probe P-14 is
+/// answered.
+fn bypass_list(rulesets: &[factory_core::enforcement::Ruleset]) -> String {
+    let each: Vec<String> = rulesets
+        .iter()
+        .map(|ruleset| {
+            let bypass = ruleset.current_user_can_bypass.as_ref().map_or_else(
+                || "no `current_user_can_bypass`".to_owned(),
+                |value| format!("`current_user_can_bypass` `{value}`"),
+            );
+            format!(
+                "ruleset {}, updated at {}, {bypass}",
+                ruleset.id, ruleset.updated_at
+            )
+        })
+        .collect();
+    let unread = "no `sf repo check` has read the bypass list (DEP-4)";
+    if each.is_empty() {
+        return unread.to_owned();
+    }
+    format!(
+        "{unread}; {}, which decides nothing until probe P-14 is answered",
+        each.join("; ")
+    )
 }
 
 /// The capability probe of each repository of the allowlist (CLI-1, 4.3),

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use factory_core::config::RequiredCheck;
-use factory_core::enforcement::{Detection, Mode, Unmet};
+use factory_core::enforcement::{Detection, Mode, Ruleset, Unmet};
 use factory_core::labels;
 use factory_core::literal_scan::Scan;
 use factory_core::readiness::{
@@ -437,6 +437,58 @@ async fn the_mode_is_read_from_the_rules_of_the_default_branch() {
         world.sent("/rules/")[0].path,
         format!("/repos/{SCRATCH}/rules/branches/trunk?per_page=100&page=1")
     );
+}
+
+/// DEP-4: each detection reads the `updated_at` of each contributing
+/// ruleset, and no other, with `current_user_can_bypass` as it was read.
+#[tokio::test]
+async fn each_contributing_ruleset_is_read_with_its_updated_at() {
+    let world = world();
+    for entry in recommended(28_133_233) {
+        world.fake.add_rule(SCRATCH, "main", entry);
+    }
+    // A ruleset whose rule 20.3 does not name contributes nothing.
+    world.fake.add_rule(
+        SCRATCH,
+        "main",
+        json!({ "type": "required_signatures", "ruleset_id": 3 }),
+    );
+    let detection = world.app.enforcement(&scratch(), &ci()).await.unwrap();
+    assert_eq!(detection.contributing, [28_133_233]);
+    assert_eq!(
+        detection.rulesets,
+        [Ruleset {
+            id: 28_133_233,
+            updated_at: "2026-11-19T10:00:00Z".to_owned(),
+            current_user_can_bypass: Some("never".to_owned()),
+        }]
+    );
+    let read: Vec<String> = world
+        .sent("/rulesets/")
+        .into_iter()
+        .map(|request| request.path)
+        .collect();
+    assert_eq!(read, [format!("/repos/{SCRATCH}/rulesets/28133233")]);
+
+    world.fake.advance(std::time::Duration::from_secs(60));
+    world.fake.change_ruleset(SCRATCH, 28_133_233);
+    let detection = world.app.enforcement(&scratch(), &ci()).await.unwrap();
+    assert_ne!(detection.rulesets[0].updated_at, "2026-11-19T10:00:00Z");
+}
+
+#[tokio::test]
+async fn a_failed_read_of_a_contributing_ruleset_is_an_error() {
+    let world = world();
+    for entry in recommended(28_133_233) {
+        world.fake.add_rule(SCRATCH, "main", entry);
+    }
+    world.fake.refuse_once(
+        "GET",
+        &format!("/repos/{SCRATCH}/rulesets/28133233"),
+        &Answer::new(404, &[], "Not Found"),
+    );
+    let error = world.app.enforcement(&scratch(), &ci()).await.unwrap_err();
+    assert!(error.to_string().contains("404"), "{error}");
 }
 
 #[tokio::test]

@@ -947,13 +947,21 @@ mod repositories {
     fn the_mode_of_the_rules_of_20_3_is_enforced_with_its_bypass_list_unverified() {
         let (checks, reads) = held_with("mode-enforced", &committed(), &EVERYTHING, recommended);
         assert!(mode(&checks).ok);
-        assert_eq!(mode(&checks).text, "enforced (bypass list unverified)");
-        assert!(
-            reads.contains(&format!(
-                "/repos/{SCRATCH}/rules/branches/main?per_page=100&page=1"
-            )),
-            "{reads:?}"
+        // DEP-4: with the state of the bypass list of each contributing
+        // ruleset, which its own read gives.
+        assert_eq!(
+            mode(&checks).text,
+            "enforced (bypass list unverified): no `sf repo check` has read the bypass list \
+             (DEP-4); ruleset 1, updated at 2026-11-19T10:00:00Z, \
+             `current_user_can_bypass` `never`, which decides nothing until probe P-14 is \
+             answered"
         );
+        for read in [
+            format!("/repos/{SCRATCH}/rules/branches/main?per_page=100&page=1"),
+            format!("/repos/{SCRATCH}/rulesets/1"),
+        ] {
+            assert!(reads.contains(&read), "{reads:?}");
+        }
     }
 
     #[test]

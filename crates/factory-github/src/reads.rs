@@ -1,6 +1,7 @@
 //! The reads of a repository that the claim makes with an installation
 //! token: its labels (GH-3a), the rules on the name of a branch (GH-22) and
-//! on the default branch, for the enforcement mode (4.1), the
+//! on the default branch and its contributing rulesets, for the
+//! enforcement mode (4.1, DEP-4), the
 //! permission of an account (SEC-1), the bot account of the App (SEC-2), and
 //! for the writes of the claim the head of a branch by its exact name and the
 //! labels of an issue (8.2); and the issues that the daemon reads its work
@@ -9,7 +10,7 @@
 use std::time::SystemTime;
 
 use factory_core::config::RequiredCheck;
-use factory_core::enforcement::{self, Detection, Rule};
+use factory_core::enforcement::{self, Detection, Rule, Ruleset};
 use factory_core::engine::Sha;
 use factory_core::readiness::{Account, Authority, Timestamp};
 use http::StatusCode;
@@ -132,7 +133,9 @@ impl App {
     /// The enforcement mode of `repository` (4.1): the rules that GitHub
     /// lists for the name of its default branch, read against those of
     /// 20.3 with this App as the factory App and `ci` as the CI checks of
-    /// VAL-8. A 403 of the read is `factory-enforced`.
+    /// VAL-8, and then each contributing ruleset by its id, for its
+    /// `updated_at` (DEP-4, DEP-5). A 403 of the rules read is
+    /// `factory-enforced`, and reads no ruleset.
     ///
     /// # Errors
     ///
@@ -163,7 +166,34 @@ impl App {
                 parameters: rule.parameters,
             })
             .collect();
-        Ok(enforcement::detect(&rules, self.id(), ci))
+        let detection = enforcement::detect(&rules, self.id(), ci);
+        let mut rulesets = Vec::new();
+        for id in &detection.contributing {
+            rulesets.push(self.ruleset(repository, *id).await?);
+        }
+        Ok(detection.with(rulesets))
+    }
+
+    /// The ruleset `id` of `repository`, as DEP-4 reads it: its
+    /// `updated_at` and its `current_user_can_bypass`.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::token`], and [`Error::Status`] for any status that is no
+    /// success.
+    async fn ruleset(&self, repository: &Repository, id: u64) -> Result<Ruleset, Error> {
+        #[derive(Deserialize)]
+        struct Read {
+            updated_at: String,
+            current_user_can_bypass: Option<String>,
+        }
+        let path = format!("/repos/{repository}/rulesets/{id}");
+        let read: Read = self.get(repository, path).await?.json()?;
+        Ok(Ruleset {
+            id,
+            updated_at: read.updated_at,
+            current_user_can_bypass: read.current_user_can_bypass,
+        })
     }
 
     /// The id of the bot account of this App, by which SEC-2 knows it. It

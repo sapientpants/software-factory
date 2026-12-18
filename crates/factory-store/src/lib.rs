@@ -34,6 +34,7 @@ use std::collections::{BTreeSet, VecDeque};
 use std::path::PathBuf;
 
 use factory_core::enforcement::Mode;
+use factory_core::enforcement::Record;
 use factory_core::engine::{
     self, ActivityId, ActivityOutcome, Approval, Backoff, EffectId, EscalationCategory, Feedback,
     IssueKey, RepoId, Rest, Returned, ReviewId, Rounds, RunId, RunStatus, Sha, Stage, Timestamp,
@@ -845,4 +846,21 @@ pub trait Store {
     fn probe_due(&self, repo: RepoId, now: Timestamp) -> Result<bool, StoreError> {
         Ok(probe::due(self.probe(repo)?.map(|probe| probe.at), now))
     }
+
+    /// Records `record` as the last detection of the enforcement mode of
+    /// `repo`, in place of the one recorded (4.1, 18.1).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::activity`].
+    fn record_mode(&self, repo: RepoId, record: &Record) -> Result<(), StoreError>;
+
+    /// The last detection of the enforcement mode of `repo`, or `None`
+    /// where the store records none (4.1, 18.1).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::activity`], and [`StoreError::Corrupt`] for a mode that
+    /// this build does not know or rulesets that do not read.
+    fn mode(&self, repo: RepoId) -> Result<Option<Record>, StoreError>;
 }

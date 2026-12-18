@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use factory_core::config::OperatorConfig;
 use factory_core::ecosystem::{Ecosystem as _, HostTriple, Rust};
+use factory_core::enforcement::{Mode, Record, Ruleset};
 use factory_core::engine::{
     Clock, IdGen, IssueKey, RepoId, Rounds, RunId, RunStatus, Sha, Stage, Timestamp,
 };
@@ -729,19 +730,41 @@ async fn a_second_run_finds_the_row_past_its_claim_and_claims_nothing_anew() {
     );
     assert_eq!(report.others, []);
     // It read the repository's id and made the capability probe, its labels
-    // (GH-3a) and one query of its features (4.3), then the issue in one
-    // query and the head of the work branch (ORCH-9), and nothing of the
-    // claim. The run has no pull request to read.
+    // (GH-3a) and one query of its features (4.3); then the detection of
+    // the mode that is due with the probe, from the policy at the head of
+    // the default branch (4.1); then the issue in one query and the head of
+    // the work branch (ORCH-9), and nothing of the claim. The run has no
+    // pull request to read.
     let after: Vec<String> = world.fake.requests()[requests..]
         .iter()
-        .map(|request| request.path.clone())
+        .map(|request| {
+            // The objects of the policy, by their kind alone.
+            let path = request.path.clone();
+            match path.rsplit_once('/') {
+                Some((kind, _)) if kind.ends_with("/git/trees") || kind.ends_with("/git/blobs") => {
+                    kind.to_owned()
+                }
+                _ => path,
+            }
+        })
         .filter(|path| path.starts_with("/repos/") && !path.ends_with("/installation"))
         .collect();
+    let trees = format!("/repos/{SCRATCH}/git/trees");
+    let blobs = format!("/repos/{SCRATCH}/git/blobs");
     assert_eq!(
         after,
         [
             format!("/repos/{SCRATCH}"),
             format!("/repos/{SCRATCH}/labels?per_page=100&page=1"),
+            format!("/repos/{SCRATCH}"),
+            format!("/repos/{SCRATCH}/git/ref/heads/main"),
+            trees.clone(),
+            trees,
+            blobs.clone(),
+            blobs.clone(),
+            blobs,
+            format!("/repos/{SCRATCH}"),
+            format!("/repos/{SCRATCH}/rules/branches/main?per_page=100&page=1"),
             format!("/repos/{SCRATCH}/git/ref/heads/factory/issue-{number}"),
         ]
     );
@@ -752,15 +775,23 @@ async fn a_second_run_finds_the_row_past_its_claim_and_claims_nothing_anew() {
     assert_eq!(queries, 2);
     assert_eq!(json(&report)["outcome"], "exists");
     // GH-14, P-53: the store's cache outlives the first `sf run`. The second
-    // mints a token of its own, to which GitHub answers each read whole,
-    // and its read of the installation, with the App's JSON Web Token, is
-    // answered 304.
+    // mints a token of its own, to which GitHub answers each first read
+    // whole, and its read of the installation, with the App's JSON Web
+    // Token, is answered 304, as are its later reads of the repository
+    // with its own token.
     let answered_304: Vec<String> = world.fake.requests()[requests..]
         .iter()
         .filter(|request| request.not_modified)
         .map(|request| request.path.clone())
         .collect();
-    assert_eq!(answered_304, [format!("/repos/{SCRATCH}/installation")]);
+    assert_eq!(
+        answered_304,
+        [
+            format!("/repos/{SCRATCH}/installation"),
+            format!("/repos/{SCRATCH}"),
+            format!("/repos/{SCRATCH}"),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -902,6 +933,139 @@ async fn the_probe_is_made_at_the_start_and_recorded_with_what_it_found() {
     world.run(number).await;
     let probe = world.store().probe(world.repo()).unwrap().unwrap();
     assert_eq!(probe.found, BTreeSet::from(Feature::ALL));
+}
+
+// The enforcement mode of the repository (4.1, DEP-4).
+
+/// The ruleset of 20.3 for `main`, with the factory checks from the App of
+/// these tests and no CI check, since the policy names none (VAL-8).
+fn recommended(world: &World, ruleset: u64) {
+    let entry = |kind: &str, parameters: Value| {
+        json!({
+            "type": kind,
+            "ruleset_source_type": "Repository",
+            "ruleset_source": SCRATCH,
+            "ruleset_id": ruleset,
+            "parameters": parameters,
+        })
+    };
+    for rule in [
+        entry(
+            "pull_request",
+            json!({
+                "required_approving_review_count": 1,
+                "dismiss_stale_reviews_on_push": true,
+                "require_code_owner_review": true,
+                "require_last_push_approval": true,
+            }),
+        ),
+        entry(
+            "required_status_checks",
+            json!({
+                "required_status_checks": [
+                    { "context": "factory/integrity", "integration_id": APP },
+                    { "context": "factory/verify", "integration_id": APP },
+                    { "context": "factory/review", "integration_id": APP },
+                ],
+            }),
+        ),
+        entry("non_fast_forward", Value::Null),
+        entry("deletion", Value::Null),
+    ] {
+        world.fake.add_rule(SCRATCH, "main", rule);
+    }
+}
+
+fn ruleset(id: u64, updated_at: &str) -> Ruleset {
+    Ruleset {
+        id,
+        updated_at: updated_at.to_owned(),
+        current_user_can_bypass: Some("never".to_owned()),
+    }
+}
+
+/// 4.1, DEP-4, 18.1: the claim's detection is recorded as the repository's
+/// last, with its time and the `updated_at` of each contributing ruleset,
+/// and the row holds the claim's mode, as before (DEP-1).
+#[tokio::test]
+async fn the_claims_detection_is_recorded_with_its_rulesets() {
+    let world = World::new("mode-recorded");
+    recommended(&world, 28_133_233);
+    let number = world.approved("Title", BODY);
+    let report = world.run(number).await;
+    assert!(
+        matches!(report.outcome, Outcome::Claimed { .. }),
+        "{report:?}"
+    );
+    assert_eq!(
+        world.store().mode(world.repo()).unwrap(),
+        Some(Record {
+            mode: Mode::EnforcedUnverified,
+            at: CLAIMED_AT,
+            rulesets: vec![ruleset(28_133_233, "2026-11-19T10:00:00Z")],
+        })
+    );
+    let row = world.store().run(RUN).unwrap().unwrap();
+    assert_eq!(row.enforcement_mode, Some(Mode::EnforcedUnverified));
+}
+
+/// 4.1: a detection is due with the probe. A claim that ends before step 1
+/// detects the mode makes it all the same, and records it; the claim's
+/// outcome is the one it had.
+#[tokio::test]
+async fn a_claim_that_ends_before_its_detection_makes_the_one_that_is_due() {
+    let world = World::new("mode-due");
+    recommended(&world, 28_133_233);
+    // No `state:ready`: the claim ends at the issue's rules (5.3).
+    let number = world
+        .fake
+        .open_issue(SCRATCH, Some(&world.operator), "Title", BODY);
+    let report = world.run(number).await;
+    assert!(
+        matches!(report.outcome, Outcome::Ended(Ended::Issue(_))),
+        "{report:?}"
+    );
+    let record = world.store().mode(world.repo()).unwrap().unwrap();
+    assert_eq!(record.mode, Mode::EnforcedUnverified);
+    assert_eq!(record.at, CLAIMED_AT);
+    assert_eq!(
+        record.rulesets,
+        [ruleset(28_133_233, "2026-11-19T10:00:00Z")]
+    );
+    world.nothing_written(number);
+}
+
+/// DEP-4: a later detection reads the `updated_at` of each contributing
+/// ruleset again, and the record takes the one that moved. The mode stays
+/// `enforced (bypass list unverified)`, since no build verifies the list.
+#[tokio::test]
+async fn a_ruleset_whose_updated_at_moved_is_recorded_anew() {
+    let world = World::new("mode-moved");
+    recommended(&world, 28_133_233);
+    let number = world.approved("Title", BODY);
+    world.run(number).await;
+    world.fake.advance(Duration::from_secs(60));
+    world.fake.change_ruleset(SCRATCH, 28_133_233);
+    let moved = factory_testkit::fake_github::iso(world.fake.now());
+    // The second `sf run` makes the probe, and the detection with it.
+    world.run(number).await;
+    let record = world.store().mode(world.repo()).unwrap().unwrap();
+    assert_eq!(record.mode, Mode::EnforcedUnverified);
+    assert_eq!(record.rulesets, [ruleset(28_133_233, &moved)]);
+}
+
+/// 4.1: a 403 of the rules read is `factory-enforced` in the record, with
+/// no ruleset; the claim then meets it at the read of GH-22, as before.
+#[tokio::test]
+async fn a_403_of_the_rules_read_is_recorded_as_factory_enforced() {
+    let world = World::new("mode-403");
+    world.fake.without_rulesets(SCRATCH);
+    let number = world.approved("Title", BODY);
+    world.run(number).await;
+    let record = world.store().mode(world.repo()).unwrap().unwrap();
+    assert_eq!(record.mode, Mode::FactoryEnforced);
+    assert_eq!(record.rulesets, []);
+    world.nothing_written(number);
 }
 
 #[tokio::test]

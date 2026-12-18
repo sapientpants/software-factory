@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use factory_core::enforcement::Ruleset;
 use factory_core::engine::{ActivityOutcome, EffectId, RunId, RunStatus, Sha, Stage, Write};
 use factory_core::labels::{LABELS, Missing};
 use factory_core::probe::Feature;
@@ -185,6 +186,42 @@ pub(crate) fn read_missing_labels(text: &str) -> Result<Vec<Missing>, StoreError
             })
         })
         .collect()
+}
+
+/// The contributing rulesets of a mode, as the JSON list of `modes`: each
+/// an object with its `id`, `updated_at` and `current_user_can_bypass`
+/// (DEP-4).
+pub(crate) fn rulesets(rulesets: &[Ruleset]) -> String {
+    let list: Vec<serde_json::Value> = rulesets
+        .iter()
+        .map(|ruleset| {
+            json!({
+                "id": ruleset.id,
+                "updated_at": ruleset.updated_at,
+                "current_user_can_bypass": ruleset.current_user_can_bypass,
+            })
+        })
+        .collect();
+    serde_json::Value::from(list).to_string()
+}
+
+pub(crate) fn read_rulesets(text: &str) -> Result<Vec<Ruleset>, StoreError> {
+    #[derive(serde::Deserialize)]
+    struct Stored {
+        id: u64,
+        updated_at: String,
+        current_user_can_bypass: Option<String>,
+    }
+    let stored: Vec<Stored> = serde_json::from_str(text)
+        .map_err(|error| StoreError::Corrupt(format!("the rulesets of a mode: {error}")))?;
+    Ok(stored
+        .into_iter()
+        .map(|stored| Ruleset {
+            id: stored.id,
+            updated_at: stored.updated_at,
+            current_user_can_bypass: stored.current_user_can_bypass,
+        })
+        .collect())
 }
 
 /// The features that a probe found, as the JSON list of their keys.

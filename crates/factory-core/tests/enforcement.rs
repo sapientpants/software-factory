@@ -9,7 +9,8 @@
 )]
 
 use factory_core::config::RequiredCheck;
-use factory_core::enforcement::{Detection, Mode, Rule, Unmet, detect};
+use factory_core::enforcement::{Detection, Mode, Record, Rule, Ruleset, Unmet, detect};
+use factory_core::engine::Timestamp;
 use serde_json::{Value, json};
 
 /// The factory App of these tests.
@@ -339,5 +340,85 @@ fn each_unmet_rule_says_what_20_3_asks() {
     assert_eq!(
         text(Unmet::Unreadable),
         "GitHub refused the read of the rules with a 403"
+    );
+}
+
+#[test]
+fn the_contributing_rulesets_are_those_whose_entries_meet_a_rule_of_20_3() {
+    // DEP-5: the ruleset of DEV-8 meets the rules against a force push and
+    // a deletion, so it contributes beside that of 20.3.
+    let mut pair = dev_8(27_671_324);
+    pair.extend(recommended(28_133_233));
+    pair.push(rule("required_signatures", 3, Value::Null));
+    assert_eq!(detected(&pair).contributing, vec![27_671_324, 28_133_233]);
+    // A ruleset whose entries meet no rule of 20.3 contributes nothing.
+    let mut rules = recommended(1);
+    rules.push(rule(
+        "pull_request",
+        2,
+        json!({ "required_approving_review_count": 0 }),
+    ));
+    assert_eq!(detected(&rules).contributing, vec![1]);
+    // Nor does an entry that names no ruleset.
+    let mut unnamed = recommended(1);
+    for entry in &mut unnamed {
+        entry.ruleset_id = None;
+    }
+    assert!(detected(&unnamed).contributing.is_empty());
+    assert!(Detection::refused().contributing.is_empty());
+}
+
+fn ruleset(id: u64, updated_at: &str) -> Ruleset {
+    Ruleset {
+        id,
+        updated_at: updated_at.to_owned(),
+        current_user_can_bypass: Some("never".to_owned()),
+    }
+}
+
+fn record(rulesets: Vec<Ruleset>) -> Record {
+    Record {
+        mode: Mode::EnforcedUnverified,
+        at: Timestamp(1),
+        rulesets,
+    }
+}
+
+#[test]
+fn a_ruleset_whose_updated_at_moved_has_changed() {
+    let last = record(vec![
+        ruleset(1, "2026-12-01T10:00:00Z"),
+        ruleset(2, "2026-12-01T10:00:00Z"),
+    ]);
+    let now = [
+        ruleset(1, "2026-12-01T10:00:00Z"),
+        ruleset(2, "2026-12-18T09:30:00Z"),
+    ];
+    assert_eq!(last.changed(&now), vec![2]);
+    assert!(last.changed(&now[..1]).is_empty());
+}
+
+#[test]
+fn a_ruleset_that_contributes_anew_has_changed() {
+    // Its bypass list was not read where the last detection was made.
+    let last = record(vec![ruleset(1, "2026-12-01T10:00:00Z")]);
+    let now = [
+        ruleset(1, "2026-12-01T10:00:00Z"),
+        ruleset(3, "2026-11-01T10:00:00Z"),
+    ];
+    assert_eq!(last.changed(&now), vec![3]);
+}
+
+#[test]
+fn current_user_can_bypass_decides_nothing_until_p_14_is_answered() {
+    // DEP-4: the field decides the mode only once the row of P-14 states
+    // that installation tokens read it.
+    let mut rulesets = vec![ruleset(1, "2026-12-01T10:00:00Z")];
+    rulesets[0].current_user_can_bypass = Some("always".to_owned());
+    let detection = detected(&recommended(1)).with(rulesets);
+    assert_eq!(detection.mode, Mode::EnforcedUnverified);
+    assert_eq!(
+        detection.rulesets[0].current_user_can_bypass.as_deref(),
+        Some("always")
     );
 }

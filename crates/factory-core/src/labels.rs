@@ -22,6 +22,12 @@ pub const RESTART: &str = "factory:restart";
 /// `factory:hold` (5.2).
 pub const HOLD: &str = "factory:hold";
 
+/// `factory:plan-approved` (5.2).
+pub const PLAN_APPROVED: &str = "factory:plan-approved";
+
+/// `factory:stop` (5.2).
+pub const STOP: &str = "factory:stop";
+
 /// `type:ci` (5.2).
 pub const CI: &str = "type:ci";
 
@@ -37,9 +43,9 @@ pub const LABELS: [&str; 25] = [
     "state:in-review",
     "state:needs-human",
     HOLD,
-    "factory:restart",
-    "factory:plan-approved",
-    "factory:stop",
+    RESTART,
+    PLAN_APPROVED,
+    STOP,
     "tier:0",
     "tier:1",
     "tier:2",

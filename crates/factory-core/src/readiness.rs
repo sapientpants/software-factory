@@ -181,6 +181,11 @@ pub enum Change {
     Labeled(String),
     /// It removed the label.
     Unlabeled(String),
+    /// It closed the issue. `closer` is whether a pull request or a commit
+    /// closed it, which GitHub names as the event's `closer` (P-15).
+    Closed { closer: bool },
+    /// It reopened the issue.
+    Reopened,
 }
 
 /// An issue as the claim reads it, without its comments (GH-21).
@@ -198,12 +203,13 @@ pub struct Issue {
     pub edits: Vec<Edit>,
     /// Whether the edit history reports a further page.
     pub more_edits: bool,
-    /// Every rename, `labeled` and `unlabeled` event, the oldest first.
+    /// Every rename, `labeled`, `unlabeled`, `closed` and `reopened` event,
+    /// the oldest first.
     pub events: Vec<Event>,
 }
 
 impl Issue {
-    fn carries(&self, label: &str) -> bool {
+    pub(crate) fn carries(&self, label: &str) -> bool {
         self.labels.iter().any(|name| name == label)
     }
 
@@ -217,7 +223,7 @@ impl Issue {
 
     /// The most recent `labeled` event of `label`, where no `unlabeled`
     /// event of it is later (SEC-1).
-    fn labeled(&self, label: &str) -> Option<&Event> {
+    pub(crate) fn labeled(&self, label: &str) -> Option<&Event> {
         self.label_events(label).next().filter(|event| event.adds())
     }
 
@@ -235,7 +241,7 @@ impl Issue {
 pub fn accounts(issue: &Issue) -> Vec<&Account> {
     let classes = issue.events.iter().filter(|event| match &event.change {
         Change::Labeled(name) | Change::Unlabeled(name) => is_class(name),
-        Change::Renamed => false,
+        Change::Renamed | Change::Closed { .. } | Change::Reopened => false,
     });
     let asked = std::iter::once(issue.author.as_ref())
         .chain(issue.edits.iter().map(|edit| edit.editor.as_ref()))
@@ -246,14 +252,19 @@ pub fn accounts(issue: &Issue) -> Vec<&Account> {
                 .chain(classes)
                 .map(|event| event.actor.as_ref()),
         );
-    let mut accounts: Vec<&Account> = Vec::new();
-    for account in asked.flatten() {
+    distinct_users(asked.flatten())
+}
+
+/// The Users among `accounts`, each once, in the order first named.
+pub(crate) fn distinct_users<'a>(accounts: impl Iterator<Item = &'a Account>) -> Vec<&'a Account> {
+    let mut users: Vec<&Account> = Vec::new();
+    for account in accounts {
         let id = account.user_id();
-        if id.is_some() && !accounts.iter().any(|known| known.user_id() == id) {
-            accounts.push(account);
+        if id.is_some() && !users.iter().any(|known| known.user_id() == id) {
+            users.push(account);
         }
     }
-    accounts
+    users
 }
 
 /// Where an account stands that rule 7 of 5.3 does not admit.
@@ -439,13 +450,13 @@ pub enum Risk {
     High,
 }
 
-const TIERS: [(&str, Tier); 3] = [
+pub(crate) const TIERS: [(&str, Tier); 3] = [
     ("tier:0", Tier::Zero),
     ("tier:1", Tier::One),
     ("tier:2", Tier::Two),
 ];
 
-const RISKS: [(&str, Risk); 3] = [
+pub(crate) const RISKS: [(&str, Risk); 3] = [
     ("risk:low", Risk::Low),
     ("risk:medium", Risk::Medium),
     ("risk:high", Risk::High),
@@ -478,22 +489,43 @@ pub struct Classes {
     pub labels: Vec<String>,
 }
 
-/// Whether `label` is in force by its last change by an authorised actor. A
-/// change by anyone else is ignored, also where they removed the label and
-/// added it again (SEC-1).
-fn in_force(issue: &Issue, label: &str, authority: &Authority) -> bool {
+/// The event of the last change of `label` by an authorised actor, where
+/// it added the label: the label is then in force by it. A change by anyone
+/// else is ignored, also where they removed the label and added it again
+/// (SEC-1).
+pub(crate) fn kept_by<'a>(
+    issue: &'a Issue,
+    label: &str,
+    authority: &Authority,
+) -> Option<&'a Event> {
     issue
         .label_events(label)
         .find(|event| authority.authorises(event.actor.as_ref()))
-        .is_some_and(Event::adds)
+        .filter(|event| event.adds())
+}
+
+/// Whether `label` is in force by its last change by an authorised actor.
+fn in_force(issue: &Issue, label: &str, authority: &Authority) -> bool {
+    kept_by(issue, label, authority).is_some()
 }
 
 /// Whether `issue` carries `label` and the label fails the check of SEC-1.
-fn fails(issue: &Issue, label: &str, authority: &Authority) -> bool {
-    let valid = issue
-        .labeled(label)
-        .is_some_and(|event| authority.authorises(event.actor.as_ref()));
+/// Where `app` names the bot account of the App, a `labeled` event of it
+/// passes where the label is in force: the App applies a label again only
+/// where an authorised actor's change keeps it in force (SEC-1).
+fn fails(issue: &Issue, label: &str, authority: &Authority, app: Option<u64>) -> bool {
+    let valid = issue.labeled(label).is_some_and(|event| {
+        authority.authorises(event.actor.as_ref())
+            || (is_app(event.actor.as_ref(), app) && in_force(issue, label, authority))
+    });
     issue.carries(label) && !valid
+}
+
+/// Whether `account` is the bot account whose id `app` names.
+fn is_app(account: Option<&Account>, app: Option<u64>) -> bool {
+    account.is_some_and(|account| {
+        account.kind == AccountKind::Bot && account.id.is_some() && account.id == app
+    })
 }
 
 /// The tier, the risk and the type of `issue` under SEC-1. Of several labels
@@ -502,8 +534,14 @@ fn fails(issue: &Issue, label: &str, authority: &Authority) -> bool {
 /// the plan gate and at least tier 1, and neither type.
 #[must_use]
 pub fn classes(issue: &Issue, authority: &Authority) -> Classes {
+    classes_of(issue, authority, None)
+}
+
+/// [`classes`], where a label that the App whose bot account `app` names
+/// applied again passes the check as long as it is in force.
+pub(crate) fn classes_of(issue: &Issue, authority: &Authority, app: Option<u64>) -> Classes {
     let in_force = |label: &str| in_force(issue, label, authority);
-    let fails = |label: &str| fails(issue, label, authority);
+    let fails = |label: &str| fails(issue, label, authority, app);
 
     let plan_gate = TIERS.iter().any(|(label, _)| fails(label));
     let tier = TIERS

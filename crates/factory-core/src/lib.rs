@@ -11,6 +11,7 @@ pub mod enforcement;
 pub mod engine;
 pub mod fold;
 mod html_comment;
+pub mod human_inputs;
 pub mod implementer;
 pub mod input;
 pub mod instructions;

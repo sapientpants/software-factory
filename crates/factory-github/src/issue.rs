@@ -50,6 +50,31 @@ macro_rules! events {
     };
 }
 
+/// The events that the decision of SEC-1 reads (D-65): those of the claim
+/// with the closes, each with the type of its closer, and the reopens,
+/// which 13.7 reads for a stop. The claim's read leaves them out, so that a
+/// closer that GitHub answers with an error fails no claim.
+macro_rules! input_events {
+    ($arguments:literal) => {
+        concat!(
+            "timelineItems(last: 100, ",
+            $arguments,
+            "itemTypes: [RENAMED_TITLE_EVENT, LABELED_EVENT, UNLABELED_EVENT, CLOSED_EVENT,
+        REOPENED_EVENT]) {
+      pageInfo { hasPreviousPage startCursor }
+      nodes {
+        __typename
+        ... on RenamedTitleEvent { createdAt actor { ...account } }
+        ... on LabeledEvent { createdAt actor { ...account } label { name } }
+        ... on UnlabeledEvent { createdAt actor { ...account } label { name } }
+        ... on ClosedEvent { createdAt actor { ...account } closer { __typename } }
+        ... on ReopenedEvent { createdAt actor { ...account } }
+      }
+    }"
+        )
+    };
+}
+
 macro_rules! comments {
     ($arguments:literal) => {
         concat!(
@@ -94,6 +119,35 @@ const FIELDS: &str = "query($owner: String!, $name: String!, $number: Int!) {
   } }
 }
 ";
+
+/// The read of the human inputs: the state and the labels of the issue,
+/// and the newest page of the events that [`input_events`] names.
+const INPUTS: &str = concat!(
+    "query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { issue(number: $number) {
+    state
+    labels(first: 100) { pageInfo { hasNextPage } nodes { name } }
+    ",
+    input_events!(""),
+    "
+  } }
+}
+",
+    account!()
+);
+
+/// The page of those events before a cursor.
+const OLDER_INPUT_EVENTS: &str = concat!(
+    "query($owner: String!, $name: String!, $number: Int!, $before: String!) {
+  repository(owner: $owner, name: $name) { issue(number: $number) {
+    ",
+    input_events!("before: $before, "),
+    "
+  } }
+}
+",
+    account!()
+);
 
 /// The page of the events before a cursor.
 const OLDER_EVENTS: &str = concat!(
@@ -167,6 +221,14 @@ struct FirstData {
     events: EventsData,
     #[serde(flatten)]
     comments: CommentsData,
+}
+
+#[derive(Deserialize)]
+struct InputsData {
+    state: String,
+    labels: Forward<Name>,
+    #[serde(flatten)]
+    events: EventsData,
 }
 
 #[derive(Deserialize)]
@@ -283,7 +345,27 @@ enum EventData {
         actor: Option<AccountData>,
         label: Name,
     },
+    #[serde(rename = "ClosedEvent")]
+    Closed {
+        created_at: Timestamp,
+        actor: Option<AccountData>,
+        /// The pull request or the commit that closed it, of which the type
+        /// alone is read. With a function named, serde takes a missing field
+        /// for an error and not for a null.
+        #[serde(deserialize_with = "Option::deserialize")]
+        closer: Option<Closer>,
+    },
+    #[serde(rename = "ReopenedEvent")]
+    Reopened {
+        created_at: Timestamp,
+        actor: Option<AccountData>,
+    },
 }
+
+/// The pull request or the commit that closed an issue, of which nothing
+/// is read but that there is one.
+#[derive(Deserialize)]
+struct Closer {}
 
 impl From<EventData> for Event {
     fn from(data: EventData) -> Self {
@@ -299,6 +381,18 @@ impl From<EventData> for Event {
                 actor,
                 label,
             } => (created_at, actor, Change::Unlabeled(label.name)),
+            EventData::Closed {
+                created_at,
+                actor,
+                closer,
+            } => (
+                created_at,
+                actor,
+                Change::Closed {
+                    closer: closer.is_some(),
+                },
+            ),
+            EventData::Reopened { created_at, actor } => (created_at, actor, Change::Reopened),
         };
         Self {
             at,
@@ -367,15 +461,9 @@ impl App {
                 "issue {number} of {repository} has more labels than one page holds"
             )));
         }
-        let mut cursor = first.events.timeline_items.before()?;
-        let mut events = joined(first.events.timeline_items.nodes, Vec::new());
-        while let Some(at) = cursor {
-            let older: EventsData = self
-                .query(repository, number, OLDER_EVENTS, Some(&at))
-                .await?;
-            cursor = older.timeline_items.before()?;
-            events = joined(older.timeline_items.nodes, events);
-        }
+        let events = self
+            .older_events(repository, number, first.events, OLDER_EVENTS)
+            .await?;
         let comments = first.comments.comments;
         let older_comments = comments.before()?;
         Ok(IssueRead {
@@ -414,6 +502,61 @@ impl App {
             },
             older_comments,
         })
+    }
+
+    /// What the decision of SEC-1 on every human input reads of the issue
+    /// `number` (D-65): its state, its labels, and its events to their end,
+    /// the closes and the reopens among them. The title, the body, the edit
+    /// history and the comments are left empty.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::read_issue`].
+    pub async fn read_inputs(&self, repository: &Repository, number: u64) -> Result<Issue, Error> {
+        let read: InputsData = self.query(repository, number, INPUTS, None).await?;
+        if read.labels.page_info.has_next_page {
+            return Err(Error::Invalid(format!(
+                "issue {number} of {repository} has more labels than one page holds"
+            )));
+        }
+        let events = self
+            .older_events(repository, number, read.events, OLDER_INPUT_EVENTS)
+            .await?;
+        Ok(Issue {
+            open: read.state == "OPEN",
+            title: String::new(),
+            body: String::new(),
+            last_edited_at: None,
+            author: None,
+            labels: read
+                .labels
+                .nodes
+                .into_iter()
+                .map(|label| label.name)
+                .collect(),
+            edits: Vec::new(),
+            more_edits: false,
+            events,
+        })
+    }
+
+    /// The events of `newest`, the newest page, and of every page before
+    /// it, read with `document`, the oldest first.
+    async fn older_events(
+        &self,
+        repository: &Repository,
+        number: u64,
+        newest: EventsData,
+        document: &str,
+    ) -> Result<Vec<Event>, Error> {
+        let mut cursor = newest.timeline_items.before()?;
+        let mut events = joined(newest.timeline_items.nodes, Vec::new());
+        while let Some(at) = cursor {
+            let older: EventsData = self.query(repository, number, document, Some(&at)).await?;
+            cursor = older.timeline_items.before()?;
+            events = joined(older.timeline_items.nodes, events);
+        }
+        Ok(events)
     }
 
     /// The state, the title, the body and the labels of the issue `number`,

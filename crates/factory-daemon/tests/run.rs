@@ -11,6 +11,7 @@
     reason = "the helpers of the tests, which clippy does not see as test code (19.3)"
 )]
 
+use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,6 +23,7 @@ use factory_core::engine::{
     Clock, IdGen, IssueKey, RepoId, Rounds, RunId, RunStatus, Sha, Stage, Timestamp,
 };
 use factory_core::labels::LABELS;
+use factory_core::probe::{Feature, Probe};
 use factory_core::snapshot::title_body_sha256;
 use factory_core::status::Marker;
 use factory_daemon::run::{
@@ -726,8 +728,9 @@ async fn a_second_run_finds_the_row_past_its_claim_and_claims_nothing_anew() {
         }
     );
     assert_eq!(report.others, []);
-    // It read the repository's id and its labels (GH-3a), then the issue in
-    // one query and the head of the work branch (ORCH-9), and nothing of the
+    // It read the repository's id and made the capability probe, its labels
+    // (GH-3a) and one query of its features (4.3), then the issue in one
+    // query and the head of the work branch (ORCH-9), and nothing of the
     // claim. The run has no pull request to read.
     let after: Vec<String> = world.fake.requests()[requests..]
         .iter()
@@ -746,7 +749,7 @@ async fn a_second_run_finds_the_row_past_its_claim_and_claims_nothing_anew() {
         .iter()
         .filter(|request| request.path == "/graphql")
         .count();
-    assert_eq!(queries, 1);
+    assert_eq!(queries, 2);
     assert_eq!(json(&report)["outcome"], "exists");
     // GH-14, P-53: the store's cache outlives the first `sf run`. The second
     // mints a token of its own, to which GitHub answers each read whole,
@@ -788,8 +791,13 @@ async fn step_1_is_made_in_its_order() {
     };
     let mut order: Vec<&str> = Vec::new();
     for request in world.fake.requests() {
+        // The query that follows the labels is that of the features (4.3).
         let step = if request.path == "/graphql" {
-            Some("issue")
+            Some(if order.last() == Some(&"labels") {
+                "probe"
+            } else {
+                "issue"
+            })
         } else if request.path.starts_with("/users/") {
             Some("bot")
         } else {
@@ -806,6 +814,7 @@ async fn step_1_is_made_in_its_order() {
         [
             "repository",
             "labels",
+            "probe",
             "rules",
             "issue",
             "permission",
@@ -858,6 +867,79 @@ async fn a_repository_that_lacks_labels_is_named_label_by_label() {
     );
     assert!(report.text().contains("GH-3a"), "{}", report.text());
     world.nothing_written(number);
+    // The probe that found them missing is in the store (4.3).
+    let probe = world.store().probe(world.repo()).unwrap().unwrap();
+    let names: Vec<&str> = probe.missing.iter().map(|missing| missing.name).collect();
+    assert_eq!(names, ["state:ready", "risk:low"]);
+}
+
+// The capability probe (4.3).
+
+#[tokio::test]
+async fn the_probe_is_made_at_the_start_and_recorded_with_what_it_found() {
+    let world = World::new("probe");
+    let number = world.approved("Title", BODY);
+    let report = world.run(number).await;
+    assert!(
+        matches!(report.outcome, Outcome::Claimed { .. }),
+        "{report:?}"
+    );
+    assert_eq!(
+        world.store().probe(world.repo()).unwrap(),
+        Some(Probe {
+            at: CLAIMED_AT,
+            missing: Vec::new(),
+            found: BTreeSet::from([
+                Feature::Rulesets,
+                Feature::IssueTypes,
+                Feature::SubIssues,
+                Feature::IssueDependencies,
+            ]),
+        })
+    );
+    // A second `sf run` makes it again, though it is not due.
+    world.fake.offer_every_feature(SCRATCH);
+    world.run(number).await;
+    let probe = world.store().probe(world.repo()).unwrap().unwrap();
+    assert_eq!(probe.found, BTreeSet::from(Feature::ALL));
+}
+
+#[tokio::test]
+async fn a_feature_that_is_not_found_refuses_no_run() {
+    let world = World::new("probe-none");
+    world.fake.offer_no_feature(SCRATCH);
+    let number = world.approved("Title", BODY);
+    let report = world.run(number).await;
+    assert!(
+        !matches!(report.outcome, Outcome::Ended(Ended::Labels(_))),
+        "{report:?}"
+    );
+    let probe = world.store().probe(world.repo()).unwrap().unwrap();
+    assert_eq!(probe.found, BTreeSet::new());
+    assert_eq!(probe.missing, []);
+}
+
+#[tokio::test]
+async fn a_probe_that_fails_ends_the_command_with_nothing_written() {
+    let world = World::new("probe-fails");
+    let number = world.approved("Title", BODY);
+    for _ in 0..6 {
+        world.fake.refuse_once(
+            "POST",
+            "/graphql",
+            &factory_testkit::fake_github::Refusal::new(502, &[], "Bad Gateway"),
+        );
+    }
+    let report = world.run(number).await;
+    let Outcome::Failed(why) = &report.outcome else {
+        panic!("{report:?}");
+    };
+    assert!(
+        why.starts_with(&format!("the capability probe of {SCRATCH} failed: ")),
+        "{why}"
+    );
+    world.nothing_written(number);
+    assert_eq!(world.store().probe(world.repo()).unwrap(), None);
 }
 
 #[tokio::test]
@@ -918,14 +1000,14 @@ async fn every_rule_on_the_work_branch_is_reported_of_whatever_type_and_on_whate
         report.text()
     );
     world.nothing_written(number);
-    // The issue was not read.
-    assert!(
-        !world
-            .fake
-            .requests()
-            .iter()
-            .any(|request| request.path == "/graphql")
-    );
+    // The issue was not read: the one query is that of the features (4.3).
+    let queries = world
+        .fake
+        .requests()
+        .iter()
+        .filter(|request| request.path == "/graphql")
+        .count();
+    assert_eq!(queries, 1);
 }
 
 #[tokio::test]

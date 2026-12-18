@@ -5,7 +5,7 @@
 //! App check of `sf doctor` (CLI-1), and each later call joins it in the
 //! change that adds the call to the adapter. Where a probe saw GitHub answer
 //! a call, the fake answers as GitHub did: `docs/research/17-scratch-app.md`
-//! and probes P-5, P-8, P-25, P-38, P-45 and P-52 of `docs/research/probes.md`, as
+//! and probes P-5, P-8, P-25, P-38, P-45, P-52 and P-54 of `docs/research/probes.md`, as
 //! the scratch App.
 //!
 //! | Call | Credential | Answer |
@@ -50,7 +50,7 @@
 //! | `GET /repos/{o}/{r}/actions/jobs/{id}/logs` | | `302` with a `Location` of the fake, `/_job-logs/{o}/{r}/{id}`, whose `GET` needs no credential and answers the job's log as plain text, as GitHub documents the download URL; `404 Not Found` for a check run without a job. Not observed |
 //! | `PATCH /repos/{o}/{r}/pulls/{n}` | `pull_requests: write` | the pull request with the `title`, the `body` and the `state` that the request names: `closed` closes it, as GitHub documents it, which was not observed |
 //! | `GET`, `POST /{o}/{r}.git/{info/refs, git-upload-pack, git-receive-pack}` | none for a fetch; for a push an installation token of the repository that holds `contents: write`, as the password of HTTP Basic | git's smart HTTP protocol, served by `git http-backend` over the bare repository of [`FakeGitHub::attach_git`]. A push without a credential gets `401` with `WWW-Authenticate: Basic`, which makes git ask its credential helper. A push that [`FakeGitHub::refuse_push`] refuses meets a `pre-receive` hook that prints the lines of the test, as a rule's refusal names its rule (P-45) |
-//! | `POST /graphql` | | a query of one issue, with the fields that it selects of its state, title, body, labels, edit history, events and comments, each list in pages as in P-8: the claim's, and the read of ORCH-9, which selects no list but the labels. Of its blockers ([`FakeGitHub::add_blocker`]), the counts of `issueDependenciesSummary`, as REST gives them, and the connection `blockedBy`, the blocker added last first, each with its `number`, `state`, `stateReason`, `closed` and `repository { nameWithOwner }`, paged by `first` and `after` with a cursor for each place, as in P-52. A blocker of a private repository that the token does not hold is in no page and in no `totalCount`, as in P-52. Adding or removing a blocker moves neither issue's `updated_at`, as in P-52, and leaves no event on the timeline, where GitHub leaves one. An issue that is not there is null, with an error of type `NOT_FOUND`, as GitHub answered the adapter's query on 2026-12-01, sent with the operator's token. And a query of the `node` of a comment, with its `bodyHTML` rendered after what P-15 saw (`render.rs`); a node that is not there is null, with an error of type `NOT_FOUND`. And the mutation `markPullRequestReadyForReview` of a pull request by its node id, which it takes out of draft for a token with `pull_requests: write`, as GitHub documents it, which was not observed |
+//! | `POST /graphql` | | the query of the capability probe (4.3): of a repository and none of its issues, `hasIssuesEnabled`, `rulesets` with a node for each ruleset that a rule a test added names, `mergeQueue`, `issueTypes`, `issueFields`, and `issues` with `subIssuesSummary` and `issueDependenciesSummary`, as P-54 saw GitHub answer for the scratch repository: rulesets, issue types `Task`, `Bug` and `Feature`, no merge queue and no issue field. [`FakeGitHub::offer_every_feature`] gives it a merge queue and an issue field, which was not observed, and [`FakeGitHub::offer_no_feature`] no rulesets, no issue types and its issues switched off, with `rulesets` null and an error of type `FORBIDDEN` at its path, which was not observed either. A repository that the token does not hold is null, with an error of type `NOT_FOUND`. And a query of one issue, with the fields that it selects of its state, title, body, labels, edit history, events and comments, each list in pages as in P-8: the claim's, and the read of ORCH-9, which selects no list but the labels. Of its blockers ([`FakeGitHub::add_blocker`]), the counts of `issueDependenciesSummary`, as REST gives them, and the connection `blockedBy`, the blocker added last first, each with its `number`, `state`, `stateReason`, `closed` and `repository { nameWithOwner }`, paged by `first` and `after` with a cursor for each place, as in P-52. A blocker of a private repository that the token does not hold is in no page and in no `totalCount`, as in P-52. Adding or removing a blocker moves neither issue's `updated_at`, as in P-52, and leaves no event on the timeline, where GitHub leaves one. An issue that is not there is null, with an error of type `NOT_FOUND`, as GitHub answered the adapter's query on 2026-12-01, sent with the operator's token. And a query of the `node` of a comment, with its `bodyHTML` rendered after what P-15 saw (`render.rs`); a node that is not there is null, with an error of type `NOT_FOUND`. And the mutation `markPullRequestReadyForReview` of a pull request by its node id, which it takes out of draft for a token with `pull_requests: write`, as GitHub documents it, which was not observed |
 //!
 //! A list of the REST API comes in pages of 30, or of `per_page` up to 100,
 //! with a `Link` header that names the next page and the last one, as P-8 saw
@@ -80,7 +80,7 @@ mod render;
 mod repository;
 mod transport;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -434,6 +434,32 @@ impl FakeGitHub {
     /// (4.1, `docs/research/07-gaps.md`).
     pub fn without_rulesets(&self, repository: &str) {
         lock(&self.state).repository(repository).without_rulesets = true;
+    }
+
+    /// Gives `repository` every feature of the capability probe (4.3):
+    /// rulesets, a native merge queue on its default branch, issue types,
+    /// an issue field, and issues, with their sub-issues and dependencies.
+    pub fn offer_every_feature(&self, repository: &str) {
+        let mut state = lock(&self.state);
+        let repository = state.repository(repository);
+        repository.without_rulesets = false;
+        repository.merge_queue = true;
+        repository.without_issue_types = false;
+        repository.issue_fields = true;
+        repository.without_issues = false;
+    }
+
+    /// Gives `repository` no feature of the capability probe (4.3): the
+    /// plan of [`FakeGitHub::without_rulesets`], no merge queue, no issue
+    /// types and no issue field, and its issues switched off.
+    pub fn offer_no_feature(&self, repository: &str) {
+        let mut state = lock(&self.state);
+        let repository = state.repository(repository);
+        repository.without_rulesets = true;
+        repository.merge_queue = false;
+        repository.without_issue_types = true;
+        repository.issue_fields = false;
+        repository.without_issues = true;
     }
 
     /// Makes `repository` private: a token that does not hold it may not
@@ -2252,6 +2278,9 @@ fn graphql(state: &mut State, token: &Issued, body: &Value) -> Value {
     let answered = match Query::read(document, body.get("variables").unwrap_or(&Value::Null)) {
         Ok(query) if query.mutation => mutation(state, token, &query),
         Ok(query) if query.arguments(&["node"]).is_some() => node_query(state, token, &query),
+        Ok(query) if query.arguments(&["repository", "issue"]).is_none() => {
+            return repository_query(state, token, &query);
+        }
         Ok(query) => issue_query(state, token, &query),
         Err(failed) => Err(failed),
     };
@@ -2364,6 +2393,161 @@ fn node_query(state: &State, token: &Issued, query: &Query) -> Result<Value, Fai
         ]),
     );
     query.answer(&Node::Object("Query", BTreeMap::from([("node", node)])))
+}
+
+/// The answer to a query of a repository and none of its issues: the query
+/// of the capability probe (4.3), with the fields that P-54 saw GitHub
+/// answer. Without rulesets, `rulesets` is null with an error of type
+/// `FORBIDDEN` at its path, which was not observed.
+fn repository_query(state: &State, token: &Issued, query: &Query) -> Value {
+    let text = |name| {
+        query
+            .arguments(&["repository"])
+            .and_then(|arguments| arguments.get(name))
+            .and_then(Value::as_str)
+    };
+    let name = format!(
+        "{}/{}",
+        text("owner").unwrap_or(""),
+        text("name").unwrap_or("")
+    );
+    let failed = |failed: Failed| {
+        json!({
+            "data": failed.data,
+            "errors": [{ "type": failed.kind, "message": failed.message }],
+        })
+    };
+    let Some(repository) = state
+        .repositories
+        .get(&name)
+        .filter(|_| token.repositories.contains(&name))
+    else {
+        return failed(Failed {
+            kind: "NOT_FOUND",
+            message: format!("Could not resolve to a Repository with the name '{name}'."),
+            data: json!({ "repository": null }),
+        });
+    };
+    let named = |kind: &'static str, names: &[&str]| {
+        Node::List(
+            names
+                .iter()
+                .zip(1..)
+                .map(|(name, id)| Item {
+                    id,
+                    node: Node::Object(kind, BTreeMap::from([("name", Node::Leaf(json!(name)))])),
+                })
+                .collect(),
+        )
+    };
+    let rulesets: BTreeSet<u64> = repository
+        .rules
+        .values()
+        .flatten()
+        .filter_map(|rule| rule["ruleset_id"].as_u64())
+        .collect();
+    let rulesets = if repository.without_rulesets {
+        Node::Leaf(Value::Null)
+    } else {
+        Node::List(
+            rulesets
+                .into_iter()
+                .map(|id| Item {
+                    id,
+                    node: Node::Object(
+                        "RepositoryRuleset",
+                        BTreeMap::from([("databaseId", Node::Leaf(json!(id)))]),
+                    ),
+                })
+                .collect(),
+        )
+    };
+    let merge_queue = if repository.merge_queue {
+        Node::Object(
+            "MergeQueue",
+            BTreeMap::from([("id", Node::Leaf(json!("MQ_kwDOfake")))]),
+        )
+    } else {
+        Node::Leaf(Value::Null)
+    };
+    let types: &[&str] = if repository.without_issue_types {
+        &[]
+    } else {
+        &["Task", "Bug", "Feature"]
+    };
+    let fields: &[&str] = if repository.issue_fields {
+        &["Priority"]
+    } else {
+        &[]
+    };
+    let issues = repository
+        .issues
+        .keys()
+        .map(|number| {
+            let [blocked_by, total_blocked_by, blocking, total_blocking] =
+                dependencies(state, &name, *number);
+            let leaf = |value: usize| Node::Leaf(json!(value));
+            let node = Node::Object(
+                "Issue",
+                BTreeMap::from([
+                    ("number", Node::Leaf(json!(number))),
+                    (
+                        "subIssuesSummary",
+                        Node::Object(
+                            "SubIssuesSummary",
+                            BTreeMap::from([
+                                ("total", leaf(0)),
+                                ("completed", leaf(0)),
+                                ("percentCompleted", leaf(0)),
+                            ]),
+                        ),
+                    ),
+                    (
+                        "issueDependenciesSummary",
+                        Node::Object(
+                            "IssueDependenciesSummary",
+                            BTreeMap::from([
+                                ("blockedBy", leaf(blocked_by)),
+                                ("totalBlockedBy", leaf(total_blocked_by)),
+                                ("blocking", leaf(blocking)),
+                                ("totalBlocking", leaf(total_blocking)),
+                            ]),
+                        ),
+                    ),
+                ]),
+            );
+            Item { id: *number, node }
+        })
+        .collect();
+    let node = Node::Object(
+        "Repository",
+        BTreeMap::from([
+            (
+                "hasIssuesEnabled",
+                Node::Leaf(json!(!repository.without_issues)),
+            ),
+            ("rulesets", rulesets),
+            ("mergeQueue", merge_queue),
+            ("issueTypes", named("IssueType", types)),
+            ("issueFields", named("IssueFieldText", fields)),
+            ("issues", Node::List(issues)),
+        ]),
+    );
+    let root = Node::Object("Query", BTreeMap::from([("repository", node)]));
+    match query.answer(&root) {
+        Err(error) => failed(error),
+        Ok(data) if repository.without_rulesets && data["repository"].get("rulesets").is_some() => {
+            json!({
+                "data": data,
+                "errors": [{
+                    "type": "FORBIDDEN",
+                    "path": ["repository", "rulesets"],
+                    "message": WITHOUT_RULESETS,
+                }],
+            })
+        }
+        Ok(data) => json!({ "data": data }),
+    }
 }
 
 /// The data of a query of one issue.

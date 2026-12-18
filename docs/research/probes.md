@@ -6008,3 +6008,66 @@ def main():
 if __name__ == "__main__":
     main()
 ```
+
+## P-54: how a repository shows the features of the capability probe
+
+Answered on 2026-12-17 for #347, from 20:31:02 to 20:31:30 UTC, by reads of `sapientpants/sf-scratch`. GitHub's documentation was not read; GitHub's GraphQL schema was, by introspection. Every request went out under `X-GitHub-Api-Version: 2026-03-10`, the version GH-17 pins.
+
+- **The scratch App** made every request. Its installation tokens were minted in the development VM `sf-dev` from the key at `/etc/sf/app-key.pem` (GH-11a, DEV-4), each restricted to the scratch repository and revoked at the end of its pass (204 each time). The script was Python 3.13.5 with its standard library and `openssl` 3.5.10, which alone read the key, run as `python3 -I` in the VM, in three passes. It made no write but the mint and the revoke of its tokens.
+- **The reads.** The introspection of the types `Repository`, `Issue`, `IssueType` and `MergeQueue` and of the names of every type; `GET /repos/{o}/{r}`, `GET /repos/{o}/{r}/rulesets`, `GET /repos/{o}/{r}/rules/branches/main`, `GET /repos/{o}/{r}/issues?state=all&per_page=1`, `GET /orgs/{owner}/issue-types` and `GET /users/{owner}`; and two GraphQL queries of the repository.
+
+The script and its responses stayed in the VM, in `~/probe-p54`, as throwaway code. Each response is one JSON line with the status, the header `X-Accepted-GitHub-Permissions` and a summary of the body, or the whole body of a GraphQL answer. No line holds a token or a JSON Web Token: the script asserts it of each line.
+
+### Answer
+
+**The schema.** `Repository` has a field for each feature of 4.3: `rulesets` and `issueTypes`, connections; `issueFields`, a connection that the schema describes as "the repository's issue fields, inherited from the repository's owner"; `mergeQueue(branch:)`, which it describes as the merge queue of the branch named, "otherwise the default branch if not provided"; and `hasIssuesEnabled`. `Issue` has `subIssuesSummary`, `subIssues`, `issueDependenciesSummary`, `blockedBy`, `blocking`, `issueType` and `issueFieldValues`. No field of `Repository` says whether sub-issues or issue dependencies are offered.
+
+**The query.** One query of the repository took the six:
+
+```graphql
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    hasIssuesEnabled
+    rulesets(first: 1) { totalCount }
+    mergeQueue { id }
+    issueTypes(first: 1) { totalCount }
+    issueFields(first: 1) { totalCount }
+    issues(first: 1) {
+      nodes { subIssuesSummary { total } issueDependenciesSummary { totalBlockedBy } }
+    }
+  }
+}
+```
+
+The script's own query asked a little more: the names of the issue types, `defaultBranchRef`, `viewerCanSeeIssueFields`, and `mergeQueue` once with `branch: "main"` and once without. It answered with no error and cost one point (`rateLimit { cost }`):
+
+| Field | Answer |
+|---|---|
+| `hasIssuesEnabled` | `true` |
+| `rulesets` | `totalCount` 0 |
+| `mergeQueue`, with `branch: "main"` and without | `null` both times |
+| `issueTypes` | `totalCount` 3: `Task`, `Bug` and `Feature` |
+| `issueFields` | `totalCount` 0 |
+| `viewerCanSeeIssueFields` | `true` |
+| `issues(first: 1)` | issue #1, the oldest, with `subIssuesSummary { total: 0 }` and `issueDependenciesSummary { blockedBy: 0, totalBlockedBy: 0 }` |
+
+A second query asked `mergeQueue(branch: "nope")`, a branch that is not there, and `issueFields(first: 1) { nodes { __typename } }`: `null` and an empty list, with no error.
+
+**REST.** `GET /repos/{o}/{r}` named the owner's type `User`, `has_issues` true and `visibility` `public`. `GET /repos/{o}/{r}/rulesets` answered `200` with an empty list, under `X-Accepted-GitHub-Permissions: metadata=read; rulesets=read`; the App holds no Rulesets permission, so Metadata was what admitted it. The rules of `main` were an empty list. The newest issue, #167, carried `type` null, `sub_issues_summary`, `issue_dependencies_summary` and `issue_field_values` `[]`, as P-52 saw. `GET /orgs/sapientpants/issue-types` answered `404`, since the owner is no organisation, under `issue_types=read`.
+
+### What the factory makes of it
+
+4.3 names the reads: the labels of GH-3a in REST, and the query above. A feature is found where the answer says so: `rulesets` a connection, whatever its count; `mergeQueue` an object; `issueTypes` and `issueFields` a count of one or more; sub-issues and issue dependencies where `hasIssuesEnabled` holds and the first issue, where there is one, answers its summary. On the scratch repository that is rulesets, issue types, sub-issues and issue dependencies, and neither the merge queue nor issue fields.
+
+### Not observed
+
+- **A repository that offers what the scratch repository does not.** A merge queue and issue fields; GitHub offered neither on this repository of a personal account, and the scratch App is installed on no other.
+- **A repository that lacks what the scratch repository offers.** A repository without rulesets, the private repository of a Free account of 4.1, and one without issue types or with issues switched off. What `rulesets` answers there, `null`, an empty connection or an error, was not seen; 4.1 has the REST read of the rules answer `403` there, which no probe saw on that call either (DEP-1). A repository on which GitHub answers the summaries of sub-issues or of dependencies with an error was not seen, and neither was one with no issue.
+- **The issue types of a personal account.** Three types came back on a repository of a User, and `GET /orgs/{owner}/issue-types` had none to give. Where they come from was not looked into.
+- **The factory's App.** The two Apps hold the same permissions (5.7).
+
+### What changed in the spec
+
+1. The row of P-54 in 23.2, with the mark of M2 and 4.3 as its design impact.
+2. 4.3: DEP-6, what the probe reads and how each feature is found, with what was not observed; DEP-7, when it is made and where it is kept.
+3. CLI-1: how `sf doctor` reports the probe. GH-23: the probe finds the dependencies, and the dispatch does not read the finding yet.

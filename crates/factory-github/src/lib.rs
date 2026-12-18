@@ -28,6 +28,7 @@ pub mod gateway;
 pub mod issue;
 pub mod key;
 pub mod permissions;
+pub mod probe;
 pub mod pulls;
 pub mod queue;
 pub mod reads;

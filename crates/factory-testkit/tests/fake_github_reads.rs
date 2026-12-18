@@ -1155,3 +1155,129 @@ async fn a_read_is_answered_304_to_the_token_that_read_it() {
     app(&gateway).info().await.unwrap();
     assert_eq!(answered_304("/app"), 1);
 }
+
+// The query of the capability probe (4.3, P-54).
+
+impl World {
+    /// The answer to the query of the features of `repository`.
+    async fn features(&self, document: &str, repository: &str) -> Value {
+        let (owner, name) = repository.split_once('/').unwrap();
+        self.ask(document, json!({ "owner": owner, "name": name }))
+            .await
+    }
+}
+
+#[tokio::test]
+async fn the_scratch_repository_answers_the_features_as_p_54_saw() {
+    let world = world().await;
+    world.open();
+    world.fake.add_rule(
+        SCRATCH,
+        "main",
+        json!({ "type": "deletion", "ruleset_id": 7 }),
+    );
+    world
+        .fake
+        .add_rule(SCRATCH, "x", json!({ "type": "creation", "ruleset_id": 7 }));
+    let answer = world
+        .features(factory_github::probe::FEATURES, SCRATCH)
+        .await;
+    assert_eq!(
+        answer,
+        json!({ "data": { "repository": {
+            "hasIssuesEnabled": true,
+            "rulesets": { "totalCount": 1 },
+            "mergeQueue": null,
+            "issueTypes": { "totalCount": 3 },
+            "issueFields": { "totalCount": 0 },
+            "issues": { "nodes": [{
+                "subIssuesSummary": { "total": 0 },
+                "issueDependenciesSummary": { "totalBlockedBy": 0 },
+            }] },
+        } } })
+    );
+}
+
+#[tokio::test]
+async fn a_repository_that_offers_every_feature_answers_each() {
+    let world = world().await;
+    world.fake.offer_every_feature(SCRATCH);
+    let answer = world
+        .features(
+            "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { \
+             mergeQueue { id } issueFields(first: 5) { totalCount nodes { name } } \
+             issueTypes(first: 5) { nodes { name } } } }",
+            SCRATCH,
+        )
+        .await;
+    assert_eq!(
+        answer,
+        json!({ "data": { "repository": {
+            "mergeQueue": { "id": "MQ_kwDOfake" },
+            "issueFields": { "totalCount": 1, "nodes": [{ "name": "Priority" }] },
+            "issueTypes": { "nodes": [{ "name": "Task" }, { "name": "Bug" }, { "name": "Feature" }] },
+        } } })
+    );
+}
+
+#[tokio::test]
+async fn a_repository_that_offers_no_feature_refuses_its_rulesets_at_their_path() {
+    let world = world().await;
+    world.open();
+    world.fake.offer_no_feature(SCRATCH);
+    let answer = world
+        .features(factory_github::probe::FEATURES, SCRATCH)
+        .await;
+    assert_eq!(
+        answer["data"]["repository"],
+        json!({
+            "hasIssuesEnabled": false,
+            "rulesets": null,
+            "mergeQueue": null,
+            "issueTypes": { "totalCount": 0 },
+            "issueFields": { "totalCount": 0 },
+            "issues": { "nodes": [{
+                "subIssuesSummary": { "total": 0 },
+                "issueDependenciesSummary": { "totalBlockedBy": 0 },
+            }] },
+        })
+    );
+    assert_eq!(error(&answer).0, "FORBIDDEN");
+    assert_eq!(
+        answer["errors"][0]["path"],
+        json!(["repository", "rulesets"])
+    );
+    // A query that does not select the rulesets meets no error.
+    let answer = world
+        .features(
+            "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { \
+             hasIssuesEnabled } }",
+            SCRATCH,
+        )
+        .await;
+    assert_eq!(
+        answer,
+        json!({ "data": { "repository": { "hasIssuesEnabled": false } } })
+    );
+}
+
+#[tokio::test]
+async fn the_features_of_a_repository_that_the_token_does_not_hold_are_null() {
+    let world = world().await;
+    let answer = world.features(factory_github::probe::FEATURES, OTHER).await;
+    assert_eq!(answer["data"], json!({ "repository": null }));
+    assert_eq!(
+        error(&answer),
+        (
+            "NOT_FOUND",
+            "Could not resolve to a Repository with the name 'sapientpants/other'."
+        )
+    );
+    let answer = world
+        .features(
+            "query { repository(owner: $o, name: $r) { nothing } }",
+            SCRATCH,
+        )
+        .await;
+    assert_eq!(error(&answer).0, "NOT_FOUND");
+}

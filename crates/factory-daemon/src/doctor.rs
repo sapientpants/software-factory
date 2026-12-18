@@ -1,5 +1,5 @@
 //! `sf doctor` (CLI-1): reports on the installation with the checks of the
-//! M0, M1a and M1b rows of CLI-1.
+//! M0, M1a, M1b and M2 rows of CLI-1.
 //!
 //! - The operator configuration parses as version 1 (CFG-2, 16.4), and where
 //!   it does not, the check names the key and what is wrong with it (CFG-6).
@@ -32,6 +32,11 @@
 //! - For each repository whose policy is valid, its enforcement mode (4.1),
 //!   with the required checks of VAL-8. Either mode passes, and a read that
 //!   fails does not.
+//! - For each repository of the allowlist, whatever its policy, the
+//!   capability probe (4.3): the labels of 5.2 that it lacks, which fail
+//!   the check (GH-3a), and each feature of 4.3, found or not, which fails
+//!   none, since each has a fallback. The probe is made as a claim makes
+//!   it, and `sf doctor` keeps it nowhere: it opens no store.
 //!
 //! A check that needs the configuration is not made where the configuration
 //! is invalid, and says so. Each program is asked for its version on the
@@ -838,6 +843,86 @@ async fn enforcement(
     Ok(format!("{}: {}", detection.mode, unmet.join("; ")))
 }
 
+/// The capability probe of each repository of the allowlist (CLI-1, 4.3),
+/// whatever its policy, at the REST API `api` through a gateway with
+/// `timer` and the bounds of the App check on each request:
+/// `<repository>: capability probe`, which names the labels of 5.2 that the
+/// repository lacks and fails where there is one (GH-3a), and names each
+/// feature of 4.3, found or not, which fails nothing (4.3). A probe that
+/// cannot be made fails the check. The probe is made at `at`.
+///
+/// Without `[github]` each check says that the probe is not made, and
+/// passes, as [`github_app`] does (16.4, GH-11b).
+pub async fn probes(
+    config: &OperatorConfig,
+    api: &str,
+    timer: Arc<dyn Timer>,
+    at: factory_core::engine::Timestamp,
+) -> Vec<Check> {
+    let named = |repository: &str| format!("{repository}: capability probe");
+    let Some(github) = &config.github else {
+        return config
+            .repositories
+            .iter()
+            .map(|repository| {
+                Check::pass(
+                    named(&repository.name),
+                    "not made: the operator configuration names no `[github]`, so a command \
+                     that needs GitHub refuses (16.4)"
+                        .to_owned(),
+                )
+            })
+            .collect();
+    };
+    if config.repositories.is_empty() {
+        return Vec::new();
+    }
+    let app = match read_app(github.app_id, github.private_key_file.as_path(), api, timer) {
+        Ok(app) => app,
+        Err(text) => {
+            return config
+                .repositories
+                .iter()
+                .map(|repository| Check::fail(named(&repository.name), format!("not made: {text}")))
+                .collect();
+        }
+    };
+    let mut checks = Vec::new();
+    for repository in &config.repositories {
+        let name = &repository.name;
+        checks.push(Check::outcome(named(name), probe(&app, name, at).await));
+    }
+    checks
+}
+
+/// The probe of `name` as its check reports it: the features, and the
+/// labels that are missing, where there is one.
+async fn probe(
+    app: &App,
+    name: &str,
+    at: factory_core::engine::Timestamp,
+) -> Result<String, String> {
+    let repository = Repository::parse(name)
+        .ok_or_else(|| format!("`{name}` is no repository of the form `owner/repo`"))?;
+    let probe = app
+        .probe(&repository, at)
+        .await
+        .map_err(|error| format!("the probe cannot be made: {error}"))?;
+    let features = format!("{} (each has a fallback, 4.3)", probe.features());
+    if probe.missing.is_empty() {
+        return Ok(format!("every label of 5.2 is there; {features}"));
+    }
+    let missing: Vec<String> = probe
+        .missing
+        .iter()
+        .map(crate::run::missing_label)
+        .collect();
+    Err(format!(
+        "{}, and the factory claims no issue there (GH-3a); {features}",
+        missing.join("; ")
+    ))
+}
+
 /// The valid policy at the head of the default branch of `name`, with the
 /// commit, or what is wrong.
 async fn read_policy(app: &App, name: &str) -> Result<(Sha, Governing), String> {
@@ -1039,7 +1124,7 @@ impl Drop for Work {
     }
 }
 
-/// Every check of the M0, M1a and M1b rows of CLI-1, with the operator
+/// Every check of the M0, M1a, M1b and M2 rows of CLI-1, with the operator
 /// configuration of this user, the programs that the `PATH` finds and
 /// GitHub's REST API.
 async fn checks() -> Report {
@@ -1081,7 +1166,9 @@ async fn checks() -> Report {
     checks.push(agent_flags(&config, &flags_work).await);
     let timer: Arc<dyn Timer> = Arc::new(SystemTimer::default());
     checks.extend(github_app(&config, gateway::API, Arc::clone(&timer)).await);
-    checks.extend(repositories(&config, gateway::API, timer, HostTriple::THIS).await);
+    checks.extend(repositories(&config, gateway::API, Arc::clone(&timer), HostTriple::THIS).await);
+    let now = crate::run::timestamp_of(timer.wall());
+    checks.extend(probes(&config, gateway::API, timer, now).await);
     Report { checks }
 }
 

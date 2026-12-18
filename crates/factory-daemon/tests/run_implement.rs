@@ -41,8 +41,8 @@ use factory_core::config::{OperatorConfig, SandboxLevel};
 use factory_core::ecosystem::{AdvisoryDatabase, Ecosystem as _, HostTriple, Rust};
 use factory_core::enforcement::Mode;
 use factory_core::engine::{
-    ActivityId, ActivityOutcome, CiConclusion, Clock, IdGen, IssueKey, Return, ReviewId, RunId,
-    Sha, Stage, Timestamp,
+    ActivityId, ActivityOutcome, CiConclusion, Clock, IdGen, IssueKey, RepoId, Return, ReviewId,
+    RunId, Sha, Stage, Timestamp,
 };
 use factory_core::labels::{HOLD, IN_PROGRESS, IN_REVIEW, LABELS};
 use factory_core::literal_scan::Scan;
@@ -5109,8 +5109,9 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
         assert_eq!(writes(&world), written);
         assert_eq!(world.fake.pull_requests(SCRATCH).len(), 1);
         // ORCH-9: before it reported, it read the issue in one query, the
-        // head of the work branch, and the pull request with its reviews.
-        assert_eq!(requests_to(&world, "POST", "/graphql"), queries + 1);
+        // head of the work branch, and the pull request with its reviews;
+        // the other query is that of the capability probe (4.3).
+        assert_eq!(requests_to(&world, "POST", "/graphql"), queries + 2);
         for (end, before) in reads.iter().zip(before) {
             assert_eq!(requests_to(&world, "GET", end), before + 1, "{end}");
         }
@@ -8123,6 +8124,76 @@ fn the_daemon_claims_an_issue_that_the_poll_lists_as_given_state_ready() {
                 .collect::<Vec<_>>(),
             [(number, Stage::HumanReview)]
         );
+    });
+}
+
+/// The time that the test sets, apart from the timer of the daemon, so that
+/// a day passes for the capability probe alone (4.3).
+struct Moved(std::sync::atomic::AtomicU64);
+
+impl Clock for Moved {
+    fn now(&self) -> Timestamp {
+        Timestamp(self.0.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
+/// 4.3, GH-3a: the daemon makes the capability probe of a repository, with
+/// its read of the labels, on the first claim after its start; a later
+/// claim on the same day reads the probe that the store holds, and one a
+/// day after the last probe makes it again.
+fn the_daemon_probes_at_its_start_and_again_once_a_day_has_passed() {
+    within(async {
+        const DAY: u64 = 24 * 60 * 60 * 1000;
+        const START: u64 = 1_764_000_000_000;
+        let world = World::new("daemon-probe", &[APPEND_LINE]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let first = world.approved_with("First", BODY);
+        let config = at_level_none(&world);
+        let clock = Moved(std::sync::atomic::AtomicU64::new(START));
+        let labels = format!("/repos/{SCRATCH}/labels");
+        let reads = || {
+            world
+                .fake
+                .requests()
+                .iter()
+                .filter(|request| request.path.starts_with(&labels))
+                .count()
+        };
+        // The issue that each claim waits for, and the reads of the labels
+        // when each was claimed.
+        let next = std::sync::Mutex::new(vec![first]);
+        let read = std::sync::Mutex::new(Vec::new());
+
+        let (ended, lines) = world
+            .daemon_with(&config, (world.timer.clone(), &clock, RUN), |lines| {
+                let mut next = next.lock().unwrap();
+                let waited = *next.last().unwrap();
+                let claimed = format!("{SCRATCH}#{waited} is claimed as run");
+                if !lines.iter().any(|line| line.contains(&claimed)) {
+                    return false;
+                }
+                read.lock().unwrap().push(reads());
+                match next.len() {
+                    1 => next.push(world.approved_with("Second", BODY)),
+                    2 => {
+                        clock.0.fetch_add(DAY, std::sync::atomic::Ordering::SeqCst);
+                        next.push(world.approved_with("Third", BODY));
+                    }
+                    _ => return true,
+                }
+                false
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        assert_eq!(*read.lock().unwrap(), [1, 1, 2], "{lines:#?}");
+        let probe = world
+            .store()
+            .probe(RepoId(world.fake.repository_id(SCRATCH)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(probe.at, Timestamp(START + DAY));
+        assert_eq!(probe.missing, []);
     });
 }
 
@@ -12331,6 +12402,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "a_blocked_issue_is_passed_over_and_the_next_is_claimed",
         a_blocked_issue_is_passed_over_and_the_next_is_claimed,
+    ),
+    (
+        "the_daemon_probes_at_its_start_and_again_once_a_day_has_passed",
+        the_daemon_probes_at_its_start_and_again_once_a_day_has_passed,
     ),
     (
         "a_blocked_issue_is_claimed_by_the_resync_after_its_blocker_closes",

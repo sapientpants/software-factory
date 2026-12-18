@@ -9,6 +9,8 @@ use factory_core::engine::{
     Mode as EngineMode, RepoId, ReviewId, RoundCaps, Rounds, RunId, RunStatus, Sha, Stage, State,
     Timestamp, Write, step,
 };
+use factory_core::labels::Missing;
+use factory_core::probe::{Feature, Probe};
 use factory_store::{
     ActivityEnd, ActivityState, ActivityWrite, Candidate, Completion, DispatchStop, ETAG_RETENTION,
     EngineRun, EtagRow, NewActivity, NewEvent, OutboxWrite, PendingWrite, PlanPause, ProcessRecord,
@@ -63,6 +65,7 @@ fn opening_creates_the_tables_of_the_store_in_wal_mode() {
             "events",
             "outbox",
             "pauses",
+            "probes",
             "runs",
             "spend"
         ]
@@ -75,7 +78,7 @@ fn opening_creates_the_tables_of_the_store_in_wal_mode() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
 }
 
 #[test]
@@ -93,6 +96,7 @@ fn opening_again_keeps_the_schema() {
             "events",
             "outbox",
             "pauses",
+            "probes",
             "runs",
             "spend"
         ]
@@ -779,6 +783,87 @@ fn the_stop_of_dispatch_is_found_again_after_a_restart() {
     );
 }
 
+/// The last capability probe of each repository (4.3, 18.1): none and due
+/// at first, then the one recorded with its labels and its features, which
+/// a later probe replaces and which is found again after a restart. It is
+/// due once it is a day old. A label or a feature that the build does not
+/// know is refused.
+#[test]
+fn the_last_probe_of_each_repository_is_kept_and_is_due_a_day_later() {
+    const DAY: u64 = 24 * 60 * 60 * 1000;
+    let scratch = Scratch::new("probes");
+    let (repo, other) = (RepoId(77), RepoId(78));
+    let first = Probe {
+        at: Timestamp(1_000),
+        missing: vec![
+            Missing {
+                name: "state:ready",
+                spelled: Some("State:Ready".to_owned()),
+            },
+            Missing {
+                name: "risk:low",
+                spelled: None,
+            },
+        ],
+        found: [Feature::Rulesets, Feature::IssueTypes].into(),
+    };
+    let second = Probe {
+        at: Timestamp(5_000),
+        missing: Vec::new(),
+        found: Feature::ALL.into(),
+    };
+    {
+        let store = SqliteStore::open(scratch.path()).unwrap();
+        assert_eq!(store.probe(repo).unwrap(), None);
+        assert!(store.probe_due(repo, Timestamp(0)).unwrap());
+        store.record_probe(repo, &first).unwrap();
+        assert_eq!(store.probe(repo).unwrap(), Some(first.clone()));
+        assert!(!store.probe_due(repo, Timestamp(1_000 + DAY - 1)).unwrap());
+        assert!(store.probe_due(repo, Timestamp(1_000 + DAY)).unwrap());
+        assert_eq!(store.probe(other).unwrap(), None);
+        assert!(store.probe_due(other, Timestamp(1_000)).unwrap());
+        store.record_probe(repo, &second).unwrap();
+        store.record_probe(other, &first).unwrap();
+    }
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    assert_eq!(store.probe(repo).unwrap(), Some(second));
+    assert_eq!(store.probe(other).unwrap(), Some(first));
+    assert!(!store.probe_due(repo, Timestamp(5_000 + DAY - 1)).unwrap());
+    drop(store);
+    for (column, value, what) in [
+        (
+            "missing_labels",
+            r#"[{"name":"state:Ready","spelled":null}]"#,
+            "`state:Ready`",
+        ),
+        ("features", r#"["projects"]"#, "`projects`"),
+        ("features", "{", "the features of a probe"),
+        ("missing_labels", "[1]", "the labels of a probe"),
+    ] {
+        let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
+        db.execute(
+            &format!("UPDATE probes SET {column} = ?1 WHERE repo_id = 77"),
+            [value],
+        )
+        .unwrap();
+        drop(db);
+        let error = SqliteStore::open(scratch.path())
+            .unwrap()
+            .probe(repo)
+            .unwrap_err();
+        assert!(
+            matches!(&error, StoreError::Corrupt(text) if text.contains(what)),
+            "{error:?}"
+        );
+        let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
+        db.execute(
+            "UPDATE probes SET missing_labels = '[]', features = '[]' WHERE repo_id = 77",
+            [],
+        )
+        .unwrap();
+    }
+}
+
 #[test]
 fn run_state_is_read_from_the_row_and_never_from_events() {
     let scratch = Scratch::new("no-replay");
@@ -942,7 +1027,7 @@ fn a_store_of_version_2_gains_the_size_strikes_at_0() {
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
         db.execute_batch(
-            "DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
+            "DROP TABLE probes; DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
              ALTER TABLE runs DROP COLUMN engine; \
              UPDATE runs SET state_version = 1; \
              ALTER TABLE runs DROP COLUMN review_id; ALTER TABLE runs DROP COLUMN size_strikes; \
@@ -983,7 +1068,7 @@ fn a_store_of_version_3_gains_the_review_as_none() {
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
         db.execute_batch(
-            "DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
+            "DROP TABLE probes; DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
              ALTER TABLE runs DROP COLUMN engine; \
              UPDATE runs SET state_version = 1; \
              ALTER TABLE runs DROP COLUMN review_id; PRAGMA user_version = 3;",
@@ -1036,7 +1121,7 @@ fn a_store_of_m1b_opens_and_its_runs_go_on_at_their_recorded_stage() {
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
         db.execute_batch(
-            "DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
+            "DROP TABLE probes; DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
              ALTER TABLE runs DROP COLUMN engine; \
              UPDATE runs SET state_version = 1; \
              PRAGMA user_version = 4;",
@@ -1138,7 +1223,7 @@ fn a_store_migrated_by_a_newer_release_is_refused() {
     drop(SqliteStore::open(scratch.path()).unwrap());
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
-        db.pragma_update(None, "user_version", 10).unwrap();
+        db.pragma_update(None, "user_version", 11).unwrap();
     }
 
     let error = SqliteStore::open(scratch.path()).unwrap_err();
@@ -1146,8 +1231,8 @@ fn a_store_migrated_by_a_newer_release_is_refused() {
         matches!(
             error,
             StoreError::NewerSchema {
-                found: 10,
-                known: 9
+                found: 11,
+                known: 10
             }
         ),
         "{error:?}"

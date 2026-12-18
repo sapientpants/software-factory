@@ -456,6 +456,15 @@ pub(super) struct Repository {
     /// Whether the plan of the repository has no rulesets, which makes
     /// GitHub refuse the rules read with a 403 (4.1).
     pub without_rulesets: bool,
+    /// Whether its default branch has a native merge queue.
+    pub merge_queue: bool,
+    /// Whether it has no issue types. One that has them has the three that
+    /// P-54 saw on the scratch repository.
+    pub without_issue_types: bool,
+    /// Whether it has an issue field, which P-54 saw on no repository.
+    pub issue_fields: bool,
+    /// Whether its issues are switched off.
+    pub without_issues: bool,
     /// Whether it is private: a token of an installation that does not hold
     /// it may not read its issues, as P-52 saw. A public one's it may.
     pub private: bool,

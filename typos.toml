@@ -7,7 +7,7 @@
 ignore-hidden = false
 # The streams that the real agent CLI wrote are records too, kept whole as
 # fixtures (19.4): their partial messages cut words at any letter.
-extend-exclude = ["/.git/", "/crates/factory-agent/tests/fixtures/"]
+extend-exclude = ["/.git/", "/crates/factory-agent/tests/fixtures/", "/crates/factory-github/prototype/bypass-actor/responses/"]
 
 # The records under docs/research/ are left as written. What typos has to
 # accept there is said here, for the records that need it alone. typos matches

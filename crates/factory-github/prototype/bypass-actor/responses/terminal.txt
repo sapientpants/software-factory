@@ -1,0 +1,41 @@
+date: 2026-12-18T16:05:58Z  operator: sapientpants  out: /Users/marc/probe-p14/20261218T160558Z
+[before] op: rules of main: []
+[before] app: rules of main: []
+[before] app: token revoked: 204
+=== mode always
+[always] created ruleset 29919711: bypass_actors [{"actor_id":5926866,"actor_type":"Integration","bypass_mode":"always"}], current_user_can_bypass "never"
+[always] app: rules of main: [["non_fast_forward", 29919711]]
+[always] app: ruleset 29919711 'p14-bypass-always': status 200, current_user_can_bypass="always", bypass_actors key absent
+[always] app: token revoked: 204
+[always] op: rules of main: [["non_fast_forward",29919711]]
+[always] op: ruleset 29919711 "p14-bypass-always": current_user_can_bypass="never", bypass_actors key present: [{"actor_id":5926866,"actor_type":"Integration","bypass_mode":"always"}]
+[always] deleted ruleset 29919711
+=== mode pull_request
+[pull_request] created ruleset 29919728: bypass_actors [{"actor_id":5926866,"actor_type":"Integration","bypass_mode":"pull_request"}], current_user_can_bypass "never"
+[pull_request] app: rules of main: [["non_fast_forward", 29919728]]
+[pull_request] app: ruleset 29919728 'p14-bypass-pull_request': status 200, current_user_can_bypass="pull_requests_only", bypass_actors key absent
+[pull_request] app: token revoked: 204
+[pull_request] op: rules of main: [["non_fast_forward",29919728]]
+[pull_request] op: ruleset 29919728 "p14-bypass-pull_request": current_user_can_bypass="never", bypass_actors key present: [{"actor_id":5926866,"actor_type":"Integration","bypass_mode":"pull_request"}]
+[pull_request] deleted ruleset 29919728
+=== mode exempt
+[exempt] created ruleset 29919730: bypass_actors [{"actor_id":5926866,"actor_type":"Integration","bypass_mode":"exempt"}], current_user_can_bypass "never"
+[exempt] app: rules of main: [["non_fast_forward", 29919730]]
+[exempt] app: ruleset 29919730 'p14-bypass-exempt': status 200, current_user_can_bypass="exempt", bypass_actors key absent
+[exempt] app: token revoked: 204
+[exempt] op: rules of main: [["non_fast_forward",29919730]]
+[exempt] op: ruleset 29919730 "p14-bypass-exempt": current_user_can_bypass="never", bypass_actors key present: [{"actor_id":5926866,"actor_type":"Integration","bypass_mode":"exempt"}]
+[exempt] deleted ruleset 29919730
+=== after
+[after] op: rules of main: []
+[after] app: rules of main: []
+[after] app: token revoked: 204
+after = before: the rules of the default branch and the list of rulesets are as they were
+=== summary: label, who, ruleset, name, current_user_can_bypass, bypass_actors key
+always	app	29919711	p14-bypass-always	always	absent
+pull_request	app	29919728	p14-bypass-pull_request	pull_requests_only	absent
+exempt	app	29919730	p14-bypass-exempt	exempt	absent
+always	op	29919711	p14-bypass-always	never	present
+pull_request	op	29919728	p14-bypass-pull_request	never	present
+exempt	op	29919730	p14-bypass-exempt	never	present
+no token in /Users/marc/probe-p14/20261218T160558Z

@@ -28,3 +28,7 @@ Throwaway code, on a branch that is never merged. The record will be
 - Every response is kept under `~/probe-p14/<time>/`: `app.jsonl` and `op.jsonl`,
   one JSON line per request, the bodies of the creates, and `terminal.txt`. The
   script checks that no token is in them.
+- The operator ran `p14.sh` once, on 2026-12-18 from 16:05:58 UTC. `responses/`
+  is its output directory as it left it, without the files that it left empty
+  (the error output of each create and delete, and `created`, empty since every
+  ruleset was deleted). The record is `docs/research/probes.md`, "P-14".

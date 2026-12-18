@@ -2,14 +2,21 @@
 //! mutation through its one serial queue (GH-13), a read within the bound of
 //! GH-14 and, with a cache, as a conditional request; it alone retries
 //! (GH-14, 8.6), and it pins the API version (GH-17). It sends the mutations
-//! that wait by the priorities of GH-15 between runs. The content budget of
-//! GH-16 is M2's still.
+//! that wait by the priorities of GH-15 between runs, and keeps the requests
+//! that create content within the budget of GH-16.
 //!
 //! - **The class (GH-15, GH-16).** Every mutation carries its [`Class`]: the
 //!   run that it is for, or none, one of the three priorities of GH-15, and
 //!   whether it creates content as GH-16 counts it. A mutation cannot be
 //!   built without one, and a read has none and creates no content. The
-//!   queue reads the run and the priority; nothing reads the content yet.
+//!   queue reads the run and the priority, and the budget the content.
+//! - **The budget (GH-16).** Each attempt of a request that creates content
+//!   counts for an hour from its send, under the installation whose token
+//!   it carries ([`Auth::Installation`]). One that would bring the count to
+//!   [`Budget::per_hour`] waits with the turn of the queue until the first
+//!   counted is an hour old, and is then sent. [`Gateway::nearly_used`]
+//!   says when the daemon claims no new issue of the installation (8.3). The
+//!   count lives in memory: a gateway that is made counts from nothing.
 //!
 //! The HTTP client is octocrab's, built without its retry and without
 //! following a redirect, and with no credential of its own: the gateway
@@ -57,6 +64,7 @@
 //!   only to the installation token whose answer gave the `ETag`, and a
 //!   later token a 200 with an `ETag` of its own (P-53).
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -100,6 +108,36 @@ pub const READS_IN_FLIGHT: usize = 8;
 
 /// The least time between two mutations (GH-13).
 pub const MUTATION_SPACING: Duration = Duration::from_secs(1);
+
+/// The hour over which the content budget of GH-16 counts.
+pub const BUDGET_HOUR: Duration = Duration::from_secs(3_600);
+
+/// The content budget of GH-16, for each installation: the count of
+/// requests that create content that no hour reaches, and from how many the
+/// budget is nearly used, so that the daemon claims no new issue on the
+/// repositories of the installation (8.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    /// The count that the requests sent in any hour stay under; one under 2
+    /// is taken as 2, so that one request at least is sent in an hour.
+    pub per_hour: usize,
+    /// The count in the last hour from which the budget is nearly used.
+    pub nearly_used: usize,
+}
+
+impl Budget {
+    /// The budget of GH-16: 250 an hour, nearly used at 200 *(tunable)*.
+    pub const DEFAULT: Self = Self {
+        per_hour: 250,
+        nearly_used: 200,
+    };
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 
 /// The least wait at a secondary rate limit that names no time, as GitHub's
 /// documentation asks.
@@ -314,9 +352,36 @@ pub struct Class {
 pub enum Auth {
     /// No credential.
     None,
-    /// `Authorization: Bearer <value>`: a JSON Web Token of the App or an
-    /// installation token (GH-12).
+    /// `Authorization: Bearer <value>`: a JSON Web Token of the App. The
+    /// budget of GH-16 counts nothing that it is sent with.
     Bearer(String),
+    /// `Authorization: Bearer <token>` with an installation token of
+    /// `installation` (GH-12), for which the content budget of GH-16 counts.
+    Installation {
+        /// The token.
+        token: String,
+        /// The id of its installation.
+        installation: u64,
+    },
+}
+
+impl Auth {
+    /// The installation whose token the credential is, where it is one.
+    #[must_use]
+    pub fn installation(&self) -> Option<u64> {
+        match self {
+            Self::Installation { installation, .. } => Some(*installation),
+            Self::None | Self::Bearer(_) => None,
+        }
+    }
+
+    /// The value of `Authorization: Bearer`, where there is one.
+    fn bearer(&self) -> Option<&str> {
+        match self {
+            Self::None => None,
+            Self::Bearer(token) | Self::Installation { token, .. } => Some(token),
+        }
+    }
 }
 
 impl fmt::Debug for Auth {
@@ -324,6 +389,9 @@ impl fmt::Debug for Auth {
         match self {
             Self::None => formatter.write_str("None"),
             Self::Bearer(_) => formatter.write_str("Bearer(<secret>)"),
+            Self::Installation { installation, .. } => {
+                write!(formatter, "Installation(<secret>, {installation})")
+            }
         }
     }
 }
@@ -462,7 +530,7 @@ impl Request {
     /// Whether the cache of GH-14 holds the answer: a REST `GET` that
     /// carries a credential.
     fn cacheable(&self) -> bool {
-        self.method == Method::GET && !self.query && matches!(self.auth, Auth::Bearer(_))
+        self.method == Method::GET && !self.query && self.auth.bearer().is_some()
     }
 
     /// Whether the request goes through the serial queue (GH-13).
@@ -632,6 +700,11 @@ pub struct Gateway {
     /// The requests that ended in a Transient failure or a rate limit after
     /// their last attempt, which the caller backs off from (8.6).
     exhausted: std::sync::Mutex<Exhausted>,
+    /// The content budget of GH-16.
+    budget: Budget,
+    /// For each installation, when each attempt of a request that created
+    /// content was sent in the last [`BUDGET_HOUR`], oldest first.
+    content: std::sync::Mutex<HashMap<u64, VecDeque<Instant>>>,
 }
 
 /// The requests of a gateway that ended in a Transient failure or a rate
@@ -698,7 +771,78 @@ impl Gateway {
             cache: None,
             witness: None,
             exhausted: std::sync::Mutex::new(Exhausted::default()),
+            budget: Budget::DEFAULT,
+            content: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    /// The gateway, with `budget` the content budget of GH-16 in the place
+    /// of [`Budget::DEFAULT`].
+    #[must_use]
+    pub fn budgeted(self, budget: Budget) -> Self {
+        Self { budget, ..self }
+    }
+
+    /// How many attempts of requests that create content were sent for
+    /// `installation` in the last hour (GH-16).
+    #[must_use]
+    pub fn content_sent(&self, installation: u64) -> usize {
+        let now = self.timer.now();
+        let mut content = self.content();
+        content.get_mut(&installation).map_or(0, |sent| {
+            prune(sent, now);
+            sent.len()
+        })
+    }
+
+    /// Whether the content budget of `installation` is nearly used, so that
+    /// the daemon claims no new issue on its repositories (GH-16, 8.3).
+    #[must_use]
+    pub fn nearly_used(&self, installation: u64) -> bool {
+        self.content_sent(installation) >= self.budget.nearly_used
+    }
+
+    fn content(&self) -> std::sync::MutexGuard<'_, HashMap<u64, VecDeque<Instant>>> {
+        self.content
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Waits until an attempt of `request`, where it creates content for an
+    /// installation, keeps the count under the budget of GH-16, and counts
+    /// it. Only the sender that holds the turn of the queue waits here, so
+    /// the mutations behind it wait with it, and none is dropped (GH-13).
+    /// One wait is enough: only that sender counts, so once the first that
+    /// was counted is an hour old, it leaves the count.
+    async fn within_budget(&self, request: &Request) {
+        let Some(installation) = request
+            .auth
+            .installation()
+            .filter(|_| request.creates_content())
+        else {
+            return;
+        };
+        let wait = {
+            let now = self.timer.now();
+            let mut content = self.content();
+            let sent = content.entry(installation).or_default();
+            prune(sent, now);
+            match sent.front() {
+                // The count stays under the budget.
+                Some(first) if sent.len() + 1 >= self.budget.per_hour.max(2) => {
+                    Some(*first + BUDGET_HOUR - now)
+                }
+                _ => None,
+            }
+        };
+        if let Some(wait) = wait {
+            self.timer.sleep(wait).await;
+        }
+        let now = self.timer.now();
+        let mut content = self.content();
+        let sent = content.entry(installation).or_default();
+        prune(sent, now);
+        sent.push_back(now);
     }
 
     /// The requests that ended in a Transient failure or a rate limit after
@@ -897,6 +1041,8 @@ impl Gateway {
                         self.timer.sleep(next - now).await;
                     }
                 }
+                // GH-16: counted at the time of its send, after every wait.
+                self.within_budget(request).await;
                 self.queue().last = Some(self.timer.now());
             }
             let outcome = if mutation {
@@ -1218,6 +1364,16 @@ impl Drop for Holder<'_> {
     }
 }
 
+/// Forgets the sends of `sent` that are an hour old at `now` (GH-16).
+fn prune(sent: &mut VecDeque<Instant>, now: Instant) {
+    while sent
+        .front()
+        .is_some_and(|first| now.duration_since(*first) >= BUDGET_HOUR)
+    {
+        sent.pop_front();
+    }
+}
+
 /// A header that holds a whole number.
 fn number(headers: &HeaderMap, name: &str) -> Option<u64> {
     headers.get(name)?.to_str().ok()?.trim().parse().ok()
@@ -1249,7 +1405,7 @@ fn build(request: &Request, etag: Option<&str>) -> Result<http::Request<Vec<u8>>
         .uri(request.path.as_str())
         .header(ACCEPT, MEDIA_TYPE)
         .header(API_VERSION_HEADER, API_VERSION);
-    if let Auth::Bearer(token) = &request.auth {
+    if let Some(token) = request.auth.bearer() {
         let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| invalid("the credential is no header value".to_owned()))?;
         value.set_sensitive(true);

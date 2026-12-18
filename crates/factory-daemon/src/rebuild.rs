@@ -64,7 +64,7 @@ use factory_core::literal_scan::Scan;
 use factory_core::readiness::{Authority, accounts, classes, rebuilt_approval};
 use factory_core::snapshot::snapshot;
 use factory_github::app::{App, Repository};
-use factory_github::gateway::Error as GitHubError;
+use factory_github::gateway::{Budget, Error as GitHubError};
 use factory_github::pulls::PullRequestRead;
 use factory_github::reads::work_branch;
 use factory_github::rebuild::WorkBranch;
@@ -291,6 +291,7 @@ pub async fn rebuild(config: &OperatorConfig, inputs: Inputs<'_>) -> Result<Repo
         api,
         timer,
         Scan::default(),
+        Budget::DEFAULT,
         &store,
     )?;
     let mut report = Report::default();

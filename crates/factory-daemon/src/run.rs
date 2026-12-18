@@ -151,7 +151,7 @@ use factory_core::readiness::{
 use factory_core::snapshot::{Content, Removed, Sanitised, Snapshot, SnapshotComment, snapshot};
 use factory_github::app::{App, Repository};
 use factory_github::commit::PolicyFault;
-use factory_github::gateway::{Backoff, Cache, Cached, Failure, Gateway, Scope};
+use factory_github::gateway::{Backoff, Budget, Cache, Cached, Failure, Gateway, Scope};
 use factory_github::key::AppKey;
 use factory_github::reads::{BranchRule, work_branch};
 use factory_github::timer::{SystemTimer, Timer};
@@ -2475,6 +2475,7 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
             api,
             timer,
             scan,
+            Budget::DEFAULT,
             &store,
         )
     });
@@ -2702,8 +2703,9 @@ pub(crate) async fn fetch_advisory(
 
 /// The App `id` with the private key in the file `key`, as `[github]` names
 /// them (16.4), through a gateway to `api` with the retries of GH-14, its
-/// reads cached in the table `etags` of `store` (GH-14, 18.1), and with `scan` the literal-token scan of what it writes
-/// (SEC-13).
+/// reads cached in the table `etags` of `store` (GH-14, 18.1), `budget` the
+/// content budget of GH-16, and with `scan` the literal-token scan of what
+/// it writes (SEC-13).
 ///
 /// # Errors
 ///
@@ -2715,6 +2717,7 @@ pub fn app(
     api: &str,
     timer: Arc<dyn Timer>,
     scan: Scan,
+    budget: Budget,
     store: &SqliteStore,
 ) -> Result<App, String> {
     let bytes =
@@ -2723,7 +2726,8 @@ pub fn app(
         .map_err(|error| format!("{} holds no key of an App: {error}", key.display()))?;
     let gateway = Gateway::new(api, timer, Backoff::DEFAULT)
         .map_err(|error| error.to_string())?
-        .cached(Arc::new(StoreCache(store.etags())));
+        .cached(Arc::new(StoreCache(store.etags())))
+        .budgeted(budget);
     Ok(App::new(id, key, Arc::new(gateway), scan))
 }
 

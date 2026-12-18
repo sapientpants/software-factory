@@ -113,6 +113,8 @@ pub struct Installation {
 #[derive(Clone)]
 pub struct InstallationToken {
     value: String,
+    /// The id of the installation that it is a token of.
+    pub installation: u64,
     /// When it expires.
     pub expires_at: SystemTime,
     /// The permissions that it holds.
@@ -124,6 +126,7 @@ impl fmt::Debug for InstallationToken {
         formatter
             .debug_struct("InstallationToken")
             .field("value", &"<secret>")
+            .field("installation", &self.installation)
             .field("expires_at", &self.expires_at)
             .field("permissions", &self.permissions)
             .finish()
@@ -134,7 +137,10 @@ impl InstallationToken {
     /// The credential of a request made with the token.
     #[must_use]
     pub fn auth(&self) -> Auth {
-        Auth::Bearer(self.value.clone())
+        Auth::Installation {
+            token: self.value.clone(),
+            installation: self.installation,
+        }
     }
 
     /// The token itself, for the credential helper of `git push` alone,
@@ -163,6 +169,9 @@ pub struct App {
     /// (SEC-13, [`crate::text`]).
     scan: Scan,
     tokens: Mutex<HashMap<Repository, InstallationToken>>,
+    /// The installation of each repository that the App has read, which
+    /// does not change while the App is installed.
+    installations: std::sync::Mutex<HashMap<Repository, u64>>,
 }
 
 impl fmt::Debug for App {
@@ -187,6 +196,7 @@ impl App {
             gateway,
             scan,
             tokens: Mutex::new(HashMap::new()),
+            installations: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -252,6 +262,23 @@ impl App {
         response.json().map(Some)
     }
 
+    /// The installation of the App on `repository`.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::info`], and [`Error::Status`] with 404 where the App is not
+    /// installed on `repository`.
+    async fn installed(&self, repository: &Repository) -> Result<Installation, Error> {
+        self.installation(repository)
+            .await?
+            .ok_or_else(|| Error::Status {
+                method: http::Method::GET,
+                path: repository.installation_path(),
+                status: StatusCode::NOT_FOUND,
+                message: format!("the App is not installed on {repository}"),
+            })
+    }
+
     /// An installation token restricted to `repository` (GH-12): the cached
     /// one where it is valid for [`TOKEN_MARGIN`] more, and otherwise a new
     /// one.
@@ -268,15 +295,7 @@ impl App {
         {
             return Ok(token.clone());
         }
-        let installation = self
-            .installation(repository)
-            .await?
-            .ok_or_else(|| Error::Status {
-                method: http::Method::GET,
-                path: repository.installation_path(),
-                status: StatusCode::NOT_FOUND,
-                message: format!("the App is not installed on {repository}"),
-            })?;
+        let installation = self.installed(repository).await?;
         let path = format!("/app/installations/{}/access_tokens", installation.id);
         let body = serde_json::json!({ "repositories": [repository.name] });
         let minted: Minted = self
@@ -292,11 +311,45 @@ impl App {
         })?;
         let token = InstallationToken {
             value: minted.token,
+            installation: installation.id,
             expires_at,
             permissions: minted.permissions,
         };
         tokens.insert(repository.clone(), token.clone());
         Ok(token)
+    }
+}
+
+impl App {
+    /// Whether the content budget of the installation on `repository` is
+    /// nearly used, so that the daemon claims no new issue of it (GH-16,
+    /// 8.3). The installation is read, once for each repository, and no
+    /// token is minted: a mint is a mutation, which could wait behind a
+    /// write that waits for the budget.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::info`], and [`Error::Status`] with 404 where the App is not
+    /// installed on `repository`.
+    pub async fn content_nearly_used(&self, repository: &Repository) -> Result<bool, Error> {
+        let known = self
+            .installations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(repository)
+            .copied();
+        let installation = match known {
+            Some(installation) => installation,
+            None => {
+                let installation = self.installed(repository).await?.id;
+                self.installations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(repository.clone(), installation);
+                installation
+            }
+        };
+        Ok(self.gateway.nearly_used(installation))
     }
 }
 

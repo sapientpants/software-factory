@@ -105,7 +105,11 @@
 //!   waits there, keeps a slot that it holds and takes none, logged once
 //!   (BUD-2). A drive in
 //!   flight finishes its session and goes on through the stages that the
-//!   host runs. The next UTC day ends the hold. Before
+//!   host runs. The next UTC day ends the hold. While the content budget
+//!   of the installation of a repository is nearly used in the last hour,
+//!   an issue of it is passed over in the same way, and the first dispatch
+//!   after the hour has moved on claims it; the writes of the runs under way
+//!   are still sent, within the budget (GH-16). Before
 //!   its claim the blockers of each issue are read, as GH-23 says (rule 3
 //!   of 5.3, P-52): an issue that one of them holds back is passed over as
 //!   a refused one is, and the next issue is tried. The close of its last blocker leaves its
@@ -213,7 +217,7 @@ use factory_core::engine::{Clock, IdGen, RepoId, Rest, RunId, Stage, Stop, Times
 use factory_core::literal_scan::Scan;
 use factory_core::policy;
 use factory_github::app::{App, Repository};
-use factory_github::gateway::counted;
+use factory_github::gateway::{Budget, counted};
 use factory_github::timer::{SystemTimer, Timer};
 use factory_sandbox::{Level, Sandbox};
 use factory_store::{Reader, RunRow, SqliteStore, Store as _, StoreError};
@@ -257,6 +261,8 @@ pub struct Inputs<'a> {
     pub sessions: Option<Sessions<'a>>,
     /// The time from the end of one tick to the start of the next.
     pub interval: Duration,
+    /// The content budget of GH-16: [`Budget::DEFAULT`] outside a test.
+    pub budget: Budget,
     /// Cancelled when SIGINT or SIGTERM reaches `sf daemon` (19.3).
     pub shutdown: CancellationToken,
     /// Where each line of the log goes.
@@ -294,6 +300,7 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         sandbox,
         sessions,
         interval,
+        budget,
         shutdown,
         log,
     } = inputs;
@@ -380,6 +387,7 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
             api,
             Arc::clone(&timer),
             scan,
+            budget,
             &store,
         )
     });
@@ -1318,6 +1326,24 @@ impl Ticks {
                 self.pass_over(log, &target, daily_line(&issue));
                 continue;
             }
+            // GH-16: kept among the issues to claim, with nothing written,
+            // until the hour has moved on past the content that its
+            // installation created.
+            match dispatch.app.content_nearly_used(&target.repository).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    self.pass_over(log, &target, budget_line(&issue));
+                    continue;
+                }
+                Err(error) => {
+                    log(&format!(
+                        "sf daemon: the claim of {issue} failed, and the next tick tries again: \
+                         the installation of {} cannot be read: {error}",
+                        target.repository,
+                    ));
+                    return;
+                }
+            }
             // A repository at its limit: the next issue may be of another.
             if self
                 .room(dispatch, repo, Some(&target.repository))
@@ -1874,6 +1900,17 @@ fn daily_line(target: &str) -> String {
     )
 }
 
+/// The line that says that the issue `target` is passed over while the
+/// content budget of its installation is nearly used (GH-16).
+fn budget_line(target: &str) -> String {
+    format!(
+        "sf daemon: {target} is passed over: the content budget of the installation of its \
+         repository is nearly used in the last hour (GH-16, 8.3). It keeps `state:ready`, \
+         nothing is written to it, and it is claimed once the hour has moved on; the writes of \
+         the runs under way are still sent"
+    )
+}
+
 /// The line that the daemon logs of a complete claim of the issue
 /// `target` (8.2), whose run goes on at `stage`.
 fn claimed_line(target: &str, run: RunId, stage: Stage, branch: &str) -> String {
@@ -1976,6 +2013,7 @@ pub fn main() -> ExitCode {
             advisory: Some(&implement::advisory_remote),
         }),
         interval: INTERVAL,
+        budget: Budget::DEFAULT,
         shutdown: CancellationToken::new(),
         log: &log,
     };

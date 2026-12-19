@@ -2401,6 +2401,7 @@ The last column names the milestone whose change first builds a layer, and what 
   - **In a worker's sandbox** nobody runs it: a worker reaches no address that holds the database (SEC-11). The host shows it a clone of its own (VAL-1a), and its dependencies are those of the setup command (WS-4).
 
   A check that finds the database missing or too old fails at the `cargo deny` step (DEV-2a) and is run again after the task. A check command that fetches before its steps was not taken: it needs a second form for the places without a network, which DEV-1 rules out, and a commit without a network would fail.
+- **DEV-15.** How an interactive session of D-16 pushes. It pushes over the clone's SSH remote, with the key that the operator's SSH agent signs with, and leaves the remote's URL as it is. Where the SSH agent refuses to sign, or a push fails on its credential in any other way, the session stops and reports the error to the operator; it does not push with another credential, such as the operator's `gh` login over HTTPS, nor through a remote or a credential helper of its own. A refusal is most likely an SSH agent locked while the operator is away, and the credential a push uses is the operator's to choose. On 2026-12-19 the operator's 1Password SSH agent refused to sign twice in a row while a session pushed the branch of #339 (#443), and the session pushed over HTTPS with the `gh` login, since nothing in `AGENTS.md` told it to stop (#444). Nothing refuses such a push: the rule holds through `AGENTS.md` alone, which states it (D-21).
 
 ---
 

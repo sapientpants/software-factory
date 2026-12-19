@@ -33,6 +33,9 @@ schemars = "1"
 sha2 = { version = "=0.11.2", default-features = false }
 # The literal search row (SPEC 19.2), for the literal-token scan (SEC-13).
 memchr = "2"
+# The workflows row (SPEC 19.2): a YAML 1.2 event parser, exact pin, for the
+# workflow audit (VAL-6a).
+saphyr-parser = "=0.4.1"
 # The errors row (SPEC 19.2).
 thiserror = "2"
 # The rows of the async runtime and of processes (SPEC 19.2), the two pre-1.0

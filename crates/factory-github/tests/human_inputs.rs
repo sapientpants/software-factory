@@ -1,7 +1,8 @@
 //! What SEC-1 makes of the human inputs of an issue as the read of D-65
 //! takes it from `fake-github`, which returns the events in pages as probe
 //! P-8 saw GitHub return them: the deciding event on an older page, and who
-//! closed the issue of a stop (13.7). The claim's read takes no close.
+//! closed the issue of a stop (13.7), and the list of the issues that carry
+//! a stop. The claim's read takes no close.
 
 #![expect(
     clippy::unwrap_used,
@@ -227,4 +228,52 @@ async fn the_claims_read_takes_no_close() {
     assert!(read.issue.events.is_empty());
     let inputs = world.app.read_inputs(&scratch(), number).await.unwrap();
     assert_eq!(inputs.events.len(), 2);
+}
+
+/// 13.7: the list that the stop is read from holds the issues that carry
+/// the label, the open ones alone unless every state is asked for, whoever
+/// applied it.
+#[tokio::test]
+async fn the_issues_that_carry_a_stop_are_listed_open_or_of_every_state() {
+    let world = world();
+    let open = world.issue();
+    let closed = world.issue();
+    let other = world.issue();
+    let unlabelled = world.issue();
+    world.change(open, Some(&world.operator), Change::Label("factory:stop"));
+    world.change(closed, Some(&world.operator), Change::Label("factory:stop"));
+    world.change(closed, Some(&world.stranger), Change::Close);
+    world.change(other, Some(&world.stranger), Change::Label("factory:stop"));
+    world.change(unlabelled, Some(&world.operator), Change::Label("bug"));
+    let numbers = |every_state: bool| {
+        let app = &world.app;
+        async move {
+            let mut numbers: Vec<u64> = app
+                .labelled_issues(&scratch(), "factory:stop", every_state)
+                .await
+                .unwrap()
+                .issues
+                .into_iter()
+                .map(|issue| issue.number)
+                .collect();
+            numbers.sort_unstable();
+            numbers
+        }
+    };
+    assert_eq!(numbers(false).await, [open, other]);
+    assert_eq!(numbers(true).await, [open, closed, other]);
+    let asked: Vec<String> = world
+        .fake
+        .requests()
+        .into_iter()
+        .map(|request| request.path)
+        .filter(|path| path.starts_with(&format!("/repos/{SCRATCH}/issues?")))
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            format!("/repos/{SCRATCH}/issues?state=open&labels=factory%3Astop&per_page=100&page=1"),
+            format!("/repos/{SCRATCH}/issues?state=all&labels=factory%3Astop&per_page=100&page=1"),
+        ]
+    );
 }

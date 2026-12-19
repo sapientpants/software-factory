@@ -983,7 +983,8 @@ fn sent_after(world: &World, from: usize) -> Vec<String> {
 /// has passed, so that what the claim wrote is final, `fake-github` receives
 /// the poll and nothing else across the ticks on which nothing changed: no
 /// issue, no run and no token is read. Each poll asks `since` the `Date` of
-/// the last answer, set back by a second.
+/// the last answer, set back by a second. Beside it each tick lists the open
+/// issues that carry a stop (13.7), which here are none.
 #[tokio::test]
 async fn across_ticks_on_which_nothing_changed_only_the_poll_is_sent() {
     within(async {
@@ -1013,14 +1014,19 @@ async fn across_ticks_on_which_nothing_changed_only_the_poll_is_sent() {
                 );
                 let sent = sent_after(&world, from);
                 assert!(!sent.is_empty());
+                let stops = format!(
+                    "GET /repos/{SCRATCH}/issues?state=open&labels=factory%3Astop&per_page=100&page=1"
+                );
                 for request in &sent {
                     assert!(
-                        request.starts_with(&format!(
-                            "GET /repos/{SCRATCH}/issues?state=all&sort=updated&{since}&"
-                        )),
+                        *request == stops
+                            || request.starts_with(&format!(
+                                "GET /repos/{SCRATCH}/issues?state=all&sort=updated&{since}&"
+                            )),
                         "{sent:#?}"
                     );
                 }
+                assert!(sent.contains(&stops), "{sent:#?}");
             })
             .await;
 

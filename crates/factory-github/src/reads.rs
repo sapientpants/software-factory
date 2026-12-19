@@ -326,6 +326,26 @@ impl App {
         self.issues(repository, "issues?state=open").await
     }
 
+    /// The issues of `repository` that carry the label `label`, read to the
+    /// last page: the open ones, or those of every state where `every_state`
+    /// holds. `GET /repos/{o}/{r}/issues` with `labels`, which the stop of
+    /// 13.7 reads on every tick.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::token`].
+    pub async fn labelled_issues(
+        &self,
+        repository: &Repository,
+        label: &str,
+        every_state: bool,
+    ) -> Result<Listing, Error> {
+        let state = if every_state { "all" } else { "open" };
+        let label = escape(label).replace('/', "%2F");
+        self.issues(repository, &format!("issues?state={state}&labels={label}"))
+            .await
+    }
+
     /// The list of issues at `path` of `repository`, with the pull requests
     /// left out.
     async fn issues(&self, repository: &Repository, path: &str) -> Result<Listing, Error> {

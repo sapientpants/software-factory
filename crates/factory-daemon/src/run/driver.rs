@@ -43,6 +43,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
 use crate::session::PlanLimit;
+use crate::stop::Stops;
 use crate::switch::Tokens;
 
 use super::execute::{Executor, resumed_claim};
@@ -72,6 +73,10 @@ pub struct Parts<'a> {
     pub plan: Option<&'a PlanLimit>,
     /// The clock and the waits of the `ci` wait (ORCH-12), the gateway's.
     pub timer: &'a dyn Timer,
+    /// The stop of each repository of `sf daemon` (13.7), which is checked
+    /// once more right before a publish or a `ready`, or `None` for
+    /// `sf run`.
+    pub stops: Option<&'a Stops<'a>>,
 }
 
 /// The driver of the runs of a store, as the module says.
@@ -473,6 +478,20 @@ impl<'a> Driver<'a> {
         // 13.7: the kill switch stopped the drive at this checkpoint, and the
         // run rests at its stage, which the next drive starts.
         if going.switch.as_ref().is_some_and(Tokens::halted) {
+            return Ok(Advanced::Rests(Box::new(Outcome::Interrupted {
+                run: Some(run),
+                stage: Some(row.stage),
+                seq: None,
+            })));
+        }
+        // 13.7: nothing is published while a stop holds the repository, or
+        // while it cannot be checked, which is checked once more right
+        // before the writes, as the merge re-checks it (12.3, step 3). The
+        // run rests at its stage, which the next drive starts.
+        if matches!(row.stage, Stage::Publish | Stage::Ready)
+            && let Some(stops) = parts.stops
+            && stops.confirm(parts.app, repository, run).await
+        {
             return Ok(Advanced::Rests(Box::new(Outcome::Interrupted {
                 run: Some(run),
                 stage: Some(row.stage),

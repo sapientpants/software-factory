@@ -209,7 +209,9 @@ pub struct Issue {
 }
 
 impl Issue {
-    pub(crate) fn carries(&self, label: &str) -> bool {
+    /// Whether the issue carries `label` now.
+    #[must_use]
+    pub fn carries(&self, label: &str) -> bool {
         self.labels.iter().any(|name| name == label)
     }
 

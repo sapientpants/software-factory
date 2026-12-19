@@ -1301,3 +1301,135 @@ async fn an_issue_is_closed_with_its_state_reason() {
         .await;
     assert_eq!(none.status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn an_issue_is_created_by_the_app_with_its_labels_and_listed_by_its_creator() {
+    let world = world().await;
+    let path = format!("/repos/{SCRATCH}/issues");
+    let issue = json!({
+        "title": "A follow-up",
+        "body": "The body.",
+        "labels": ["state:ready", "new-label"],
+    });
+
+    let reader = world.token(&[("issues", "read")]).await;
+    let refused_create = world
+        .send(Request::post(path.clone(), reader, issue.clone(), CLASS))
+        .await;
+    assert_eq!(refused_create.status, StatusCode::FORBIDDEN);
+
+    let writer = world.writer().await;
+    let untitled = world
+        .send(Request::post(
+            path.clone(),
+            writer.clone(),
+            json!({ "title": "", "body": "x" }),
+            CLASS,
+        ))
+        .await;
+    assert_eq!(untitled.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let made = world
+        .send(Request::post(path.clone(), writer.clone(), issue, CLASS))
+        .await;
+    assert_eq!(made.status, StatusCode::CREATED);
+    let made = body(&made);
+    // The next number of the repository's issues.
+    let number = world.issue + 1;
+    assert_eq!(made["number"], number);
+    assert_eq!(made["title"], "A follow-up");
+    assert_eq!(made["body"], "The body.");
+    assert_eq!(made["user"]["login"], "app-a[bot]");
+    // Each label added by the bot at the creation; a label that the
+    // repository lacked is created once, and one that it had is not again.
+    assert_eq!(
+        world.fake.label_changes(SCRATCH, number),
+        [
+            LabelChange {
+                added: true,
+                label: "state:ready".to_owned(),
+                actor: Some("app-a".to_owned()),
+            },
+            LabelChange {
+                added: true,
+                label: "new-label".to_owned(),
+                actor: Some("app-a".to_owned()),
+            },
+        ]
+    );
+    let labels = body(
+        &world
+            .send(Request::get(
+                format!("/repos/{SCRATCH}/labels"),
+                writer.clone(),
+            ))
+            .await,
+    );
+    let names: Vec<&str> = labels
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|label| label["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names.iter().filter(|name| **name == "new-label").count(),
+        1,
+        "{names:?}"
+    );
+    assert_eq!(
+        names.iter().filter(|name| **name == "state:ready").count(),
+        1,
+        "{names:?}"
+    );
+
+    // Listed by its creator, and the operator's issue by none but theirs.
+    let listed = |creator: &str| {
+        let path = format!("{path}?state=all&creator={creator}");
+        let writer = writer.clone();
+        let world = &world;
+        async move {
+            body(&world.send(Request::get(path, writer)).await)
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|issue| issue["number"].as_u64().unwrap())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(listed("app-a%5Bbot%5D").await, [number]);
+    assert_eq!(listed("sapientpants").await, [world.issue]);
+
+    // A test reads the issue, and no pull request among the issues.
+    let created = world.create_at(&world.head).await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let pull = world
+        .send(Request::post(
+            format!("/repos/{SCRATCH}/pulls"),
+            world.token(&[("pull_requests", "write")]).await,
+            json!({ "title": "T", "body": "B", "head": BRANCH, "base": "main" }),
+            CLASS,
+        ))
+        .await;
+    assert_eq!(pull.status, StatusCode::CREATED);
+    let stored: Vec<(u64, Option<String>, Vec<String>)> = world
+        .fake
+        .issues(SCRATCH)
+        .into_iter()
+        .map(|issue| (issue.number, issue.author, issue.labels))
+        .collect();
+    assert_eq!(
+        stored,
+        [
+            (
+                world.issue,
+                Some("sapientpants".to_owned()),
+                vec!["state:ready".to_owned()]
+            ),
+            (
+                number,
+                Some("app-a[bot]".to_owned()),
+                vec!["state:ready".to_owned(), "new-label".to_owned()]
+            ),
+        ]
+    );
+}

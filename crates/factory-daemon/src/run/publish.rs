@@ -304,6 +304,7 @@ pub(super) async fn pull_request(
         .activities(row.id)
         .map_err(|error| error.to_string())?;
     let manifest = Manifest::read(&Sources {
+        run_dir: &dirs.root,
         stages: &dirs.stages(),
         candidate: &candidate.sha,
         activities: &activities,

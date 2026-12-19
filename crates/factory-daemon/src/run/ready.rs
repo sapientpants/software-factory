@@ -73,6 +73,7 @@ fn manifest(context: &Context<'_>, row: &RunRow, head: &Sha) -> Result<Manifest,
         .activities(row.id)
         .map_err(|error| error.to_string())?;
     Manifest::read(&Sources {
+        run_dir: &dirs.root,
         stages: &dirs.stages(),
         candidate: head,
         activities: &activities,

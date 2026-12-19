@@ -192,6 +192,10 @@ pub enum Change {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issue {
     pub open: bool,
+    /// When it was opened, where the read took it: the time of the
+    /// `labeled` events of the labels that its author applied when it
+    /// created it (PLAN-6).
+    pub created_at: Option<Timestamp>,
     pub title: String,
     pub body: String,
     /// The time of the last edit of the body.
@@ -499,16 +503,57 @@ pub(crate) fn kept_by<'a>(
     issue: &'a Issue,
     label: &str,
     authority: &Authority,
+    app: Option<u64>,
 ) -> Option<&'a Event> {
     issue
         .label_events(label)
-        .find(|event| authority.authorises(event.actor.as_ref()))
+        .find(|event| honoured(issue, event, authority, app))
         .filter(|event| event.adds())
 }
 
+/// Whether SEC-1 takes the change `event` of a label of `issue` for one by
+/// an authorised actor: its actor is one, or it is a label that PLAN-6
+/// covers.
+pub(crate) fn honoured(
+    issue: &Issue,
+    event: &Event,
+    authority: &Authority,
+    app: Option<u64>,
+) -> bool {
+    authority.authorises(event.actor.as_ref()) || applied_at_creation(issue, event, authority, app)
+}
+
+/// PLAN-6: whether `event` added a label that the App whose bot account
+/// `app` names applied when it created `issue`, which it authored, and that
+/// has not changed since, on an issue to which an authorised actor applied
+/// `state:ready`. The operator's approval covers such a label. Its `labeled`
+/// event is at the time of the issue's creation; any later change of the
+/// label, by anyone, ends the exception, and SEC-1 then reads the label as
+/// it reads any other. `state:ready` is never one: the factory never
+/// applies it (6.5).
+fn applied_at_creation(
+    issue: &Issue,
+    event: &Event,
+    authority: &Authority,
+    app: Option<u64>,
+) -> bool {
+    let Change::Labeled(label) = &event.change else {
+        return false;
+    };
+    let approved = issue
+        .label_events(READY)
+        .any(|ready| ready.adds() && authority.authorises(ready.actor.as_ref()));
+    label != READY
+        && approved
+        && is_app(issue.author.as_ref(), app)
+        && is_app(event.actor.as_ref(), app)
+        && issue.created_at.as_ref() == Some(&event.at)
+        && issue.label_events(label).count() == 1
+}
+
 /// Whether `label` is in force by its last change by an authorised actor.
-fn in_force(issue: &Issue, label: &str, authority: &Authority) -> bool {
-    kept_by(issue, label, authority).is_some()
+fn in_force(issue: &Issue, label: &str, authority: &Authority, app: Option<u64>) -> bool {
+    kept_by(issue, label, authority, app).is_some()
 }
 
 /// Whether `issue` carries `label` and the label fails the check of SEC-1.
@@ -517,8 +562,8 @@ fn in_force(issue: &Issue, label: &str, authority: &Authority) -> bool {
 /// where an authorised actor's change keeps it in force (SEC-1).
 fn fails(issue: &Issue, label: &str, authority: &Authority, app: Option<u64>) -> bool {
     let valid = issue.labeled(label).is_some_and(|event| {
-        authority.authorises(event.actor.as_ref())
-            || (is_app(event.actor.as_ref(), app) && in_force(issue, label, authority))
+        honoured(issue, event, authority, app)
+            || (is_app(event.actor.as_ref(), app) && in_force(issue, label, authority, app))
     });
     issue.carries(label) && !valid
 }
@@ -533,16 +578,18 @@ fn is_app(account: Option<&Account>, app: Option<u64>) -> bool {
 /// The tier, the risk and the type of `issue` under SEC-1. Of several labels
 /// of one class in force the most restrictive counts. A label that fails the
 /// check is read as the most restrictive value of its class: `risk:high`,
-/// the plan gate and at least tier 1, and neither type.
+/// the plan gate and at least tier 1, and neither type. `app` is the id of
+/// the bot account of the App that the build authenticates as: a label that
+/// it applied again passes the check as long as it is in force, and so does
+/// one that it applied when it created the issue, as PLAN-6 says.
 #[must_use]
-pub fn classes(issue: &Issue, authority: &Authority) -> Classes {
-    classes_of(issue, authority, None)
+pub fn classes(issue: &Issue, authority: &Authority, app: u64) -> Classes {
+    classes_of(issue, authority, Some(app))
 }
 
-/// [`classes`], where a label that the App whose bot account `app` names
-/// applied again passes the check as long as it is in force.
+/// [`classes`], with the App's bot account where `app` names one.
 pub(crate) fn classes_of(issue: &Issue, authority: &Authority, app: Option<u64>) -> Classes {
-    let in_force = |label: &str| in_force(issue, label, authority);
+    let in_force = |label: &str| in_force(issue, label, authority, app);
     let fails = |label: &str| fails(issue, label, authority, app);
 
     let plan_gate = TIERS.iter().any(|(label, _)| fails(label));

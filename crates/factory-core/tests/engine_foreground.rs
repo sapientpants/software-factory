@@ -328,6 +328,8 @@ fn the_pipeline_runs_through_integrity_to_publish_and_waits_at_ci() {
             Write::Push {
                 candidate: sha("c1")
             },
+            // 6.5: the follow-ups, before the pull request names them.
+            Write::FileFollowUps,
             Write::UpsertPullRequest,
             // 9.4, 5.5, GH-9: the three checks, on the head just pushed.
             Write::ReportCheck {

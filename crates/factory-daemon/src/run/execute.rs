@@ -60,8 +60,8 @@ use serde_json::{Value, json};
 
 use super::implement::Context;
 use super::{
-    WriteStop, Written, checks, ci, claiming, engine_config, engine_run, observe, publish, ready,
-    run_id_text, status, stored_run,
+    WriteStop, Written, checks, ci, claiming, engine_config, engine_run, follow_ups, observe,
+    publish, ready, run_id_text, status, stored_run,
 };
 use crate::failpoint;
 
@@ -253,6 +253,7 @@ impl<'a> Executor<'a> {
             }
             Write::SetState(PublicState::InProgress) => self.set_in_progress(row, scope).await,
             Write::Push { candidate } => publish::push(self.host()?, row, candidate).await,
+            Write::FileFollowUps => follow_ups::file(self.host()?, row, scope).await,
             // At `ready` the body is the manifest of the head (7.3).
             Write::UpsertPullRequest if row.stage == Stage::Ready => {
                 ready::write_manifest(self.host()?, row, scope).await
@@ -663,6 +664,7 @@ mod tests {
             (Stage::Implement, Write::SetState(PublicState::InProgress)),
             (Stage::Implement, Write::UpdateStatusComment),
             (Stage::Publish, Write::Push { candidate: sha }),
+            (Stage::Publish, Write::FileFollowUps),
             (Stage::Publish, Write::UpsertPullRequest),
             (Stage::Ready, Write::MarkReady),
             (Stage::Ready, Write::SetState(PublicState::InReview)),

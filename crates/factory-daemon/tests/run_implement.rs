@@ -5116,8 +5116,9 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
         assert_eq!(completed[0]["from"], world.head.as_str());
         assert_eq!(completed[1]["created"], true);
         assert_eq!(completed[1]["labels"], json!(["factory:origin"]));
-        // 9.4, ORCH-7: the three checks after the pull request, each with
-        // its result event; then the writes of `ready`, in the order of 7.3.
+        // 9.4, ORCH-7: the follow-ups before the pull request (6.5), the
+        // three checks after it, each with its result event; then the writes
+        // of `ready`, in the order of 7.3.
         let order: Vec<Value> = events(&world)
             .into_iter()
             .filter(|(kind, detail)| kind == "write_completed" && detail["effect"].is_u64())
@@ -5129,6 +5130,7 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
             order,
             json!([
                 "push",
+                "file_follow_ups",
                 "upsert_pull_request",
                 "report_check",
                 "report_check",
@@ -6014,6 +6016,198 @@ fn killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request() {
             );
         });
     }
+}
+
+/// A result of the implementer that meets the criteria as
+/// [`implemented`] does and reports `follow_ups`, each a title with a body.
+fn implemented_with_follow_ups(follow_ups: &[&str]) -> Value {
+    let mut result = implemented("success", &[]);
+    result["follow_ups"] = follow_ups
+        .iter()
+        .map(|title| json!({ "title": title, "body": format!("Details of {title}, see #1.") }))
+        .collect();
+    result
+}
+
+/// The issues of `world` that the App filed, the pull requests left out.
+fn follow_up_issues(world: &World) -> Vec<factory_testkit::fake_github::StoredIssue> {
+    world
+        .fake
+        .issues(SCRATCH)
+        .into_iter()
+        .filter(|issue| issue.author.as_deref() == Some("sf-scratch-app[bot]"))
+        .collect()
+}
+
+/// 6.5, 8.5, 11.6: the follow-ups of the result are filed at `publish`, up
+/// to the cap of a run, each in `state:triage` with `factory:origin`, its
+/// body opened by its marker and naming the source issue, and the body of
+/// the pull request names each. None carries `state:ready`. A second
+/// `sf run` of the same run, which waits at `human_review`, files nothing
+/// more.
+fn the_follow_ups_of_a_result_are_filed_in_triage_and_named_by_the_pull_request() {
+    within(async {
+        let world = World::new("fu-file", &[ADD_FILE]);
+        let number = world.approved();
+        world.script(&[
+            echo(),
+            result(&implemented_with_follow_ups(&[
+                "Tidy the parser",
+                "Ask @octocat about #3",
+                "Tidy the parser",
+                "Speed up the build",
+                "Rename the module",
+            ])),
+        ]);
+
+        let report = world.run(&world.config(""), number).await;
+
+        let Outcome::Published { .. } = &report.outcome else {
+            panic!("{:?}\n{}", report.outcome, report.text());
+        };
+        let filed = follow_up_issues(&world);
+        let titles: Vec<&str> = filed.iter().map(|issue| issue.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Tidy the parser",
+                "Ask @\u{200B}octocat about #\u{200B}3",
+                "Speed up the build",
+            ]
+        );
+        let run = run::run_id_text(run_row(&world).id);
+        for (index, issue) in filed.iter().enumerate() {
+            assert_eq!(issue.labels, ["state:triage", "factory:origin"]);
+            assert!(!issue.labels.iter().any(|label| label == "state:ready"));
+            assert_eq!(
+                issue.body.lines().next(),
+                Some(format!("<!-- factory:followup {run}/{index} -->").as_str())
+            );
+            assert!(
+                issue.body.contains(&format!("of #{number}:")),
+                "{}",
+                issue.body
+            );
+            // GH-5a: the implementer's text is fenced and neutralised.
+            assert!(issue.body.contains("see #\u{200B}1."), "{}", issue.body);
+            assert!(issue.body.contains("```agent-output"), "{}", issue.body);
+        }
+        // The labels were the App's, at the creation (PLAN-6).
+        for issue in &filed {
+            let changes = world.fake.label_changes(SCRATCH, issue.number);
+            assert!(changes.iter().all(|change| change.added
+                && change.actor.as_deref() == Some("sf-scratch-app")));
+        }
+        // 11.6: the body of the pull request names each, and the one that
+        // the cap left out.
+        let pulls = world.fake.pull_requests(SCRATCH);
+        assert_eq!(pulls.len(), 1);
+        for issue in &filed {
+            assert!(
+                pulls[0].body.contains(&format!("- #{}\n", issue.number)),
+                "{}",
+                pulls[0].body
+            );
+        }
+        assert!(
+            pulls[0].body.contains("left out 1 more"),
+            "{}",
+            pulls[0].body
+        );
+        assert_eq!(requests_to(&world, "POST", "/issues"), 3);
+        // WI-5: the lookup lists from an hour before the claim.
+        let claimed = std::time::UNIX_EPOCH + Duration::from_millis(run_row(&world).claimed_at.0)
+            - Duration::from_secs(3600);
+        let since = format!("since={}", factory_github::app::iso(claimed));
+        let lookups: Vec<String> = world
+            .fake
+            .requests()
+            .into_iter()
+            .map(|request| request.path)
+            .filter(|path| path.contains("creator="))
+            .collect();
+        assert!(!lookups.is_empty());
+        assert!(
+            lookups.iter().all(|path| path.contains(&since)),
+            "{since}: {lookups:?}"
+        );
+
+        // Run again: the run waits at `human_review`, and nothing is filed.
+        world.run(&world.config(""), number).await;
+        assert_eq!(run_row(&world).stage, Stage::HumanReview);
+        assert_eq!(follow_up_issues(&world).len(), 3);
+        assert_eq!(requests_to(&world, "POST", "/issues"), 3);
+    });
+}
+
+/// 6.5: a result with no follow-up files none, and the body of the pull
+/// request says so.
+fn a_result_without_follow_ups_files_none() {
+    within(async {
+        let world = World::new("fu-none", &[ADD_FILE]);
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+
+        let report = world.run(&world.config(""), number).await;
+
+        assert!(
+            matches!(report.outcome, Outcome::Published { .. }),
+            "{}",
+            report.text()
+        );
+        assert!(follow_up_issues(&world).is_empty());
+        assert_eq!(requests_to(&world, "POST", "/issues"), 0);
+        let pulls = world.fake.pull_requests(SCRATCH);
+        assert!(
+            pulls[0]
+                .body
+                .contains("## Follow-up issues\n\nThe run filed none.\n"),
+            "{}",
+            pulls[0].body
+        );
+    });
+}
+
+/// 8.5, 19.4: `sf run` killed with SIGKILL after GitHub took the create of
+/// the first follow-up, and run again, files each follow-up once: the
+/// lookup finds the first by its marker. `fake-github` holds one issue for
+/// each follow-up.
+fn killed_after_the_create_of_a_follow_up_the_next_run_files_it_once() {
+    within(async {
+        let world = World::new("fu-kill", &[ADD_FILE]);
+        let number = world.approved();
+        world.script(&[
+            echo(),
+            result(&implemented_with_follow_ups(&["First", "Second"])),
+        ]);
+        world.for_sf_run(number);
+
+        let status = world.sf_run_process(Some("create-follow-up")).await;
+
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(9),
+            "{status:?}"
+        );
+        assert_eq!(run_row(&world).stage, Stage::Publish);
+        assert_eq!(follow_up_issues(&world).len(), 1);
+
+        let report = world.run(&world.config(""), number).await;
+
+        assert!(
+            matches!(report.outcome, Outcome::Published { .. }),
+            "{}",
+            report.text()
+        );
+        let filed = follow_up_issues(&world);
+        let titles: Vec<&str> = filed.iter().map(|issue| issue.title.as_str()).collect();
+        assert_eq!(titles, ["First", "Second"]);
+        assert_eq!(requests_to(&world, "POST", "/issues"), 2);
+        let pulls = world.fake.pull_requests(SCRATCH);
+        for issue in &filed {
+            assert!(pulls[0].body.contains(&format!("- #{}\n", issue.number)));
+        }
+    });
 }
 
 /// The candidate on the run row of `world`.
@@ -11778,6 +11972,9 @@ fn past_each_backoff<'a>(
         if waits > pulls.len() {
             pulls.push(requests_to(world, "POST", "/pulls"));
             world.timer.advance(Duration::from_secs(301));
+            // GitHub's clock moves with the host's, so that a token of the
+            // App made after the backoff is no token from the future.
+            world.sync_clocks();
         }
         lines
             .iter()
@@ -12742,14 +12939,34 @@ fn the_installation_token_reaches_the_push_through_the_credential_helper_alone()
 /// SEC-13, 19.4: an issue whose title holds the value, one whose outcome
 /// does, and a result whose evidence does (11.6), each stop their run at
 /// the write of the pull request, which
-/// `fake-github` does not receive. The candidate holds no hit and was pushed
+/// `fake-github` does not receive; a result whose follow-up holds it in its
+/// title or its body stops the run at the write of the follow-ups, before
+/// the pull request (6.5). The candidate holds no hit and was pushed
 /// before it. The report names the place and holds the value nowhere, and a
 /// run that the hit stopped starts no stage when `sf run` is run again.
 fn a_value_in_the_title_or_the_outcome_stops_the_write_of_the_pull_request() {
     let in_outcome = BODY.replace("It works.", &format!("It works with {TOKEN}."));
     let mut in_evidence = implemented("success", &[]);
     in_evidence["criteria"][0]["evidence"] = json!(format!("tests::it, run with {TOKEN}"));
+    let follow_up_title = format!("Leak {TOKEN}");
+    let in_follow_up_title = implemented_with_follow_ups(&["Fine", &follow_up_title]);
+    let mut in_follow_up_body = implemented_with_follow_ups(&["Fine"]);
+    in_follow_up_body["follow_ups"][0]["body"] = json!(format!("Run with {TOKEN}."));
     for (tag, title, body, implemented, place) in [
+        (
+            "hit-fut",
+            "Do the thing".to_owned(),
+            BODY.to_owned(),
+            in_follow_up_title,
+            "the title of follow-up issue 1",
+        ),
+        (
+            "hit-fub",
+            "Do the thing".to_owned(),
+            BODY.to_owned(),
+            in_follow_up_body,
+            "the body of follow-up issue 0",
+        ),
         (
             "hit-ttl",
             format!("Do the thing {TOKEN}"),
@@ -12792,6 +13009,10 @@ fn a_value_in_the_title_or_the_outcome_stops_the_write_of_the_pull_request() {
             assert_eq!(places, &[place], "{tag}");
             assert_eq!(world.fake.pull_requests(SCRATCH), [], "{tag}");
             assert_eq!(requests_to(&world, "POST", "/pulls"), 0, "{tag}");
+            // WI-5: every follow-up is searched before the first is filed,
+            // so the one before the value is filed as no issue either.
+            assert!(follow_up_issues(&world).is_empty(), "{tag}");
+            assert_eq!(requests_to(&world, "POST", "/issues"), 0, "{tag}");
             let row = run_row(&world);
             assert_eq!(row.stage, Stage::Publish, "{tag}");
             assert_eq!(row.hit.as_deref(), Some(place), "{tag}");
@@ -13511,6 +13732,18 @@ const TESTS: &[(&str, fn())] = &[
     (
         "killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request",
         killed_after_each_write_of_publish_the_next_run_leaves_one_pull_request,
+    ),
+    (
+        "the_follow_ups_of_a_result_are_filed_in_triage_and_named_by_the_pull_request",
+        the_follow_ups_of_a_result_are_filed_in_triage_and_named_by_the_pull_request,
+    ),
+    (
+        "a_result_without_follow_ups_files_none",
+        a_result_without_follow_ups_files_none,
+    ),
+    (
+        "killed_after_the_create_of_a_follow_up_the_next_run_files_it_once",
+        killed_after_the_create_of_a_follow_up_the_next_run_files_it_once,
     ),
     (
         "satisfied_checks_make_the_pull_request_ready_for_review",

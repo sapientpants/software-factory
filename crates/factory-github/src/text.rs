@@ -41,6 +41,16 @@ pub enum Surface {
     PullRequestBody,
     /// The output of a factory check run, its title and its summary (5.5).
     CheckRun(FactoryCheck),
+    /// The title of the follow-up issue `index` of the run (6.5).
+    FollowUpTitle {
+        /// The index of its marker (8.5).
+        index: usize,
+    },
+    /// The body of the follow-up issue `index` of the run (6.5).
+    FollowUpBody {
+        /// The index of its marker (8.5).
+        index: usize,
+    },
 }
 
 impl fmt::Display for Surface {
@@ -54,6 +64,12 @@ impl fmt::Display for Surface {
             Self::PullRequestBody => formatter.write_str("the body of the pull request"),
             Self::CheckRun(check) => {
                 write!(formatter, "the output of the check run `{}`", check.name())
+            }
+            Self::FollowUpTitle { index } => {
+                write!(formatter, "the title of follow-up issue {index}")
+            }
+            Self::FollowUpBody { index } => {
+                write!(formatter, "the body of follow-up issue {index}")
             }
         }
     }

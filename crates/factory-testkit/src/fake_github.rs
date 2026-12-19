@@ -30,9 +30,10 @@
 //! | `GET /repos/{o}/{r}/git/blobs/{sha}` | | the blob in base64, with a line break after every 60 characters, as in P-47; `404 Not Found` for any other SHA, which was not observed. A blob has the SHA that Git gives its bytes ([`blob_sha`]), so that a file that two commits hold alike has one blob, which the workflow audit compares with those that the operator acknowledged (VAL-6a); the trees and the commits have SHAs of the fake's own |
 //! | `POST /repos/{o}/{r}/git/refs` | an installation token that holds `contents: write`, as for each write below | `201` with the ref; a `422` with the message that P-1 saw for each fault: `Object does not exist` before anything else, `Reference already exists`, and `Reference update failed` for a tree or a blob and for a name that collides with another branch's. Under a rule of type `creation`, or `required_status_checks` without `do_not_enforce_on_create`, `422 Reference update failed` whether the ref exists or not, as in P-45. A token without the permission gets `403 Resource not accessible by integration`, and a request without a credential `401 Requires authentication` (P-1) |
 //! | `PATCH /repos/{o}/{r}/git/refs/heads/{branch}` | | the ref at `sha`, with `force`; a rule of type `update`, or of type `non_fast_forward` for a forced update, refuses it with a `422` that names the rule, as in P-45. Without `force` an update to another commit is refused, since the fake keeps no history to tell a fast-forward by, which was not observed |
+//! | `POST /repos/{o}/{r}/issues` | `issues: write` | `201` with the issue, opened by the App's bot under the next number of the repository's issues, with the `title`, the `body` and the `labels` of the request, each label added by the bot at the creation of the issue, so that its `labeled` event has the time of the creation, and created where the repository lacks it, as the add of a label does in P-25; `422` for a request without a `title`, as GitHub documents it. None of it was observed (6.5) |
 //! | `PATCH /repos/{o}/{r}/issues/{n}` | `issues: write` | `200` with the issue; a `state` of `closed` closes it as the App's bot with the `state_reason` that the request names, as GitHub documents it, which was not observed; `404 Not Found` for an issue that is not there |
 //! | `DELETE /repos/{o}/{r}/git/refs/heads/{branch}` | `contents: write` | `204`, and the branch is gone; `422 Reference does not exist` for a branch that is not there, as GitHub documents it, which was not observed |
-//! | `GET /repos/{o}/{r}/issues` | | the issues in the `state` that `state` names, `open` where it names none, that carry every label that `labels` names and whose `updated_at` is at or after `since`, where it names one, the newest first, by `updated_at` where `sort` is `updated` and by creation otherwise, in pages, each with its `number`, `state`, `title`, `labels`, `created_at` and `updated_at`, as GitHub documents it, which was not observed (GH-18, GH-19). An issue's `updated_at` is its creation or its latest change, a comment that the App writes among them. No pull request is listed: the fake keeps them apart from the issues, and the daemon reads the run of one on every tick |
+//! | `GET /repos/{o}/{r}/issues` | | the issues in the `state` that `state` names, `open` where it names none, that carry every label that `labels` names, that the account whose login in REST `creator` names opened, where it names one, and whose `updated_at` is at or after `since`, where it names one, the newest first, by `updated_at` where `sort` is `updated` and by creation otherwise, in pages, each with its `number`, `state`, `title`, `body`, `user`, `labels`, `created_at` and `updated_at`, as GitHub documents it, which was not observed (GH-18, GH-19). An issue's `updated_at` is its creation or its latest change, a comment that the App writes among them. No pull request is listed: the fake keeps them apart from the issues, and the daemon reads the run of one on every tick |
 //! | `GET /repos/{o}/{r}/issues/{n}` | an installation token of the repository, or of another where this one is public ([`FakeGitHub::make_private`]) | the issue with its `state`, its `state_reason` (`completed` for a close that named none), its `body`, its labels and its `issue_dependencies_summary`: `blocked_by` the open blockers and `total_blocked_by` all of them, whoever may read them, and `blocking` and `total_blocking` the same of the issues that it blocks, as in P-52; `404 Not Found` for an issue of a private repository that the token does not hold, as in P-52, and for one that is not there |
 //! | `GET /repos/{o}/{r}/issues/{n}/labels` | | the labels that the issue carries, as GitHub documents it, which was not observed |
 //! | `POST /repos/{o}/{r}/issues/{n}/labels` | `issues: write` | adds each label that the issue lacks, as the App's bot, and creates a label that the repository lacks, as in P-25; `200` with the issue's labels |
@@ -145,6 +146,18 @@ pub struct IssueComment {
     pub body: String,
     /// Whether it was edited since it was written.
     pub edited: bool,
+}
+
+/// An issue, as a test reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredIssue {
+    pub number: u64,
+    /// Its author's login as REST gives it, where GitHub names one.
+    pub author: Option<String>,
+    pub title: String,
+    pub body: String,
+    /// The labels that it carries, in the order they were added.
+    pub labels: Vec<String>,
 }
 
 /// One request that the fake received.
@@ -695,6 +708,30 @@ impl FakeGitHub {
             .get(repository)
             .and_then(|repository| repository.issues.get(&number))
             .map(|issue| issue.labels().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Every issue of `repository` that is no pull request, by its number.
+    #[must_use]
+    pub fn issues(&self, repository: &str) -> Vec<StoredIssue> {
+        let state = lock(&self.state);
+        state
+            .repositories
+            .get(repository)
+            .map(|repository| {
+                repository
+                    .issues
+                    .iter()
+                    .filter(|(number, _)| !repository.pulls.contains_key(number))
+                    .map(|(number, issue)| StoredIssue {
+                        number: *number,
+                        author: issue.author().map(Actor::rest_login),
+                        title: issue.title().to_owned(),
+                        body: issue.body().to_owned(),
+                        labels: issue.labels().to_vec(),
+                    })
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -1418,6 +1455,13 @@ fn route(
                 Err(refused) => refused,
             }
         }
+        (&Method::POST, ["repos", owner, repo, "issues"]) => {
+            let name = format!("{owner}/{repo}");
+            match writer(state, token.as_ref(), bearer, &name, "issues") {
+                Ok(bot) => create_issue(state, &name, &bot, body),
+                Err(refused) => refused,
+            }
+        }
         (&Method::PATCH, ["repos", owner, repo, "issues", number]) => {
             let name = format!("{owner}/{repo}");
             match writer(state, token.as_ref(), bearer, &name, "issues") {
@@ -1644,6 +1688,7 @@ fn issues(repository: &Repository, query: &str) -> Value {
     };
     let state = parameter("state").unwrap_or_else(|| "open".to_owned());
     let labels = parameter("labels").unwrap_or_default();
+    let creator = parameter("creator");
     // GitHub's times have one form, so their text orders as they do.
     let since = parameter("since");
     let by_update = parameter("sort").as_deref() == Some("updated");
@@ -1667,6 +1712,13 @@ fn issues(repository: &Repository, query: &str) -> Value {
                 .as_ref()
                 .is_none_or(|since| iso(issue.updated()) >= *since)
         })
+        .filter(|(_, issue)| {
+            creator.as_ref().is_none_or(|creator| {
+                issue
+                    .author()
+                    .is_some_and(|author| author.rest_login() == *creator)
+            })
+        })
         .collect();
     if by_update {
         listed.sort_by_key(|(number, issue)| (issue.updated(), **number));
@@ -1679,6 +1731,8 @@ fn issues(repository: &Repository, query: &str) -> Value {
                 "number": number,
                 "state": if issue.is_open() { "open" } else { "closed" },
                 "title": issue.title(),
+                "body": issue.body(),
+                "user": issue.author().map(Actor::rest),
                 "labels": issue.labels().iter().map(label).collect::<Vec<_>>(),
                 "created_at": iso(issue.created()),
                 "updated_at": iso(issue.updated()),
@@ -2094,6 +2148,74 @@ fn issue_labels(state: &State, name: &str, number: &str) -> Option<Value> {
     let issue = state.repositories.get(name)?.issues.get(&number)?;
     let label = |name: &String| json!({ "name": name, "color": "ededed", "default": false, "description": null });
     Some(issue.labels().iter().map(label).collect())
+}
+
+/// `POST /repos/{o}/{r}/issues`: an issue of `bot` with the `title`, the
+/// `body` and the `labels` of the request, under the next number of the
+/// repository's issues, each label added as `bot` at its creation and
+/// created where the repository lacks it, as the add of a label does in
+/// P-25; `201` with the issue, and `422` for a request without a `title`,
+/// as GitHub documents it. None of it was observed.
+fn create_issue(
+    state: &mut State,
+    name: &str,
+    bot: &Actor,
+    body: Option<&Value>,
+) -> (StatusCode, Value) {
+    let Some(title) = body
+        .and_then(|body| body.get("title"))
+        .and_then(Value::as_str)
+        .filter(|title| !title.is_empty())
+    else {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Invalid request.\n\n\"title\" wasn't supplied.",
+        );
+    };
+    let text = body
+        .and_then(|body| body.get("body"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let labels: Vec<String> = body
+        .and_then(|body| body.get("labels"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let now = state.now;
+    state.know(bot);
+    let repository = state.repository(name);
+    let number = repository
+        .issues
+        .last_key_value()
+        .map_or(1, |(last, _)| last + 1);
+    repository
+        .issues
+        .insert(number, Issue::new(now, Some(bot.clone()), title, text));
+    for label in &labels {
+        let repository = state.repository(name);
+        if !repository.labels.contains(label) {
+            repository.labels.push(label.clone());
+        }
+        change_issue(state, name, number, Some(bot), Change::Label(label));
+    }
+    let label = |name: &String| json!({ "name": name, "color": "ededed", "default": false, "description": null });
+    let issue = &state.repository(name).issues[&number];
+    (
+        StatusCode::CREATED,
+        json!({
+            "number": number,
+            "html_url": format!("https://github.com/{name}/issues/{number}"),
+            "state": "open",
+            "title": issue.title(),
+            "body": issue.body(),
+            "user": bot.rest(),
+            "labels": issue.labels().iter().map(label).collect::<Vec<_>>(),
+            "created_at": iso(issue.created()),
+        }),
+    )
 }
 
 /// `POST /repos/{o}/{r}/issues/{n}/labels`: adds each label of `labels`

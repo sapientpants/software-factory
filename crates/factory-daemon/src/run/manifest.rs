@@ -20,16 +20,18 @@
 //! 5. The three groups of VAL-14c: the paths of the attribute rule and of
 //!    the binary rule, and the large files. Where to look first is not
 //!    written yet.
-//! 6. Nothing: follow-up issues are filed from M2.
+//! 6. The follow-up issues that the run filed, each by its number, and how
+//!    many follow-ups of the latest result the cap of a run left out (WI-5).
 //! 7. Cost, models, factory version and run id. The audit log arrives with
 //!    the daemon.
 //!
 //! The body passes through the literal-token scan as every text does on
 //! its way to GitHub (SEC-13).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use factory_core::engine::{ActivityOutcome, Sha, Stage};
+use factory_core::follow_up;
 use factory_core::implementer::CriterionResult;
 use factory_core::integrity::{
     LARGE_DIFF_BYTES, LARGE_DIFF_LINES, LARGE_FILE_BYTES, LARGE_FILE_LINES,
@@ -42,7 +44,7 @@ use factory_core::snapshot::Snapshot;
 use factory_core::status::dollars;
 use factory_github::text::Text;
 use factory_store::{ActivityRow, ActivityState, RunRow};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::publish::{FlagListing, latest};
 use super::{decode, run_id_text};
@@ -79,6 +81,8 @@ pub(super) struct Manifest {
     verify_outcome: String,
     /// The criteria of the implementer's result for the candidate (10.5).
     criteria: Vec<CriterionResult>,
+    /// The follow-up issues that the run filed (6.5).
+    follow_ups: Filed,
     /// The models of the run's sessions, each once, in the order first used.
     models: Vec<String>,
 }
@@ -152,9 +156,134 @@ fn strings(value: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The result that the host wrote of the session that the candidate was
+/// captured from, with its file: the last implementer session of the run
+/// that ended with `success`, since no session starts again before the
+/// capture has ended (7.3). `stages` is the directory `stages/` of the run.
+pub(super) fn implementer_result(
+    stages: &Path,
+    activities: &[ActivityRow],
+) -> Result<(PathBuf, Value), String> {
+    let session = activities
+        .iter()
+        .rev()
+        .find(|activity| {
+            activity.kind == Stage::Implement
+                && matches!(&activity.state, ActivityState::Ended(end)
+                    if end.outcome == ActivityOutcome::Succeeded)
+        })
+        .ok_or("the run holds no implementer session that ended with `success`")?;
+    let file = stages.join(format!("{}-implement.json", session.id.seq));
+    let text = std::fs::read_to_string(&file)
+        .map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+    let result: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+    Ok((file, result))
+}
+
+/// What the write of the follow-ups found and filed, which the host keeps
+/// in `follow-ups.json` of the run directory for item 6 of the body (6.5,
+/// 11.6): every follow-up issue of the run, and how many follow-ups of the
+/// latest result the cap of a run left out. A run that wrote none has
+/// filed none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct Filed {
+    /// Each issue, by the index of its marker.
+    pub(super) issues: Vec<FiledIssue>,
+    pub(super) left_out: usize,
+}
+
+/// A follow-up issue of the run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FiledIssue {
+    pub(super) index: usize,
+    pub(super) number: u64,
+}
+
+impl Filed {
+    /// The file in the run directory `run_dir`.
+    pub(super) fn path(run_dir: &Path) -> PathBuf {
+        run_dir.join("follow-ups.json")
+    }
+
+    /// What `follow-ups.json` of `run_dir` holds, or none where it is not
+    /// there.
+    pub(super) fn read(run_dir: &Path) -> Result<Self, String> {
+        let path = Self::path(run_dir);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
+        };
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+        let number = |value: &Value| value.as_u64().and_then(|n| usize::try_from(n).ok());
+        let issues = value["issues"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|issue| {
+                Some(FiledIssue {
+                    index: number(&issue["index"])?,
+                    number: issue["number"].as_u64()?,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| format!("{} holds an issue that is no follow-up", path.display()))?;
+        Ok(Self {
+            issues,
+            left_out: number(&value["left_out"]).unwrap_or_default(),
+        })
+    }
+
+    /// Writes it to `follow-ups.json` of `run_dir`.
+    pub(super) fn write(&self, run_dir: &Path) -> Result<(), String> {
+        let path = Self::path(run_dir);
+        let issues: Vec<Value> = self
+            .issues
+            .iter()
+            .map(|issue| json!({ "index": issue.index, "number": issue.number }))
+            .collect();
+        let value = json!({ "issues": issues, "left_out": self.left_out });
+        std::fs::write(&path, format!("{value:#}\n"))
+            .map_err(|error| format!("cannot write {}: {error}", path.display()))
+    }
+
+    /// `text` with item 6 after it: the follow-up issues, each by its
+    /// number, which GitHub links, and how many the cap left out.
+    fn listed(&self, text: Text) -> Text {
+        let mut text = text.host("\n## Follow-up issues\n\n");
+        if self.issues.is_empty() {
+            text = text.host("The run filed none.\n");
+        } else {
+            let numbers: Vec<String> = self
+                .issues
+                .iter()
+                .map(|issue| format!("- #{}\n", issue.number))
+                .collect();
+            text = text.host(format!(
+                "The run filed these, each in `state:triage` (6.5):\n\n{}",
+                numbers.concat()
+            ));
+        }
+        match self.left_out {
+            0 => text,
+            more => text.host(format!(
+                "\nThe cap of {} follow-ups of a run left out {more} more, which the journal \
+                 holds.\n",
+                follow_up::CAP
+            )),
+        }
+    }
+}
+
 /// What the run directory and the store hold of a run, which the manifest
 /// reads.
 pub(super) struct Sources<'a> {
+    /// The run directory, which holds `follow-ups.json`.
+    pub(super) run_dir: &'a Path,
     /// The directory `stages/` of the run.
     pub(super) stages: &'a Path,
     /// The candidate that the body publishes.
@@ -171,25 +300,10 @@ impl Manifest {
     pub(super) fn read(sources: &Sources<'_>) -> Result<Self, String> {
         let (integrity_seq, integrity) = latest(sources.stages, "integrity", sources.candidate)?;
         let (verify_seq, verify) = latest(sources.stages, "verify", sources.candidate)?;
-        let session = sources
-            .activities
-            .iter()
-            .rev()
-            .find(|activity| {
-                activity.kind == Stage::Implement
-                    && matches!(&activity.state, ActivityState::Ended(end)
-                        if end.outcome == ActivityOutcome::Succeeded)
-            })
-            .ok_or("the run holds no implementer session that ended with `success`")?;
-        let file = sources
-            .stages
-            .join(format!("{}-implement.json", session.id.seq));
-        let text = std::fs::read_to_string(&file)
-            .map_err(|error| format!("cannot read {}: {error}", file.display()))?;
-        let result: Value = serde_json::from_str(&text)
-            .map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+        let (file, result) = implementer_result(sources.stages, sources.activities)?;
         let criteria: Vec<CriterionResult> = serde_json::from_value(result["criteria"].clone())
             .map_err(|error| format!("{} holds no criteria: {error}", file.display()))?;
+        let follow_ups = Filed::read(sources.run_dir)?;
         let mut models = Vec::new();
         for model in sources
             .activities
@@ -212,6 +326,7 @@ impl Manifest {
             verify_seq,
             verify_outcome: verify["outcome"].as_str().unwrap_or_default().to_owned(),
             criteria,
+            follow_ups,
             models,
         })
     }
@@ -302,6 +417,9 @@ impl Manifest {
 
         // Item 5.
         text = self.files_text(text);
+
+        // Item 6.
+        text = self.follow_ups.listed(text);
 
         // Item 7.
         let models = if self.models.is_empty() {
@@ -425,7 +543,35 @@ mod tests {
     use factory_github::text::Text;
     use serde_json::json;
 
-    use super::{CRITERION_CAP, GROUP_PATHS, Group, LISTING_CAP};
+    use super::{CRITERION_CAP, Filed, FiledIssue, GROUP_PATHS, Group, LISTING_CAP};
+
+    #[test]
+    fn the_follow_ups_are_none_without_their_file_and_read_back_as_written() {
+        let dir = std::env::temp_dir().join(format!("sf-filed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(Filed::read(&dir).unwrap(), Filed::default());
+        let filed = Filed {
+            issues: vec![
+                FiledIssue {
+                    index: 0,
+                    number: 12,
+                },
+                FiledIssue {
+                    index: 1,
+                    number: 14,
+                },
+            ],
+            left_out: 2,
+        };
+        filed.write(&dir).unwrap();
+        assert_eq!(Filed::read(&dir).unwrap(), filed);
+        // A file that cannot be read is an error, and no list of none.
+        std::fs::remove_file(Filed::path(&dir)).unwrap();
+        std::fs::create_dir(Filed::path(&dir)).unwrap();
+        assert!(Filed::read(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_group_is_listed_under_its_caption_with_what_it_leaves_out() {

@@ -94,6 +94,7 @@ fn authority() -> Authority {
 fn issue(labels: &[&str], events: Vec<Event>) -> Issue {
     Issue {
         open: true,
+        created_at: None,
         title: "A title".to_owned(),
         body: "A body".to_owned(),
         last_edited_at: None,
@@ -533,4 +534,142 @@ fn the_actor_of_every_change_of_an_input_and_of_every_close_is_asked_for_once() 
         .map(|account| account.login.as_str())
         .collect();
     assert_eq!(logins, ["a", "b", "c", "d", "e"]);
+}
+
+// PLAN-6: the labels that the App applied when it created an issue that it
+// authored.
+
+/// An issue that the App filed at second 5 with `risk:low` among its labels,
+/// approved by the operator at second 20, with `events` after its creation
+/// and carrying `labels`.
+fn filed_by_app(labels: &[&str], later: Vec<Event>) -> Issue {
+    let mut issue = issue(
+        labels,
+        [
+            labeled(5, Some(&app()), "state:triage"),
+            labeled(5, Some(&app()), "factory:origin"),
+            labeled(5, Some(&app()), "risk:low"),
+        ]
+        .into_iter()
+        .chain(later)
+        .collect(),
+    );
+    issue.author = Some(app());
+    issue.created_at = Some(at(5));
+    issue
+}
+
+#[test]
+fn a_label_that_the_app_applied_at_creation_is_honoured_as_long_as_it_is_unchanged() {
+    let ready = || labeled(20, Some(&operator()), "state:ready");
+    let carrying = ["state:triage", "factory:origin", "risk:low", "state:ready"];
+    let without = ["state:triage", "factory:origin", "state:ready"];
+    // Each row: what happened to the label after the creation, the labels
+    // that the issue then carries, and the risk that SEC-1 reads.
+    let rows: [(&str, Vec<Event>, &[&str], Risk); 6] = [
+        (
+            "unchanged since creation",
+            vec![ready()],
+            &carrying,
+            Risk::Low,
+        ),
+        (
+            "removed and added again by an authorised actor",
+            vec![
+                unlabeled(10, Some(&operator()), "risk:low"),
+                labeled(11, Some(&operator()), "risk:low"),
+                ready(),
+            ],
+            &carrying,
+            Risk::Low,
+        ),
+        (
+            "removed by an authorised actor",
+            vec![unlabeled(10, Some(&operator()), "risk:low"), ready()],
+            &without,
+            Risk::Medium,
+        ),
+        (
+            "removed and added again by another account",
+            vec![
+                unlabeled(10, Some(&stranger()), "risk:low"),
+                labeled(11, Some(&stranger()), "risk:low"),
+                ready(),
+            ],
+            &carrying,
+            Risk::High,
+        ),
+        (
+            "added again by the App after another account removed it",
+            vec![
+                unlabeled(10, Some(&stranger()), "risk:low"),
+                labeled(11, Some(&app()), "risk:low"),
+                ready(),
+            ],
+            &carrying,
+            Risk::High,
+        ),
+        (
+            "not approved: `state:ready` applied by another account",
+            vec![labeled(20, Some(&stranger()), "state:ready")],
+            &carrying,
+            Risk::High,
+        ),
+    ];
+    for (row, later, labels, risk) in rows {
+        let issue = filed_by_app(labels, later);
+        assert_eq!(decided(&issue).classes.risk, risk, "{row}");
+        // The claim reads the class as the decision does.
+        assert_eq!(
+            factory_core::readiness::classes(&issue, &authority(), APP).risk,
+            risk,
+            "{row}"
+        );
+    }
+}
+
+#[test]
+fn the_exception_is_for_the_app_s_own_issue_at_its_creation_alone() {
+    let ready = labeled(20, Some(&operator()), "state:ready");
+    let labels = ["risk:low", "state:ready"];
+    // The App's label on an issue that the operator wrote.
+    let mut operators = filed_by_app(&labels, vec![ready.clone()]);
+    operators.author = Some(operator());
+    // A label that the App applied after the creation.
+    let mut later = filed_by_app(&labels, vec![ready.clone()]);
+    later.created_at = Some(at(4));
+    // Another App's issue and label.
+    let mut other = filed_by_app(&labels, vec![ready]);
+    other.author = Some(other_bot());
+    for event in &mut other.events {
+        event.actor = Some(other_bot());
+    }
+    other.events.last_mut().expect("an event").actor = Some(operator());
+    for (case, issue) in [
+        ("operator's", operators),
+        ("later", later),
+        ("other", other),
+    ] {
+        assert_eq!(decided(&issue).classes.risk, Risk::High, "{case}");
+    }
+}
+
+#[test]
+fn the_app_s_label_at_creation_never_approves() {
+    let issue = filed_by_app(
+        &["state:ready", "factory:hold"],
+        vec![
+            labeled(5, Some(&app()), "state:ready"),
+            labeled(5, Some(&app()), "factory:hold"),
+        ],
+    );
+    let inputs = decided(&issue);
+    assert_eq!(
+        inputs.ready,
+        Standing::Fails {
+            actor: Some(&app())
+        }
+    );
+    // No authorised actor applied `state:ready`, so nothing is covered.
+    assert!(matches!(inputs.hold, Standing::Fails { .. }));
 }

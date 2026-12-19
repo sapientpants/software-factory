@@ -71,6 +71,7 @@ fn authority() -> Authority {
 fn issue() -> Issue {
     Issue {
         open: true,
+        created_at: None,
         title: "A title".to_owned(),
         body: "A body".to_owned(),
         last_edited_at: None,
@@ -459,7 +460,7 @@ fn classed(labels: &[&str], events: Vec<Event>) -> factory_core::readiness::Clas
     let mut issue = issue();
     issue.labels = labels.iter().map(|label| (*label).to_owned()).collect();
     issue.events = events;
-    classes(&issue, &authority())
+    classes(&issue, &authority(), BOT)
 }
 
 #[test]

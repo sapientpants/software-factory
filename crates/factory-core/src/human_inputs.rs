@@ -11,7 +11,7 @@
 use crate::labels::{CI, HOLD, PLAN_APPROVED, READY, RESTART, SPEC_DELTA, STOP};
 use crate::readiness::{
     Account, Authority, Change, Classes, Event, Issue, RISKS, TIERS, classes_of, distinct_users,
-    kept_by,
+    honoured, kept_by,
 };
 
 /// A priority of 5.2, the highest first.
@@ -105,21 +105,22 @@ pub fn accounts(issue: &Issue) -> Vec<&Account> {
 /// a label again passes the check where the label is in force.
 #[must_use]
 pub fn human_inputs<'a>(issue: &'a Issue, authority: &Authority, app: u64) -> HumanInputs<'a> {
+    let app = Some(app);
     let reapply = class_labels()
-        .filter(|label| !issue.carries(label) && kept_by(issue, label, authority).is_some())
+        .filter(|label| !issue.carries(label) && kept_by(issue, label, authority, app).is_some())
         .collect();
     let priority = PRIORITIES
         .into_iter()
-        .filter(|(label, _)| kept_by(issue, label, authority).is_some())
+        .filter(|(label, _)| kept_by(issue, label, authority, app).is_some())
         .map(|(_, priority)| priority)
         .min();
     HumanInputs {
-        ready: start(issue, READY, authority),
-        hold: kept(issue, HOLD, authority),
-        restart: start(issue, RESTART, authority),
-        plan_approved: start(issue, PLAN_APPROVED, authority),
-        stop: stop(issue, authority),
-        classes: classes_of(issue, authority, Some(app)),
+        ready: start(issue, READY, authority, app),
+        hold: kept(issue, HOLD, authority, app),
+        restart: start(issue, RESTART, authority, app),
+        plan_approved: start(issue, PLAN_APPROVED, authority, app),
+        stop: stop(issue, authority, app),
+        classes: classes_of(issue, authority, app),
         priority,
         reapply,
     }
@@ -129,11 +130,16 @@ pub fn human_inputs<'a>(issue: &'a Issue, authority: &Authority, app: u64) -> Hu
 /// most recent `labeled` event, with no later `unlabeled` one, has an
 /// authorised actor. Its removal by anyone counts, since it can only stop
 /// work.
-fn start<'a>(issue: &'a Issue, label: &str, authority: &Authority) -> Standing<'a> {
+fn start<'a>(
+    issue: &'a Issue,
+    label: &str,
+    authority: &Authority,
+    app: Option<u64>,
+) -> Standing<'a> {
     let labeled = issue.labeled(label);
     match labeled {
         _ if !issue.carries(label) => Standing::Absent,
-        Some(event) if authority.authorises(event.actor.as_ref()) => Standing::InForce(event),
+        Some(event) if honoured(issue, event, authority, app) => Standing::InForce(event),
         _ => Standing::Fails {
             actor: labeled.and_then(|event| event.actor.as_ref()),
         },
@@ -143,8 +149,13 @@ fn start<'a>(issue: &'a Issue, label: &str, authority: &Authority) -> Standing<'
 /// A label that only an authorised actor lifts: in force by the last change
 /// of it by an authorised actor, where that added it, whatever anyone else
 /// did since.
-fn kept<'a>(issue: &'a Issue, label: &str, authority: &Authority) -> Standing<'a> {
-    match kept_by(issue, label, authority) {
+fn kept<'a>(
+    issue: &'a Issue,
+    label: &str,
+    authority: &Authority,
+    app: Option<u64>,
+) -> Standing<'a> {
+    match kept_by(issue, label, authority, app) {
         Some(event) => Standing::InForce(event),
         None if issue.carries(label) => Standing::Fails {
             actor: issue.labeled(label).and_then(|event| event.actor.as_ref()),
@@ -157,8 +168,8 @@ fn kept<'a>(issue: &'a Issue, label: &str, authority: &Authority) -> Standing<'a
 /// act of an authorised actor on it is a close of the issue. A close that
 /// names a closer, a pull request or a commit, is no such act, whoever its
 /// actor: the text that closed it need not be theirs.
-fn stop<'a>(issue: &'a Issue, authority: &Authority) -> Standing<'a> {
-    let standing = kept(issue, STOP, authority);
+fn stop<'a>(issue: &'a Issue, authority: &Authority, app: Option<u64>) -> Standing<'a> {
+    let standing = kept(issue, STOP, authority, app);
     let Standing::InForce(applied) = standing else {
         return standing;
     };

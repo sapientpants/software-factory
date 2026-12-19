@@ -576,7 +576,7 @@ async fn an_ordinary_issue_is_one_query_with_a_token_and_nothing_is_written() {
 
     let approved = approval(&read.issue, &authority, 0).unwrap();
     assert_eq!(approved.approver.login, "sapientpants");
-    let classes = classes(&read.issue, &authority);
+    let classes = classes(&read.issue, &authority, 0);
     assert_eq!((classes.tier, classes.risk), (Tier::Zero, Risk::High));
 
     let queries = world.sent("/graphql");
@@ -916,7 +916,7 @@ async fn an_answer_that_lacks_what_a_rule_asks_about_is_not_read() {
         "totalCount": 0, "nodes": [],
     });
     let whole = json!({
-        "state": "OPEN", "title": "", "body": "", "lastEditedAt": null,
+        "state": "OPEN", "createdAt": "2026-11-20T20:10:00Z", "title": "", "body": "", "lastEditedAt": null,
         "author": { "__typename": "Organization", "login": "o" },
         "labels": forward, "userContentEdits": forward,
         "timelineItems": backward, "comments": backward,
@@ -951,7 +951,8 @@ async fn an_edit_history_with_a_further_page_is_read_as_one() {
         "totalCount": 0, "nodes": [],
     });
     let read = read_of(json!({
-        "state": "OPEN", "title": "", "body": "", "lastEditedAt": null, "author": null,
+        "state": "OPEN", "createdAt": "2026-11-20T20:10:00Z", "title": "", "body": "",
+        "lastEditedAt": null, "author": null,
         "labels": forward(false), "userContentEdits": forward(true),
         "timelineItems": backward, "comments": backward,
     }))

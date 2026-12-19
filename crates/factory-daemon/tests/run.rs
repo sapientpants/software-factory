@@ -195,7 +195,9 @@ impl World {
         if host.price {
             text.push_str(PRICE);
         }
-        text.push_str(&format!("[[repository]]\nname = \"{SCRATCH}\"\n"));
+        text.push_str(&format!(
+            "[[repository]]\nname = \"{SCRATCH}\"\nreview = false\n"
+        ));
         OperatorConfig::parse(text.as_bytes()).unwrap()
     }
 

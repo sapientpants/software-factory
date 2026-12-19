@@ -88,6 +88,10 @@ pub struct EngineRun {
     pub status_comment: bool,
     pub returned_from: Option<Box<Returned>>,
     pub approval: Option<Approval>,
+    /// Whether the reviewer's result passed the gate on the head. A value of
+    /// a row that holds `false` leaves it out, as a build before it wrote it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reviewed: bool,
     pub reviews: BTreeSet<ReviewId>,
     pub edited: bool,
     pub next_seq: u64,
@@ -122,6 +126,7 @@ impl EngineRun {
             status_comment: run.status_comment,
             returned_from: run.returned_from.clone(),
             approval: run.approval.clone(),
+            reviewed: run.reviewed,
             reviews: run.reviews.clone(),
             edited: run.edited,
             next_seq: run.next_seq,
@@ -271,6 +276,7 @@ impl RunRow {
             status_comment: engine.status_comment,
             returned_from: engine.returned_from,
             approval: engine.approval,
+            reviewed: engine.reviewed,
             reviews: engine.reviews,
             edited: engine.edited,
             next_seq: engine.next_seq,

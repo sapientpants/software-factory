@@ -219,6 +219,8 @@ pub struct SessionLimits {
     pub minutes: Limit,
     /// Dollars of an `implement` session.
     pub implement_usd: PositiveAmount,
+    /// Dollars of a `review` session.
+    pub review_usd: PositiveAmount,
 }
 
 impl Default for SessionLimits {
@@ -227,6 +229,7 @@ impl Default for SessionLimits {
             turns: Limit::new(200),
             minutes: Limit::new(90),
             implement_usd: PositiveAmount(20.0),
+            review_usd: PositiveAmount(3.0),
         }
     }
 }
@@ -339,6 +342,17 @@ pub struct Repository {
     /// The required CI checks of the repository (VAL-8).
     #[serde(default)]
     pub required_checks: Vec<RequiredCheck>,
+    /// Whether the stage `review` runs on the repository's issues: `false`
+    /// turns it off for every tier, which only the operator configuration
+    /// may do for a tier above 0 (VAL-13, CFG-1).
+    #[serde(default = "runs")]
+    #[schemars(default = "runs")]
+    pub review: bool,
+}
+
+/// `[[repository]] review` where the file leaves it out: the stage runs.
+const fn runs() -> bool {
+    true
 }
 
 /// One required CI check (VAL-8).

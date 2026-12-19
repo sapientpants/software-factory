@@ -332,6 +332,9 @@ pub enum Feedback {
     Check(CheckFeedback),
     /// A review by an authorised actor requests changes (PR-1).
     Review(ReviewFeedback),
+    /// The reviewer's result failed the gate of VAL-11, as the host wrote
+    /// it ([`crate::reviewer::Gate::feedback`]).
+    Reviewer { text: String },
     /// The session ended with status `failed`, with no result, or with a
     /// result that the schema rejects (8.6).
     AgentFailure { summary: String },
@@ -374,6 +377,7 @@ impl Feedback {
             Self::Gate(gate) => gate.render(),
             Self::Check(check) => check.render(),
             Self::Review(review) => review.render(),
+            Self::Reviewer { text } => text.clone(),
             Self::AgentFailure { summary } => {
                 format!("The last session failed: {summary}.\n\n{CUT_SHORT}")
             }

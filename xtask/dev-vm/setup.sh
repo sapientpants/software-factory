@@ -87,6 +87,13 @@ cache_read = 0.20
 cache_write_5m = 5.00
 cache_write_1h = 8.00
 
+[prices."claude-sonnet-5-5"]
+input = 2.00
+output = 10.00
+cache_read = 0.10
+cache_write_5m = 2.50
+cache_write_1h = 4.00
+
 [[repository]]
 name = "sapientpants/sf-scratch"
 required_checks = [{ name = "check", app_id = 15368 }]

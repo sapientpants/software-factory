@@ -45,9 +45,16 @@ fn the_policy_parses_and_holds_what_the_pipeline_of_m1b_reads() {
     let lockfiles = &policy.paths.lockfiles;
     assert_eq!(lockfiles.len(), 1);
     assert!(lockfiles[0].as_str().starts_with('/'));
+    // The reviewer's model, another than the implementer's (10.2, D-6),
+    // and `[stages]` left out, so that `review` runs (VAL-13).
+    let review = policy.models.review.as_ref().expect("a reviewer");
+    assert_eq!(
+        (review.id.as_str(), review.effort.as_str()),
+        ("claude-sonnet-5-5", "high")
+    );
     // Nothing for a stage that does not exist yet, and no `generated`.
     assert_eq!(policy.stages, Default::default());
-    assert!(policy.models.plan.is_none() && policy.models.review.is_none());
+    assert!(policy.models.plan.is_none());
     assert!(policy.paths.generated.is_empty());
 }
 

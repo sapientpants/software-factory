@@ -140,7 +140,7 @@ async fn report(
     app: &App,
     check: FactoryCheck,
     run: &str,
-    conclusion: &str,
+    conclusion: Option<&str>,
     summary: &Text,
 ) -> Result<Reported, Error> {
     let repository = Repository::parse(SCRATCH).unwrap();
@@ -166,9 +166,15 @@ async fn a_check_is_created_on_the_head_with_the_run_id_and_updated_under_its_ke
     let (fake, app) = world();
     let summary = Text::new("Every command passed.");
 
-    let created = report(&app, FactoryCheck::Verify, "run-1", "success", &summary)
-        .await
-        .unwrap();
+    let created = report(
+        &app,
+        FactoryCheck::Verify,
+        "run-1",
+        Some("success"),
+        &summary,
+    )
+    .await
+    .unwrap();
     assert!(created.created);
     let runs = fake.check_runs(SCRATCH);
     assert_eq!(runs.len(), 1, "{runs:?}");
@@ -184,9 +190,15 @@ async fn a_check_is_created_on_the_head_with_the_run_id_and_updated_under_its_ke
     assert_eq!(run.summary.as_deref(), Some("Every command passed."));
 
     // 8.5: the run of this name, App and run id is found and updated.
-    let again = report(&app, FactoryCheck::Verify, "run-1", "failure", &summary)
-        .await
-        .unwrap();
+    let again = report(
+        &app,
+        FactoryCheck::Verify,
+        "run-1",
+        Some("failure"),
+        &summary,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         again,
         Reported {
@@ -225,16 +237,34 @@ async fn a_check_of_another_run_another_name_or_another_app_is_not_taken() {
             conclusion: Some("failure"),
         },
     );
-    let earlier = report(&app, FactoryCheck::Verify, "run-1", "success", &summary)
-        .await
-        .unwrap();
-    let integrity = report(&app, FactoryCheck::Integrity, "run-2", "success", &summary)
-        .await
-        .unwrap();
+    let earlier = report(
+        &app,
+        FactoryCheck::Verify,
+        "run-1",
+        Some("success"),
+        &summary,
+    )
+    .await
+    .unwrap();
+    let integrity = report(
+        &app,
+        FactoryCheck::Integrity,
+        "run-2",
+        Some("success"),
+        &summary,
+    )
+    .await
+    .unwrap();
 
-    let reported = report(&app, FactoryCheck::Verify, "run-2", "success", &summary)
-        .await
-        .unwrap();
+    let reported = report(
+        &app,
+        FactoryCheck::Verify,
+        "run-2",
+        Some("success"),
+        &summary,
+    )
+    .await
+    .unwrap();
 
     assert!(reported.created);
     assert!(![other_app, earlier.id, integrity.id].contains(&reported.id));
@@ -247,9 +277,15 @@ async fn the_output_passes_through_the_scan_and_the_encoder() {
     let flagged =
         Text::new("The rule `protected path`:\n\n").fenced("@octocat/x.md (x)\nsee #12", 1024);
 
-    report(&app, FactoryCheck::Integrity, "run-1", "neutral", &flagged)
-        .await
-        .unwrap();
+    report(
+        &app,
+        FactoryCheck::Integrity,
+        "run-1",
+        Some("neutral"),
+        &flagged,
+    )
+    .await
+    .unwrap();
 
     let summary = fake.check_runs(SCRATCH)[0].summary.clone().unwrap();
     assert!(
@@ -266,9 +302,15 @@ async fn the_output_passes_through_the_scan_and_the_encoder() {
         Text::new(format!("Passed {VALUE}.")),
         Text::new("The rule:").fenced(format!("a/{VALUE}"), 1024),
     ] {
-        let error = report(&app, FactoryCheck::Verify, "run-1", "success", &summary)
-            .await
-            .unwrap_err();
+        let error = report(
+            &app,
+            FactoryCheck::Verify,
+            "run-1",
+            Some("success"),
+            &summary,
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(
                 error,
@@ -414,7 +456,7 @@ async fn a_head_carries_a_check_of_a_run_by_its_name_app_and_external_id() {
         &app,
         FactoryCheck::Integrity,
         "run-1",
-        "success",
+        Some("success"),
         &Text::new("Passed"),
     )
     .await
@@ -433,4 +475,47 @@ async fn a_head_carries_a_check_of_a_run_by_its_name_app_and_external_id() {
         .await
         .unwrap()
     );
+}
+
+/// 5.5, GH-8: `factory/review` is queued with no conclusion from the push
+/// of a head, and the report of the verdict completes the same check run
+/// under its key.
+#[tokio::test]
+async fn a_check_reported_without_a_conclusion_is_queued_and_completed_by_its_next_report() {
+    let (fake, app) = world();
+    let summary = Text::new("The reviewer has not read this head yet.");
+    let queued = report(&app, FactoryCheck::Review, "run-1", None, &summary)
+        .await
+        .unwrap();
+    let runs = fake.check_runs(SCRATCH);
+    assert_eq!(runs[0].status, "queued");
+    assert_eq!(runs[0].conclusion, None);
+    let repository = Repository::parse(SCRATCH).unwrap();
+    let head = Sha(HEAD.to_owned());
+    let awaits = |run: &'static str| {
+        let (app, repository, head) = (&app, &repository, &head);
+        async move {
+            app.awaits_check_of(repository, head, FactoryCheck::Review, run)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(awaits("run-1").await);
+    assert!(!awaits("run-2").await, "a check of another run");
+    let completed = report(
+        &app,
+        FactoryCheck::Review,
+        "run-1",
+        Some("success"),
+        &summary,
+    )
+    .await
+    .unwrap();
+    assert_eq!(completed.id, queued.id);
+    assert!(!completed.created);
+    let runs = fake.check_runs(SCRATCH);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, "completed");
+    assert_eq!(runs[0].conclusion.as_deref(), Some("success"));
+    assert!(!awaits("run-1").await, "a completed check awaits nothing");
 }

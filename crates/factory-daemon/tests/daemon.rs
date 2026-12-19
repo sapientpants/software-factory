@@ -227,7 +227,7 @@ impl World {
              [sandbox]\nlevel = \"process\"\n\
              [github]\napp_id = {APP}\nprivate_key_file = {:?}\n\
              [ecosystem.rust]\ntoolchains_dir = {toolchains:?}\n{PRICE}\
-             [[repository]]\nname = \"{SCRATCH}\"\n",
+             [[repository]]\nname = \"{SCRATCH}\"\nreview = false\n",
             self.data_dir(),
             self.key,
         );

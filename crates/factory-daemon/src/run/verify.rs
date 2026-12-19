@@ -144,7 +144,13 @@ async fn prepare(
         ));
     }
     let oid = |sha: &str| Oid::parse(sha).map_err(|error| error.to_string());
-    let governing = at_commit::read(git, &host_git, &oid(&row.policy_sha.0)?).await?;
+    let governing = at_commit::read(
+        git,
+        &host_git,
+        &oid(&row.policy_sha.0)?,
+        factory_core::implementer::PROMPT_PATH,
+    )
+    .await?;
     let policy = &governing.policy;
     let ecosystem = policy.ecosystem.ecosystem();
     let given = implement::given(context, row, policy, governing.toolchain_file.as_deref())?;

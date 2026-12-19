@@ -134,6 +134,7 @@ impl Harness {
             run: RUN,
             head,
             conclusion,
+            review: true,
         })
     }
 
@@ -440,11 +441,19 @@ fn the_pipeline_runs_to_human_review_and_the_human_merges() {
     assert!(h.run().pull_request);
     assert_eq!(started(h.checks(CiConclusion::Green)), [Stage::Review]);
     let ready = h.end(ActivityOutcome::Succeeded).to_vec();
-    // 7.3: the manifest, the mark of ready, the label and the request.
-    assert_eq!(writes(&ready), [Write::UpsertPullRequest]);
+    // 5.5: the verdict completes `factory/review` first; 7.3: then the
+    // manifest, the mark of ready, the label and the request.
+    assert_eq!(
+        writes(&ready),
+        [Write::ReportCheck {
+            check: FactoryCheck::Review,
+            head: sha("c1")
+        }]
+    );
     assert_eq!(
         h.run().queued,
         [
+            Write::UpsertPullRequest,
             Write::MarkReady,
             Write::SetState(PublicState::InReview),
             Write::RequestReview
@@ -611,6 +620,27 @@ fn a_check_missing_at_the_timeout_escalates_with_no_ci_round() {
     assert_eq!(h.run().stage, Stage::Ci);
 }
 
+/// VAL-13: where `review` is skipped for the run, satisfied checks lead to
+/// `ready`, which reports no verdict.
+#[test]
+fn satisfied_checks_where_review_is_skipped_lead_to_ready() {
+    let mut h = Harness::planning(MergeStrategy::Human);
+    h.end(ActivityOutcome::Succeeded);
+    h.reach_ci("c");
+    let head = h.head();
+    let effects = h
+        .send(Event::ChecksConcluded {
+            run: RUN,
+            head,
+            conclusion: CiConclusion::Green,
+            review: false,
+        })
+        .to_vec();
+    assert!(started(&effects).is_empty(), "{effects:?}");
+    assert_eq!(h.run().stage, Stage::Ready);
+    assert_eq!(writes(&effects), [Write::UpsertPullRequest]);
+}
+
 #[test]
 fn review_rounds_are_capped_at_two() {
     let mut h = Harness::planning(MergeStrategy::Human);
@@ -621,11 +651,35 @@ fn review_rounds_are_capped_at_two() {
         let effects = h.end(ActivityOutcome::GateFailed).to_vec();
         assert_eq!(started(&effects), [Stage::Implement]);
         assert_eq!(h.run().rounds.review, round);
+        // 5.5: the verdict completes `factory/review` as a failure.
+        assert!(
+            writes(&effects).iter().any(|write| matches!(
+                write,
+                Write::ReportCheck {
+                    check: FactoryCheck::Review,
+                    ..
+                }
+            )),
+            "{effects:?}"
+        );
     }
     h.reach_ci("c");
     h.checks(CiConclusion::Green);
-    h.end(ActivityOutcome::GateFailed);
-    h.assert_escalated(EscalationCategory::Review);
+    let effects = h.end(ActivityOutcome::GateFailed).to_vec();
+    // 5.5: the head that failed the gate has its check completed, and then
+    // the run escalates.
+    assert_eq!(
+        writes(&effects),
+        [
+            Write::ReportCheck {
+                check: FactoryCheck::Review,
+                head: sha("c")
+            },
+            Write::SetState(PublicState::NeedsHuman),
+            Write::PostEscalation(EscalationCategory::Review),
+        ]
+    );
+    assert_eq!(h.run().escalation, Some(EscalationCategory::Review));
     assert_eq!(h.run().rounds.review, 2);
 }
 
@@ -811,6 +865,7 @@ fn an_escalated_run_ignores_its_pipeline_events() {
         run: RUN,
         head,
         conclusion: CiConclusion::Red,
+        review: true,
     });
     h.ignored(Event::WriteCompleted {
         effect: EffectId { run: RUN, seq: 0 },
@@ -955,6 +1010,7 @@ fn stale_and_unknown_events_are_ignored() {
         run: RUN,
         head: sha("base"),
         conclusion: CiConclusion::Red,
+        review: true,
     });
     // Events of a run that does not exist.
     let ghost = RunId(99);
@@ -975,6 +1031,7 @@ fn stale_and_unknown_events_are_ignored() {
             run: ghost,
             head: sha("c"),
             conclusion: CiConclusion::Green,
+            review: true,
         },
         Event::ReviewSubmitted {
             run: ghost,
@@ -1002,6 +1059,7 @@ fn checks_on_a_head_that_is_not_the_runs_are_ignored() {
         run: RUN,
         head: sha("c0"),
         conclusion: CiConclusion::Red,
+        review: true,
     });
 }
 

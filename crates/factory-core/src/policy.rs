@@ -210,8 +210,9 @@ pub enum SessionStage {
 
 impl SessionStage {
     /// The stages that this build runs a session of, for which the host
-    /// needs a row of the price table (BUD-3): `implement` alone through M1.
-    pub const BUILT: &[Self] = &[Self::Implement];
+    /// needs a row of the price table (BUD-3): `implement`, and `review`
+    /// where it runs for the issue (VAL-13).
+    pub const BUILT: &[Self] = &[Self::Implement, Self::Review];
 
     /// The stage's key of `[models]`.
     #[must_use]

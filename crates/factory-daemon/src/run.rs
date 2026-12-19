@@ -183,6 +183,7 @@ mod publish;
 mod ready;
 pub mod reap;
 mod review;
+mod reviewer;
 mod status;
 mod verify;
 
@@ -570,6 +571,12 @@ pub enum Halt {
     CaptureTimedOut { seconds: u64 },
     /// A capture could not run (8.6): what failed.
     CouldNotRun { error: String },
+    /// The reviewer's session gave no result that the gate reads (8.6), and
+    /// the run stops at `review` (ORCH-11): why, and the session.
+    Reviewer {
+        cause: Return,
+        session: SessionReport,
+    },
     /// The literal-token scan found the value in the candidate (SEC-13):
     /// the places, never the value. A run of the store whose row records a
     /// hit is reported so again, and starts no stage.
@@ -1014,6 +1021,11 @@ impl Report {
                     Halt::CouldNotRun { error } => {
                         value["reason"] = json!("could_not_run");
                         value["error"] = json!(error);
+                    }
+                    Halt::Reviewer { cause, session } => {
+                        value["reason"] = json!("reviewer");
+                        value["cause"] = json!(return_name(*cause));
+                        value["session"] = session_json(session);
                     }
                     Halt::Hit { places } => {
                         value["reason"] = json!("hit");
@@ -1495,6 +1507,21 @@ pub(crate) fn outcome_text(target: &str, outcome: &Outcome) -> String {
                     );
                     let _ = writeln!(text, "Remove the cause, and run `sf run` again (ORCH-11).");
                 }
+                Halt::Reviewer { cause, session } => {
+                    let _ = writeln!(
+                        text,
+                        "sf run: run {run} of {target} stops at the stage `{}`: the reviewer \
+                         gave no verdict: {} The run keeps its stage, and no counter moves \
+                         (ORCH-11).",
+                        stage.name(),
+                        return_text(*cause),
+                    );
+                    session_lines(&mut text, session);
+                    let _ = writeln!(
+                        text,
+                        "Run `sf run` again: `review` starts over on a new export (ORCH-11)."
+                    );
+                }
                 Halt::Hit { places } => {
                     let _ = writeln!(
                         text,
@@ -1737,6 +1764,7 @@ fn return_name(cause: Return) -> &'static str {
         Return::VerifyFailed => "verify_failed",
         Return::ChecksRed => "checks_red",
         Return::ChangesRequested => "changes_requested",
+        Return::ReviewFailed => "review_failed",
     }
 }
 
@@ -1759,6 +1787,9 @@ fn return_text(cause: Return) -> &'static str {
         Return::VerifyFailed => "verify failed (11.2)",
         Return::ChecksRed => "a required check is red (VAL-8)",
         Return::ChangesRequested => "a review by an authorised actor requests changes (PR-1)",
+        Return::ReviewFailed => {
+            "the reviewer's result failed the gate that the host computes from it (VAL-11)"
+        }
     }
 }
 
@@ -2569,6 +2600,7 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
                         | Stage::Verify
                         | Stage::Publish
                         | Stage::Ci
+                        | Stage::Review
                         | Stage::Ready
                         | Stage::HumanReview,
                 },
@@ -2619,6 +2651,9 @@ pub struct Made {
     /// Whether this caller's last advance was the `ci` wait that followed its
     /// own publish.
     waited: bool,
+    /// The publish and the wait whose satisfied checks led to `review`,
+    /// which the report of `ready` takes in.
+    concluded: Option<Box<Outcome>>,
 }
 
 impl Made {
@@ -2653,8 +2688,15 @@ impl Made {
                 going.since = going.since.max(pushed);
                 self.waited = true;
             }
-            Advanced::Round => {}
-            Advanced::Rests(outcome) => return Some(self.named(*outcome)),
+            Advanced::Concluded(outcome) => self.concluded = Some(outcome),
+            Advanced::Reviewed(_) | Advanced::Round => {}
+            Advanced::Rests(outcome) => {
+                let outcome = match self.concluded.take() {
+                    Some(concluded) => ci::after_review(*concluded, *outcome),
+                    None => *outcome,
+                };
+                return Some(self.named(outcome));
+            }
         }
         None
     }
@@ -3006,6 +3048,7 @@ fn engine_run(row: &RunRow, next_seq: u64) -> engine::Run {
         status_comment: row.status_comment.is_some(),
         returned_from: None,
         approval: None,
+        reviewed: row.engine.reviewed,
         reviews: row.review.into_iter().collect(),
         edited: false,
         next_seq,
@@ -3489,7 +3532,17 @@ async fn read(
         }
     };
     *limits = Some(governing.policy.limits.clone());
-    let missing = held_to_the_host(config, &governing, triple);
+    // VAL-13: whether `review` runs for this issue, whose model and price
+    // the claim then looks up (BUD-3).
+    let operator = config
+        .repositories
+        .iter()
+        .find(|entry| entry.name == repository.to_string())
+        .is_none_or(|entry| entry.review);
+    let review =
+        factory_core::reviewer::Skip::of(classes.tier, governing.policy.stages.review, operator)
+            .is_none();
+    let missing = held_to_the_host(config, &governing, triple, review);
     if !missing.is_empty() {
         return Ok(Err(Ended::Host {
             commit: head,
@@ -3533,11 +3586,13 @@ async fn read(
 
 /// Everything that the host lacks of what `governing` names: the toolchain
 /// and the check tools (WS-7, WS-7a), then the row of the price table for
-/// the model of each stage that this build runs a session of (BUD-3).
+/// the model of each stage that this build runs a session of (BUD-3). Where
+/// `review` runs for the issue (VAL-13) the policy names a model for it.
 fn held_to_the_host(
     config: &OperatorConfig,
     governing: &factory_github::commit::Governing,
     triple: Option<HostTriple>,
+    review: bool,
 ) -> Vec<String> {
     let policy = &governing.policy;
     let mut missing: Vec<String> = match (triple, &governing.toolchain_file) {
@@ -3559,6 +3614,16 @@ fn held_to_the_host(
         .collect(),
     };
     for stage in SessionStage::BUILT {
+        if *stage == SessionStage::Review && !review {
+            continue;
+        }
+        if *stage == SessionStage::Review && policy.models.review.is_none() {
+            missing.push(
+                "the policy names no model for `review`, which runs for this issue (VAL-13), \
+                 so no session of it would start (16.2, BUD-3)"
+                    .to_owned(),
+            );
+        }
         if let Some(model) = policy.models.get(*stage)
             && !config.prices.contains_key(&model.id)
         {

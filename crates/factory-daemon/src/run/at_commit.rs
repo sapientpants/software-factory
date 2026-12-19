@@ -6,7 +6,6 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use factory_core::implementer::PROMPT_PATH;
 use factory_core::instructions::{self, BuildError, Entry, InstructionSet, Tree};
 use factory_core::policy::{self, Policy};
 use factory_git::{Git, Listing, Oid, TreeEntry};
@@ -22,7 +21,8 @@ pub(crate) struct Governing {
     pub(crate) instructions: InstructionSet,
 }
 
-/// Reads what `commit` of `host_git` gives a session of `implement`.
+/// Reads what `commit` of `host_git` gives a session whose role prompt the
+/// policy keeps at `prompt_path` (10.4): `implement`'s or `review`'s.
 ///
 /// # Errors
 ///
@@ -34,6 +34,7 @@ pub(crate) async fn read(
     git: &impl Git,
     host_git: &Path,
     commit: &Oid,
+    prompt_path: &str,
 ) -> Result<Governing, String> {
     let failed =
         |error: factory_git::Error| format!("the policy commit {commit} cannot be read: {error}");
@@ -51,11 +52,11 @@ pub(crate) async fn read(
     let toolchain_file = tree
         .file(git, host_git, policy.ecosystem.ecosystem().toolchain_file())
         .await?;
-    let role_prompt = match tree.file(git, host_git, PROMPT_PATH).await? {
+    let role_prompt = match tree.file(git, host_git, prompt_path).await? {
         None => None,
         Some(bytes) => Some(
             String::from_utf8(bytes)
-                .map_err(|_| format!("`{PROMPT_PATH}` at {commit} is not valid UTF-8"))?,
+                .map_err(|_| format!("`{prompt_path}` at {commit} is not valid UTF-8"))?,
         ),
     };
     // The set is built again for each blob that it asks for and the tree

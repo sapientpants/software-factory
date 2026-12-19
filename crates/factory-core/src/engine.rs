@@ -693,6 +693,9 @@ pub enum Event {
         head: Sha,
         /// The conclusion.
         conclusion: CiConclusion,
+        /// Whether the stage `review` runs for the run (VAL-13): satisfied
+        /// checks lead to it, and where it is skipped to `ready`.
+        review: bool,
     },
     /// A review was submitted on the run's pull request (PR-1).
     ReviewSubmitted {
@@ -936,6 +939,9 @@ pub enum Return {
     /// A review by an authorised actor requests changes (PR-1). The human
     /// counter moves.
     ChangesRequested,
+    /// The reviewer's result failed the gate of VAL-11. The review counter
+    /// moves.
+    ReviewFailed,
 }
 
 impl Return {
@@ -948,6 +954,7 @@ impl Return {
             }
             Self::ChecksRed => Some(Gate::Ci),
             Self::ChangesRequested => Some(Gate::Human),
+            Self::ReviewFailed => Some(Gate::Review),
             Self::Unchanged
             | Self::AgentFailed
             | Self::Stalled
@@ -1017,6 +1024,11 @@ pub enum Stop {
     /// The review that would start a round holds a value of the
     /// literal-token scan (SEC-13, ORCH-11).
     ReviewHit,
+    /// The reviewer's session ended with no result that the gate reads: an
+    /// agent failure, a stall, a loop or a limit (8.6). The full pipeline
+    /// restarts the stage or escalates, and a restart of a stage other than
+    /// `implement` is the operator's (ORCH-11).
+    Reviewer(Return),
 }
 
 /// Why a run of [`Mode::Foreground`] is at rest, which `sf run` reports
@@ -1180,6 +1192,10 @@ pub struct Run {
     pub returned_from: Option<Box<Returned>>,
     /// The approval that counts under PR-2, on `head`.
     pub approval: Option<Approval>,
+    /// Whether the reviewer's result passed the gate on `head` (VAL-11), so
+    /// that `ready` completes the check `factory/review` that `publish` left
+    /// queued (5.5). A push ends it.
+    pub reviewed: bool,
     /// The reviews that were applied; one starts at most one round.
     pub reviews: BTreeSet<ReviewId>,
     /// Whether the title or the body changed after the pull request was
@@ -1290,8 +1306,11 @@ pub fn step(mut state: State, event: Event) -> (State, Vec<Effect>) {
         Event::ActivityAbandoned { activity } => step.activity_abandoned(activity),
         Event::Resume { observed, .. } => step.resume(observed),
         Event::ChecksConcluded {
-            head, conclusion, ..
-        } => step.checks_concluded(&head, conclusion),
+            head,
+            conclusion,
+            review,
+            ..
+        } => step.checks_concluded(&head, conclusion, review),
         Event::ReviewSubmitted {
             review,
             reviewer,
@@ -1359,6 +1378,7 @@ fn claim(
         status_comment: false,
         returned_from: None,
         approval: None,
+        reviewed: false,
         reviews: BTreeSet::new(),
         edited: false,
         next_seq: 0,
@@ -1515,6 +1535,17 @@ impl Step<'_> {
             // review request, each awaited (ORCH-7).
             Stage::Ready => {
                 self.status_update();
+                // 5.5: the verdict on the head completes the check that
+                // `publish` left queued, before the pull request is ready
+                // (VAL-14).
+                if self.run.reviewed
+                    && let Some(head) = self.run.head.clone()
+                {
+                    self.await_write(Write::ReportCheck {
+                        check: FactoryCheck::Review,
+                        head,
+                    });
+                }
                 self.await_write(Write::UpsertPullRequest);
                 self.await_write(Write::MarkReady);
                 self.await_write(Write::SetState(PublicState::InReview));
@@ -1587,8 +1618,10 @@ impl Step<'_> {
                 if let Some(candidate) = self.run.candidate.clone() {
                     self.run.pushed.insert(candidate.clone());
                     self.run.head = Some(candidate);
-                    // PR-2: a push invalidates every earlier approval.
+                    // PR-2: a push invalidates every earlier approval, and
+                    // the head has had no reviewer yet.
                     self.run.approval = None;
+                    self.run.reviewed = false;
                 }
                 self.run.pull_request = true;
                 self.enter(Stage::Ci);
@@ -1668,6 +1701,16 @@ impl Step<'_> {
             self.run.restarts = 0;
             self.run.abandoned = 0;
             self.run.rest = Some(Rest::Returned);
+            // 5.5: a verdict that failed the gate completes the check that
+            // `publish` left queued, as `failure` (GH-8).
+            if cause == Return::ReviewFailed
+                && let Some(head) = self.run.head.clone()
+            {
+                self.await_write(Write::ReportCheck {
+                    check: FactoryCheck::Review,
+                    head,
+                });
+            }
             // ORCH-10, step 2: the label where the public state changes and
             // the report in the status comment, and the stage of the failed
             // gate is left once both have their results.
@@ -1813,6 +1856,28 @@ impl Step<'_> {
             self.end_and_return(activity, cause);
             return;
         }
+        // In the foreground a verdict that passed the gate leads to `ready`,
+        // one that failed it returns the run to `implement` (8.6), and a
+        // session that gave none stops the run (ORCH-11).
+        if stage == Stage::Review && self.foreground() {
+            match &outcome {
+                ActivityOutcome::Succeeded => {
+                    self.run.reviewed = true;
+                    self.end_and_enter(Stage::Ready);
+                    return;
+                }
+                ActivityOutcome::GateFailed => {
+                    self.end_and_return(activity, Return::ReviewFailed);
+                    return;
+                }
+                outcome => {
+                    if let Some(cause) = session_return(outcome) {
+                        self.end_and_stop(Stop::Reviewer(cause), EscalationCategory::Verification);
+                        return;
+                    }
+                }
+            }
+        }
         match (stage, outcome) {
             (Stage::Plan, ActivityOutcome::Succeeded) => self.end_and_enter(Stage::Implement),
             (Stage::Implement, ActivityOutcome::Succeeded) => self.end_and_enter(Stage::Capture),
@@ -1846,9 +1911,20 @@ impl Step<'_> {
             (Stage::Verify, ActivityOutcome::GateFailed) => {
                 self.end_and_return(activity, Return::VerifyFailed);
             }
-            (Stage::Review, ActivityOutcome::Succeeded) => self.end_and_enter(Stage::Ready),
+            // 5.5: `ready` completes the check that `publish` left queued.
+            (Stage::Review, ActivityOutcome::Succeeded) => {
+                self.run.reviewed = true;
+                self.end_and_enter(Stage::Ready);
+            }
+            // 5.5: the check is completed as `failure` before the round.
             (Stage::Review, ActivityOutcome::GateFailed) => {
                 self.run.activity = None;
+                if let Some(head) = self.run.head.clone() {
+                    self.write(Write::ReportCheck {
+                        check: FactoryCheck::Review,
+                        head,
+                    });
+                }
                 self.fail_gate(Gate::Review);
             }
             (_, ActivityOutcome::NeedsHuman) if agent => {
@@ -2001,12 +2077,13 @@ impl Step<'_> {
 
     /// The conclusion of the required checks on the head (VAL-8). In
     /// [`Mode::Foreground`] it is taken while the run waits at `ci`: once the
-    /// status comment of the stage has its result, and with no rest. M1 has
-    /// no `review` stage (22), so satisfied checks lead to `ready`. A red
+    /// status comment of the stage has its result, and with no rest.
+    /// Satisfied checks lead to `review`, or to `ready` where the stage is
+    /// skipped for the run (VAL-13). A red
     /// check returns the run to `implement` (ORCH-10): the wait is no stage
     /// execution, so the return takes the next sequence number of the run,
     /// which names its feedback as an activity's would.
-    fn checks_concluded(&mut self, head: &Sha, conclusion: CiConclusion) {
+    fn checks_concluded(&mut self, head: &Sha, conclusion: CiConclusion, review: bool) {
         if !self.in_pipeline()
             || self.run.stage != Stage::Ci
             || self.run.head.as_ref() != Some(head)
@@ -2018,6 +2095,7 @@ impl Step<'_> {
                 return;
             }
             match conclusion {
+                CiConclusion::Green if review => self.enter(Stage::Review),
                 CiConclusion::Green => self.enter(Stage::Ready),
                 CiConclusion::Missing => self.stop(Stop::ChecksMissing),
                 CiConclusion::Red => {
@@ -2031,7 +2109,8 @@ impl Step<'_> {
             return;
         }
         match conclusion {
-            CiConclusion::Green => self.enter(Stage::Review),
+            CiConclusion::Green if review => self.enter(Stage::Review),
+            CiConclusion::Green => self.enter(Stage::Ready),
             CiConclusion::Red => self.fail_gate(Gate::Ci),
             // VAL-8: no CI round.
             CiConclusion::Missing => self.escalate(EscalationCategory::Infrastructure),

@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::http::Method;
-use factory_agent::driver::{AgentDriver, Capabilities, Error, SessionHandle, SessionSpec};
+use factory_agent::driver::{AgentDriver, Capabilities, Error, Role, SessionHandle, SessionSpec};
 use factory_agent::session::Token;
 use factory_core::ci::CheckState;
 use factory_core::config::{OperatorConfig, SandboxLevel};
@@ -251,6 +251,7 @@ fn policy(setup: &[&str], (verify, timeout): (&[&str], u64)) -> String {
     format!(
         "schema_version = 1\necosystem = \"rust\"\n\
          [models]\nimplement = {{ id = \"{MODEL}\", effort = \"medium\" }}\n\
+         review = {{ id = \"{MODEL}\", effort = \"high\" }}\n\
          [setup]\ncommands = [{}]\ntimeout_secs = 20\n\
          [verify]\ncommands = [{}]\ntimeout_secs = {timeout}\n\
          [instructions]\ndirectories = [\"/docs/**\"]\n\
@@ -298,6 +299,11 @@ struct World {
     budget: Budget,
     /// The time between two ticks of the daemon ([`World::with_interval`]).
     interval: Duration,
+    /// Whether the stage `review` runs for the repository: the value of its
+    /// entry's `review` (VAL-13, [`World::reviewing`]). Off, the run goes
+    /// from satisfied checks to `ready`, as it did before the stage was
+    /// built.
+    review: bool,
 }
 
 impl Drop for World {
@@ -359,6 +365,7 @@ impl World {
             panics_on: None,
             budget: Budget::DEFAULT,
             interval: Duration::from_millis(10),
+            review: false,
         }
     }
 
@@ -372,6 +379,12 @@ impl World {
     /// test knows that no tick comes until it asks for one.
     fn with_interval(mut self, interval: Duration) -> Self {
         self.interval = interval;
+        self
+    }
+
+    /// The world whose repository runs the stage `review` (VAL-13).
+    fn reviewing(mut self) -> Self {
+        self.review = true;
         self
     }
 
@@ -552,9 +565,10 @@ exec '{}' \"$@\"
              [sandbox]\nlevel = \"process\"\n\
              [github]\napp_id = {APP}\nprivate_key_file = {:?}\n\
              [ecosystem.rust]\ntoolchains_dir = {toolchains:?}\n\
-             {PRICE}[[repository]]\nname = \"{SCRATCH}\"\n{}{extra}",
+             {PRICE}[[repository]]\nname = \"{SCRATCH}\"\nreview = {}\n{}{extra}",
             self.data_dir(),
             self.key,
+            self.review,
             if extra.contains("required_checks") {
                 ""
             } else {
@@ -602,6 +616,13 @@ exec '{}' \"$@\"
     fn script(&self, lines: &[String]) {
         std::fs::create_dir_all(self.fake_dir()).unwrap();
         std::fs::write(self.fake_dir().join("script"), lines.join("\n")).unwrap();
+    }
+
+    /// Writes the script of the next reviewer's session, which the fake
+    /// agent runs for a session of that role ([`FakeAgent::start_with`]).
+    fn review_script(&self, lines: &[String]) {
+        std::fs::create_dir_all(self.fake_dir()).unwrap();
+        std::fs::write(self.fake_dir().join(REVIEW_SCRIPT), lines.join("\n")).unwrap();
     }
 
     fn run_dir(&self) -> RunDir {
@@ -988,6 +1009,9 @@ fn nowhere(name: String) -> BoxFuture<'static, std::io::Result<tokio::net::TcpSt
     })
 }
 
+/// The file name of the reviewer's script, beside the implementer's.
+const REVIEW_SCRIPT: &str = "review-script";
+
 /// The fake agent, run as this binary with [`ROLE`] set.
 struct FakeAgent {
     program: PathBuf,
@@ -1018,7 +1042,14 @@ impl FakeAgent {
         sandbox: &'a dyn SandboxInstance,
     ) -> BoxFuture<'a, Result<SessionHandle<'a>, Error>> {
         Box::pin(async move {
-            let mut exec = ExecSpec::new(&self.program, [&self.script, &pids], &spec.cwd);
+            // The reviewer's session reads a script of its own, beside the
+            // implementer's.
+            let script = if spec.role == Role::Reviewer {
+                self.script.with_file_name(REVIEW_SCRIPT)
+            } else {
+                self.script.clone()
+            };
+            let mut exec = ExecSpec::new(&self.program, [&script, &pids], &spec.cwd);
             for (key, value) in &spec.env {
                 exec = exec.with_env(key, value);
             }
@@ -1287,6 +1318,33 @@ fn implemented(status: &str, questions: &[&str]) -> Value {
         "questions": questions,
         "follow_ups": [],
         "notes": "Next: polish the thing.",
+    })
+}
+
+/// A reviewer's result (11.5) that satisfies AC-1, reads the manual AC-2
+/// as not satisfied, which fails nothing (VAL-11), and holds `findings`.
+fn review_result(findings: &[Value]) -> Value {
+    json!({
+        "verdict": "approve",
+        "criteria": [
+            {"id": "AC-1", "satisfied": true, "evidence": "tests::it", "confidence": "high"},
+            {"id": "AC-2", "satisfied": false, "evidence": "for a person", "confidence": "low"},
+        ],
+        "findings": findings,
+        "scope_creep": [],
+    })
+}
+
+/// A finding of the reviewer with `severity`, on the axis `spec`.
+fn review_finding(severity: &str) -> Value {
+    json!({
+        "axis": "spec",
+        "cites": "AC-1",
+        "severity": severity,
+        "path": "src/lib.rs",
+        "line": 1,
+        "problem": "It breaks the thing.",
+        "suggestion": "Mend the thing.",
     })
 }
 
@@ -1783,7 +1841,7 @@ fn a_driver_advances_the_runs_of_two_repositories_of_one_store() {
         );
         // Each entry has its required check (VAL-8).
         let config = world.config(&format!(
-            "{GREEN}[[repository]]\nname = \"{OTHER}\"\n{GREEN}"
+            "{GREEN}[[repository]]\nname = \"{OTHER}\"\nreview = false\n{GREEN}"
         ));
         world.script(&[echo(), turn("msg_1"), result(&implemented("success", &[]))]);
         let first = RUN;
@@ -5123,7 +5181,12 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
         );
         assert!(verify.contains(&tree), "{verify}");
         let review = summary("factory/review");
-        assert!(review.contains("is not built yet"), "{review}");
+        // VAL-13, GH-8: skipped, with the reason, where the operator turns
+        // the stage off.
+        assert!(
+            review.starts_with("The operator configuration turns the stage `review` off"),
+            "{review}"
+        );
         let text = report.text();
         assert!(
             text.contains(&format!(
@@ -6892,7 +6955,7 @@ impl Sampled {
 fn repositories(world: &World, others: &[&str], slots: &str) -> OperatorConfig {
     let others: String = others
         .iter()
-        .map(|name| format!("[[repository]]\nname = \"{name}\"\n{GREEN}"))
+        .map(|name| format!("[[repository]]\nname = \"{name}\"\nreview = false\n{GREEN}"))
         .collect();
     let mut config = world.config(&format!("{GREEN}{others}[limits.slots]\n{slots}"));
     config.sandbox.level = SandboxLevel::None;
@@ -9447,7 +9510,11 @@ fn a_repository_at_its_daily_limit_claims_again_on_the_next_utc_day() {
         };
         assert!(held_at < claimed(SECOND, other), "{lines:#?}");
         // The held issue, once and with what holds it, until the next day.
-        let passed = format!("{SCRATCH}#{later} is passed over");
+        // The jump of the clocks can land between the daemon's read of its
+        // cached token and the fake's answer, which then refuses the token
+        // as expired: a check of the stop that fails once passes the issue
+        // over for that reason (13.7), which this test does not count.
+        let passed = format!("{SCRATCH}#{later} is passed over: a daily limit");
         let passes = holding(&lines, &passed);
         assert_eq!(passes.len(), 1, "{lines:#?}");
         assert!(
@@ -10210,6 +10277,181 @@ fn the_daemon_drives_a_run_that_it_finds_holding_a_slot() {
     });
 }
 
+/// The claim of `number` by `sf run` with nothing to run a session with,
+/// which leaves the run at `implement` for the daemon to drive.
+async fn claimed_for_the_daemon(world: &World, config: &OperatorConfig, number: u64) {
+    let target = Target::parse(&format!("{SCRATCH}#{number}")).unwrap();
+    let report = run::run(
+        config,
+        &target,
+        Inputs {
+            api: world.fake.url(),
+            timer: world.timer.clone(),
+            triple: Some(HOST),
+            clock: &FixedClock,
+            ids: &mut OneId,
+            sessions: None,
+            shutdown: CancellationToken::new(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(report.outcome, Outcome::Claimed { .. }),
+        "{}",
+        report.text()
+    );
+}
+
+/// 19.4, "End to end", VAL-11, 5.5: under the daemon, a run whose checks
+/// are satisfied enters `review`, whose reviewer session runs read-only on
+/// an export without the files of AG-3a, with the diff and without
+/// `progress.md`. A verdict that passes the gate completes `factory/review`
+/// on the head as `success`, and the run goes on to `ready` and rests in
+/// `human_review`; the factory approves nothing (VAL-12).
+fn the_daemon_reviews_a_head_and_a_verdict_that_passes_leads_to_ready() {
+    within(async {
+        let world = World::new("review-pass", &[APPEND_LINE]).reviewing();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.review_script(&[
+            echo(),
+            turn("msg_r"),
+            result(&review_result(&[review_finding("major")])),
+        ]);
+        let number = world.approved();
+        let config = at_level_none(&world);
+        claimed_for_the_daemon(&world, &config, number).await;
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| rested_in(lines, SCRATCH, number))
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let store = world.store();
+        let row = store.run(RUN).unwrap().unwrap();
+        assert_eq!(row.stage, Stage::HumanReview, "{lines:#?}");
+        assert_eq!(row.rounds.review, 0);
+        let head = row.pushed_head.clone().unwrap();
+        // The reviewer's stage execution, of its own model and role.
+        let activities = store.activities(RUN).unwrap();
+        let review = activities
+            .iter()
+            .find(|activity| activity.kind == Stage::Review)
+            .unwrap_or_else(|| panic!("no review: {activities:#?}"));
+        assert_eq!(review.model.as_deref(), Some(MODEL));
+        let dirs = world.run_dir();
+        let result =
+            std::fs::read_to_string(dirs.stages().join(format!("{}-review.json", review.id.seq)))
+                .unwrap();
+        let result: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(result["candidate"], head.0);
+        assert_eq!(result["gate"]["passed"], true, "{result:#}");
+        // 10.2: the diff `base_sha..head` that the host computed.
+        let diff = std::fs::read_to_string(dirs.diff()).unwrap();
+        assert!(diff.starts_with("diff --git "), "{diff}");
+        let prompt = std::fs::read_to_string(dirs.events()).unwrap();
+        assert!(
+            prompt.contains("diff handoff/diff.patch"),
+            "the prompt has the diff"
+        );
+        // 5.5, GH-8: `factory/review` on the head the reviewer read.
+        let checks = factory_checks(&world, &head);
+        let check = checks
+            .iter()
+            .find(|check| check.name == "factory/review")
+            .unwrap();
+        assert_eq!(check.status, "completed");
+        assert_eq!(check.conclusion.as_deref(), Some("success"));
+        // VAL-12: the factory approves nothing on GitHub.
+        assert!(
+            !world
+                .fake
+                .requests()
+                .iter()
+                .any(|request| request.method == "POST" && request.path.ends_with("/reviews")),
+            "a review was written"
+        );
+    });
+}
+
+/// ORCH-12, 5.5: `sf run` goes through `review` as the daemon does, and
+/// what it reports of the run keeps the wait at `ci` that came before the
+/// review: the checks that were satisfied, and the stage it rests in.
+fn sf_run_reviews_the_head_and_reports_the_checks_of_the_wait_before() {
+    within(async {
+        let world = World::new("review-sf-run", &[APPEND_LINE]).reviewing();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.review_script(&[echo(), turn("msg_r"), result(&review_result(&[]))]);
+        let number = world.approved();
+        let config = world.config("");
+
+        let report = world.run(&config, number).await;
+
+        let json = json(&report);
+        assert_eq!(json["ok"], true, "{json:#}");
+        assert_eq!(json["outcome"], "published");
+        assert_eq!(json["stage"], "human_review");
+        assert_eq!(json["checks"]["conclusion"], "satisfied", "{json:#}");
+        let row = world.store().run(RUN).unwrap().unwrap();
+        let head = row.pushed_head.clone().unwrap();
+        let checks = factory_checks(&world, &head);
+        let check = checks
+            .iter()
+            .find(|check| check.name == "factory/review")
+            .unwrap();
+        assert_eq!(check.conclusion.as_deref(), Some("success"));
+    });
+}
+
+/// 19.4, "End to end", 8.6: under the daemon, a verdict with a blocking
+/// finding completes `factory/review` on the head as `failure`, and ends the
+/// stage as a failed gate: the run returns to `implement` with the gate
+/// feedback, and the review counter moves once (ORCH-10). The round that
+/// follows is not this build's.
+fn the_daemon_returns_a_run_whose_verdict_holds_a_blocking_finding() {
+    within(async {
+        let world = World::new("review-fail", &[APPEND_LINE]).reviewing();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.review_script(&[
+            echo(),
+            turn("msg_r"),
+            result(&review_result(&[review_finding("blocking")])),
+        ]);
+        let number = world.approved();
+        let config = at_level_none(&world);
+        claimed_for_the_daemon(&world, &config, number).await;
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                lines
+                    .iter()
+                    .any(|line| line.contains("returned to the stage `implement`"))
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let row = run_row(&world);
+        assert_eq!(row.stage, Stage::Implement, "{lines:#?}");
+        assert_eq!(row.rounds.review, 1);
+        assert_eq!(row.rounds.verify + row.rounds.ci + row.rounds.human, 0);
+        assert_eq!(row.candidate, None);
+        let head = row.pushed_head.clone().unwrap();
+        let feedback = row.feedback.clone().unwrap();
+        assert!(feedback.ends_with("-review.md"), "{feedback}");
+        let text = std::fs::read_to_string(world.run_dir().feedback().join(&feedback)).unwrap();
+        assert!(text.contains("It breaks the thing."), "{text}");
+        let checks = factory_checks(&world, &head);
+        let check = checks
+            .iter()
+            .find(|check| check.name == "factory/review")
+            .unwrap();
+        assert_eq!(check.status, "completed");
+        assert_eq!(check.conclusion.as_deref(), Some("failure"));
+        // The pull request stays a draft: `ready` was not entered.
+        let pulls = world.fake.pull_requests(SCRATCH);
+        assert!(pulls.iter().all(|pull| pull.draft), "{pulls:#?}");
+    });
+}
+
 /// 8.4, step 3: a run that the store holds at the start is compared with
 /// GitHub before anything is dispatched. Its first read fails, and the
 /// daemon says once that it waits, and claims no issue and starts no stage
@@ -10918,6 +11160,75 @@ async fn sf_run_as(
     world.for_sf_run_with(number, extra);
     std::fs::write(world.dir.join("run_id"), run.0.to_string()).unwrap();
     world.sf_run_process(failpoint).await
+}
+
+/// 8.4, GH-8: a run whose marker stands at `ready` while its head still
+/// carries `factory/review` `queued` for it is rebuilt at `ci`, and reviewed
+/// again, since the store that held the verdict is lost and `ready` would
+/// leave the check queued.
+fn a_run_at_ready_whose_review_check_is_queued_is_rebuilt_at_ci() {
+    within(async {
+        let world = World::new("rebuild-review", &[APPEND_LINE]).reviewing();
+        let number = world.approved();
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.review_script(&[echo(), turn("msg_r"), result(&review_result(&[]))]);
+        // Killed once the verdict is committed, before the writes of
+        // `ready`: the check is still `queued` on the head.
+        let status = sf_run_as(&world, number, nth_run(0), "", Some("review-ended")).await;
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(9),
+            "{status:?}"
+        );
+        // The marker as a `ready` cut off before its check write leaves it.
+        let (body, mut marker) = status_comment(&world, number);
+        marker.stage = "ready".to_owned();
+        let rest = &body[body.find("\n-->\n").unwrap() + 5..];
+        let comment = world
+            .fake
+            .comments(SCRATCH, number)
+            .into_iter()
+            .find(|comment| comment.body == body)
+            .unwrap();
+        world
+            .fake
+            .rewrite_comment(SCRATCH, comment.id, &format!("{}{rest}", marker.block()));
+        let head = marker.head_sha.clone().unwrap();
+        let check = world
+            .fake
+            .check_runs(SCRATCH)
+            .into_iter()
+            .find(|check| check.name == "factory/review")
+            .unwrap();
+        assert_eq!(check.head_sha.as_deref(), Some(head.as_str()));
+        assert_eq!(check.status, "queued");
+        for file in ["", "-wal", "-shm"] {
+            let path = world
+                .data_dir()
+                .join(format!("{}{file}", factory_store::STORE_FILE));
+            let _ = std::fs::remove_file(path);
+        }
+        let config = at_level_none(&world);
+        world.sync_clocks();
+
+        let report = factory_daemon::rebuild::rebuild(
+            &config,
+            factory_daemon::rebuild::Inputs {
+                api: world.fake.url(),
+                timer: world.timer.clone(),
+                clock: &FixedClock,
+            },
+        )
+        .await
+        .unwrap();
+
+        let rebuilt: Vec<(Stage, Stage)> = report
+            .rebuilt
+            .iter()
+            .map(|rebuilt| (rebuilt.marked, rebuilt.stage))
+            .collect();
+        assert_eq!(rebuilt, [(Stage::Ready, Stage::Ci)], "{report:?}");
+    });
 }
 
 /// The row "End to end" of 19.4, 8.4 step 4, GH-5b: a store that holds a run
@@ -13151,6 +13462,22 @@ const TESTS: &[(&str, fn())] = &[
     (
         "the_daemon_drives_a_run_that_it_finds_holding_a_slot",
         the_daemon_drives_a_run_that_it_finds_holding_a_slot,
+    ),
+    (
+        "the_daemon_reviews_a_head_and_a_verdict_that_passes_leads_to_ready",
+        the_daemon_reviews_a_head_and_a_verdict_that_passes_leads_to_ready,
+    ),
+    (
+        "the_daemon_returns_a_run_whose_verdict_holds_a_blocking_finding",
+        the_daemon_returns_a_run_whose_verdict_holds_a_blocking_finding,
+    ),
+    (
+        "a_run_at_ready_whose_review_check_is_queued_is_rebuilt_at_ci",
+        a_run_at_ready_whose_review_check_is_queued_is_rebuilt_at_ci,
+    ),
+    (
+        "sf_run_reviews_the_head_and_reports_the_checks_of_the_wait_before",
+        sf_run_reviews_the_head_and_reports_the_checks_of_the_wait_before,
     ),
     (
         "the_daemon_dispatches_nothing_until_every_run_it_found_is_compared_with_github",

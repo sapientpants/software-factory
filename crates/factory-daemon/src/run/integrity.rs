@@ -131,7 +131,13 @@ async fn check(
     let oid = |sha: &Sha| Oid::parse(&sha.0).map_err(|error| error.to_string());
     let base = oid(&row.base_sha)?;
     let commit = oid(&candidate.sha)?;
-    let governing = at_commit::read(git, &host_git, &oid(&row.policy_sha)?).await?;
+    let governing = at_commit::read(
+        git,
+        &host_git,
+        &oid(&row.policy_sha)?,
+        factory_core::implementer::PROMPT_PATH,
+    )
+    .await?;
     let issue_type = super::issue_type(&row.snapshot)?;
     let instruction_set: Vec<Vec<u8>> = governing
         .instructions

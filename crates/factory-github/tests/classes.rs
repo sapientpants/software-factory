@@ -238,7 +238,7 @@ async fn no_call_of_the_adapter_is_without_its_class() {
                     check: FactoryCheck::Verify,
                     head: &w.head,
                     external_id: "run-7",
-                    conclusion: "success",
+                    conclusion: Some("success"),
                     title: &Text::new("Passed"),
                     summary: &Text::new("All of it"),
                 },

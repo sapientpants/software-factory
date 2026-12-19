@@ -68,8 +68,8 @@ fn config(data: &Data) -> OperatorConfig {
     OperatorConfig::parse(
         format!(
             "schema_version = 1\ndata_dir = {:?}\n[sandbox]\nlevel = \"process\"\n\
-             [[repository]]\nname = \"{SCRATCH}\"\n\
-             [[repository]]\nname = \"{OTHER}\"\n\
+             [[repository]]\nname = \"{SCRATCH}\"\nreview = false\n\
+             [[repository]]\nname = \"{OTHER}\"\nreview = false\n\
              [[repository]]\nname = \"sapientpants/unread\"\n",
             data.0
         )

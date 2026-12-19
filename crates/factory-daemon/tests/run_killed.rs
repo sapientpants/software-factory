@@ -270,7 +270,7 @@ impl World {
              [sandbox]\nlevel = \"process\"\n\
              [github]\napp_id = {APP}\nprivate_key_file = {key_file:?}\n\
              [ecosystem.rust]\ntoolchains_dir = {toolchains:?}\n\
-             {PRICE}[[repository]]\nname = \"{SCRATCH}\"\n",
+             {PRICE}[[repository]]\nname = \"{SCRATCH}\"\nreview = false\n",
             dir.join("data"),
         );
         std::fs::write(dir.join("config.toml"), config).unwrap();

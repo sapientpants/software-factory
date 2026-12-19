@@ -620,6 +620,10 @@ impl Git for GitCli {
         GitCli::diff(self, host_git, from, to).await
     }
 
+    async fn patch(&self, host_git: &Path, from: &Oid, to: &Oid) -> Result<Vec<u8>, Error> {
+        GitCli::patch(self, host_git, from, to).await
+    }
+
     async fn integrity_entries(
         &self,
         host_git: &Path,

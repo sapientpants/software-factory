@@ -993,10 +993,12 @@ fn held_to_the_host(
         ));
     }
     for stage in SessionStage::BUILT {
-        checks.push(Check::outcome(
-            format!("{name}: price of {stage}"),
-            price(config, policy, *stage),
-        ));
+        let outcome = if *stage == SessionStage::Review {
+            review_price(config, name, policy)
+        } else {
+            price(config, policy, *stage)
+        };
+        checks.push(Check::outcome(format!("{name}: price of {stage}"), outcome));
     }
     checks
 }
@@ -1037,6 +1039,33 @@ fn check_tool(directories: Directories<'_>, tool: &CheckTool) -> Result<String, 
         })),
         Err(problems) => Err(missing(&problems)),
     }
+}
+
+/// [`price`] for `review`, with the claim's rule (8.2, BUD-3): where the
+/// operator turns the stage off for the repository nothing is needed, and
+/// otherwise the stage runs for some issue, so a policy that names no model
+/// for it has the claim refuse each such issue (VAL-13).
+fn review_price(config: &OperatorConfig, name: &str, policy: &Policy) -> Result<String, String> {
+    let operator = config
+        .repositories
+        .iter()
+        .find(|entry| entry.name == name)
+        .is_none_or(|entry| entry.review);
+    if !operator {
+        return Ok(
+            "the operator configuration turns `review` off for this repository (VAL-13), so \
+             no session of it starts"
+                .to_owned(),
+        );
+    }
+    if policy.models.review.is_none() {
+        return Err(
+            "the policy names no model for `review`, which runs for this repository (VAL-13), \
+             so the claim refuses each issue that it runs for (BUD-3)"
+                .to_owned(),
+        );
+    }
+    price(config, policy, SessionStage::Review)
 }
 
 fn price(config: &OperatorConfig, policy: &Policy, stage: SessionStage) -> Result<String, String> {

@@ -9510,7 +9510,11 @@ fn a_repository_at_its_daily_limit_claims_again_on_the_next_utc_day() {
         };
         assert!(held_at < claimed(SECOND, other), "{lines:#?}");
         // The held issue, once and with what holds it, until the next day.
-        let passed = format!("{SCRATCH}#{later} is passed over");
+        // The jump of the clocks can land between the daemon's read of its
+        // cached token and the fake's answer, which then refuses the token
+        // as expired: a check of the stop that fails once passes the issue
+        // over for that reason (13.7), which this test does not count.
+        let passed = format!("{SCRATCH}#{later} is passed over: a daily limit");
         let passes = holding(&lines, &passed);
         assert_eq!(passes.len(), 1, "{lines:#?}");
         assert!(

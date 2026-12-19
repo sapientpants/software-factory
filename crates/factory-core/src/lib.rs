@@ -32,3 +32,4 @@ pub mod snapshot;
 pub mod status;
 mod toml_file;
 pub mod usage;
+pub mod workflow_audit;

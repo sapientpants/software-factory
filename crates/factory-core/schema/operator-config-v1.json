@@ -142,6 +142,11 @@
       },
       "additionalProperties": false
     },
+    "BlobSha": {
+      "description": "The SHA of a Git blob, 40 lowercase hexadecimal digits",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
     "CaptureLimits": {
       "description": "`[limits.capture]`: the capture limits of 9.4, whose numbers are the\ndefaults.",
       "type": "object",
@@ -377,6 +382,14 @@
       "description": "One entry of `[[repository]]`.",
       "type": "object",
       "properties": {
+        "acknowledged_workflows": {
+          "description": "The blobs of the base-context workflows that the operator\nacknowledged, each by its SHA (VAL-6a). A workflow whose blob is not\namong them fails the workflow audit, so a changed blob pauses the\ndispatch until the operator names the new one.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/BlobSha"
+          }
+        },
         "name": {
           "description": "The repository, as `owner/repo`.",
           "type": "string"

@@ -348,11 +348,58 @@ pub struct Repository {
     #[serde(default = "runs")]
     #[schemars(default = "runs")]
     pub review: bool,
+    /// The blobs of the base-context workflows that the operator
+    /// acknowledged, each by its SHA (VAL-6a). A workflow whose blob is not
+    /// among them fails the workflow audit, so a changed blob pauses the
+    /// dispatch until the operator names the new one.
+    #[serde(default)]
+    pub acknowledged_workflows: Vec<BlobSha>,
 }
 
 /// `[[repository]] review` where the file leaves it out: the stage runs.
 const fn runs() -> bool {
     true
+}
+
+/// The SHA of a Git blob, as Git writes it: 40 lowercase hexadecimal digits
+/// (CFG-6).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct BlobSha(String);
+
+impl BlobSha {
+    /// The SHA.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for BlobSha {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let sha = String::deserialize(deserializer)?;
+        if sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            Ok(Self(sha))
+        } else {
+            Err(de::Error::invalid_value(
+                Unexpected::Str(&sha),
+                &"the SHA of a blob, 40 lowercase hexadecimal digits as Git writes it",
+            ))
+        }
+    }
+}
+
+impl JsonSchema for BlobSha {
+    fn schema_name() -> Cow<'static, str> {
+        "BlobSha".into()
+    }
+
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        schema!({
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "The SHA of a Git blob, 40 lowercase hexadecimal digits"
+        })
+    }
 }
 
 /// One required CI check (VAL-8).

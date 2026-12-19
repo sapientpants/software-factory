@@ -9364,6 +9364,223 @@ fn an_invalid_policy_at_the_head_pauses_its_repository_until_a_valid_one() {
     });
 }
 
+/// A base-context workflow (VAL-6a), which passes the audit where the
+/// operator configuration acknowledges its blob.
+const TRIAGE: &str = "on: issues\npermissions:\n  issues: write\njobs:\n  label:\n    \
+    runs-on: ubuntu-latest\n    steps:\n      - run: echo labelled\n";
+
+/// [`TRIAGE`] changed, with a blob of its own.
+const TRIAGE_CHANGED: &str = "on: issues\npermissions:\n  issues: write\njobs:\n  label:\n    \
+    runs-on: ubuntu-latest\n    steps:\n      - run: echo triaged\n";
+
+/// A workflow that runs in the context of a factory ref and declares no
+/// top-level `permissions`, which the audit finds (VAL-6a).
+const CI_OPEN: &str = "on: pull_request\njobs:\n  test:\n    runs-on: ubuntu-latest\n    \
+    steps:\n      - run: make test\n";
+
+/// [`CI_OPEN`] with top-level `permissions` that hold no write scope.
+const CI_READ: &str = "on: pull_request\npermissions:\n  contents: read\njobs:\n  test:\n    \
+    runs-on: ubuntu-latest\n    steps:\n      - run: make test\n";
+
+/// Commits `files` to the default branch of the scratch repository of
+/// `world`, as a merge of other work would: in the bare repository and in
+/// `fake-github`, whose tree of it is that of the work tree. The commit.
+fn files_head(world: &World, files: &[(&str, &[u8])]) -> String {
+    let head = advance_main(world, files);
+    let work = world.dir.join("upstream-work");
+    let paths = git(&work, &["ls-files"]);
+    let files: Vec<(&str, Vec<u8>)> = paths
+        .lines()
+        .map(|path| (path, std::fs::read(work.join(path)).unwrap()))
+        .collect();
+    let entries: Vec<(&str, Entry<'_>)> = files
+        .iter()
+        .map(|(path, bytes)| (*path, Entry::File(bytes)))
+        .collect();
+    world.fake.commit_as(SCRATCH, &head, &entries);
+    head
+}
+
+/// The configuration of the workflow audit's test: the scratch repository,
+/// whose operator acknowledges the blob of `acknowledged`, and [`SECOND`].
+fn acknowledging(world: &World, acknowledged: &str) -> OperatorConfig {
+    let blob = factory_testkit::fake_github::blob_sha(acknowledged.as_bytes());
+    let mut config = world.config(&format!(
+        "{GREEN}acknowledged_workflows = [\"{blob}\"]\n\
+         [[repository]]\nname = \"{SECOND}\"\nreview = false\n{GREEN}"
+    ));
+    config.sandbox.level = SandboxLevel::None;
+    config
+}
+
+/// VAL-6a, 16.3, 8.3, 15.1, the row "End to end" of 19.4: the default branch
+/// of the scratch repository holds a base-context workflow whose blob the
+/// operator configuration acknowledges, and an issue of it is claimed and
+/// reaches `human_review`. The head then gains a workflow that runs on
+/// `pull_request` with no top-level `permissions`: the repository pauses,
+/// the log names it, the commit, the workflow and the condition that it
+/// fails, and the issue approved since is not claimed and has nothing
+/// written to it, while an issue of [`SECOND`] is claimed and reaches
+/// `human_review`. The next head mends that workflow and changes the
+/// acknowledged one, whose new blob pauses the repository again. A daemon
+/// started with a configuration that names the new blob claims the issue
+/// that waited, which reaches `human_review`.
+fn a_workflow_with_a_finding_pauses_its_repository_until_the_audit_passes() {
+    within(async {
+        let setup = policy(&[APPEND_LINE], (VERIFY, VERIFY_TIMEOUT));
+        let world = World::new("daemon-audit", &[APPEND_LINE]).with_repository(SECOND, &setup);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let acknowledged = files_head(
+            &world,
+            &[(".github/workflows/triage.yml", TRIAGE.as_bytes())],
+        );
+        let first = world.approved();
+        let config = acknowledging(&world, TRIAGE);
+        let paused = |lines: &[String], commit: &str| {
+            lines.iter().any(|line| {
+                line.contains(&format!(
+                    "the workflow audit of {SCRATCH} at {commit} finds"
+                ))
+            })
+        };
+        // The heads, the issue that waits, the issue of the second
+        // repository, and how far the test has come.
+        let step = std::sync::Mutex::new((Vec::<String>::new(), None::<u64>, None::<u64>, 0_u8));
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                world.sync_clocks();
+                let mut step = step.lock().unwrap();
+                let claimed = format!("{SCRATCH}#{first} is claimed as run");
+                match step.3 {
+                    0 if lines.iter().any(|line| line.contains(&claimed)) => {
+                        step.0.push(files_head(
+                            &world,
+                            &[(".github/workflows/ci.yml", CI_OPEN.as_bytes())],
+                        ));
+                        step.1 = Some(world.approved_with("Waits for the audit", BODY));
+                        step.3 = 1;
+                    }
+                    1 if paused(lines, &step.0[0]) && rested_in(lines, SCRATCH, first) => {
+                        step.2 = Some(world.approved_in(SECOND, "Of another repository"));
+                        step.3 = 2;
+                    }
+                    2 if step.2.is_some_and(|other| rested_in(lines, SECOND, other)) => {
+                        step.0.push(files_head(
+                            &world,
+                            &[
+                                (".github/workflows/ci.yml", CI_READ.as_bytes()),
+                                (".github/workflows/triage.yml", TRIAGE_CHANGED.as_bytes()),
+                            ],
+                        ));
+                        step.3 = 3;
+                    }
+                    3 if paused(lines, &step.0[1]) => {
+                        let waiting = step.1.unwrap();
+                        assert!(!written_to(&world.fake, waiting), "{lines:#?}");
+                        assert_eq!(world.fake.issue_labels(SCRATCH, waiting), ["state:ready"]);
+                        assert!(world.fake.comments(SCRATCH, waiting).is_empty());
+                        assert_eq!(world.fake.branch(SCRATCH, &work_branch(waiting)), None);
+                        step.3 = 4;
+                    }
+                    _ => {}
+                }
+                step.3 == 4
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let (heads, waiting, other, _) = step.into_inner().unwrap();
+        let (waiting, other) = (waiting.unwrap(), other.unwrap());
+        // The acknowledged workflow passed at the daemon's start, and its
+        // issue was claimed.
+        assert!(!paused(&lines, &acknowledged), "{lines:#?}");
+        // Each head with a finding is logged once, with the repository, the
+        // commit, the workflow and the condition that it fails.
+        let pause = |commit: &str| {
+            let found = holding(
+                &lines,
+                &format!("the workflow audit of {SCRATCH} at {commit} finds"),
+            );
+            assert_eq!(found.len(), 1, "{lines:#?}");
+            found[0].clone()
+        };
+        let open = pause(&heads[0]);
+        assert!(
+            open.contains(
+                "finds 1 condition failed: `.github/workflows/ci.yml`: it runs in the context \
+                           of a factory ref and declares no top-level `permissions` (VAL-6a)"
+            ) && open.contains(&format!("No issue of {SCRATCH} is claimed")),
+            "{open}"
+        );
+        let changed = pause(&heads[1]);
+        assert!(
+            changed.contains(
+                "finds 1 condition failed: `.github/workflows/triage.yml`: it is a base-context \
+                 workflow, and the operator configuration does not acknowledge its blob (VAL-6a)"
+            ),
+            "{changed}"
+        );
+        // The other repository was dispatched while the scratch repository
+        // was paused.
+        let first_paused = position(
+            &lines,
+            &format!("the workflow audit of {SCRATCH} at {}", heads[0]),
+        );
+        assert!(
+            first_paused < position(&lines, &format!("{SECOND}#{other} is claimed as run ")),
+            "{lines:#?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains(&format!("{SCRATCH}#{waiting} is claimed"))),
+            "{lines:#?}"
+        );
+
+        // A daemon whose configuration names the changed blob: the audit
+        // passes at its start, and the issue that waited is claimed.
+        let config = acknowledging(&world, TRIAGE_CHANGED);
+        let (ended, lines) = world
+            .daemon_with(
+                &config,
+                (world.timer.clone(), &FixedClock, RunId(RUN.0 + 10)),
+                |lines| {
+                    world.sync_clocks();
+                    rested_in(lines, SCRATCH, waiting)
+                },
+            )
+            .await;
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("the workflow audit of")),
+            "{lines:#?}"
+        );
+        // Each run of the scratch repository rests in `human_review`, the
+        // one that waited under the policy of the head that the second
+        // daemon audited.
+        let scratch = world.fake.repository_id(SCRATCH);
+        let mut runs: Vec<(u64, Stage, String)> = world
+            .store()
+            .active_runs()
+            .unwrap()
+            .iter()
+            .filter(|row| row.issue.repo.0 == scratch)
+            .map(|row| (row.issue.number, row.stage, row.policy_sha.0.clone()))
+            .collect();
+        runs.sort_unstable();
+        assert_eq!(
+            runs,
+            [
+                (first, Stage::HumanReview, acknowledged),
+                (waiting, Stage::HumanReview, heads[1].clone()),
+            ]
+        );
+    });
+}
+
 /// Moves the world's timer, and the clock of `fake-github` with it, to a
 /// minute into the next UTC day (BUD-2).
 fn into_the_next_utc_day(world: &World) {
@@ -13446,6 +13663,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "an_invalid_policy_at_the_head_pauses_its_repository_until_a_valid_one",
         an_invalid_policy_at_the_head_pauses_its_repository_until_a_valid_one,
+    ),
+    (
+        "a_workflow_with_a_finding_pauses_its_repository_until_the_audit_passes",
+        a_workflow_with_a_finding_pauses_its_repository_until_the_audit_passes,
     ),
     (
         "a_run_that_returns_holds_its_slot_and_no_other_issue_is_claimed",

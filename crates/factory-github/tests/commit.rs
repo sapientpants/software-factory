@@ -526,3 +526,157 @@ async fn a_truncated_base_tree_is_no_tree_that_is_read() {
         .unwrap_err();
     assert!(matches!(error, Error::Invalid(_)), "{error:?}");
 }
+
+/// A workflow of the tests of `App::workflows_at`, which reads its bytes alone.
+const WORKFLOW: &[u8] = b"on: pull_request\npermissions: {}\njobs: {}\n";
+
+/// VAL-6a, INV-10: the workflows at a commit are the files of
+/// `.github/workflows` that GitHub takes for one, each with its mode, the
+/// SHA of its blob, which is the one that Git gives its bytes, and its
+/// bytes, read from that commit and never from a later one. A symbolic link
+/// among them is not followed, and what is not a workflow is not read.
+#[tokio::test]
+async fn the_workflows_at_a_commit_are_its_files_of_the_workflow_directory() {
+    let (fake, app) = world();
+    let other = b"on: issues\n";
+    let first = fake.commit(
+        SCRATCH,
+        &[
+            (".github/workflows/ci.yml", Entry::File(WORKFLOW)),
+            (".github/workflows/triage.yaml", Entry::Executable(other)),
+            (".github/workflows/linked.yml", Entry::Link("ci.yml")),
+            (".github/workflows/README.md", Entry::File(b"# Workflows\n")),
+            (".github/workflows/nested/deep.yml", Entry::File(WORKFLOW)),
+            (".github/dependabot.yml", Entry::File(WORKFLOW)),
+            ("ci.yml", Entry::File(WORKFLOW)),
+        ],
+    );
+    fake.commit(
+        SCRATCH,
+        &[(".github/workflows/ci.yml", Entry::File(b"on: push\n"))],
+    );
+    let files = app
+        .workflows_at(&scratch(), &Sha(first.clone()))
+        .await
+        .unwrap();
+    let found: Vec<(&str, &str, &str, &[u8])> = files
+        .iter()
+        .map(|file| {
+            (
+                file.path.as_str(),
+                file.mode.as_str(),
+                file.blob.as_str(),
+                file.content.as_slice(),
+            )
+        })
+        .collect();
+    let ci = factory_testkit::fake_github::blob_sha(WORKFLOW);
+    let link = factory_testkit::fake_github::blob_sha(b"ci.yml");
+    let triage = factory_testkit::fake_github::blob_sha(other);
+    assert_eq!(
+        found,
+        [
+            (".github/workflows/ci.yml", "100644", ci.as_str(), WORKFLOW),
+            (
+                ".github/workflows/linked.yml",
+                "120000",
+                link.as_str(),
+                &[][..]
+            ),
+            (
+                ".github/workflows/triage.yaml",
+                "100755",
+                triage.as_str(),
+                &other[..]
+            ),
+        ]
+    );
+    // Git's own SHA of the blob, as `git hash-object` gives it.
+    assert_eq!(
+        factory_testkit::fake_github::blob_sha(b"hello\n"),
+        "ce013625030ba8dba906f756967f9e9ca394464a"
+    );
+    // The link is not read, and nor is what is no workflow.
+    let blobs: Vec<String> = reads(&fake)
+        .into_iter()
+        .filter(|path| path.contains("/git/blobs/"))
+        .collect();
+    assert_eq!(
+        blobs,
+        [
+            format!("/repos/{SCRATCH}/git/blobs/{ci}"),
+            format!("/repos/{SCRATCH}/git/blobs/{triage}"),
+        ]
+    );
+    assert_eq!(
+        reads(&fake)
+            .iter()
+            .find(|path| path.contains("/git/trees/")),
+        Some(&format!("/repos/{SCRATCH}/git/trees/{first}"))
+    );
+}
+
+/// VAL-6a: a commit without the workflow directory holds no workflow, and
+/// a directory that is a symbolic link, at either of its names, is one file
+/// of the mode of a link, which the audit fails closed.
+#[tokio::test]
+async fn a_commit_without_the_directory_holds_none_and_a_link_to_it_is_one() {
+    let (fake, app) = world();
+    for (files, expected) in [
+        (vec![("AGENTS.md", Entry::File(AGENTS))], vec![]),
+        (
+            vec![(".github/dependabot.yml", Entry::File(WORKFLOW))],
+            vec![],
+        ),
+        (vec![(".github", Entry::File(WORKFLOW))], vec![]),
+        (vec![(".github/workflows", Entry::File(WORKFLOW))], vec![]),
+        (vec![(".github/workflows", Entry::Submodule)], vec![]),
+        (
+            vec![(".github/workflows", Entry::Link("../ci"))],
+            vec![(".github/workflows", "120000")],
+        ),
+        (
+            vec![(".github", Entry::Link("ci"))],
+            vec![(".github", "120000")],
+        ),
+    ] {
+        let commit = fake.commit(SCRATCH, &files);
+        let found = app.workflows_at(&scratch(), &Sha(commit)).await.unwrap();
+        let found: Vec<(&str, &str)> = found
+            .iter()
+            .map(|file| (file.path.as_str(), file.mode.as_str()))
+            .collect();
+        assert_eq!(found, expected, "{files:?}");
+    }
+}
+
+/// A tree that GitHub truncated is no list of workflows: a workflow in it
+/// cannot be told missing.
+#[tokio::test]
+async fn a_truncated_workflow_directory_is_not_read() {
+    let github = json!({ "path": ".github", "mode": "040000", "type": "tree", "sha": "g" });
+    let workflows = json!({ "path": "workflows", "mode": "040000", "type": "tree", "sha": "w" });
+    let (_server, app) = mocked(&[
+        (
+            "/repos/sapientpants/sf-scratch/git/trees/c",
+            json!({ "tree": [github], "truncated": false }),
+        ),
+        (
+            "/repos/sapientpants/sf-scratch/git/trees/g",
+            json!({ "tree": [workflows], "truncated": false }),
+        ),
+        (
+            "/repos/sapientpants/sf-scratch/git/trees/w",
+            json!({ "tree": [], "truncated": true }),
+        ),
+    ])
+    .await;
+    let error = app
+        .workflows_at(&scratch(), &Sha("c".to_owned()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Invalid(text) if text.contains("truncated")),
+        "{error:?}"
+    );
+}

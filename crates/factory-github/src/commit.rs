@@ -15,6 +15,11 @@
 //! blob of mode `100644` or `100755`. A symbolic link is not followed, and an
 //! entry of any other kind is no file that the host reads.
 //!
+//! The workflow audit reads the files of `.github/workflows` at the commit
+//! with the same two calls (VAL-6a): the tree of the commit, of `.github`
+//! and of `.github/workflows`, and the blob of each file there that GitHub
+//! takes for a workflow.
+//!
 //! The claim also reads the `id` of the repository from `GET /repos/{o}/{r}`,
 //! and the whole base tree in one `GET /repos/{o}/{r}/git/trees/{sha}` with
 //! `recursive`, for the refusal of WS-13. GitHub documents that parameter,
@@ -29,6 +34,7 @@ use factory_core::ecosystem::ToolchainFileError;
 use factory_core::engine::{RepoId, Sha};
 use factory_core::instructions::{self, AgentsMdError, BuildError};
 use factory_core::policy::{self, Policy, PolicyError};
+use factory_core::workflow_audit::{WorkflowFile, is_workflow_path};
 use serde::Deserialize;
 
 use crate::app::{App, Repository};
@@ -137,6 +143,11 @@ impl TreeEntry {
 
     fn is_tree(&self) -> bool {
         self.kind == "tree"
+    }
+
+    /// Whether the entry is a symbolic link.
+    fn is_link(&self) -> bool {
+        self.kind == "blob" && self.mode == "120000"
     }
 }
 
@@ -332,6 +343,67 @@ impl App {
             commit: commit.clone(),
             read,
         })
+    }
+
+    /// The workflows at `commit` of `repository`, which the workflow audit
+    /// reads (VAL-6a, INV-10): each entry of `.github/workflows` whose path
+    /// GitHub takes for a workflow, a regular file with its bytes and a
+    /// symbolic link with none, since a link is not followed. A directory
+    /// that is a link, at `.github` or at `.github/workflows`, is one entry of
+    /// its own, of the mode of a link, which the audit fails closed. A
+    /// commit without the directory holds no workflow.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::token`], and [`Error::Invalid`] for a tree that GitHub
+    /// truncated or a blob that is not read.
+    pub async fn workflows_at(
+        &self,
+        repository: &Repository,
+        commit: &Sha,
+    ) -> Result<Vec<WorkflowFile>, Error> {
+        let mut entries = self.tree(repository, &commit.0).await?;
+        let mut walked = String::new();
+        for name in [".github", "workflows"] {
+            let Some(entry) = entries.into_iter().find(|entry| entry.path == name) else {
+                return Ok(Vec::new());
+            };
+            if !walked.is_empty() {
+                walked.push('/');
+            }
+            walked.push_str(name);
+            if entry.is_link() {
+                return Ok(vec![WorkflowFile {
+                    path: walked,
+                    mode: entry.mode,
+                    blob: entry.sha,
+                    content: Vec::new(),
+                }]);
+            }
+            if !entry.is_tree() {
+                return Ok(Vec::new());
+            }
+            entries = self.tree(repository, &entry.sha).await?;
+        }
+        let mut files = Vec::new();
+        for entry in entries {
+            let path = format!("{walked}/{}", entry.path);
+            if !is_workflow_path(&path) || !(entry.is_file() || entry.is_link()) {
+                continue;
+            }
+            let content = if entry.is_file() {
+                self.blob(repository, &entry.sha).await?
+            } else {
+                Vec::new()
+            };
+            files.push(WorkflowFile {
+                path,
+                mode: entry.mode,
+                blob: entry.sha,
+                content,
+            });
+        }
+        Ok(files)
     }
 
     /// Whether the instruction set can start from the `AGENTS.md` among the

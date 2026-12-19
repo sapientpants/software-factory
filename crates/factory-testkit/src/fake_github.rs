@@ -27,7 +27,7 @@
 //! | `GET /repos/{o}/{r}/git/matching-refs/heads/{prefix}` | | every branch whose name starts with the prefix, each as the ref of the call above, in the order of the names, in pages, as P-1 saw GitHub list a branch of the prefix |
 //! | `GET /repos/{o}/{r}/compare/{base}...{head}` | | the comparison with its `status`: `identical` for one commit, `ahead` where the default branch was at `base` before it was at `head`, and `behind` the other way, since the fake's commits hold no parents and each was the head of the default branch once; never `diverged`; `404 Not Found` where either was never that head. GitHub documents the `status`, which was not observed |
 //! | `GET /repos/{o}/{r}/git/trees/{sha}` | | the tree, or that of a commit with the commit's SHA, each entry with its `mode` and `type`, and a blob with its `size`, which the read of `AGENTS.md` takes (AG-2b), as in P-47; `404 Not Found` for any other SHA, as in P-47. With `recursive`, every entry below it too, each by its path from the tree, as GitHub documents the parameter, which was not observed |
-//! | `GET /repos/{o}/{r}/git/blobs/{sha}` | | the blob in base64, with a line break after every 60 characters, as in P-47; `404 Not Found` for any other SHA, which was not observed |
+//! | `GET /repos/{o}/{r}/git/blobs/{sha}` | | the blob in base64, with a line break after every 60 characters, as in P-47; `404 Not Found` for any other SHA, which was not observed. A blob has the SHA that Git gives its bytes ([`blob_sha`]), so that a file that two commits hold alike has one blob, which the workflow audit compares with those that the operator acknowledged (VAL-6a); the trees and the commits have SHAs of the fake's own |
 //! | `POST /repos/{o}/{r}/git/refs` | an installation token that holds `contents: write`, as for each write below | `201` with the ref; a `422` with the message that P-1 saw for each fault: `Object does not exist` before anything else, `Reference already exists`, and `Reference update failed` for a tree or a blob and for a name that collides with another branch's. Under a rule of type `creation`, or `required_status_checks` without `do_not_enforce_on_create`, `422 Reference update failed` whether the ref exists or not, as in P-45. A token without the permission gets `403 Resource not accessible by integration`, and a request without a credential `401 Requires authentication` (P-1) |
 //! | `PATCH /repos/{o}/{r}/git/refs/heads/{branch}` | | the ref at `sha`, with `force`; a rule of type `update`, or of type `non_fast_forward` for a forced update, refuses it with a `422` that names the rule, as in P-45. Without `force` an update to another commit is refused, since the fake keeps no history to tell a fast-forward by, which was not observed |
 //! | `PATCH /repos/{o}/{r}/issues/{n}` | `issues: write` | `200` with the issue; a `state` of `closed` closes it as the App's bot with the `state_reason` that the request names, as GitHub documents it, which was not observed; `404 Not Found` for an issue that is not there |
@@ -104,7 +104,7 @@ use tokio::task::JoinSet;
 use crate::app_key::MadeUpKey;
 
 pub use self::checks::{CheckRun, JobStep, StoredCheckRun};
-pub use self::git::{DEFAULT_BRANCH, Entry};
+pub use self::git::{DEFAULT_BRANCH, Entry, blob_sha};
 use self::graphql::{Failed, Item, Node, Query};
 pub use self::pulls::{LineComment, PullChange, PullRequest, PullState, Submitted};
 pub use self::repository::{Actor, Change, Closer, LabelChange};

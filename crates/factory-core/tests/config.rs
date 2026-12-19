@@ -85,6 +85,7 @@ fn the_example_of_16_4_parses_with_its_values() {
     assert_eq!(config.repositories.len(), 1);
     assert_eq!(config.repositories[0].name, "sapientpants/sf-scratch");
     assert!(config.repositories[0].required_checks.is_empty());
+    assert!(config.repositories[0].acknowledged_workflows.is_empty());
 }
 
 /// The keys that the file may not leave out, and nothing else (16.4).
@@ -147,6 +148,25 @@ fn a_table_that_leaves_out_some_keys_keeps_the_defaults_of_the_others() {
     assert_eq!(config.repositories[1].required_checks.len(), 1);
     assert_eq!(config.repositories[1].required_checks[0].name, "check");
     assert_eq!(config.repositories[1].required_checks[0].app_id, 15368);
+    assert!(config.repositories[1].acknowledged_workflows.is_empty());
+}
+
+/// VAL-6a, 16.4: the blobs of base-context workflows that the operator
+/// acknowledged, each by its SHA as Git writes it.
+#[test]
+fn a_repository_names_the_blobs_of_its_acknowledged_workflows() {
+    let blob = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+    let other = "0123456789abcdef0123456789abcdef01234567";
+    let file = format!(
+        "{MINIMAL}[[repository]]\nname = \"o/r\"\nacknowledged_workflows = [\"{blob}\", \"{other}\"]\n"
+    );
+    let config = OperatorConfig::parse(file.as_bytes()).expect("valid");
+    let acknowledged: Vec<&str> = config.repositories[0]
+        .acknowledged_workflows
+        .iter()
+        .map(|sha| sha.as_str())
+        .collect();
+    assert_eq!(acknowledged, [blob, other]);
 }
 
 #[test]
@@ -197,6 +217,7 @@ fn invalid_cases() -> Vec<(&'static str, String, &'static str, &'static str)> {
     const LIMIT: &str = "expected a whole number greater than zero";
     const POSITIVE: &str = "expected a number greater than zero";
     const PRICE: &str = "expected a number that is not negative";
+    const BLOB: &str = "expected the SHA of a blob";
     let price_row = |input: &str| {
         with(&format!(
             "[prices.m]\ninput = {input}\noutput = 1\ncache_read = 1\ncache_write_5m = 1\ncache_write_1h = 1\n"
@@ -536,6 +557,31 @@ fn invalid_cases() -> Vec<(&'static str, String, &'static str, &'static str)> {
             with("[credentials]\nmode = \"gateway\"\n"),
             "credentials.mode",
             "unknown variant `gateway`",
+        ),
+        // CFG-6: an acknowledged workflow is named by the SHA of its blob.
+        (
+            "an acknowledged blob that is short",
+            with("[[repository]]\nname = \"o/r\"\nacknowledged_workflows = [\"4b825dc\"]\n"),
+            "repository[0].acknowledged_workflows",
+            BLOB,
+        ),
+        (
+            "an acknowledged blob in capitals",
+            with(
+                "[[repository]]\nname = \"o/r\"\nacknowledged_workflows = \
+                 [\"4B825DC642CB6EB9A060E54BF8D69288FBEE4904\"]\n",
+            ),
+            "repository[0].acknowledged_workflows",
+            BLOB,
+        ),
+        (
+            "an acknowledged workflow named by its path",
+            with(
+                "[[repository]]\nname = \"o/r\"\nacknowledged_workflows = \
+                 [\".github/workflows/triage.yml\"]\n",
+            ),
+            "repository[0].acknowledged_workflows",
+            BLOB,
         ),
         (
             "extra hosts as a string",

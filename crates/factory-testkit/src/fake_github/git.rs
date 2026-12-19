@@ -100,6 +100,17 @@ impl Git {
         sha
     }
 
+    /// Stores a blob of `bytes` under the SHA that Git gives it, so that a
+    /// file that two commits hold alike has one blob, as on GitHub, where
+    /// the workflow audit compares a blob with the one that the operator
+    /// acknowledged (VAL-6a).
+    fn store_blob(&mut self, bytes: &[u8]) -> String {
+        let sha = blob_sha(bytes);
+        self.objects
+            .insert(sha.clone(), Object::Blob(bytes.to_vec()));
+        sha
+    }
+
     /// Commits a tree of `files`, each at its path with `/` between the
     /// names, to the head of the default branch, and gives the commit's SHA.
     pub(super) fn commit(&mut self, files: &[(&str, Entry<'_>)]) -> String {
@@ -150,17 +161,9 @@ impl Git {
         for (name, draft) in directory {
             let (mode, kind, sha) = match draft.entry {
                 None => ("040000", "tree", self.tree(&draft.children)),
-                Some(Entry::File(bytes)) => {
-                    ("100644", "blob", self.store(Object::Blob(bytes.to_vec())))
-                }
-                Some(Entry::Executable(bytes)) => {
-                    ("100755", "blob", self.store(Object::Blob(bytes.to_vec())))
-                }
-                Some(Entry::Link(target)) => (
-                    "120000",
-                    "blob",
-                    self.store(Object::Blob(target.as_bytes().to_vec())),
-                ),
+                Some(Entry::File(bytes)) => ("100644", "blob", self.store_blob(bytes)),
+                Some(Entry::Executable(bytes)) => ("100755", "blob", self.store_blob(bytes)),
+                Some(Entry::Link(target)) => ("120000", "blob", self.store_blob(target.as_bytes())),
                 // The commit of a submodule lies in another repository.
                 Some(Entry::Submodule) => ("160000", "commit", self.sha()),
             };
@@ -420,4 +423,19 @@ fn bare_head(bare: &Path, branch: &str) -> Option<String> {
         let (sha, name) = line.split_once(' ')?;
         (name == full).then(|| sha.to_owned())
     })
+}
+
+/// The SHA that Git gives a blob of `bytes`: SHA-1 of its header and its
+/// bytes.
+#[must_use]
+pub fn blob_sha(bytes: &[u8]) -> String {
+    let mut context = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+    context.update(format!("blob {}\0", bytes.len()).as_bytes());
+    context.update(bytes);
+    context
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }

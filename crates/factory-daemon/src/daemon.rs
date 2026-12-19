@@ -64,9 +64,12 @@
 //!   `pause` says. An invalid policy pauses the claims of that repository
 //!   alone, which the first tick that finds a valid one at the head lifts.
 //!   A claim that finds the policy at a newer head invalid pauses it too, and
-//!   its issue stays among those to claim. Where no claim in a repository
-//!   has read its policy yet, the limits of 8.3 are those of the policy at
-//!   the head as the last tick read it.
+//!   its issue stays among those to claim. The same step audits the
+//!   workflows at each head that it reads, from the daemon's start (VAL-6a):
+//!   a finding pauses the claims of that repository beside the policy's
+//!   pause, which the first head whose audit passes lifts. Where no claim
+//!   in a repository has read its policy yet, the limits of 8.3 are those
+//!   of the policy at the head as the last tick read it.
 //! - **The dispatch** (8.3, its last steps, 5.3, 7.3). After the reconcile,
 //!   once the recovery is done for every run, the daemon keeps which runs
 //!   hold a slot. A run holds one from its claim while its stage has it hold
@@ -1218,8 +1221,8 @@ impl Ticks {
             }
             return Vec::new();
         }
-        // 8.3, 16.3: the policy of each repository, read again where the
-        // head of its default branch moved.
+        // 8.3, 16.3, VAL-6a: the policy and the workflows of each
+        // repository, read again where the head of its default branch moved.
         self.heads
             .validate(dispatch.app, dispatch.config, log)
             .await;
@@ -1434,9 +1437,11 @@ impl Ticks {
             }
             // 8.3: the limit of the repository, before its issue is read.
             let name = target.repository.to_string();
-            // 16.3: kept among the issues to claim, with nothing read or
-            // written, until a valid policy stands at the head.
-            if self.heads.paused(&name).is_some() {
+            // 16.3, VAL-6a: kept among the issues to claim, with nothing read
+            // or written, until a tick has audited a head of the repository,
+            // a valid policy stands at the head and its workflow audit
+            // passes.
+            if self.heads.holds(&name) {
                 continue;
             }
             let repo = match self.repositories.get(&name) {

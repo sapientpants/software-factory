@@ -44,6 +44,7 @@ use factory_core::implementer::{
 };
 use factory_core::input::Input;
 use factory_core::issue::{self, Criterion, SectionName};
+use factory_core::reviewer::{self, Gate, ReviewerResult};
 use factory_core::usage::{SpendKind, UsageBatch};
 use factory_git::{Branch, Git as _, GitCli, Oid, Remote};
 use factory_github::app::{App, Repository};
@@ -385,6 +386,23 @@ pub(super) async fn run(
         }
         prepared = prepare(context, &row, &dirs, id) => prepared?,
     };
+    let (ran, report) = run_session(context, &mut row, &state, id, &dirs, &prepared).await?;
+    end(context, row, state, id, &dirs, ran, report).await
+}
+
+/// Runs the session of `prepared` in its sandbox instance, for an agent
+/// stage of either role, and returns what it left with its report. Where
+/// the instance fails, the activity is ended as abandoned where it was live,
+/// and the run keeps its stage (ORCH-8, ORCH-11).
+pub(super) async fn run_session(
+    context: &Context<'_>,
+    row: &mut RunRow,
+    state: &State,
+    id: ActivityId,
+    dirs: &RunDir,
+    prepared: &Prepared,
+) -> Result<(Ran, SessionReport), String> {
+    let stage = prepared.stage.name();
     let report = SessionReport {
         seq: id.seq,
         uuid: prepared.spec.session_id.to_string(),
@@ -393,8 +411,7 @@ pub(super) async fn run(
         denied: 0,
         denied_log: dirs.denied(),
     };
-    let ran = in_the_instance(context, &dirs, &row, id, &prepared).await;
-    let ran = match ran {
+    let ran = match in_the_instance(context, dirs, row, id, prepared).await {
         Ok(ran) => ran,
         Err(Failed::Live(error)) => return Err(error),
         Err(Failed::Ended(error)) => {
@@ -405,14 +422,14 @@ pub(super) async fn run(
                 .is_some();
             if !live {
                 return Err(format!(
-                    "{error}. No session started, and the run keeps the stage `implement` \
+                    "{error}. No session started, and the run keeps the stage `{stage}` \
                      (ORCH-11)"
                 ));
             }
-            abandon(context, &mut row, state, id)?;
+            abandon(context, row, state.clone(), id)?;
             return Err(format!(
                 "{error}. The activity is ended as abandoned, the run keeps the stage \
-                 `implement`, and the next `sf run` starts it over (ORCH-8)"
+                 `{stage}`, and the next `sf run` starts it over (ORCH-8)"
             ));
         }
     };
@@ -420,29 +437,37 @@ pub(super) async fn run(
         denied: ran.denied,
         ..report
     };
-    end(context, row, state, id, &dirs, ran, report).await
+    Ok((ran, report))
 }
 
-/// What the stage execution is started with.
-struct Prepared {
-    spec: SessionSpec,
-    policy: factory_sandbox::SandboxPolicy,
-    layout: Layout,
+/// What a stage execution of a session is started with: of `implement`,
+/// and of `review`, whose module makes it with what the reviewer is given
+/// (10.2).
+pub(super) struct Prepared {
+    /// The stage of the session: `implement` or `review`.
+    pub(super) stage: Stage,
+    pub(super) spec: SessionSpec,
+    pub(super) policy: factory_sandbox::SandboxPolicy,
+    pub(super) layout: Layout,
     /// The driver that a Claude session is started by, where the agent is
     /// Claude Code.
-    claude: Option<ClaudeDriver>,
+    pub(super) claude: Option<ClaudeDriver>,
     /// The Acceptance criteria section of the snapshot, which the result
-    /// is checked against (10.5).
-    acceptance: String,
-    model: String,
-    setup: Vec<String>,
-    setup_timeout: Duration,
-    setup_env: Vec<(OsString, OsString)>,
-    list: Allowlist,
-    limits: factory_agent::driver::Limits,
+    /// is checked against (10.5, 11.5).
+    pub(super) acceptance: String,
+    /// The paths of the instruction files that the session is given, which
+    /// a reviewer's finding on the axis `standards` must cite to count
+    /// (VAL-11).
+    pub(super) standards: Vec<String>,
+    pub(super) model: String,
+    pub(super) setup: Vec<String>,
+    pub(super) setup_timeout: Duration,
+    pub(super) setup_env: Vec<(OsString, OsString)>,
+    pub(super) list: Allowlist,
+    pub(super) limits: factory_agent::driver::Limits,
     /// The instruction set of the policy commit as the journal records it:
     /// each file with its path and blob, and what was left out (AG-2b).
-    instructions: Value,
+    pub(super) instructions: Value,
 }
 
 /// Everything before the instance: the run directory, the policy commit,
@@ -457,7 +482,8 @@ async fn prepare(
     let git = sessions.git;
     repositories(context, row, dirs).await?;
     let policy_sha = Oid::parse(&row.policy_sha.0).map_err(|error| error.to_string())?;
-    let governing = at_commit::read(git, &dirs.host_git(), &policy_sha).await?;
+    let governing =
+        at_commit::read(git, &dirs.host_git(), &policy_sha, implementer::PROMPT_PATH).await?;
     let Governing {
         policy,
         toolchain_file,
@@ -476,30 +502,7 @@ async fn prepare(
         "the operator configuration names no `[credentials] subscription_token_file`, so no \
          agent session starts (16.4)",
     )?;
-    // AG-5: no session starts on a version outside the tested range.
-    let (claude, cli_mounts) = match &sessions.agent {
-        Agent::Claude { tested } => {
-            let agent =
-                sandbox_exec::agent_host(context.config).map_err(|error| error.to_string())?;
-            sandbox_exec::agent_version(&agent)
-                .await
-                .map_err(|error| error.to_string())?
-                .held_to(tested)
-                .map_err(|untested| untested.to_string())?;
-            let driver = ClaudeDriver::untested(
-                agent.cli.path.clone(),
-                context.config.credentials.mode,
-                HostFiles::in_dir(Path::new(AGENT)),
-            );
-            let mount = Mount {
-                host: agent.cli.file.clone(),
-                sandbox: agent.cli.path.clone(),
-                access: Access::ReadOnly,
-            };
-            (Some(driver), vec![mount])
-        }
-        Agent::Driver { mounts, .. } => (None, mounts.clone()),
-    };
+    let (claude, cli_mounts) = agent(context).await?;
 
     let snapshot = super::decode(&row.snapshot)?;
     let sections = issue::parse(&snapshot.body.text)
@@ -621,7 +624,9 @@ async fn prepare(
     let list =
         sandbox_exec::allowlist(ecosystem, context.config).map_err(|error| error.to_string())?;
     Ok(Prepared {
+        stage: Stage::Implement,
         acceptance: section.text.to_owned(),
+        standards: Vec::new(),
         spec,
         policy: policy_mounts,
         layout,
@@ -633,6 +638,37 @@ async fn prepare(
         list,
         limits,
         instructions: instructions_json(&instructions),
+    })
+}
+
+/// The driver of a Claude session, where the agent is Claude Code, and the
+/// mounts that show the agent CLI. No session starts on a version outside
+/// the tested range (AG-5).
+pub(super) async fn agent(
+    context: &Context<'_>,
+) -> Result<(Option<ClaudeDriver>, Vec<Mount>), String> {
+    Ok(match &context.sessions.agent {
+        Agent::Claude { tested } => {
+            let agent =
+                sandbox_exec::agent_host(context.config).map_err(|error| error.to_string())?;
+            sandbox_exec::agent_version(&agent)
+                .await
+                .map_err(|error| error.to_string())?
+                .held_to(tested)
+                .map_err(|untested| untested.to_string())?;
+            let driver = ClaudeDriver::untested(
+                agent.cli.path.clone(),
+                context.config.credentials.mode,
+                HostFiles::in_dir(Path::new(AGENT)),
+            );
+            let mount = Mount {
+                host: agent.cli.file.clone(),
+                sandbox: agent.cli.path.clone(),
+                access: Access::ReadOnly,
+            };
+            (Some(driver), vec![mount])
+        }
+        Agent::Driver { mounts, .. } => (None, mounts.clone()),
     })
 }
 
@@ -695,7 +731,7 @@ fn cut_off(context: &Context<'_>, row: &RunRow) -> Result<bool, String> {
 }
 
 /// The instruction set as the journal records it (AG-2b).
-fn instructions_json(set: &factory_core::instructions::InstructionSet) -> Value {
+pub(super) fn instructions_json(set: &factory_core::instructions::InstructionSet) -> Value {
     let path = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
     json!({
         "files": set.files.iter().map(|file| json!({
@@ -830,12 +866,12 @@ fn read_text(path: &Path) -> Result<String, String> {
 }
 
 /// The text of the host-written file at `path`, where it can be read.
-fn read_if_there(path: &Path) -> Option<String> {
+pub(super) fn read_if_there(path: &Path) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
 /// Why the stage execution failed on the host.
-enum Failed {
+pub(super) enum Failed {
     /// Its instance may hold processes: the row stays live, and the next
     /// `sf run` reaps it (ORCH-8).
     Live(String),
@@ -844,20 +880,24 @@ enum Failed {
 }
 
 /// How the stage execution ran.
-struct Ran {
-    outcome: ActivityOutcome,
+pub(super) struct Ran {
+    pub(super) outcome: ActivityOutcome,
     /// What the next session is told, where the run returns (ORCH-10).
-    feedback: Option<Feedback>,
-    /// The result, where the session returned one that the checks admit.
-    result: Option<ImplementerResult>,
+    pub(super) feedback: Option<Feedback>,
+    /// The implementer's result, where the session returned one that the
+    /// checks admit.
+    pub(super) result: Option<ImplementerResult>,
+    /// The reviewer's result where the checks admit it, with the gate that
+    /// the host computed from it (VAL-11).
+    pub(super) review: Option<(ReviewerResult, Gate)>,
     /// The structured result as the session returned it.
-    output: Option<Value>,
-    usage: factory_store::Usage,
-    chain_digest: Option<String>,
+    pub(super) output: Option<Value>,
+    pub(super) usage: factory_store::Usage,
+    pub(super) chain_digest: Option<String>,
     /// The setup command that failed, with how and its log (WS-4).
-    setup_failed: Option<(String, String, PathBuf)>,
+    pub(super) setup_failed: Option<(String, String, PathBuf)>,
     /// How many requests the proxy refused.
-    denied: usize,
+    pub(super) denied: usize,
 }
 
 /// The proxy's records, written as they come to the run's logs (SEC-10b).
@@ -931,7 +971,7 @@ impl proxy::Log for DeniedLog {
 /// Stands the proxy, creates the instance, commits the row as live, runs the
 /// setup commands and the session, and destroys the instance; the proxy is
 /// closed once the activity has ended (AG-19).
-async fn in_the_instance(
+pub(super) async fn in_the_instance(
     context: &Context<'_>,
     dirs: &RunDir,
     row: &RunRow,
@@ -1006,7 +1046,7 @@ async fn steps(
                 kind: "activity_started".to_owned(),
                 detail: json!({
                     "seq": id.seq,
-                    "stage": Stage::Implement.name(),
+                    "stage": prepared.stage.name(),
                     "session_id": session_id,
                     "model": prepared.model,
                     "instructions": prepared.instructions,
@@ -1015,7 +1055,7 @@ async fn steps(
             })
             .with_activity(ActivityWrite::Start(NewActivity {
                 id,
-                kind: Stage::Implement,
+                kind: prepared.stage,
                 sandbox: json!({
                     "level": record.level.as_str(),
                     "tmp": record.tmp,
@@ -1028,7 +1068,7 @@ async fn steps(
         )
         .map_err(|error| error.to_string())?;
     // While the activity is live (19.4).
-    crate::failpoint::hit("implement-live");
+    crate::failpoint::hit(&format!("{}-live", prepared.stage.name()));
     let mut spawned = false;
     let mut first = |process: &Process| -> Result<(), String> {
         if std::mem::replace(&mut spawned, true) {
@@ -1053,6 +1093,7 @@ async fn steps(
         outcome,
         feedback: None,
         result: None,
+        review: None,
         output: None,
         usage: factory_store::Usage::default(),
         chain_digest: None,
@@ -1064,7 +1105,9 @@ async fn steps(
         commands: &prepared.setup,
         timeout: prepared.setup_timeout,
         env: &prepared.setup_env,
-        log: dirs.logs().join(named(id.seq, ".setup.log")),
+        log: dirs
+            .logs()
+            .join(format!("{}-{}.setup.log", id.seq, prepared.stage.name())),
     };
     match command::setup(&setup, instance, context.shutdown, &mut first).await? {
         SetupEnded::Done => {}
@@ -1119,8 +1162,9 @@ async fn session(
     let table = &context.config.prices;
     let prices = Prices::new(table, &spec.model.id).ok_or_else(|| {
         format!(
-            "the price table has no row for `{}`, the model of `implement` (BUD-3)",
-            spec.model.id
+            "the price table has no row for `{}`, the model of `{}` (BUD-3)",
+            spec.model.id,
+            prepared.stage.name()
         )
     })?;
     let supervision = Supervision {
@@ -1135,19 +1179,43 @@ async fn session(
     // The claim held the section to WI-3, so it parses.
     let criteria = issue::criteria(&prepared.acceptance).unwrap_or_default();
     let mut checked = None;
-    let judge = |value: &Value| match check_result(value, &criteria) {
-        Ok(result) => {
-            let outcome = match result.status {
-                Status::Success => ActivityOutcome::Succeeded,
-                Status::NeedsHuman => ActivityOutcome::NeedsHuman,
-                Status::Failed => ActivityOutcome::Failed,
+    let mut reviewed = None;
+    let reviewer = prepared.stage == Stage::Review;
+    let judge = |value: &Value| {
+        // 11.5, VAL-11: the reviewer's result is held to the ids of the
+        // issue, and the host computes the gate from it.
+        if reviewer {
+            return match reviewer::check_result(value, &criteria) {
+                Ok(result) => {
+                    let gate = Gate::of(&result, &criteria, &prepared.standards);
+                    let outcome = if gate.passed() {
+                        ActivityOutcome::Succeeded
+                    } else {
+                        ActivityOutcome::GateFailed
+                    };
+                    reviewed = Some(Ok((result, gate)));
+                    outcome
+                }
+                Err(error) => {
+                    reviewed = Some(Err(error));
+                    ActivityOutcome::Failed
+                }
             };
-            checked = Some(Ok(result));
-            outcome
         }
-        Err(error) => {
-            checked = Some(Err(error));
-            ActivityOutcome::Failed
+        match check_result(value, &criteria) {
+            Ok(result) => {
+                let outcome = match result.status {
+                    Status::Success => ActivityOutcome::Succeeded,
+                    Status::NeedsHuman => ActivityOutcome::NeedsHuman,
+                    Status::Failed => ActivityOutcome::Failed,
+                };
+                checked = Some(Ok(result));
+                outcome
+            }
+            Err(error) => {
+                checked = Some(Err(error));
+                ActivityOutcome::Failed
+            }
         }
     };
     let (sender, mut receiver) = unbounded_channel();
@@ -1177,6 +1245,33 @@ async fn session(
         factory_agent::driver::Outcome::Completed(output) => Some(output.clone()),
         _ => None,
     };
+    // A verdict that failed the gate is the feedback of its return (10.4).
+    if let Some(reviewed) = reviewed {
+        let (review, feedback) = match (supervised.feedback, reviewed) {
+            (Some(feedback), reviewed) => (reviewed.ok(), Some(feedback)),
+            (None, Err(error)) => (
+                None,
+                Some(Feedback::AgentFailure {
+                    summary: error.to_string(),
+                }),
+            ),
+            (None, Ok((result, gate))) => {
+                let feedback = (!gate.passed()).then(|| gate.feedback(&result));
+                (Some((result, gate)), feedback)
+            }
+        };
+        return Ok(Ran {
+            outcome: supervised.outcome,
+            feedback,
+            result: None,
+            review,
+            output,
+            usage: supervised.usage,
+            chain_digest: Some(supervised.session.chain_digest),
+            setup_failed: None,
+            denied: 0,
+        });
+    }
     // The feedback of a result with the status `failed` is made at its
     // return, from the result (ORCH-10).
     let (result, feedback) = match (supervised.feedback, checked) {
@@ -1193,6 +1288,7 @@ async fn session(
         outcome: supervised.outcome,
         feedback,
         result,
+        review: None,
         output,
         usage: supervised.usage,
         chain_digest: Some(supervised.session.chain_digest),
@@ -1280,7 +1376,7 @@ fn usage_batch(
 
 /// The end of an activity that failed on the host after its instance was
 /// destroyed: the row is abandoned, and the run stops in its stage (ORCH-8).
-fn abandon(
+pub(super) fn abandon(
     context: &Context<'_>,
     row: &mut RunRow,
     state: State,

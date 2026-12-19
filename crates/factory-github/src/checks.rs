@@ -95,7 +95,9 @@ pub struct CheckReport<'a> {
     /// The run id, its `external_id` (5.5).
     pub external_id: &'a str,
     /// Its conclusion (GH-8): `success`, `neutral`, `skipped` or `failure`.
-    pub conclusion: &'a str,
+    /// `None` reports it `queued`, with no conclusion: `factory/review` from
+    /// the push of a head to the end of `review` (5.5).
+    pub conclusion: Option<&'a str>,
     /// The title of its output, the host's.
     pub title: &'a Text,
     /// The summary of its output.
@@ -163,6 +165,36 @@ impl App {
             }))
     }
 
+    /// Whether `head` carries a check of `check` from this App, of the run
+    /// `run` by its `external_id`, that is not completed: the newest such
+    /// run, under the key of 8.5. `factory/review` is so from the publish of
+    /// a head where `review` runs, to the verdict (5.5, GH-8).
+    ///
+    /// # Errors
+    ///
+    /// As [`App::check_runs`].
+    pub async fn awaits_check_of(
+        &self,
+        repository: &Repository,
+        head: &Sha,
+        check: FactoryCheck,
+        run: &str,
+    ) -> Result<bool, Error> {
+        let name = check.name();
+        let filter = format!("&check_name={}&app_id={}", query_value(name), self.id());
+        Ok(self
+            .list_check_runs(repository, head, &filter)
+            .await?
+            .into_iter()
+            .filter(|seen| {
+                seen.name == name
+                    && seen.app.as_ref().is_some_and(|app| app.id == self.id())
+                    && seen.external_id.as_deref() == Some(run)
+            })
+            .max_by_key(|seen| seen.id)
+            .is_some_and(|seen| seen.status != "completed"))
+    }
+
     /// Reports `report` on its head under the key of 8.5: the newest check
     /// run of its name from this App whose `external_id` is the run id is
     /// updated, and where there is none a run is created.
@@ -202,16 +234,24 @@ impl App {
             .max();
         let auth = self.token(repository).await?.auth();
         let output = json!({ "title": title, "summary": summary });
+        // GH-8: a check with a conclusion is completed; one without is
+        // queued, and its later report completes it under the same key.
+        let state = |mut body: serde_json::Value| {
+            match report.conclusion {
+                Some(conclusion) => {
+                    body["status"] = json!("completed");
+                    body["conclusion"] = json!(conclusion);
+                }
+                None => body["status"] = json!("queued"),
+            }
+            body
+        };
         let (request, created) = match found {
             Some(id) => (
                 Request::patch(
                     format!("{}/check-runs/{id}", repository.path()),
                     auth,
-                    json!({
-                        "status": "completed",
-                        "conclusion": report.conclusion,
-                        "output": output,
-                    }),
+                    state(json!({ "output": output })),
                     scope.class(Content::None),
                 )
                 .writes(Object::CheckRun),
@@ -221,14 +261,12 @@ impl App {
                 Request::post(
                     format!("{}/check-runs", repository.path()),
                     auth,
-                    json!({
+                    state(json!({
                         "name": name,
                         "head_sha": report.head.0,
                         "external_id": report.external_id,
-                        "status": "completed",
-                        "conclusion": report.conclusion,
                         "output": output,
-                    }),
+                    })),
                     scope.class(Content::None),
                 ),
                 true,

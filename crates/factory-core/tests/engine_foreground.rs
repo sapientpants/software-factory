@@ -495,6 +495,7 @@ fn checks(conclusion: CiConclusion, head: &str) -> Event {
         run: RUN,
         head: sha(head),
         conclusion,
+        review: false,
     }
 }
 
@@ -1529,4 +1530,175 @@ fn a_flag_is_recorded_until_the_next_candidate() {
 fn each_cause_of_a_cancel_has_its_name_in_the_journal() {
     assert_eq!(CancelCause::IssueClosed.name(), "issue_closed");
     assert_eq!(CancelCause::TriageApplied.name(), "triage_applied");
+}
+
+/// A harness whose run's checks were satisfied on `c1`, with `review`
+/// running for it (VAL-13), and whose reviewer session is live.
+fn reviewing() -> Harness {
+    let mut h = Harness::published();
+    let effects = h.settle(Event::ChecksConcluded {
+        run: RUN,
+        head: sha("c1"),
+        conclusion: CiConclusion::Green,
+        review: true,
+    });
+    // GH-4: the session starts once the status comment shows `review`.
+    assert_eq!(started(&effects), [Stage::Review]);
+    assert_eq!(h.run().stage, Stage::Review);
+    h
+}
+
+/// The check that the reviewer's verdict completes on the head (5.5).
+fn review_check() -> Write {
+    Write::ReportCheck {
+        check: FactoryCheck::Review,
+        head: sha("c1"),
+    }
+}
+
+/// 7.3, 5.5, VAL-14: a verdict that passes the gate leads to `ready`, whose
+/// first write after its status comment completes `factory/review` on the
+/// head, before the pull request is marked ready.
+#[test]
+fn a_verdict_that_passes_the_gate_reports_the_check_before_the_writes_of_ready() {
+    let mut h = reviewing();
+    h.send(Event::ActivityEnded {
+        activity: h.activity(),
+        outcome: ActivityOutcome::Succeeded,
+        chain_digest: Some("d".repeat(64)),
+    });
+    assert_eq!(h.run().stage, Stage::Ready);
+    assert!(h.run().reviewed);
+    assert_eq!(
+        h.complete_writes(),
+        [
+            Write::UpdateStatusComment,
+            review_check(),
+            Write::UpsertPullRequest,
+            Write::MarkReady,
+            Write::SetState(PublicState::InReview),
+            Write::RequestReview,
+            Write::UpdateStatusComment,
+        ]
+    );
+    assert_eq!(h.run().stage, Stage::HumanReview);
+    assert_eq!(h.run().rest, Some(Rest::InReview));
+    assert_eq!(h.run().rounds.review, 0);
+}
+
+/// ORCH-7: a `sf run` cut off in the writes of `ready` asks for the check
+/// again at the next start, whose key of 8.5 finds the check run.
+#[test]
+fn a_run_cut_off_at_ready_after_a_verdict_reports_the_check_again() {
+    let mut h = reviewing();
+    h.end(ActivityOutcome::Succeeded);
+    assert_eq!(h.run().awaited, Some(review_check()));
+    h.send(Event::Resume {
+        run: RUN,
+        observed: Vec::new(),
+    });
+    assert_eq!(
+        h.complete_writes()[..2],
+        [Write::UpdateStatusComment, review_check()]
+    );
+    assert_eq!(h.run().stage, Stage::HumanReview);
+}
+
+/// 8.6, 5.5: a verdict that fails the gate completes the check as a failure
+/// first, then makes the writes of a return, and the run rests at
+/// `implement` with its feedback and a review round. The round that follows
+/// is the engine's from #360; until then the operator starts it.
+#[test]
+fn a_verdict_that_fails_the_gate_reports_the_check_and_returns_with_a_review_round() {
+    let mut h = reviewing();
+    let activity = h.activity();
+    h.send(Event::ActivityEnded {
+        activity,
+        outcome: ActivityOutcome::GateFailed,
+        chain_digest: None,
+    });
+    let run = h.run();
+    assert_eq!(run.stage, Stage::Implement);
+    assert_eq!(run.rest, Some(Rest::Returned));
+    assert_eq!(run.rounds.review, 1);
+    assert_eq!(run.rounds.verify + run.rounds.ci + run.rounds.human, 0);
+    assert_eq!(
+        run.feedback,
+        Some(Feedback {
+            activity,
+            cause: Return::ReviewFailed,
+        })
+    );
+    assert!(!run.reviewed);
+    assert_eq!(
+        h.complete_writes(),
+        [
+            review_check(),
+            Write::LeaveReview,
+            Write::UpdateStatusComment
+        ]
+    );
+    assert_eq!(h.run().returned_from, None);
+    assert_eq!(h.run().head, Some(sha("c1")));
+}
+
+/// ORCH-10: a write of the return that fails undoes it, the check among
+/// them: the run stops at `review` with no round, and the next start runs
+/// the stage again, on a new export (WS-14).
+#[test]
+fn a_review_return_whose_check_fails_keeps_review() {
+    let mut h = reviewing();
+    h.end(ActivityOutcome::GateFailed);
+    assert_eq!(h.run().awaited, Some(review_check()));
+    h.complete(WriteOutcome::Failed);
+    assert_eq!(h.run().stage, Stage::Review);
+    assert_eq!(h.run().rounds.review, 0);
+    assert_eq!(h.run().rest, Some(Rest::Stopped(Stop::WriteFailed)));
+    assert_eq!(started(&h.resume(&[])), [Stage::Review]);
+}
+
+/// ORCH-11: a reviewer's session that gives no verdict stops the run at
+/// `review`, since the full pipeline restarts a stage other than
+/// `implement` or escalates; no counter moves, and the next start runs the
+/// stage again.
+#[test]
+fn a_reviewer_session_without_a_verdict_stops_the_run_at_review() {
+    for (outcome, cause) in [
+        (ActivityOutcome::Failed, Return::AgentFailed),
+        (ActivityOutcome::Stalled, Return::Stalled),
+        (ActivityOutcome::Looped, Return::Looped),
+        (ActivityOutcome::LimitReached, Return::LimitReached),
+    ] {
+        let mut h = reviewing();
+        h.end(outcome);
+        h.assert_stopped(Stop::Reviewer(cause), Stage::Review);
+        assert_eq!(h.run().rounds, Default::default());
+        assert_eq!(started(&h.resume(&[])), [Stage::Review]);
+    }
+}
+
+/// VAL-13: where `review` is skipped, satisfied checks lead to `ready`,
+/// which reports no check of the reviewer: `publish` reported it skipped.
+#[test]
+fn a_skipped_review_leads_to_ready_with_no_check_of_the_reviewer() {
+    let mut h = Harness::published();
+    h.send(checks(CiConclusion::Green, "c1"));
+    assert_eq!(h.run().stage, Stage::Ready);
+    assert!(!h.complete_writes().contains(&review_check()));
+}
+
+/// PR-2, 5.5: a push ends the verdict, so a later head has had no reviewer.
+#[test]
+fn a_push_ends_the_verdict_of_the_head_before() {
+    let mut h = reviewing();
+    h.end(ActivityOutcome::GateFailed);
+    h.complete_writes();
+    h.resume(&[]);
+    h.end(ActivityOutcome::Succeeded);
+    h.end(ActivityOutcome::Captured(sha("c2")));
+    h.end(ActivityOutcome::Succeeded);
+    h.end(ActivityOutcome::Succeeded);
+    h.complete_writes();
+    assert_eq!(h.run().stage, Stage::Ci);
+    assert!(!h.run().reviewed);
 }

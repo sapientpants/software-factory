@@ -69,6 +69,7 @@
         "session": {
           "implement_usd": 20.0,
           "minutes": 90,
+          "review_usd": 3.0,
           "turns": 200
         },
         "slots": {
@@ -315,6 +316,7 @@
           "default": {
             "implement_usd": 20.0,
             "minutes": 90,
+            "review_usd": 3.0,
             "turns": 200
           }
         },
@@ -386,6 +388,11 @@
           "items": {
             "$ref": "#/$defs/RequiredCheck"
           }
+        },
+        "review": {
+          "description": "Whether the stage `review` runs on the repository's issues: `false`\nturns it off for every tier, which only the operator configuration\nmay do for a tier above 0 (VAL-13, CFG-1).",
+          "type": "boolean",
+          "default": true
         }
       },
       "additionalProperties": false,
@@ -490,6 +497,11 @@
           "description": "Minutes of wall clock of a session.",
           "$ref": "#/$defs/Limit",
           "default": 90
+        },
+        "review_usd": {
+          "description": "Dollars of a `review` session.",
+          "$ref": "#/$defs/PositiveAmount",
+          "default": 3.0
         },
         "turns": {
           "description": "Turns of a session.",

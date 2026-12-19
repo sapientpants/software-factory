@@ -265,6 +265,20 @@ pub fn allowlist(
     hosts(model, ecosystem, config)
 }
 
+/// The allowlist of SEC-11 for a session that runs no command, the
+/// reviewer's: the model endpoint of the credential mode alone. It has no
+/// shell (AG-22), so no registry and no extra host is of use to it.
+///
+/// # Errors
+///
+/// Where the list cannot be made.
+pub fn session_allowlist(config: &OperatorConfig) -> Result<Allowlist, ListError> {
+    let model = match config.credentials.mode {
+        CredentialMode::Subscription => MODEL_HOSTS,
+    };
+    Allowlist::new(model.iter().copied())
+}
+
 /// The allowlist of SEC-11 for an activity that runs no agent, a verify:
 /// the registry of `ecosystem` and the names of `[egress] extra_hosts`. It
 /// holds no model endpoint, since such an activity holds no model

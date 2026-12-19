@@ -744,3 +744,39 @@ fn the_changed_bytes_of_each_path_are_those_of_the_hosts_diff() {
         );
     });
 }
+
+/// 10.2, VAL-5a: the patch that the reviewer is given is the host's diff,
+/// with a moved file as a deletion and an addition whatever `host.git`
+/// asks for, and no attribute of the trees applied.
+#[test]
+fn the_reviewers_patch_detects_no_rename_and_applies_no_attribute() {
+    common::within(async {
+        let host = Host::new("patch").await;
+        host.config("diff.renames", "copies").await;
+        let (base, candidate) = host
+            .commits(
+                &[
+                    ("100644", "README.md", b"readme\n"),
+                    ("100644", "src/a.rs", b"fn a() {}\n"),
+                ],
+                &[
+                    ("100644", ".gitattributes", b"*.rs -diff\n"),
+                    ("100644", "README.md", b"readme, changed\n"),
+                    ("100644", "src/b.rs", b"fn a() {}\n"),
+                ],
+            )
+            .await;
+        let patch = cli()
+            .patch(&host.host, &base, &candidate)
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        let patch = String::from_utf8(patch).unwrap_or_else(|error| panic!("{error}"));
+        assert!(patch.contains("deleted file mode 100644"), "{patch}");
+        assert!(
+            patch.contains("+++ b/src/b.rs\n@@ -0,0 +1 @@\n+fn a() {}"),
+            "{patch}"
+        );
+        assert!(!patch.contains("rename"), "{patch}");
+        assert!(patch.contains("-readme\n+readme, changed\n"), "{patch}");
+    });
+}

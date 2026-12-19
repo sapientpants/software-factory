@@ -10,9 +10,13 @@
 //!   pass and `neutral` for a flag, with each flagged rule and its listing
 //!   in the summary as the pull request body has them (VAL-3, GH-5c).
 //!   `factory/verify` is `success` for a verify whose commands all passed,
-//!   with the commands in the summary. `factory/review` is `skipped`: the
-//!   stage `review` is not built before M2 (11.1). A result that is
-//!   neither, which no run at `publish` has, is `failure`.
+//!   with the commands in the summary. A result that is neither, which no
+//!   run at `publish` has, is `failure`. `factory/review` is reported at
+//!   `publish` as `queued`, with no conclusion, where the stage `review`
+//!   runs for the run, and as `skipped` with the reason where it does not
+//!   (VAL-13). The reviewer's verdict completes it under the same key (5.5):
+//!   `success` for a gate that passed and `failure` for one that failed
+//!   (VAL-11), read from the latest result of `review` for the candidate.
 //! - **The text.** The `external_id` is the run id. The title is the
 //!   host's; the summary is the host's text with the listing and the
 //!   commands fenced, and both take the way of `factory-github`, so that a
@@ -20,6 +24,7 @@
 //!   written (SEC-13, GH-5a).
 
 use factory_core::engine::{FactoryCheck, Sha, Stage};
+use factory_core::reviewer::Skip;
 use factory_github::checks::CheckReport;
 use factory_github::gateway::{Error as GitHubError, Scope};
 use factory_github::text::Text;
@@ -38,7 +43,8 @@ const COMMANDS_CAP: usize = 8 * 1024;
 /// What a check reports: its conclusion, the title and the summary of its
 /// output.
 struct Output {
-    conclusion: &'static str,
+    /// `None` for a check that is queued (5.5).
+    conclusion: Option<&'static str>,
     title: &'static str,
     summary: Text,
 }
@@ -81,7 +87,16 @@ pub(super) async fn report(
             let (seq, result) = latest(&stages, "verify", &candidate.sha)?;
             verify(&result, seq, &candidate)?
         }
-        FactoryCheck::Review => review(),
+        FactoryCheck::Review if row.stage == Stage::Publish => {
+            match super::reviewer::skip(context, row).await? {
+                Some(skip) => skipped(skip),
+                None => queued(),
+            }
+        }
+        FactoryCheck::Review => {
+            let (seq, result) = latest(&stages, "review", &candidate.sha)?;
+            reviewed(&result, seq, &candidate)?
+        }
     };
     let external_id = run_id_text(row.id);
     let title = Text::new(output.title);
@@ -105,7 +120,7 @@ pub(super) async fn report(
         Err(GitHubError::Credential { surface }) => return Ok(hit(row, surface)),
         Err(error) => {
             let what = format!("the report of the check `{}`", check.name());
-            return deterministic(&what, Stage::Publish, &error);
+            return deterministic(&what, row.stage, &error);
         }
     };
     failpoint::hit(match check {
@@ -118,7 +133,7 @@ pub(super) async fn report(
         "head": head.0,
         "check_run": reported.id,
         "created": reported.created,
-        "conclusion": output.conclusion,
+        "conclusion": output.conclusion.unwrap_or("queued"),
     })))
 }
 
@@ -158,7 +173,7 @@ fn integrity(result: &Value, seq: u64, candidate: &Candidate) -> Result<Output, 
     let on = on(candidate, seq);
     Ok(match result["outcome"].as_str() {
         Some("succeeded") => Output {
-            conclusion: "success",
+            conclusion: Some("success"),
             title: "Passed",
             summary: Text::new(format!("The integrity check passed on {on}.\n")),
         },
@@ -167,13 +182,13 @@ fn integrity(result: &Value, seq: u64, candidate: &Candidate) -> Result<Output, 
                 "The integrity check flagged {on}, and a human decides the merge (VAL-3).\n"
             ));
             Output {
-                conclusion: "neutral",
+                conclusion: Some("neutral"),
                 title: "Flagged",
                 summary: FlagListing::listed(text, &FlagListing::of(result)),
             }
         }
         other => Output {
-            conclusion: "failure",
+            conclusion: Some("failure"),
             title: "Failed",
             summary: Text::new(format!(
                 "The integrity check ended as `{}` on {on}.\n",
@@ -196,13 +211,13 @@ fn verify(result: &Value, seq: u64, candidate: &Candidate) -> Result<Output, Str
         .collect();
     let (conclusion, title, said) = if result["outcome"] == "succeeded" {
         (
-            "success",
+            Some("success"),
             "Passed",
             format!("Every verify command passed on an export of {on}"),
         )
     } else {
         (
-            "failure",
+            Some("failure"),
             "Failed",
             format!(
                 "The verify ended as `{}` on an export of {on}",
@@ -222,17 +237,66 @@ fn verify(result: &Value, seq: u64, candidate: &Candidate) -> Result<Output, Str
     })
 }
 
-/// `factory/review`, which is `skipped` until M2 builds the stage (GH-8,
-/// 11.1).
-fn review() -> Output {
+/// `factory/review` at `publish` where the stage runs: queued until the
+/// reviewer's verdict on the head (5.5).
+fn queued() -> Output {
     Output {
-        conclusion: "skipped",
-        title: "Skipped",
+        conclusion: None,
+        title: "Queued",
         summary: Text::new(
-            "The stage `review` is not built yet: the reviewer agent arrives in M2 (11.1), so no \
-             reviewer ran on this head.\n",
+            "The reviewer reads this head once its required checks are satisfied (VAL-8), and \
+             its verdict completes this check (5.5).\n",
         ),
     }
+}
+
+/// `factory/review` where the stage is skipped, with the reason (VAL-13,
+/// GH-8).
+fn skipped(skip: Skip) -> Output {
+    Output {
+        conclusion: Some("skipped"),
+        title: "Skipped",
+        summary: Text::new(format!("{}\n", skip.reason())),
+    }
+}
+
+/// `factory/review` from `result`, the review of `candidate` in the stage
+/// execution `seq`: `success` where the gate that the host computed passed,
+/// `failure` otherwise (VAL-11, GH-8). The summary is the host's words alone.
+fn reviewed(result: &Value, seq: u64, candidate: &Candidate) -> Result<Output, String> {
+    same_tree(result, candidate, "review")?;
+    let on = on(candidate, seq);
+    let gate = &result["gate"];
+    if gate["passed"] == true {
+        return Ok(Output {
+            conclusion: Some("success"),
+            title: "Passed",
+            summary: Text::new(format!(
+                "The reviewer's result passed the gate on {on}: every criterion that is not \
+                 verified by hand is satisfied, and no finding that the host counts blocks it \
+                 (VAL-11). A human decides the merge.\n"
+            )),
+        });
+    }
+    let unsatisfied: Vec<&str> = gate["unsatisfied"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let blocking = gate["blocking"].as_array().map_or(0, Vec::len);
+    let mut said = format!("The reviewer's result failed the gate on {on} (VAL-11):");
+    if !unsatisfied.is_empty() {
+        said.push_str(&format!(" not satisfied: {};", unsatisfied.join(", ")));
+    }
+    said.push_str(&format!(
+        " blocking findings: {blocking}. The run returns to `implement` (8.6).\n"
+    ));
+    Ok(Output {
+        conclusion: Some("failure"),
+        title: "Failed",
+        summary: Text::new(said),
+    })
 }
 
 #[cfg(test)]
@@ -243,7 +307,9 @@ mod tests {
 
     use factory_github::text::Text;
 
-    use super::{COMMANDS_CAP, integrity, on_pushed_candidate, review, verify};
+    use factory_core::reviewer::Skip;
+
+    use super::{COMMANDS_CAP, integrity, on_pushed_candidate, queued, reviewed, skipped, verify};
 
     fn candidate() -> Candidate {
         Candidate {
@@ -270,15 +336,47 @@ mod tests {
             "outcome": "succeeded",
             "commands": [{ "command": "make test" }],
         });
+        let passed_review = json!({ "tree": tree, "gate": { "passed": true } });
+        let failed_review = json!({
+            "tree": tree,
+            "gate": { "passed": false, "unsatisfied": ["AC-2"], "blocking": [0] },
+        });
         let cases = [
-            (integrity(&passed, 3, &candidate()).unwrap(), "success"),
-            (integrity(&flagged, 3, &candidate()).unwrap(), "neutral"),
-            (verify(&verified, 4, &candidate()).unwrap(), "success"),
-            (review(), "skipped"),
+            (
+                integrity(&passed, 3, &candidate()).unwrap(),
+                Some("success"),
+            ),
+            (
+                integrity(&flagged, 3, &candidate()).unwrap(),
+                Some("neutral"),
+            ),
+            (verify(&verified, 4, &candidate()).unwrap(), Some("success")),
+            (queued(), None),
+            (skipped(Skip::Operator), Some("skipped")),
+            (
+                reviewed(&passed_review, 5, &candidate()).unwrap(),
+                Some("success"),
+            ),
+            (
+                reviewed(&failed_review, 5, &candidate()).unwrap(),
+                Some("failure"),
+            ),
         ];
         for (output, conclusion) in cases {
             assert_eq!(output.conclusion, conclusion);
         }
+        let on = format!(
+            "the candidate `{}`, tree `{}`, in stage execution 5",
+            "c".repeat(40),
+            "t".repeat(40)
+        );
+        assert_eq!(
+            reviewed(&failed_review, 5, &candidate()).unwrap().summary,
+            Text::new(format!(
+                "The reviewer's result failed the gate on {on} (VAL-11): not satisfied: AC-2; \
+                 blocking findings: 1. The run returns to `implement` (8.6).\n"
+            ))
+        );
     }
 
     #[test]
@@ -320,5 +418,6 @@ mod tests {
         let other = json!({ "tree": "u".repeat(40), "outcome": "succeeded", "commands": [] });
         assert!(integrity(&other, 3, &candidate()).is_err());
         assert!(verify(&other, 4, &candidate()).is_err());
+        assert!(reviewed(&other, 5, &candidate()).is_err());
     }
 }

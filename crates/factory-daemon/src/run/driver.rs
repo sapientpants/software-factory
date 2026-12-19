@@ -20,7 +20,7 @@
 //! - **One advance.** [`Driver::advance`] reads the row (ORCH-2), asks the
 //!   engine where the run goes on (8.1), and starts what its stage asks
 //!   for: the writes that complete a claim (8.2), one stage execution of
-//!   `implement`, `capture`, `integrity` or `verify`, the writes of
+//!   `implement`, `capture`, `integrity`, `verify` or `review`, the writes of
 //!   `publish`, or one wait, at `ci` or in `human_review` (ORCH-12). It
 //!   returns what happened as data, an [`Advanced`], and makes no report for
 //!   a terminal: the caller makes its report from what the advances came to.
@@ -50,7 +50,7 @@ use super::execute::{Executor, resumed_claim};
 use super::implement::{self, Context, Sessions};
 use super::{
     Flag, Halt, Outcome, SessionReport, Verified, capture, ci, complete, engine_config, engine_run,
-    integrity, observe, publish, review, run_id_text, status, stored_run, verify,
+    integrity, observe, publish, review, reviewer, run_id_text, status, stored_run, verify,
 };
 
 /// What every run that a driver advances shares.
@@ -170,6 +170,13 @@ pub enum Advanced {
         outcome: Box<Outcome>,
         pushed: SystemTime,
     },
+    /// The required checks on the head were satisfied, and the run stands
+    /// at `review` (VAL-8, VAL-13): the outcome of the publish and the wait
+    /// that came before it, which the report of `ready` takes in.
+    Concluded(Box<Outcome>),
+    /// The reviewer's result passed the gate (VAL-11), and the run stands at
+    /// `ready`.
+    Reviewed(SessionReport),
     /// A review started a round, and the run stands at `implement`
     /// (ORCH-10).
     Round,
@@ -190,6 +197,8 @@ impl Advanced {
             Self::Checked(_) => "checked",
             Self::Verified(_) => "verified",
             Self::Published { .. } => "published",
+            Self::Concluded(_) => "concluded",
+            Self::Reviewed(_) => "reviewed",
             Self::Round => "round",
             Self::Rests(_) => "rests",
         }
@@ -570,6 +579,18 @@ fn stage_for_boundary(store: &SqliteStore, run: RunId) -> Option<Stage> {
     }
 }
 
+/// What a `ci` wait that came to `outcome` is: a run whose checks were
+/// satisfied and that stands at `review` goes on, and every other rests.
+fn waited(outcome: Outcome) -> Advanced {
+    match outcome {
+        Outcome::Published {
+            stage: Stage::Review,
+            ..
+        } => Advanced::Concluded(Box::new(outcome)),
+        outcome => Advanced::Rests(Box::new(outcome)),
+    }
+}
+
 /// One advance of the run of `row` with `context`, whose next stage
 /// execution takes `next_seq`.
 async fn step(
@@ -585,7 +606,7 @@ async fn step(
     if row.stage == Stage::Ci
         && let Some(published) = going.published.take()
     {
-        return rests(ci::wait(context, run, *published).await?);
+        return Ok(waited(ci::wait(context, run, *published).await?));
     }
     let mut state = State::new(engine_config());
     let mut engine_run = engine_run(&row, next_seq);
@@ -676,7 +697,7 @@ async fn step(
     // ORCH-12: a run that the caller found at `ci` waits once more.
     if row.stage == Stage::Ci {
         let published = publish::published(context, &row, false, false)?;
-        return rests(ci::wait(context, run, published).await?);
+        return Ok(waited(ci::wait(context, run, published).await?));
     }
     match started {
         Some((id, Stage::Implement)) => Ok(match implement::run(context, row, state, id).await? {
@@ -699,6 +720,10 @@ async fn step(
         Some((id, Stage::Verify)) => Ok(match verify::run(context, row, state, id).await? {
             verify::Ended::Passed(passed) => Advanced::Verified(passed),
             verify::Ended::Stopped(outcome) => Advanced::Rests(outcome),
+        }),
+        Some((id, Stage::Review)) => Ok(match reviewer::run(context, row, state, id).await? {
+            reviewer::Ended::Passed(session) => Advanced::Reviewed(session),
+            reviewer::Ended::Stopped(outcome) => Advanced::Rests(outcome),
         }),
         _ => Err(format!(
             "the engine started no stage execution of run {} at the stage `{}`",

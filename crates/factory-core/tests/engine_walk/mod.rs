@@ -16,9 +16,9 @@
 
 use factory_core::engine::{
     ActivityId, ActivityOutcome, Actor, ActorKind, BACKOFF_FIRST_MS, CancelCause, CiConclusion,
-    Effect, EffectId, EngineConfig, Event, IssueKey, Jitter, MergeStrategy, Mode, Observation,
-    RepoId, Rest, ReviewId, ReviewVerdict, RoundCaps, RunId, Sha, Stage, State, Stop, Timestamp,
-    Write, WriteOutcome, step,
+    Effect, EffectId, EngineConfig, Event, FactoryCheck, IssueKey, Jitter, MergeStrategy, Mode,
+    Observation, RepoId, Rest, ReviewId, ReviewVerdict, RoundCaps, RunId, Sha, Stage, State, Stop,
+    Timestamp, Write, WriteOutcome, step,
 };
 use proptest::prelude::*;
 use proptest::sample::Index;
@@ -208,6 +208,10 @@ pub struct Driver {
     live: BTreeMap<RunId, ActivityId>,
     /// The time of the walk, in milliseconds, which only a timer moves.
     now: u64,
+    /// The conclusions of checks sent so far. Every third is of a run whose
+    /// `review` is skipped (VAL-13), chosen so and not drawn, so that the
+    /// sequences drawn are those that the walk drew before the skip existed.
+    checks: u64,
 }
 
 impl Driver {
@@ -228,6 +232,7 @@ impl Driver {
             approved: BTreeMap::new(),
             live: BTreeMap::new(),
             now: 1_764_000_000_000,
+            checks: 0,
         }
     }
 
@@ -322,6 +327,10 @@ impl Driver {
                         0 => CiConclusion::Green,
                         1 => CiConclusion::Red,
                         _ => CiConclusion::Missing,
+                    },
+                    review: {
+                        self.checks += 1;
+                        !self.checks.is_multiple_of(3)
                     },
                 }
             }
@@ -502,9 +511,13 @@ impl Driver {
                     prop_assert!(
                         matches!(
                             stage,
-                            Stage::Implement | Stage::Capture | Stage::Integrity | Stage::Verify
+                            Stage::Implement
+                                | Stage::Capture
+                                | Stage::Integrity
+                                | Stage::Verify
+                                | Stage::Review
                         ),
-                        "{:?} is no stage of M1a",
+                        "{:?} is no stage of the foreground",
                         stage
                     );
                     // The engine starts no round and restarts no stage: a
@@ -542,14 +555,25 @@ impl Driver {
             prop_assert_eq!(run.restarts, 0);
             prop_assert_eq!(run.abandoned, 0, "Poison through M1");
             // A run at rest has nothing live but the write of the status
-            // comment that shows its rest, and for a return from `ci` the
-            // label of 7.2 before it; a run that returned is at `implement`
-            // without a candidate, with its feedback named.
+            // comment that shows its rest, and for a return after a publish
+            // the label of 7.2 before it, and for a return from `review` the
+            // check that the verdict completes before that (5.5); a run that
+            // returned is at `implement` without a candidate, with its
+            // feedback named.
             if run.rest.is_some() {
                 prop_assert_eq!(run.activity, None);
                 if run.awaiting.is_some() {
                     let label = run.rest == Some(Rest::Returned)
-                        && run.awaited.as_ref() == Some(&Write::LeaveReview);
+                        && matches!(
+                            run.awaited,
+                            Some(
+                                Write::LeaveReview
+                                    | Write::ReportCheck {
+                                        check: FactoryCheck::Review,
+                                        ..
+                                    }
+                            )
+                        );
                     prop_assert!(
                         label || run.awaited.as_ref() == Some(&Write::UpdateStatusComment),
                         "{:?} awaited at rest",
@@ -576,12 +600,12 @@ impl Driver {
             prop_assert!(run.rounds.verify <= earlier.verify + 1);
             prop_assert!(run.rounds.ci <= earlier.ci + 1);
             prop_assert!(run.rounds.human <= earlier.human + 1);
+            prop_assert!(run.rounds.review <= earlier.review + 1);
             prop_assert!(
-                run.rounds.verify + run.rounds.ci + run.rounds.human
-                    <= earlier.verify + earlier.ci + earlier.human + 1,
+                run.rounds.verify + run.rounds.ci + run.rounds.human + run.rounds.review
+                    <= earlier.verify + earlier.ci + earlier.human + earlier.review + 1,
                 "two counters moved"
             );
-            prop_assert_eq!(run.rounds.review, 0);
         }
         Ok(())
     }

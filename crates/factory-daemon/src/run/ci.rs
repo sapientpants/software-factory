@@ -57,7 +57,9 @@ use std::path::Path;
 
 use factory_core::ci::{self, CheckState, Seen};
 use factory_core::config::RequiredCheck;
-use factory_core::engine::{self, CiConclusion, Event, Rest, Return, RunId, Stage, State, Stop};
+use factory_core::engine::{
+    self, CiConclusion, Event, FactoryCheck, Rest, Return, RunId, Stage, State, Stop,
+};
 use factory_core::implementer::{CheckFeedback, Feedback};
 use factory_core::labels::{IN_PROGRESS, IN_REVIEW};
 use factory_git::Oid;
@@ -227,7 +229,13 @@ pub(super) async fn required(
 ) -> Result<(Vec<RequiredCheck>, u64), String> {
     let host_git = RunDir::new(context.config.data_dir.as_path(), row.id).host_git();
     let commit = Oid::parse(&row.policy_sha.0).map_err(|error| error.to_string())?;
-    let governing = at_commit::read(context.sessions.git, &host_git, &commit).await?;
+    let governing = at_commit::read(
+        context.sessions.git,
+        &host_git,
+        &commit,
+        factory_core::implementer::PROMPT_PATH,
+    )
+    .await?;
     let policy = &governing.policy.ci;
     Ok((
         ci::required(
@@ -247,6 +255,27 @@ async fn concluded(
     published: Outcome,
 ) -> Result<Outcome, String> {
     let (mut row, next_seq) = stored_run(context.store, run)?;
+    // VAL-13, D-68: satisfied checks lead to `review` where `publish` left
+    // `factory/review` queued on the head, and to `ready` otherwise. GitHub
+    // holds what `publish` decided, so a change of the configuration since,
+    // a rebuild, or a head that an earlier build published, whose check is
+    // `skipped`, is read as it was reported.
+    let review = context
+        .app
+        .awaits_check_of(
+            context.repository,
+            &wait.head,
+            FactoryCheck::Review,
+            &super::run_id_text(run),
+        )
+        .await
+        .map_err(|error| {
+            format!(
+                "the check `factory/review` of {} cannot be read: {error}. The run keeps the \
+                 stage `ci`, and the next `sf run` waits again (ORCH-12)",
+                wait.head.0
+            )
+        })?;
     let mut state = State::new(engine_config());
     state.runs.insert(row.id, engine_run(&row, next_seq));
     let (state, effects) = engine::step(
@@ -255,6 +284,7 @@ async fn concluded(
             run,
             head: wait.head.clone(),
             conclusion: wait.ended,
+            review,
         },
     );
     let stage = state
@@ -280,6 +310,28 @@ async fn concluded(
         "timeout_secs": wait.timeout_secs,
         "polls": wait.polls,
     });
+    // 7.3: the row is at `review` before its stage execution starts, which
+    // the next advance starts once the status comment shows the stage
+    // (GH-4).
+    if row.stage == Stage::Review {
+        let mut detail = detail;
+        detail["next"] = json!("review");
+        context
+            .store
+            .commit(
+                Transition::event(NewEvent {
+                    run,
+                    at: context.clock.now(),
+                    kind: "checks_concluded".to_owned(),
+                    detail: detail.to_string(),
+                })
+                .with_run(RunWrite::Update(row.clone())),
+            )
+            .map_err(|error| error.to_string())?;
+        failpoint::hit("checks-concluded");
+        boundary(context.store, run, Stage::Ci);
+        return Ok(at_stage(with_wait(published, wait), Stage::Review));
+    }
     // 7.3: the row is at `ready` before any write of the stage is made,
     // and `sf run` goes on to make them (ORCH-7).
     if row.stage == Stage::Ready {
@@ -383,6 +435,8 @@ async fn returned(
             run,
             head: wait.head.clone(),
             conclusion: CiConclusion::Red,
+            // A red check leads to neither stage.
+            review: true,
         },
     );
     let now = state
@@ -567,6 +621,40 @@ fn with_wait(outcome: Outcome, wait: Wait) -> Outcome {
             wait: Some(wait),
         },
         other => other,
+    }
+}
+
+/// `outcome` at `stage`, where it is a publish.
+fn at_stage(outcome: Outcome, stage: Stage) -> Outcome {
+    match outcome {
+        Outcome::Published {
+            run,
+            published,
+            verified,
+            wait,
+            ..
+        } => Outcome::Published {
+            run,
+            stage,
+            published,
+            verified,
+            wait,
+        },
+        other => other,
+    }
+}
+
+/// `outcome`, of the writes of `ready` after `review`, with what
+/// `concluded`, the publish and the wait that came before the review, says
+/// of them, where both are published.
+pub(super) fn after_review(concluded: Outcome, outcome: Outcome) -> Outcome {
+    let wait = match &concluded {
+        Outcome::Published { wait, .. } => wait.clone(),
+        _ => None,
+    };
+    match (after_publish(concluded, outcome), wait) {
+        (outcome, Some(wait)) => with_wait(outcome, wait),
+        (outcome, None) => outcome,
     }
 }
 

@@ -26,6 +26,7 @@ pub mod path_pattern;
 pub mod policy;
 pub mod probe;
 pub mod readiness;
+pub mod reviewer;
 pub mod role;
 pub mod snapshot;
 pub mod status;

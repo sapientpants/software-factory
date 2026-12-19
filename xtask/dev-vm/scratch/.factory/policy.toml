@@ -11,6 +11,7 @@ ecosystem = "rust"
 
 [models]
 implement = { id = "claude-opus-5-5", effort = "medium" }
+review = { id = "claude-sonnet-5-5", effort = "high" }
 
 [verify]
 commands = [

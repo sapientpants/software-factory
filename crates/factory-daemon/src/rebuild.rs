@@ -218,6 +218,10 @@ pub(crate) fn resumed(marked: Stage, head: Head, pull: &PullRequestRead) -> Stag
 fn stage_of(name: &str) -> Option<Stage> {
     match name {
         "ci" => Some(Stage::Ci),
+        // A run cut off in `review` waits on its checks again and is
+        // reviewed on a new export (WS-14): the store kept the verdict, if
+        // there was one, and a rebuild has no store.
+        "review" => Some(Stage::Ci),
         "ready" => Some(Stage::Ready),
         "human_review" => Some(Stage::HumanReview),
         "merge" => Some(Stage::Merge),
@@ -519,7 +523,17 @@ async fn issue(shared: &Shared<'_>, branch: &WorkBranch) -> Result<Kept, GitHubE
         .rev()
         .find(|review| review.commit.as_ref() != Some(&pushed))
         .map(|review| factory_core::engine::ReviewId(review.id));
-    let resumed = resumed(stage, head, &pull);
+    let mut resumed = resumed(stage, head, &pull);
+    // 5.5, D-68: a run whose verdict passed but whose `ready` did not yet
+    // complete `factory/review` is reviewed anew from `ci`: a rebuild holds
+    // no verdict, and `ready` would otherwise leave the check queued.
+    if resumed == Stage::Ready
+        && app
+            .awaits_check_of(repository, &pushed, FactoryCheck::Review, &marker.run_id)
+            .await?
+    {
+        resumed = Stage::Ci;
+    }
     let claimed_at = found
         .created_at
         .as_deref()
@@ -773,6 +787,8 @@ mod tests {
         ] {
             assert_eq!(stage_of(stage.name()), Some(stage));
         }
+        // A run cut off in `review` resumes at `ci`, and is reviewed anew.
+        assert_eq!(stage_of(Stage::Review.name()), Some(Stage::Ci));
         assert_eq!(stage_of("implement"), None);
     }
 }

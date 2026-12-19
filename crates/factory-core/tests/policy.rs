@@ -720,7 +720,10 @@ fn the_json_schema_refuses_an_unknown_key_and_requires_what_16_2_requires() {
 fn the_stages_that_this_build_runs_a_session_of_are_implement_alone() {
     use factory_core::policy::SessionStage;
 
-    assert_eq!(SessionStage::BUILT, &[SessionStage::Implement]);
+    assert_eq!(
+        SessionStage::BUILT,
+        &[SessionStage::Implement, SessionStage::Review]
+    );
     let policy = Policy::parse(
         b"schema_version = 1\necosystem = \"rust\"\n[verify]\ncommands = [\"make\"]\n\
           [models]\nimplement = { id = \"m-impl\", effort = \"low\" }\n\

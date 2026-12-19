@@ -184,6 +184,16 @@ pub trait Git: Send + Sync {
         to: &Oid,
     ) -> impl Future<Output = Result<Vec<Change>, Error>> + Send;
 
+    /// The unified diff of `to` from `from`, two commits of `host_git`, as
+    /// VAL-5a makes the host's diff: the diff `base_sha..head` that the
+    /// reviewer is given (10.2).
+    fn patch(
+        &self,
+        host_git: &Path,
+        from: &Oid,
+        to: &Oid,
+    ) -> impl Future<Output = Result<Vec<u8>, Error>> + Send;
+
     /// The entries of `base..candidate` that the path rules of 11.3 read:
     /// the paths of [`Git::diff`], each side a file or a symbolic link with
     /// its target (VAL-5f).

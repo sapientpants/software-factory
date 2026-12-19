@@ -175,6 +175,44 @@ impl GitCli {
         bytes_of_changes(changes, &blocks).map_err(unread)
     }
 
+    /// The unified diff of `to` from `from`, two commits of `host_git`, as
+    /// VAL-5a makes the host's diff: no rename detected, no filter, no
+    /// attribute of the trees applied. It is the diff that the reviewer is
+    /// given in `handoff/diff.patch` (10.2), capped at [`LISTING_CAP`].
+    pub(crate) async fn patch(
+        &self,
+        host_git: &Path,
+        from: &Oid,
+        to: &Oid,
+    ) -> Result<Vec<u8>, Error> {
+        let dir = option("--git-dir=", absolute(host_git)?);
+        let attributes = option("--attr-source=", EMPTY_TREE);
+        let output = self
+            .raw(
+                &[
+                    dir.as_os_str(),
+                    attributes.as_os_str(),
+                    "diff-tree".as_ref(),
+                    "-r".as_ref(),
+                    "-p".as_ref(),
+                    "--no-color".as_ref(),
+                    "--full-index".as_ref(),
+                    "--no-renames".as_ref(),
+                    "--no-ext-diff".as_ref(),
+                    "--no-textconv".as_ref(),
+                    "--end-of-options".as_ref(),
+                    from.as_str().as_ref(),
+                    to.as_str().as_ref(),
+                ],
+                &[],
+                None,
+                LISTING_CAP,
+            )
+            .await?
+            .checked()?;
+        Ok(output.stdout)
+    }
+
     /// The output of `diff-tree` in `format` for the paths in which `to`
     /// differs from `from`, made as VAL-5a says.
     async fn diff_tree(

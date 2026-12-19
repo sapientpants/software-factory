@@ -767,16 +767,20 @@ mod repositories {
     }
 
     /// What the host holds.
+    #[derive(Clone, Copy)]
     struct Host {
         toolchain: bool,
         tools: &'static [(&'static str, &'static str)],
         price: bool,
+        /// `[[repository]] review` of the configuration (VAL-13).
+        review: bool,
     }
 
     const EVERYTHING: Host = Host {
         toolchain: true,
         tools: &[("nextest", "0.9.105"), ("typos", "1.40.0")],
         price: true,
+        review: false,
     };
 
     /// The checks of the scratch repository, whose default branch holds
@@ -835,7 +839,10 @@ mod repositories {
         if host.price {
             text.push_str(PRICE);
         }
-        text.push_str(&format!("[[repository]]\nname = \"{SCRATCH}\"\n"));
+        text.push_str(&format!(
+            "[[repository]]\nname = \"{SCRATCH}\"\nreview = {}\n",
+            host.review
+        ));
         let config = doctor::config(&scratch.write("config.toml", &text, 0o644));
         let config = config.1.unwrap_or_else(|| panic!("{:?}", config.0));
         let checks = block_on(doctor::repositories(
@@ -884,10 +891,20 @@ mod repositories {
                 "sapientpants/sf-scratch: check tool nextest 0.9.105",
                 "sapientpants/sf-scratch: check tool typos 1.40.0",
                 "sapientpants/sf-scratch: price of implement",
+                "sapientpants/sf-scratch: price of review",
                 "sapientpants/sf-scratch: enforcement mode",
             ]
         );
         assert!(failed(&checks).is_empty(), "{checks:#?}");
+        // The configuration of the test turns `review` off, so it needs no
+        // model and no row (VAL-13).
+        assert!(
+            checks[5]
+                .text
+                .starts_with("the operator configuration turns `review` off"),
+            "{}",
+            checks[5].text
+        );
         assert!(
             checks[0].text.starts_with("`.factory/policy.toml` at ")
                 && checks[0].text.ends_with(" is valid"),
@@ -1108,6 +1125,57 @@ mod repositories {
         assert_eq!(
             checks[4].text,
             "the policy names no model for `implement`, so no session of it starts (16.2)"
+        );
+    }
+
+    /// Where `review` runs, `sf doctor` answers as the claim does (BUD-3,
+    /// VAL-13): a policy that names no model for it fails the check, and one
+    /// that does needs its row.
+    #[test]
+    fn where_review_runs_its_model_and_its_row_are_checked() {
+        let host = Host {
+            review: true,
+            ..EVERYTHING
+        };
+        let (checks, _) = held("repo-review-no-model", &committed(), &host);
+        assert_eq!(
+            failed(&checks),
+            ["sapientpants/sf-scratch: price of review"]
+        );
+        assert!(
+            checks[5]
+                .text
+                .starts_with("the policy names no model for `review`, which runs"),
+            "{}",
+            checks[5].text
+        );
+
+        let policy = POLICY.replace(
+            "implement = { id = \"claude-opus-5-5\", effort = \"medium\" }\n",
+            "implement = { id = \"claude-opus-5-5\", effort = \"medium\" }\n\
+             review = { id = \"claude-opus-5-5\", effort = \"high\" }\n",
+        );
+        let files = [
+            ("AGENTS.md", Entry::File(b"# Agents\n")),
+            (".factory/policy.toml", Entry::File(policy.as_bytes())),
+            (toolchain_file(), Entry::File(TOOLCHAIN.as_bytes())),
+        ];
+        let (checks, _) = held("repo-review-model", &files, &host);
+        assert!(failed(&checks).is_empty(), "{checks:#?}");
+        let (checks, _) = held(
+            "repo-review-no-row",
+            &files,
+            &Host {
+                price: false,
+                ..host
+            },
+        );
+        assert_eq!(
+            failed(&checks),
+            [
+                "sapientpants/sf-scratch: price of implement",
+                "sapientpants/sf-scratch: price of review"
+            ]
         );
     }
 

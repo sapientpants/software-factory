@@ -172,6 +172,8 @@ pub struct App {
     /// The installation of each repository that the App has read, which
     /// does not change while the App is installed.
     installations: std::sync::Mutex<HashMap<Repository, u64>>,
+    /// The App's slug, once read, which does not change.
+    slug: std::sync::Mutex<Option<String>>,
 }
 
 impl fmt::Debug for App {
@@ -197,6 +199,7 @@ impl App {
             scan,
             tokens: Mutex::new(HashMap::new()),
             installations: std::sync::Mutex::new(HashMap::new()),
+            slug: std::sync::Mutex::new(None),
         }
     }
 
@@ -242,6 +245,28 @@ impl App {
             .send(&Request::get("/app", self.jwt()?))
             .await?
             .json()
+    }
+
+    /// The App's slug, as `GET /app` says, read once.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::info`].
+    pub async fn slug(&self) -> Result<String, Error> {
+        let known = self
+            .slug
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(slug) = known {
+            return Ok(slug);
+        }
+        let slug = self.info().await?.slug;
+        *self
+            .slug
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(slug.clone());
+        Ok(slug)
     }
 
     /// The installation of the App on `repository`, or `None` where GitHub

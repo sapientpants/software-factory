@@ -413,6 +413,7 @@ fn the_pipeline_runs_to_human_review_and_the_human_merges() {
     assert_eq!(
         h.run().queued,
         [
+            Write::FileFollowUps,
             Write::UpsertPullRequest,
             Write::ReportCheck {
                 check: FactoryCheck::Integrity,
@@ -1230,6 +1231,7 @@ fn each_write_and_each_outcome_of_a_write_has_the_name_the_journal_records() {
             },
             "report_check",
         ),
+        (Write::FileFollowUps, "file_follow_ups"),
         (Write::UpsertPullRequest, "upsert_pull_request"),
         (Write::MarkReady, "mark_ready"),
         (Write::RequestReview, "request_review"),

@@ -807,6 +807,9 @@ pub enum Write {
         /// The head SHA it is reported on.
         head: Sha,
     },
+    /// File the follow-ups of the implementer's result for the candidate,
+    /// as issues in `state:triage`, up to the cap of a run (WI-5, WI-6, 8.5).
+    FileFollowUps,
     /// Create the draft pull request, or update it.
     UpsertPullRequest,
     /// Mark the pull request ready for review (VAL-14).
@@ -846,6 +849,7 @@ impl Write {
             Self::PostEscalation(_) => "post_escalation",
             Self::Push { .. } => "push",
             Self::ReportCheck { .. } => "report_check",
+            Self::FileFollowUps => "file_follow_ups",
             Self::UpsertPullRequest => "upsert_pull_request",
             Self::MarkReady => "mark_ready",
             Self::RequestReview => "request_review",
@@ -1514,6 +1518,9 @@ impl Step<'_> {
                         candidate: candidate.clone(),
                     });
                 }
+                // WI-5: the follow-ups before the pull request, whose body
+                // names them (11.6).
+                self.await_write(Write::FileFollowUps);
                 self.await_write(Write::UpsertPullRequest);
                 // 9.4, 5.5, GH-9: then each check on the head just pushed,
                 // whose tree is the one that the gates ran on.

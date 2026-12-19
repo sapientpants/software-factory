@@ -92,7 +92,7 @@ macro_rules! comments {
 const FIRST: &str = concat!(
     "query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { issue(number: $number) {
-    state title body lastEditedAt author { ...account }
+    state createdAt title body lastEditedAt author { ...account }
     labels(first: 100) { pageInfo { hasNextPage } nodes { name } }
     userContentEdits(first: 100) {
       pageInfo { hasNextPage } nodes { editedAt editor { ...account } }
@@ -120,12 +120,13 @@ const FIELDS: &str = "query($owner: String!, $name: String!, $number: Int!) {
 }
 ";
 
-/// The read of the human inputs: the state and the labels of the issue,
-/// and the newest page of the events that [`input_events`] names.
+/// The read of the human inputs: the state, the time of creation, the
+/// author and the labels of the issue, and the newest page of the events
+/// that [`input_events`] names. The time and the author are for PLAN-6.
 const INPUTS: &str = concat!(
     "query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { issue(number: $number) {
-    state
+    state createdAt author { ...account }
     labels(first: 100) { pageInfo { hasNextPage } nodes { name } }
     ",
     input_events!(""),
@@ -208,6 +209,7 @@ pub struct IssueFields {
 #[serde(rename_all = "camelCase")]
 struct FirstData {
     state: String,
+    created_at: Timestamp,
     title: String,
     body: String,
     /// Null for a body that was never edited. With a function named, serde
@@ -224,8 +226,11 @@ struct FirstData {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct InputsData {
     state: String,
+    created_at: Timestamp,
+    author: Option<AccountData>,
     labels: Forward<Name>,
     #[serde(flatten)]
     events: EventsData,
@@ -471,6 +476,7 @@ impl App {
             number,
             issue: Issue {
                 open: first.state == "OPEN",
+                created_at: Some(first.created_at),
                 title: first.title,
                 body: first.body,
                 last_edited_at: first.last_edited_at,
@@ -524,10 +530,11 @@ impl App {
             .await?;
         Ok(Issue {
             open: read.state == "OPEN",
+            created_at: Some(read.created_at),
             title: String::new(),
             body: String::new(),
             last_edited_at: None,
-            author: None,
+            author: read.author.map(Account::from),
             labels: read
                 .labels
                 .nodes

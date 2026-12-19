@@ -28,6 +28,10 @@ pub const PLAN_APPROVED: &str = "factory:plan-approved";
 /// `factory:stop` (5.2).
 pub const STOP: &str = "factory:stop";
 
+/// `factory:origin`, on factory pull requests and factory-filed issues
+/// (5.2).
+pub const ORIGIN: &str = "factory:origin";
+
 /// `type:ci` (5.2).
 pub const CI: &str = "type:ci";
 
@@ -60,7 +64,7 @@ pub const LABELS: [&str; 25] = [
     SPEC_DELTA,
     "needs:clarification",
     "needs:decision",
-    "factory:origin",
+    ORIGIN,
     "factory:protected-change",
 ];
 

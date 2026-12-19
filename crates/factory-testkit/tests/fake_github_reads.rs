@@ -213,6 +213,8 @@ async fn the_issues_are_listed_by_state_and_by_label_the_newest_first() {
             "number": both,
             "state": "open",
             "title": "Title 0",
+            "body": "Body 0.",
+            "user": { "login": "sapientpants", "id": 305_936, "type": "User" },
             "labels": [
                 { "name": "state:ready", "color": "ededed", "default": false, "description": null },
                 { "name": "priority:p1", "color": "ededed", "default": false, "description": null },

@@ -495,7 +495,9 @@ async fn issue(shared: &Shared<'_>, branch: &WorkBranch) -> Result<Kept, GitHubE
     if approver.id.is_none() {
         return left(format!("its approver {} has no id (SEC-1)", approver.login));
     }
-    let classes = classes(&read.issue, &authority);
+    // PLAN-6: a label that the App applied when it created the issue.
+    let bot = app.bot_id(repository).await?;
+    let classes = classes(&read.issue, &authority, bot);
     let admitted = read.comments.admitted(&authority);
     let Ok(snapshot) = snapshot(&read.comments.texts(&read.issue, &admitted)) else {
         return left("its body is over the cap of SEC-4".to_owned());

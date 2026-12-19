@@ -220,6 +220,11 @@ impl Issue {
         }
     }
 
+    /// Its author, where GitHub names one.
+    pub(super) fn author(&self) -> Option<&Actor> {
+        self.author.as_ref()
+    }
+
     /// Its body.
     pub(super) fn body(&self) -> &str {
         &self.body
@@ -474,6 +479,7 @@ impl Issue {
             "Issue",
             BTreeMap::from([
                 ("state", Node::Leaf(json!(state))),
+                ("createdAt", Node::Leaf(json!(iso(self.created)))),
                 ("title", Node::Leaf(json!(self.title))),
                 ("body", Node::Leaf(json!(self.body))),
                 ("lastEditedAt", Node::Leaf(json!(last_edited))),

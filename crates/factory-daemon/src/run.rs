@@ -174,6 +174,7 @@ mod ci;
 mod command;
 pub mod driver;
 mod execute;
+mod follow_ups;
 pub mod implement;
 mod integrity;
 mod manifest;
@@ -3500,7 +3501,7 @@ async fn read(
     app.read_comments(&mut issue, &mut authority)
         .await
         .map_err(failed(&format!("the comments of issue #{number}")))?;
-    let classes = classes(&issue.issue, &authority);
+    let classes = classes(&issue.issue, &authority, bot);
 
     let head = app
         .default_head(repository)

@@ -6117,3 +6117,80 @@ The ruleset of each mode was deleted: no delete wrote an error, and nothing was 
 ### Open
 
 The probe read a ruleset of the repository. A ruleset of an organisation, which `includes_parents` would list, was not read, since the scratch repository belongs to a personal account. The field on a disabled ruleset or one in `evaluate` was not read.
+
+## P-2, P-11 and P-12: one ruleset of the scratch repository that requires an approval
+
+Answered on 2026-12-20 for #355, from 07:36:28 to 07:44:13 UTC, the first and the last time the output holds, on `sapientpants/sf-scratch`, a repository of the personal account `sapientpants` whose default branch is `main`. GitHub's documentation was not read. The App's requests went out under `X-GitHub-Api-Version: 2026-03-10`, the version GH-17 pins, which each of its REST answers named as the version selected. The operator's went through `gh api` with the same header.
+
+The steps below are those of the scripts, which the output follows.
+
+- **The operator**, with their own `gh` login on the Mac, ran `probes.sh`, which the session wrote. With that login it put on `main` a workflow that approves a pull request as `github-actions[bot]`, set the repository's `can_approve_pull_request_reviews` to `true`, created the ruleset, opened the two pull requests of P-2, approved those of P-11 and P-12, moved `main` on in P-12, and removed it all at the end. The App may do none of the first three: it holds neither Workflows nor Administration (GH-11). An earlier run of the same day stopped at its first check, before it wrote anything, on 74 branches `probe/*` of earlier probes; the branches of this run are named `probe/p355-*`.
+- **The scratch App** made its steps through `app.py`, which `probes.sh` sent on standard input to `python3 -I` in the development VM `sf-dev` through `limactl shell`, once for each step. The VM mounts nothing of the Mac, and the operator's token did not enter it. Each step minted an installation token of App 5926866 from the key at `/etc/sf/app-key.pem` (GH-11a, DEV-4), restricted to the scratch repository, and revoked it at its end. It opened the pull requests of P-11 and P-12, approved the first of P-2, read every pull request, made every merge and pushed the update commits of P-12. Its answers carried `X-Accepted-GitHub-Permissions` `pull_requests=write` on a review and on the opening of a pull request, and `contents=write` on each merge, each call of `merge-async` and each read of a request's status.
+- **The reads of a pull request**, made by both tokens one after the other: `GET /repos/{o}/{r}/pulls/{n}`, its reviews and its files over REST, and one GraphQL query of `reviewDecision`, `mergeStateStatus` and the reviews.
+
+The scripts and the responses are on the branch `prototype/approval-ruleset-probes`, in `crates/factory-github/prototype/approval-ruleset/`, as throwaway code, with what the run printed. Each response is one JSON line. The script checked that no token is in them.
+
+### The ruleset
+
+One, `p2-11-12-approval`, id 30031596, with `target: branch`, `enforcement: active`, the condition `ref_name.include: ["~DEFAULT_BRANCH"]`, no bypass actor and one rule, `pull_request`, with `required_approving_review_count: 1` and every other setting that was sent `false`. GitHub's answer added three parameters that were not sent: `required_reviewers: []`, `require_extra_approval_for_unattributed_changes: true` and `allowed_merge_methods: ["merge", "squash", "rebase"]`. The read of the rules of `main` listed that one rule with the ruleset's id. P-12 changed `dismiss_stale_reviews_on_push` and `require_last_push_approval` with `PUT` on the same ruleset.
+
+The pull requests' `mergeable_state` and `mergeStateStatus` moved between `clean` and `unstable` from one read to the next, also between the operator's read and the App's that followed it a few seconds later. The repository's `ci.yml` runs on every pull request, and no check of it is required; that its runs moved those values is an **(inference)**. Neither value was `blocked` where an approval counted.
+
+### P-2: an approval by an App or by `github-actions[bot]`
+
+**Each counts toward the ruleset's required approval.**
+
+| Pull request | Opened by | The only approving review | `reviewDecision` | The App's merge (`PUT …/merge`, squash, with `sha`) |
+|---|---|---|---|---|
+| #170 | Operator | `sf-scratch-app[bot]`, `Bot`, on the head | `APPROVED`, to both tokens | 200, merged, e95089a |
+| #171 | Operator | `github-actions[bot]`, `Bot`, on the head | `APPROVED`, to both tokens | 200, merged, cd829db |
+
+Since the App's merge went through each time, the operator's merge, which the script tries only where GitHub refuses the App's, was not tried. Neither merge had the operator's review behind it, and the ruleset had no bypass actor.
+
+The approval of `github-actions[bot]` came from the run 50597327443 of the workflow `p2-approve.yml`, dispatched with the number of #171. Its token held `Metadata: read` and `PullRequests: write`, as the workflow's `permissions` asked, and its call of `POST …/pulls/171/reviews` with `event=APPROVE` answered `state: APPROVED`, `user: github-actions[bot]`. That run was made with `can_approve_pull_request_reviews` set to `true`. A run with the setting `false` was not made.
+
+### P-11: `merge-async` on a repository of a personal account
+
+**It behaves as documented: `direct_merge` merges at once, with the title and the message sent.**
+
+The call, on #172, which the App opened and the operator approved: `PUT /repos/{o}/{r}/pulls/172/merge-async` with `sha` the head, `merge_method: "squash"`, `merge_action: "direct_merge"`, `commit_title: "Probe P-11: merge-async by the scratch App (#172)"`, and as `commit_message` the trailers `Factory-Issue`, `Factory-Run`, `Factory-Agent` and `Co-authored-by` naming the operator.
+
+| Time (UTC) | What was read |
+|---|---|
+| 07:38:06 | The call: **202**, `{"status": "pending", "details": {"message": "Merge request enqueued.", "uuid": "14b64114-…", "merge_method": "squash", "merge_action": "direct_merge", "expected_head_sha": <the head>, "bypass_rules": false}}` |
+| 07:38:07 | `GET …/pulls/172/merge-async/14b64114-…`: 200, `pending`; the pull request open |
+| 07:38:11 | The request: 200, `merged`; the pull request `merged: true`, closed, `merged_by` `sf-scratch-app[bot]` |
+| 07:38:14 | The request: 200, `{"status": "merged", "details": {"message": "Pull request was merged.", "sha": "c59f5d2…"}}` |
+
+`main` went from cd829db to c59f5d2, a commit with one parent, cd829db, whose message is the title and the message as sent, joined by a blank line. Its author is `sf-scratch-app[bot]` at `361295021+sf-scratch-app[bot]@users.noreply.github.com`, the id of the App's bot user and not the App's id; its committer is `GitHub`, `noreply@github.com`, and its signature is verified. No merge queue came in between: the repository of a personal account has none to offer (12.3), and the request went from `pending` to `merged` in about 5 s.
+
+The pull request read under `2026-03-10` holds no key `merge_commit_sha`, to the App, before and after the merge; the script stopped on that, after the reads above. The operator's read of #172 afterwards, under the same version, gave `merge_commit_sha: null`. The commit is named by the request's `details.sha` alone.
+
+The refusal, on #173, which the App opened and nobody approved, so that `reviewDecision` read `REVIEW_REQUIRED` and `mergeable_state` `blocked`: the same call answered **202** with `pending`, as above. The request read `pending` at 07:38:34 and `failed` at 07:38:39, with `details.message` `Repository rule violations found\n\nAt least 1 approving review is required by reviewers with write access.` The pull request stayed open and unmerged. GitHub thus does not check the ruleset when it accepts the call; it refuses the merge in the request.
+
+### P-12: an update commit that leaves the diff unchanged
+
+**No setting dismissed the approval.**
+
+For each setting, a pull request that the App opened with one file `p2-11-12/p12-<setting>.txt`, approved by the operator. The ruleset was then disabled, the operator committed `p2-11-12/main-<setting>.txt` to `main`, and the ruleset was made active again. The App fetched the head and `main` into a bare repository of the VM, made the tree with `git merge-tree --write-tree`, the commit with `git commit-tree` and the parents (head, head of `main`), its author and committer the App's bot, and pushed it with `git push` over HTTPS with the installation token, a fast-forward that GitHub accepted. The files of the pull request, read before and after, were the same: one file, the same patch.
+
+| Setting | `dismiss_stale_reviews_on_push` | `require_last_push_approval` | The review after the push | `reviewDecision` | The App's merge |
+|---|---|---|---|---|---|
+| none (#174) | `false` | `false` | `APPROVED`, on the new head | `APPROVED` | 200, merged |
+| stale (#175) | `true` | `false` | `APPROVED`, on the new head | `APPROVED` | 200, merged |
+| last (#176) | `false` | `true` | `APPROVED`, on the new head | `APPROVED` | 200, merged |
+| both (#177) | `true` | `true` | `APPROVED`, on the new head | `APPROVED` | 200, merged |
+
+Each review was read at least 10 s after the push. Its `commit_id` over REST, and its `commit.oid` in `latestOpinionatedReviews`, named the update commit, where before the push they had named the head that the operator approved. Its `submitted_at` stayed the time of the approval. GitHub thus moves an approval across a push that leaves the diff unchanged, and the commit of a review is then not the head that the approval was given on.
+
+### After
+
+The script deleted the ruleset (204), closed #173 (200), deleted the eight branches `probe/p355-*` (204 each), removed the files under `p2-11-12/` and the workflow from `main` (200 each), and set `can_approve_pull_request_reviews` back to `false` (204). Its reads after were the same as those before on the rules of `main` (an empty list), the list of rulesets (empty), the Actions setting (`default_workflow_permissions: read`, `can_approve_pull_request_reviews: false`), the list of workflows and the root of `main`. The commits of the run stay in the history of `main`.
+
+### Open
+
+- A push that changes the diff of the pull request, under each setting, was not tried: the probe does not show that the settings dismiss anything on this repository.
+- Whether `github-actions[bot]` is refused an approval where `can_approve_pull_request_reviews` is `false` was not tried.
+- A 200, a 409, a 400 or a 422 from `merge-async`, and the call with `merge_action` other than `direct_merge`, were not seen.
+- What `require_extra_approval_for_unattributed_changes`, which GitHub set to `true` unasked, does was not tried.
+- Whether a review that requests changes moves to the new head as an approval does was not tried.

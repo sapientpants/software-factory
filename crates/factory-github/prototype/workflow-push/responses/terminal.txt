@@ -1,0 +1,83 @@
+date: 2026-12-20T15:13:20Z  operator: sapientpants  out: /Users/marc/probe-356/20261220T151320Z
+[before] rules of main: []  workflows: [[".github/workflows/ci.yml","active"],[".github/workflows/other.yml","active"],[".github/workflows/p5-control.yml","active"],[".github/workflows/p5-control2.yml","active"],[".github/workflows/p5-link-file.yml","active"],[".github/workflows/p5-pr-control.yml","active"],[".github/workflows/p5app-base.yml","active"],[".github/workflows/p5app-op-two.yml","active"],[".github/workflows/p5app-op.yml","active"],[".github/workflows/probe-p15.yml","active"],[".github/workflows/probe-p16-offline.yml","active"],[".github/workflows/probe-p16.yml","active"],[".github/workflows/probe-p36.yml","active"],[".github/workflows/probe-p8.yml","active"],[".github/workflows/release.yml","active"]]  .github/workflows of main: [["ci.yml","22ec5f199974"]]
+=== 0. the work branches, at the head of main
+[branches] app: probe/p356-a-update: created at 26e8b0fbc5e6, pushed 18e2537e08ec: exit 0
+[branches] app: probe/p356-a-lease: created at 26e8b0fbc5e6, pushed ef713968924e: exit 0
+[branches] app: probe/p356-a-patch: created at 26e8b0fbc5e6, pushed 109789992bfc: exit 0
+[branches] app: probe/p356-a-merges: created at 26e8b0fbc5e6, pushed ea60d7472be1: exit 0
+[branches] app: probe/p356-b-update: created at 26e8b0fbc5e6, pushed cae99938a140: exit 0
+[branches] app: probe/p356-b-lease: created at 26e8b0fbc5e6, pushed b1de635e6cfa: exit 0
+[branches] app: probe/p356-b-patch: created at 26e8b0fbc5e6, pushed 3e17c1848ff1: exit 0
+[branches] app: probe/p356-b-merges: created at 26e8b0fbc5e6, pushed 3141ee7db518: exit 0
+[branches] at 26e8b0fbc5e6d2ed4c1f1040cc26015f48f1bd31: {"a-update":"18e2537e08ecd06f6823b1d073f6fe70defcc111","a-lease":"ef713968924e4bf6fa333e90fca2d862763119c2","a-patch":"109789992bfc1b7d23c4731fcdc073ab1ed3e3b6","a-merges":"ea60d7472be14d7eec0b6e4f161c8b9265aa7d71","b-update":"cae99938a14001ce743a3aee22f6dbfebb405803","b-lease":"b1de635e6cfae27595081b34a83189b7e4b24015","b-patch":"3e17c1848ff14dc1c0a4dbf6d3d2c470fee6a2f5","b-merges":"3141ee7db51852d0291695f9a7b932de41ecb59d"}
+=== 1. the operator changes a workflow on main
+main: 26e8b0fbc5e6d2ed4c1f1040cc26015f48f1bd31 -> W 8ade574a2e52a8f8d3cd825364467405d2d008b6 (201)
+W: parents ["26e8b0fbc5e6d2ed4c1f1040cc26015f48f1bd31"] files [[".github/workflows/p356-probe.yml","added"]]
+branches at W: main 
+=== A. main at W, which is the head of main
+[a-update] app: update probe/p356-a-update: pushed 00b75857cb25 (parents 18e2537e08ec 8ade574a2e52): exit 0, branch now 00b75857cb25: ACCEPTED
+[a-update] app:   To https://github.com/sapientpants/sf-scratch.git
+[a-update] app:    	00b75857cb2566978c41090ae8d468c4ecbfafe6:refs/heads/probe/p356-a-update	18e2537..00b7585
+[a-update] app:   Done
+[a-update] {"accepted":true,"status":null,"message":null,"head_after":"00b75857cb2566978c41090ae8d468c4ecbfafe6","remote":["To https://github.com/sapientpants/sf-scratch.git"," \t00b75857cb2566978c41090ae8d468c4ecbfafe6:refs/heads/probe/p356-a-update\t18e2537..00b7585","Done"],"error":null}
+[a-lease] app: lease probe/p356-a-lease: ef713968924e -> 8ade574a2e52: exit 0, branch now 8ade574a2e52: ACCEPTED
+[a-lease] app:   To https://github.com/sapientpants/sf-scratch.git
+[a-lease] app:   +	8ade574a2e52a8f8d3cd825364467405d2d008b6:refs/heads/probe/p356-a-lease	ef71396...8ade574 (forced update)
+[a-lease] app:   Done
+[a-lease] {"accepted":true,"status":null,"message":null,"head_after":"8ade574a2e52a8f8d3cd825364467405d2d008b6","remote":["To https://github.com/sapientpants/sf-scratch.git","+\t8ade574a2e52a8f8d3cd825364467405d2d008b6:refs/heads/probe/p356-a-lease\tef71396...8ade574 (forced update)","Done"],"error":null}
+[a-patch] app: patch probe/p356-a-patch: 109789992bfc -> 8ade574a2e52: 200 , branch now 8ade574a2e52: ACCEPTED
+[a-patch] {"accepted":true,"status":200,"message":null,"head_after":"8ade574a2e52a8f8d3cd825364467405d2d008b6","remote":null,"error":null}
+[a-create] app: create probe/p356-a-create at 8ade574a2e52: 201 , ref now 8ade574a2e52: ACCEPTED
+[a-create] {"accepted":true,"status":201,"message":null,"head_after":"8ade574a2e52a8f8d3cd825364467405d2d008b6","remote":null,"error":null}
+[a-merges] app: merges probe/p356-a-merges: 201 , branch now c3a428663352: ACCEPTED
+[a-merges] {"accepted":true,"status":201,"message":null,"head_after":"c3a4286633522faf98052261290534c3b3a58003","remote":null,"error":null}
+=== 2. main moves on past W, and no branch is left at W
+a-done: delete refs/heads/probe/p356-a-create: 204
+a-done: delete refs/heads/probe/p356-a-lease: 204
+a-done: delete refs/heads/probe/p356-a-merges: 204
+a-done: delete refs/heads/probe/p356-a-patch: 204
+a-done: delete refs/heads/probe/p356-a-update: 204
+main: 8ade574a2e52a8f8d3cd825364467405d2d008b6 -> X 65f6fcf00a61461d2262ae4d20856e09c8b30f8f (201)
+X: parents ["8ade574a2e52a8f8d3cd825364467405d2d008b6"] files [["p356/main-b.txt","added"]]
+branches at W: [ ]
+=== B. main at X, and W the head of no branch
+[b-update] app: update probe/p356-b-update: pushed 70ea95ee29d5 (parents cae99938a140 65f6fcf00a61): exit 0, branch now 70ea95ee29d5: ACCEPTED
+[b-update] app:   To https://github.com/sapientpants/sf-scratch.git
+[b-update] app:    	70ea95ee29d5d0a9ac0a5ab1df66cefa67eaea38:refs/heads/probe/p356-b-update	cae9993..70ea95e
+[b-update] app:   Done
+[b-update] {"accepted":true,"status":null,"message":null,"head_after":"70ea95ee29d5d0a9ac0a5ab1df66cefa67eaea38","remote":["To https://github.com/sapientpants/sf-scratch.git"," \t70ea95ee29d5d0a9ac0a5ab1df66cefa67eaea38:refs/heads/probe/p356-b-update\tcae9993..70ea95e","Done"],"error":null}
+[b-lease] app: lease probe/p356-b-lease: b1de635e6cfa -> 65f6fcf00a61: exit 0, branch now 65f6fcf00a61: ACCEPTED
+[b-lease] app:   To https://github.com/sapientpants/sf-scratch.git
+[b-lease] app:   +	65f6fcf00a61461d2262ae4d20856e09c8b30f8f:refs/heads/probe/p356-b-lease	b1de635...65f6fcf (forced update)
+[b-lease] app:   Done
+[b-lease] {"accepted":true,"status":null,"message":null,"head_after":"65f6fcf00a61461d2262ae4d20856e09c8b30f8f","remote":["To https://github.com/sapientpants/sf-scratch.git","+\t65f6fcf00a61461d2262ae4d20856e09c8b30f8f:refs/heads/probe/p356-b-lease\tb1de635...65f6fcf (forced update)","Done"],"error":null}
+[b-patch] app: patch probe/p356-b-patch: 3e17c1848ff1 -> 65f6fcf00a61: 200 , branch now 65f6fcf00a61: ACCEPTED
+[b-patch] {"accepted":true,"status":200,"message":null,"head_after":"65f6fcf00a61461d2262ae4d20856e09c8b30f8f","remote":null,"error":null}
+[b-create] app: create probe/p356-b-create at 65f6fcf00a61: 201 , ref now 65f6fcf00a61: ACCEPTED
+[b-create] {"accepted":true,"status":201,"message":null,"head_after":"65f6fcf00a61461d2262ae4d20856e09c8b30f8f","remote":null,"error":null}
+[b-merges] app: merges probe/p356-b-merges: 201 , branch now 95f5d5511db1: ACCEPTED
+[b-merges] {"accepted":true,"status":201,"message":null,"head_after":"95f5d5511db1d09219896492e7d9de538d6a7353","remote":null,"error":null}
+=== cleanup
+cleanup: delete refs/heads/probe/p356-b-create: 204
+cleanup: delete refs/heads/probe/p356-b-lease: 204
+cleanup: delete refs/heads/probe/p356-b-merges: 204
+cleanup: delete refs/heads/probe/p356-b-patch: 204
+cleanup: delete refs/heads/probe/p356-b-update: 204
+cleanup: remove .github/workflows/p356-probe.yml from main: 200
+cleanup: remove p356/main-b.txt from main: 200
+=== after
+[after] rules of main: []  workflows: [[".github/workflows/ci.yml","active"],[".github/workflows/other.yml","active"],[".github/workflows/p5-control.yml","active"],[".github/workflows/p5-control2.yml","active"],[".github/workflows/p5-link-file.yml","active"],[".github/workflows/p5-pr-control.yml","active"],[".github/workflows/p5app-base.yml","active"],[".github/workflows/p5app-op-two.yml","active"],[".github/workflows/p5app-op.yml","active"],[".github/workflows/probe-p15.yml","active"],[".github/workflows/probe-p16-offline.yml","active"],[".github/workflows/probe-p16.yml","active"],[".github/workflows/probe-p36.yml","active"],[".github/workflows/probe-p8.yml","active"],[".github/workflows/release.yml","active"]]  .github/workflows of main: [["ci.yml","22ec5f199974"]]
+[after] branches probe/p356-*: []
+after = before: rules of main, workflows, .github/workflows of main and the root of main are as they were
+=== summary
+app-a-create: {"accepted":true,"status":201,"message":null,"remote":null,"error":null}
+app-a-lease: {"accepted":true,"status":null,"message":null,"remote":["To https://github.com/sapientpants/sf-scratch.git","+\t8ade574a2e52a8f8d3cd825364467405d2d008b6:refs/heads/probe/p356-a-lease\tef71396...8ade574 (forced update)","Done"],"error":null}
+app-a-merges: {"accepted":true,"status":201,"message":null,"remote":null,"error":null}
+app-a-patch: {"accepted":true,"status":200,"message":null,"remote":null,"error":null}
+app-a-update: {"accepted":true,"status":null,"message":null,"remote":["To https://github.com/sapientpants/sf-scratch.git"," \t00b75857cb2566978c41090ae8d468c4ecbfafe6:refs/heads/probe/p356-a-update\t18e2537..00b7585","Done"],"error":null}
+app-b-create: {"accepted":true,"status":201,"message":null,"remote":null,"error":null}
+app-b-lease: {"accepted":true,"status":null,"message":null,"remote":["To https://github.com/sapientpants/sf-scratch.git","+\t65f6fcf00a61461d2262ae4d20856e09c8b30f8f:refs/heads/probe/p356-b-lease\tb1de635...65f6fcf (forced update)","Done"],"error":null}
+app-b-merges: {"accepted":true,"status":201,"message":null,"remote":null,"error":null}
+app-b-patch: {"accepted":true,"status":200,"message":null,"remote":null,"error":null}
+app-b-update: {"accepted":true,"status":null,"message":null,"remote":["To https://github.com/sapientpants/sf-scratch.git"," \t70ea95ee29d5d0a9ac0a5ab1df66cefa67eaea38:refs/heads/probe/p356-b-update\tcae9993..70ea95e","Done"],"error":null}
+no token in /Users/marc/probe-356/20261220T151320Z

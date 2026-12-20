@@ -56,3 +56,8 @@ in the pull request that closes #356, with what the answer makes of step 5 of
   `app.jsonl`, one JSON line per request and per git command, `op-<label>.json`
   and `app-<label>.json`, and `terminal.txt`. The script checks that no token,
   nor the basic credential that git sends, is in them.
+- The operator ran `probe.sh` once, on 2026-12-20 from 15:13:20 to 15:15:57 UTC,
+  and it went to its end: every step of the App was taken, and the reads after
+  the cleanup were the same as those before. `responses/` is its output
+  directory without the files that it left empty, and `printed.txt` is what it
+  printed.

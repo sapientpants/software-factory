@@ -23,7 +23,7 @@ operator brings back, in the pull request that closes #355.
   repository and without which GitHub refuses Actions an approval.
 - Before anything else the script reads the rules of `main`, the list of
   rulesets, the Actions setting, the workflows and the root of `main`, and stops
-  if a rule is on `main`, if the workflow, `p2-11-12/` or a branch `probe/*` is
+  if a rule is on `main`, if the workflow, `p2-11-12/` or a branch `probe/p355-*` is
   there already, or if the default branch is not `main`: the cleanup removes
   those paths and branches, and the probes want their rule alone. Nothing that
   the scratch pull requests, commits and reviews say links to an issue: each
@@ -32,7 +32,7 @@ operator brings back, in the pull request that closes #355.
   `pull_request`, one approval, and no bypass actor. P-12 changes its two
   settings, `dismiss_stale_reviews_on_push` and `require_last_push_approval`,
   in turn: neither (a control), each alone, both.
-- The pull requests, each on a branch `probe/<tag>` with one file
+- The pull requests, each on a branch `probe/p355-<tag>` with one file
   `p2-11-12/<tag>.txt`:
   - P-2: `p2-app` and `p2-actions`, opened by the operator, since an author cannot
     approve their own pull request. The one is approved by the scratch App, the
@@ -54,7 +54,7 @@ operator brings back, in the pull request that closes #355.
   - Every read of a pull request is made by both: `mergeable_state` and the
     reviews over REST, `reviewDecision` and `mergeStateStatus` over GraphQL.
 - On exit, also after a failure, the script deletes the ruleset, closes the
-  pull requests on `probe/*` that are still open, deletes those branches,
+  pull requests on `probe/p355-*` that are still open, deletes those branches,
   removes `p2-11-12/` and the workflow from `main`, puts the Actions setting
   back, reads again what it read first and compares the two. The commits on
   `main` stay; its tree is the one before the run.

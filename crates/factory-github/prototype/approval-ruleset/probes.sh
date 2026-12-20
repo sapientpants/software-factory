@@ -26,7 +26,7 @@
 #         GitHub then reports, and a merge by the App.
 #
 # On exit, also after a failure: the ruleset is deleted, every pull request still
-# open is closed, the branches probe/* and the files p2-11-12/* are removed, the
+# open is closed, the branches probe/p355-* and the files p2-11-12/* are removed, the
 # workflow is removed and the Actions setting is put back. The rules of the
 # default branch, the list of rulesets, the Actions setting and the workflows are
 # then read again and compared with the first read.
@@ -109,18 +109,18 @@ read_pr() {
   app "$label-read" read "$n"
 }
 
-# op_open_pr <tag>: a pull request of the operator: branch probe/<tag> at the head of
+# op_open_pr <tag>: a pull request of the operator: branch probe/p355-<tag> at the head of
 # the default branch, one commit adding p2-11-12/<tag>.txt. Sets PR and HEAD.
 op_open_pr() {
   local tag=$1 base
   op "$tag-base" GET "repos/$R/git/ref/heads/main"
   base=$(B "$tag-base" | jq -r .object.sha)
-  op "$tag-ref" POST "repos/$R/git/refs" "$(jq -nc --arg t "$tag" --arg s "$base" '{ref: "refs/heads/probe/\($t)", sha: $s}')"
+  op "$tag-ref" POST "repos/$R/git/refs" "$(jq -nc --arg t "$tag" --arg s "$base" '{ref: "refs/heads/probe/p355-\($t)", sha: $s}')"
   op "$tag-file" PUT "repos/$R/contents/p2-11-12/$tag.txt" "$(jq -nc --arg t "$tag" \
-    '{message: "Probe \($t): a file of the pull request of the operator", branch: "probe/\($t)",
+    '{message: "Probe \($t): a file of the pull request of the operator", branch: "probe/p355-\($t)",
       content: ("P-2, P-11, P-12 (factory issue 355): \($t), by the operator\n" | @base64)}')"
   op "$tag-open" POST "repos/$R/pulls" "$(jq -nc --arg t "$tag" \
-    '{title: "Probe \($t) (factory issue 355)", head: "probe/\($t)", base: "main",
+    '{title: "Probe \($t) (factory issue 355)", head: "probe/p355-\($t)", base: "main",
       body: "Opened by the operator for probes P-2, P-11 and P-12 of issue 355 of the factory repository. Throwaway."}')"
   PR=$(B "$tag-open" | jq -r .number)
   HEAD=$(B "$tag-open" | jq -r .head.sha)
@@ -186,11 +186,11 @@ cleanup() {
     say "cleanup: delete ruleset $RULESET: $STATUS"
   fi
   op cleanup-open GET "repos/$R/pulls?state=open&per_page=100"
-  for n in $(B cleanup-open | jq -r '.[] | select(.head.ref | startswith("probe/")) | .number'); do
+  for n in $(B cleanup-open | jq -r '.[] | select(.head.ref | startswith("probe/p355-")) | .number'); do
     op "cleanup-close-$n" PATCH "repos/$R/pulls/$n" '{"state": "closed"}'
     say "cleanup: close #$n: $STATUS"
   done
-  op cleanup-refs GET "repos/$R/git/matching-refs/heads/probe/"
+  op cleanup-refs GET "repos/$R/git/matching-refs/heads/probe/p355-"
   for ref in $(B cleanup-refs | jq -r '.[].ref'); do
     op "cleanup-ref-${ref##*/}" DELETE "repos/$R/git/$ref"
     say "cleanup: delete $ref: $STATUS"
@@ -258,9 +258,9 @@ op before-wf GET "repos/$R/contents/$WF?ref=main"
 [ "$STATUS" = 404 ] || { say "$WF already exists: stopping"; exit 1; }
 op before-files GET "repos/$R/contents/p2-11-12?ref=main"
 [ "$STATUS" = 404 ] || { say "p2-11-12/ already exists on main: stopping"; exit 1; }
-op before-refs GET "repos/$R/git/matching-refs/heads/probe/"
+op before-refs GET "repos/$R/git/matching-refs/heads/probe/p355-"
 [ "$(B before-refs | jq length)" = 0 ] ||
-  { say "branches probe/* exist already, which the cleanup would delete: stopping. $(B before-refs | jq -c '[.[].ref]')"; exit 1; }
+  { say "branches probe/p355-* exist already, which the cleanup would delete: stopping. $(B before-refs | jq -c '[.[].ref]')"; exit 1; }
 trap cleanup EXIT
 
 say "=== setup"

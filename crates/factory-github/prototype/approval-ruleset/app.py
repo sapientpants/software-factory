@@ -15,7 +15,7 @@
 # Commands:
 #   read <n>                      the pull request, its reviews, its files and one
 #                                 GraphQL read of its review decision
-#   open-pr <tag>                 a branch probe/<tag> at the head of the default
+#   open-pr <tag>                 a branch probe/p355-<tag> at the head of the default
 #                                 branch, one commit adding p2-11-12/<tag>.txt
 #                                 through the contents API, and a pull request
 #   approve <n>                   an approving review of pull request n
@@ -160,23 +160,23 @@ def cmd_read(n):
 
 def cmd_open_pr(tag):
     branch, head = default_head()
-    st, ref = call("POST", f"repos/{R}/git/refs", {"ref": f"refs/heads/probe/{tag}", "sha": head})
+    st, ref = call("POST", f"repos/{R}/git/refs", {"ref": f"refs/heads/probe/p355-{tag}", "sha": head})
     if st != 201:
         return {"error": f"create ref: {st} {msg(ref)}"}
     content = base64.b64encode(f"P-2, P-11, P-12 (factory issue 355): {tag}, by the scratch App\n".encode()).decode()
     st, c = call("PUT", f"repos/{R}/contents/p2-11-12/{tag}.txt",
                  {"message": f"Probe {tag}: a file of the App's pull request",
-                  "content": content, "branch": f"probe/{tag}"})
+                  "content": content, "branch": f"probe/p355-{tag}"})
     if st not in (200, 201):
         return {"error": f"contents: {st} {msg(c)}"}
     st, pr = call("POST", f"repos/{R}/pulls",
-                  {"title": f"Probe {tag} (factory issue 355)", "head": f"probe/{tag}", "base": branch,
+                  {"title": f"Probe {tag} (factory issue 355)", "head": f"probe/p355-{tag}", "base": branch,
                    "body": "Opened by the scratch App for probes P-2, P-11 and P-12 of "
                            "issue 355 of the factory repository. Throwaway."})
     if st != 201:
         return {"error": f"pull request: {st} {msg(pr)}"}
-    note(f"opened #{pr['number']} probe/{tag} at {pr['head']['sha']}")
-    return {"number": pr["number"], "head": pr["head"]["sha"], "branch": f"probe/{tag}"}
+    note(f"opened #{pr['number']} probe/p355-{tag} at {pr['head']['sha']}")
+    return {"number": pr["number"], "head": pr["head"]["sha"], "branch": f"probe/p355-{tag}"}
 
 
 def cmd_approve(n):

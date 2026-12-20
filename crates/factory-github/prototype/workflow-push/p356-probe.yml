@@ -1,0 +1,11 @@
+# The workflow of probe P-20 (factory issue 356). Throwaway: probe.sh adds it to
+# the default branch of the scratch repository and removes it. It runs on
+# workflow_dispatch alone, so the probe starts no run of it.
+name: p356-probe
+on: workflow_dispatch
+permissions: {}
+jobs:
+  noop:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "Probe P-20 (factory issue 356)"

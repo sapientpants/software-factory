@@ -285,6 +285,31 @@ impl Heads {
             .and_then(|pauses| pauses.first())
     }
 
+    /// Why the dispatch of `repository` pauses, a line for each reason, as
+    /// its dashboard shows them (15.5, 16.3): an invalid policy with what
+    /// makes it so, and a workflow audit with each finding.
+    pub(super) fn reasons(&self, repository: &str) -> Vec<String> {
+        self.pauses
+            .get(repository)
+            .into_iter()
+            .flatten()
+            .map(|pause| match pause {
+                Pause::Policy { commit, fault } => {
+                    format!("the policy at {} is invalid: {fault} (16.3)", commit.0)
+                }
+                Pause::Workflows { commit, findings } => format!(
+                    "the workflow audit at {} finds: {} (VAL-6a)",
+                    commit.0,
+                    findings
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ),
+            })
+            .collect()
+    }
+
     /// Whether no issue of `repository` is claimed: its dispatch pauses, or
     /// no tick has yet read its policy and audited its workflows, as after
     /// a read that failed at the daemon's start. The audit fails closed, so

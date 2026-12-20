@@ -8,14 +8,15 @@
 //! the id of the review that last started a round (ORCH-10). Milestone M2
 //! gives it what the engine keeps of a run beyond those columns (ORCH-6),
 //! and adds `outbox` (ORCH-3), `pauses` (8.3), `dispatch` (13.7) and
-//! `etags` (GH-14), `probes` (4.3) and `modes` (4.1).
+//! `etags` (GH-14), `probes` (4.3), `modes` (4.1) and `dashboards`
+//! (15.5).
 
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::StoreError;
 
 /// The migrations, in order; the store's version is the count it has run.
-const MIGRATIONS: &[&str] = &[M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11];
+const MIGRATIONS: &[&str] = &[M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M12];
 
 /// The four tables of M1a (ORCH-6).
 ///
@@ -249,6 +250,23 @@ CREATE TABLE modes (
     mode TEXT NOT NULL,
     detected_at INTEGER NOT NULL,
     rulesets TEXT NOT NULL
+) STRICT;
+";
+
+/// The dashboard issue of each repository (15.5, 8.5, 18.1): one row for
+/// each repository, with the number of its dashboard issue once it is known,
+/// the body of the last write of it that was recorded, whether that write
+/// has its result, and when it was recorded. A write is recorded `pending`
+/// before it is sent, and `done` once GitHub took it, so that a create that
+/// a kill cut off is looked up before it is made again (8.5).
+const M12: &str = "
+CREATE TABLE dashboards (
+    repo_id INTEGER PRIMARY KEY NOT NULL,
+    issue INTEGER CHECK (issue > 0),
+    body TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('pending', 'done')),
+    recorded_at INTEGER NOT NULL,
+    CHECK (state = 'pending' OR issue IS NOT NULL)
 ) STRICT;
 ";
 

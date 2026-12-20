@@ -28,6 +28,12 @@ The process that bubblewrap starts as PID 1 of a sandbox at level `process`: a h
 **Work item**:
 An open GitHub issue carrying exactly one `state:*` label.
 
+**Dashboard issue**:
+The one issue of each repository that the factory creates, pins and edits in place to show its state, and the only place it nudges (15.5). It carries no `state:*` label, so it is no work item.
+
+**Nudge**:
+The one comment on the dashboard issue that calls the approver to a pull request left without a review for the time of PR-3 (DASH-4).
+
 **Run**:
 The factory's handling of one work item from claim to a terminal state. Identified by a run id (UUIDv7). Terminal states: `done` (pull request merged, or for a tier 2 parent all children closed as completed) and `cancelled` (issue closed without a merged pull request, issue moved to `state:triage` by a human, or `sf cancel`). A run in `needs-human` is not terminal.
 

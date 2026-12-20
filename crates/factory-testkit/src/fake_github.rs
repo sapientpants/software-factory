@@ -5,7 +5,7 @@
 //! App check of `sf doctor` (CLI-1), and each later call joins it in the
 //! change that adds the call to the adapter. Where a probe saw GitHub answer
 //! a call, the fake answers as GitHub did: `docs/research/17-scratch-app.md`
-//! and probes P-5, P-8, P-25, P-38, P-45, P-52 and P-54 of `docs/research/probes.md`, as
+//! and probes P-5, P-8, P-25, P-38, P-45, P-52, P-54 and P-56 of `docs/research/probes.md`, as
 //! the scratch App.
 //!
 //! | Call | Credential | Answer |
@@ -30,17 +30,18 @@
 //! | `GET /repos/{o}/{r}/git/blobs/{sha}` | | the blob in base64, with a line break after every 60 characters, as in P-47; `404 Not Found` for any other SHA, which was not observed. A blob has the SHA that Git gives its bytes ([`blob_sha`]), so that a file that two commits hold alike has one blob, which the workflow audit compares with those that the operator acknowledged (VAL-6a); the trees and the commits have SHAs of the fake's own |
 //! | `POST /repos/{o}/{r}/git/refs` | an installation token that holds `contents: write`, as for each write below | `201` with the ref; a `422` with the message that P-1 saw for each fault: `Object does not exist` before anything else, `Reference already exists`, and `Reference update failed` for a tree or a blob and for a name that collides with another branch's. Under a rule of type `creation`, or `required_status_checks` without `do_not_enforce_on_create`, `422 Reference update failed` whether the ref exists or not, as in P-45. A token without the permission gets `403 Resource not accessible by integration`, and a request without a credential `401 Requires authentication` (P-1) |
 //! | `PATCH /repos/{o}/{r}/git/refs/heads/{branch}` | | the ref at `sha`, with `force`; a rule of type `update`, or of type `non_fast_forward` for a forced update, refuses it with a `422` that names the rule, as in P-45. Without `force` an update to another commit is refused, since the fake keeps no history to tell a fast-forward by, which was not observed |
-//! | `POST /repos/{o}/{r}/issues` | `issues: write` | `201` with the issue, opened by the App's bot under the next number of the repository's issues, with the `title`, the `body` and the `labels` of the request, each label added by the bot at the creation of the issue, so that its `labeled` event has the time of the creation, and created where the repository lacks it, as the add of a label does in P-25; `422` for a request without a `title`, as GitHub documents it. None of it was observed (6.5) |
-//! | `PATCH /repos/{o}/{r}/issues/{n}` | `issues: write` | `200` with the issue; a `state` of `closed` closes it as the App's bot with the `state_reason` that the request names, as GitHub documents it, which was not observed; `404 Not Found` for an issue that is not there |
+//! | `POST /repos/{o}/{r}/issues` | `issues: write` | `201` with the issue and its `node_id`, opened by the App's bot under the next number of the repository's issues, with the `title`, the `body` and the `labels` of the request, each label added by the bot at the creation of the issue, so that its `labeled` event has the time of the creation, and created where the repository lacks it, as the add of a label does in P-25; `422` for a request without a `title`, as GitHub documents it. None of it was observed (6.5) |
+//! | `PATCH /repos/{o}/{r}/issues/{n}` | `issues: write` | `200` with the issue; a `body` is its body from then on, an edit by the App's bot, and a `state` of `closed` closes it as the App's bot with the `state_reason` that the request names, as GitHub documents it, which was not observed; `404 Not Found` for an issue that is not there |
+//! | `GET /repos/{o}/{r}/issues/{n}/events` | an installation token of the repository | of a pull request, a `ready_for_review` event for each time that the mutation `markPullRequestReadyForReview` took it out of draft, the oldest first, each with its `id`, `event` and `created_at`, as GitHub documents the event, which was not observed; of an issue, an empty list, since the fake keeps no other event in this form; `404 Not Found` for a number that is none |
 //! | `DELETE /repos/{o}/{r}/git/refs/heads/{branch}` | `contents: write` | `204`, and the branch is gone; `422 Reference does not exist` for a branch that is not there, as GitHub documents it, which was not observed |
-//! | `GET /repos/{o}/{r}/issues` | | the issues in the `state` that `state` names, `open` where it names none, that carry every label that `labels` names, that the account whose login in REST `creator` names opened, where it names one, and whose `updated_at` is at or after `since`, where it names one, the newest first, by `updated_at` where `sort` is `updated` and by creation otherwise, in pages, each with its `number`, `state`, `title`, `body`, `user`, `labels`, `created_at` and `updated_at`, as GitHub documents it, which was not observed (GH-18, GH-19). An issue's `updated_at` is its creation or its latest change, a comment that the App writes among them. No pull request is listed: the fake keeps them apart from the issues, and the daemon reads the run of one on every tick |
+//! | `GET /repos/{o}/{r}/issues` | | the issues in the `state` that `state` names, `open` where it names none, that carry every label that `labels` names, that the account whose login in REST `creator` names opened, where it names one, and whose `updated_at` is at or after `since`, where it names one, the newest first, by `updated_at` where `sort` is `updated` and by creation otherwise, in pages, each with its `number`, `node_id`, `state`, `title`, `body`, `user`, `labels`, `created_at` and `updated_at`, as GitHub documents it, which was not observed (GH-18, GH-19). An issue's `updated_at` is its creation or its latest change, a comment that the App writes among them. No pull request is listed: the fake keeps them apart from the issues, and the daemon reads the run of one on every tick |
 //! | `GET /repos/{o}/{r}/issues/{n}` | an installation token of the repository, or of another where this one is public ([`FakeGitHub::make_private`]) | the issue with its `state`, its `state_reason` (`completed` for a close that named none), its `body`, its labels and its `issue_dependencies_summary`: `blocked_by` the open blockers and `total_blocked_by` all of them, whoever may read them, and `blocking` and `total_blocking` the same of the issues that it blocks, as in P-52; `404 Not Found` for an issue of a private repository that the token does not hold, as in P-52, and for one that is not there |
 //! | `GET /repos/{o}/{r}/issues/{n}/labels` | | the labels that the issue carries, as GitHub documents it, which was not observed |
 //! | `POST /repos/{o}/{r}/issues/{n}/labels` | `issues: write` | adds each label that the issue lacks, as the App's bot, and creates a label that the repository lacks, as in P-25; `200` with the issue's labels |
 //! | `DELETE /repos/{o}/{r}/issues/{n}/labels/{name}` | `issues: write` | removes the label as the App's bot, `200` with the labels left; `404 Label does not exist` for a label that the issue does not carry, as GitHub documents it, which was not observed |
 //! | `GET /repos/{o}/{r}/pulls` | | the pull requests of the head `owner:branch` that `head` names, in the `state` that `state` names (`open` where it names none), the newest first, as GitHub documents it, which was not observed |
 //! | `GET /repos/{o}/{r}/pulls/{n}` | | the pull request with its `node_id`, its `draft`, its `state` and `merged`, and the head that it had when it was closed or merged, as GitHub documents it, which was not observed; `404 Not Found` for a number that is none |
-//! | `GET /repos/{o}/{r}/pulls/{n}/reviews` | | the reviews that a test submitted, the oldest first, each with its `state`, its `body`, its `user` with `type`, and its `commit_id`, as GitHub documents it, which was not observed |
+//! | `GET /repos/{o}/{r}/pulls/{n}/reviews` | | the reviews that a test submitted, the oldest first, each with its `state`, its `body`, its `user` with `type`, its `commit_id` and its `submitted_at`, the fake's clock when the test submitted it, as GitHub documents it, which was not observed |
 //! | `GET /repos/{o}/{r}/pulls/{n}/reviews/{id}/comments` | | the line comments of the review, in the order submitted, each with its `user`, `path`, `line` (`null` for one on no line of the current diff) and `body`, as GitHub documents it, which was not observed; `404 Not Found` for a review that is none |
 //! | `GET /repos/{o}/{r}/pulls/{n}/requested_reviewers` | | the accounts that a review is requested from as `users`, and no `teams`; a review that an account submits takes it off, as GitHub documents it, which was not observed |
 //! | `POST /repos/{o}/{r}/pulls/{n}/requested_reviewers` | `pull_requests: write` | `201` with the pull request, each login of `reviewers` requested once; a `422` where a login has no role on the repository, as GitHub documents it for one that is no collaborator, which was not observed |
@@ -52,7 +53,7 @@
 //! | `GET /repos/{o}/{r}/actions/jobs/{id}/logs` | | `302` with a `Location` of the fake, `/_job-logs/{o}/{r}/{id}`, whose `GET` needs no credential and answers the job's log as plain text, as GitHub documents the download URL; `404 Not Found` for a check run without a job. Not observed |
 //! | `PATCH /repos/{o}/{r}/pulls/{n}` | `pull_requests: write` | the pull request with the `title`, the `body` and the `state` that the request names: `closed` closes it, as GitHub documents it, which was not observed |
 //! | `GET`, `POST /{o}/{r}.git/{info/refs, git-upload-pack, git-receive-pack}` | none for a fetch; for a push an installation token of the repository that holds `contents: write`, as the password of HTTP Basic | git's smart HTTP protocol, served by `git http-backend` over the bare repository of [`FakeGitHub::attach_git`]. A push without a credential gets `401` with `WWW-Authenticate: Basic`, which makes git ask its credential helper. A push that [`FakeGitHub::refuse_push`] refuses meets a `pre-receive` hook that prints the lines of the test, as a rule's refusal names its rule (P-45) |
-//! | `POST /graphql` | | the query of the capability probe (4.3): of a repository and none of its issues, `hasIssuesEnabled`, `rulesets` with a node for each ruleset that a rule a test added names, `mergeQueue`, `issueTypes`, `issueFields`, and `issues` with `subIssuesSummary` and `issueDependenciesSummary`, as P-54 saw GitHub answer for the scratch repository: rulesets, issue types `Task`, `Bug` and `Feature`, no merge queue and no issue field. [`FakeGitHub::offer_every_feature`] gives it a merge queue and an issue field, which was not observed, and [`FakeGitHub::offer_no_feature`] no rulesets, no issue types and its issues switched off, with `rulesets` null and an error of type `FORBIDDEN` at its path, which was not observed either. A repository that the token does not hold is null, with an error of type `NOT_FOUND`. And a query of one issue, with the fields that it selects of its state, title, body, labels, edit history, events and comments, each list in pages as in P-8: the claim's, and the read of ORCH-9, which selects no list but the labels. Of its blockers ([`FakeGitHub::add_blocker`]), the counts of `issueDependenciesSummary`, as REST gives them, and the connection `blockedBy`, the blocker added last first, each with its `number`, `state`, `stateReason`, `closed` and `repository { nameWithOwner }`, paged by `first` and `after` with a cursor for each place, as in P-52. A blocker of a private repository that the token does not hold is in no page and in no `totalCount`, as in P-52. Adding or removing a blocker moves neither issue's `updated_at`, as in P-52, and leaves no event on the timeline, where GitHub leaves one. An issue that is not there is null, with an error of type `NOT_FOUND`, as GitHub answered the adapter's query on 2026-12-01, sent with the operator's token. And a query of the `node` of a comment, with its `bodyHTML` rendered after what P-15 saw (`render.rs`); a node that is not there is null, with an error of type `NOT_FOUND`. And the mutation `markPullRequestReadyForReview` of a pull request by its node id, which it takes out of draft for a token with `pull_requests: write`, as GitHub documents it, which was not observed |
+//! | `POST /graphql` | | the query of the capability probe (4.3): of a repository and none of its issues, `hasIssuesEnabled`, `rulesets` with a node for each ruleset that a rule a test added names, `mergeQueue`, `issueTypes`, `issueFields`, and `issues` with `subIssuesSummary` and `issueDependenciesSummary`, as P-54 saw GitHub answer for the scratch repository: rulesets, issue types `Task`, `Bug` and `Feature`, no merge queue and no issue field. [`FakeGitHub::offer_every_feature`] gives it a merge queue and an issue field, which was not observed, and [`FakeGitHub::offer_no_feature`] no rulesets, no issue types and its issues switched off, with `rulesets` null and an error of type `FORBIDDEN` at its path, which was not observed either. A repository that the token does not hold is null, with an error of type `NOT_FOUND`. And a query of one issue, with the fields that it selects of its state, title, body, labels, edit history, events and comments, each list in pages as in P-8: the claim's, and the read of ORCH-9, which selects no list but the labels. Of its blockers ([`FakeGitHub::add_blocker`]), the counts of `issueDependenciesSummary`, as REST gives them, and the connection `blockedBy`, the blocker added last first, each with its `number`, `state`, `stateReason`, `closed` and `repository { nameWithOwner }`, paged by `first` and `after` with a cursor for each place, as in P-52. A blocker of a private repository that the token does not hold is in no page and in no `totalCount`, as in P-52. Adding or removing a blocker moves neither issue's `updated_at`, as in P-52, and leaves no event on the timeline, where GitHub leaves one. An issue that is not there is null, with an error of type `NOT_FOUND`, as GitHub answered the adapter's query on 2026-12-01, sent with the operator's token. And a query of the `node` of a comment, with its `bodyHTML` rendered after what P-15 saw (`render.rs`); a node that is not there is null, with an error of type `NOT_FOUND`. And the mutation `markPullRequestReadyForReview` of a pull request by its node id, which it takes out of draft for a token with `pull_requests: write`, as GitHub documents it, which was not observed. And the mutation `pinIssue` of an issue by its node id, which pins it for a token with `issues: write`, as the scratch App pinned one in P-56 ([`FakeGitHub::pinned`]); GitHub's limit on the pinned issues of a repository is not kept |
 //!
 //! A list of the REST API comes in pages of 30, or of `per_page` up to 100,
 //! with a `Link` header that names the next page and the last one, as P-8 saw
@@ -599,11 +600,12 @@ impl FakeGitHub {
             _ => {}
         }
         let id = state.id();
+        let now = state.now;
         let closed = pulls::change(
             state.repository(repository),
             number,
             change,
-            (id, &comment_ids),
+            (id, &comment_ids, now),
         );
         for issue in closed {
             change_issue(
@@ -732,6 +734,17 @@ impl FakeGitHub {
                     })
                     .collect()
             })
+            .unwrap_or_default()
+    }
+
+    /// The numbers of the issues of `repository` that an App pinned.
+    #[must_use]
+    pub fn pinned(&self, repository: &str) -> Vec<u64> {
+        let state = lock(&self.state);
+        state
+            .repositories
+            .get(repository)
+            .map(|repository| repository.pinned.iter().copied().collect())
             .unwrap_or_default()
     }
 
@@ -1618,6 +1631,18 @@ fn read(
                     .collect()
             }))
         }
+        ["issues", number, "events"] => {
+            let number = number.parse::<u64>().ok();
+            let events = number.and_then(|number| {
+                pulls::events(repository, number).or_else(|| {
+                    repository
+                        .issues
+                        .contains_key(&number)
+                        .then(|| Value::Array(Vec::new()))
+                })
+            });
+            found(events)
+        }
         ["pulls"] => (StatusCode::OK, pulls::list(repository, name, query)),
         ["pulls", number] => pulls::get(repository, name, number),
         ["pulls", number, "reviews"] => pulls::reviews(repository, number),
@@ -1729,6 +1754,7 @@ fn issues(repository: &Repository, query: &str) -> Value {
         .map(|(number, issue)| {
             json!({
                 "number": number,
+                "node_id": format!("{ISSUE_NODE}{number}"),
                 "state": if issue.is_open() { "open" } else { "closed" },
                 "title": issue.title(),
                 "body": issue.body(),
@@ -2104,10 +2130,12 @@ fn delete_ref(state: &mut State, name: &str, branch: &str) -> (StatusCode, Value
     (StatusCode::NO_CONTENT, Value::Null)
 }
 
-/// `PATCH /repos/{o}/{r}/issues/{n}` with `state` and `state_reason`: a
-/// `state` of `closed` closes the issue as `bot`, with the `state_reason`
-/// that the request names, and the answer is the issue, as GitHub documents
-/// it, which was not observed. Nothing else of the request is read.
+/// `PATCH /repos/{o}/{r}/issues/{n}` with `body`, `state` and
+/// `state_reason`: a `body` is the issue's body from then on, edited by
+/// `bot`, and a `state` of `closed` closes the issue as `bot`, with the
+/// `state_reason` that the request names; the answer is the issue, as
+/// GitHub documents it, which was not observed. Nothing else of the request
+/// is read.
 fn update_issue(
     state: &mut State,
     name: &str,
@@ -2119,6 +2147,9 @@ fn update_issue(
         return not_found();
     };
     let field = |key: &str| body.and_then(|body| body.get(key)).and_then(Value::as_str);
+    if let Some(text) = field("body") {
+        change_issue(state, name, number, Some(bot), Change::Body(text));
+    }
     if field("state") == Some("closed") {
         let reason = field("state_reason").unwrap_or("completed").to_owned();
         change_issue(state, name, number, Some(bot), Change::CloseAs(&reason));
@@ -2207,6 +2238,7 @@ fn create_issue(
         StatusCode::CREATED,
         json!({
             "number": number,
+            "node_id": format!("{ISSUE_NODE}{number}"),
             "html_url": format!("https://github.com/{name}/issues/{number}"),
             "state": "open",
             "title": issue.title(),
@@ -2357,6 +2389,9 @@ fn percent_decoded(segment: &str) -> String {
 /// The prefix of the node id of a comment, before its id in REST.
 const COMMENT_NODE: &str = "IC_kwDOfake";
 
+/// The prefix of the node id of an issue; the number follows it.
+const ISSUE_NODE: &str = "I_kwDOfake";
+
 /// A comment that the bot of the App of `token` writes on the issue `number`
 /// of the repository `name`.
 fn write_comment(
@@ -2496,6 +2531,9 @@ fn graphql(state: &mut State, token: &Issued, body: &Value) -> Value {
 /// a token without the permission gets the error of type `FORBIDDEN`.
 fn mutation(state: &mut State, token: &Issued, query: &Query) -> Result<Value, Failed> {
     const FIELD: &str = "markPullRequestReadyForReview";
+    if query.arguments(&["pinIssue"]).is_some() {
+        return pin_issue(state, token, query);
+    }
     let Some(arguments) = query.arguments(&[FIELD]) else {
         return Err(Failed {
             kind: "NOT_BUILT",
@@ -2546,6 +2584,64 @@ fn mutation(state: &mut State, token: &Issued, query: &Query) -> Result<Value, F
             query.answer(&Node::Object("Mutation", [(FIELD, payload)].into()))
         }
     }
+}
+
+/// The data of the mutation `pinIssue` on the issue whose node id is
+/// `issueId`, of a repository that `token` holds and may write issues to:
+/// the issue is pinned, as the scratch App pinned one in P-56. A node that
+/// is none is null with an error of type `NOT_FOUND`, and a token without
+/// the permission gets the error of type `FORBIDDEN`, neither of which was
+/// observed. GitHub's limit on the pinned issues of a repository is not
+/// kept.
+fn pin_issue(state: &mut State, token: &Issued, query: &Query) -> Result<Value, Failed> {
+    const FIELD: &str = "pinIssue";
+    let id = query
+        .arguments(&[FIELD])
+        .and_then(|arguments| arguments.get("input"))
+        .and_then(|input| input.get("issueId"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let found = id
+        .strip_prefix(ISSUE_NODE)
+        .and_then(|number| number.parse::<u64>().ok())
+        .and_then(|number| {
+            token
+                .repositories
+                .iter()
+                .find(|name| {
+                    state
+                        .repositories
+                        .get(*name)
+                        .is_some_and(|repository| repository.issues.contains_key(&number))
+                })
+                .map(|name| (name.clone(), number))
+        });
+    let Some((name, number)) = found else {
+        return Err(Failed {
+            kind: "NOT_FOUND",
+            message: format!("Could not resolve to a node with the global id of '{id}'"),
+            data: json!({ FIELD: null }),
+        });
+    };
+    if writer(state, Some(token), Some(&token.token), &name, "issues").is_err() {
+        return Err(Failed {
+            kind: "FORBIDDEN",
+            message: "Resource not accessible by integration".to_owned(),
+            data: json!({ FIELD: null }),
+        });
+    }
+    state.repository(&name).pinned.insert(number);
+    let issue = Node::Object(
+        "Issue",
+        [
+            ("number", Node::Leaf(json!(number))),
+            ("isPinned", Node::Leaf(json!(true))),
+        ]
+        .into(),
+    );
+    let payload = Node::Object("PinIssuePayload", [("issue", issue)].into());
+    query.answer(&Node::Object("Mutation", [(FIELD, payload)].into()))
 }
 
 /// The data of a query of the node of a comment, in a repository that

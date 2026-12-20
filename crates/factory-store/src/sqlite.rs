@@ -20,10 +20,10 @@ use crate::codec;
 use crate::lock::DataDirLock;
 use crate::schema;
 use crate::{
-    ActivityEnd, ActivityRow, ActivityState, ActivityWrite, Candidate, Completion, DispatchStop,
-    ETAG_RETENTION, EngineRun, EtagRow, NewActivity, NewEvent, OutboxWrite, PendingWrite,
-    PlanPause, ProcessRecord, Retry, RunRow, RunWrite, STATE_VERSION, SpendRecord, Stopped, Store,
-    StoreError, StoredSnapshot, Transition, UnknownRun, Usage,
+    ActivityEnd, ActivityRow, ActivityState, ActivityWrite, Candidate, Completion, DashboardRow,
+    DispatchStop, ETAG_RETENTION, EngineRun, EtagRow, NewActivity, NewEvent, OutboxWrite,
+    PendingWrite, PlanPause, ProcessRecord, Retry, RunRow, RunWrite, STATE_VERSION, SpendRecord,
+    Stopped, Store, StoreError, StoredSnapshot, Transition, UnknownRun, Usage,
 };
 
 /// The columns of a `runs` row as it is read, with `next_seq`: the
@@ -623,6 +623,55 @@ impl Store for SqliteStore {
                     })?,
                     at: Timestamp(at),
                     rulesets: codec::read_rulesets(&rulesets)?,
+                })
+            })
+            .transpose()
+        })
+    }
+    fn record_dashboard(&self, repo: RepoId, row: &DashboardRow) -> Result<(), StoreError> {
+        let row = row.clone();
+        self.call(move |db| {
+            db.execute(
+                "INSERT INTO dashboards (repo_id, issue, body, state, recorded_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (repo_id) DO UPDATE SET \
+                 issue = excluded.issue, body = excluded.body, state = excluded.state, \
+                 recorded_at = excluded.recorded_at",
+                (
+                    repo.0,
+                    row.issue,
+                    row.body,
+                    if row.pending { "pending" } else { "done" },
+                    row.recorded_at.0,
+                ),
+            )?;
+            Ok(())
+        })
+    }
+
+    fn dashboard(&self, repo: RepoId) -> Result<Option<DashboardRow>, StoreError> {
+        self.call(move |db| {
+            let row: Option<(Option<u64>, String, String, u64)> = db
+                .query_row(
+                    "SELECT issue, body, state, recorded_at FROM dashboards WHERE repo_id = ?1",
+                    [repo.0],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            row.map(|(issue, body, state, at)| {
+                let pending = match state.as_str() {
+                    "pending" => true,
+                    "done" => false,
+                    other => {
+                        return Err(StoreError::Corrupt(format!(
+                            "the state `{other}` of a dashboard"
+                        )));
+                    }
+                };
+                Ok(DashboardRow {
+                    issue,
+                    body,
+                    pending,
+                    recorded_at: Timestamp(at),
                 })
             })
             .transpose()

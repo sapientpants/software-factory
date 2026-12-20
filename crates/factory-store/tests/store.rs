@@ -12,10 +12,10 @@ use factory_core::engine::{
 use factory_core::labels::Missing;
 use factory_core::probe::{Feature, Probe};
 use factory_store::{
-    ActivityEnd, ActivityState, ActivityWrite, Candidate, Completion, DispatchStop, ETAG_RETENTION,
-    EngineRun, EtagRow, NewActivity, NewEvent, OutboxWrite, PendingWrite, PlanPause, ProcessRecord,
-    Reader, Retry, RunRow, RunWrite, STORE_FILE, SpendKind, SpendRecord, SqliteStore, Stopped,
-    Store, StoreError, StoredSnapshot, Transition, UnknownRun, Usage,
+    ActivityEnd, ActivityState, ActivityWrite, Candidate, Completion, DashboardRow, DispatchStop,
+    ETAG_RETENTION, EngineRun, EtagRow, NewActivity, NewEvent, OutboxWrite, PendingWrite,
+    PlanPause, ProcessRecord, Reader, Retry, RunRow, RunWrite, STORE_FILE, SpendKind, SpendRecord,
+    SqliteStore, Stopped, Store, StoreError, StoredSnapshot, Transition, UnknownRun, Usage,
 };
 
 /// A fresh directory for one test, removed when the value is dropped.
@@ -60,6 +60,7 @@ fn opening_creates_the_tables_of_the_store_in_wal_mode() {
         tables(scratch.path()).unwrap(),
         [
             "activities",
+            "dashboards",
             "dispatch",
             "etags",
             "events",
@@ -79,7 +80,7 @@ fn opening_creates_the_tables_of_the_store_in_wal_mode() {
     let version: u32 = db
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
 }
 
 #[test]
@@ -92,6 +93,7 @@ fn opening_again_keeps_the_schema() {
         tables(scratch.path()).unwrap(),
         [
             "activities",
+            "dashboards",
             "dispatch",
             "etags",
             "events",
@@ -1094,7 +1096,7 @@ fn a_store_of_version_2_gains_the_size_strikes_at_0() {
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
         db.execute_batch(
-            "DROP TABLE modes; DROP TABLE probes; DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
+            "DROP TABLE dashboards; DROP TABLE modes; DROP TABLE probes; DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
              ALTER TABLE runs DROP COLUMN engine; \
              UPDATE runs SET state_version = 1; \
              ALTER TABLE runs DROP COLUMN review_id; ALTER TABLE runs DROP COLUMN size_strikes; \
@@ -1135,7 +1137,7 @@ fn a_store_of_version_3_gains_the_review_as_none() {
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
         db.execute_batch(
-            "DROP TABLE modes; DROP TABLE probes; DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
+            "DROP TABLE dashboards; DROP TABLE modes; DROP TABLE probes; DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
              ALTER TABLE runs DROP COLUMN engine; \
              UPDATE runs SET state_version = 1; \
              ALTER TABLE runs DROP COLUMN review_id; PRAGMA user_version = 3;",
@@ -1188,7 +1190,7 @@ fn a_store_of_m1b_opens_and_its_runs_go_on_at_their_recorded_stage() {
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
         db.execute_batch(
-            "DROP TABLE modes; DROP TABLE probes; DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
+            "DROP TABLE dashboards; DROP TABLE modes; DROP TABLE probes; DROP TABLE etags; DROP TABLE dispatch; DROP TABLE pauses; DROP TABLE outbox; ALTER TABLE events DROP COLUMN effect_seq; \
              ALTER TABLE runs DROP COLUMN engine; \
              UPDATE runs SET state_version = 1; \
              PRAGMA user_version = 4;",
@@ -1290,7 +1292,7 @@ fn a_store_migrated_by_a_newer_release_is_refused() {
     drop(SqliteStore::open(scratch.path()).unwrap());
     {
         let db = rusqlite::Connection::open(scratch.path().join(STORE_FILE)).unwrap();
-        db.pragma_update(None, "user_version", 12).unwrap();
+        db.pragma_update(None, "user_version", 13).unwrap();
     }
 
     let error = SqliteStore::open(scratch.path()).unwrap_err();
@@ -1298,8 +1300,8 @@ fn a_store_migrated_by_a_newer_release_is_refused() {
         matches!(
             error,
             StoreError::NewerSchema {
-                found: 12,
-                known: 11
+                found: 13,
+                known: 12
             }
         ),
         "{error:?}"
@@ -2118,4 +2120,47 @@ fn the_handle_of_the_cache_does_not_hold_the_store() {
     ));
     assert!(matches!(etags.remove("/a"), Err(StoreError::WriterGone)));
     drop(again);
+}
+
+/// 15.5, 8.5, 18.1: the dashboard issue of each repository with the last
+/// write of its body, which a later write replaces and which is found again
+/// after a restart. A pending write without an issue is a create that may
+/// have reached GitHub; a done one names its issue, or the store refuses it.
+#[test]
+fn the_dashboard_of_each_repository_is_kept_with_its_last_write() {
+    let scratch = Scratch::new("dashboards");
+    let (repo, other) = (RepoId(77), RepoId(78));
+    let creating = DashboardRow {
+        issue: None,
+        body: "<!-- factory:dashboard v1 -->\nfirst".to_owned(),
+        pending: true,
+        recorded_at: Timestamp(1_000),
+    };
+    let written = DashboardRow {
+        issue: Some(9),
+        body: "<!-- factory:dashboard v1 -->\nsecond".to_owned(),
+        pending: false,
+        recorded_at: Timestamp(2_000),
+    };
+    {
+        let store = SqliteStore::open(scratch.path()).unwrap();
+        assert_eq!(store.dashboard(repo).unwrap(), None);
+        store.record_dashboard(repo, &creating).unwrap();
+        assert_eq!(store.dashboard(repo).unwrap(), Some(creating.clone()));
+        assert_eq!(store.dashboard(other).unwrap(), None);
+        store.record_dashboard(repo, &written).unwrap();
+        store.record_dashboard(other, &creating).unwrap();
+        let done_without_issue = DashboardRow {
+            issue: None,
+            pending: false,
+            ..creating.clone()
+        };
+        assert!(matches!(
+            store.record_dashboard(other, &done_without_issue),
+            Err(StoreError::Sqlite(_))
+        ));
+    }
+    let store = SqliteStore::open(scratch.path()).unwrap();
+    assert_eq!(store.dashboard(repo).unwrap(), Some(written));
+    assert_eq!(store.dashboard(other).unwrap(), Some(creating));
 }

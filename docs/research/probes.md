@@ -6117,3 +6117,38 @@ The ruleset of each mode was deleted: no delete wrote an error, and nothing was 
 ### Open
 
 The probe read a ruleset of the repository. A ruleset of an organisation, which `includes_parents` would list, was not read, since the scratch repository belongs to a personal account. The field on a disabled ruleset or one in `evaluate` was not read.
+
+## P-56: the App pins the dashboard issue
+
+Answered on 2026-12-19 for #354, from 22:27:08 to 22:27:45 UTC, the first and the last time the output holds, on `sapientpants/sf-scratch`. GitHub's documentation was not read. Every request went out under `X-GitHub-Api-Version: 2026-03-10`, the version GH-17 pins, which each answer named as the version selected.
+
+- **The scratch App** made every request. Two passes, `p56.py` and then `lag.py`, each sent on standard input to `python3 -I -` in the development VM `sf-dev` through `limactl shell`. Each minted an installation token of App 5926866 from the key at `/etc/sf/app-key.pem` (GH-11a, DEV-4), restricted to the scratch repository, and revoked it at its end (204 each time). The scripts are Python 3 with its standard library and `openssl`, which alone read the key.
+- **The first pass** read the repository's pinned issues (`pinnedIssues` of GraphQL), created an issue, pinned it with the mutation `pinIssue`, read the pinned issues again and the issue in REST, listed the issues that the App's bot account created (`GET /repos/{o}/{r}/issues?creator=sf-scratch-app%5Bbot%5D&state=all&per_page=100`), edited the issue's body, unpinned it with `unpinIssue`, read the pins again, and closed the issue as not planned.
+- **The second pass** created a second issue and listed it once a second, in three lists, until each had listed it: the list by `creator` above, `state=open`, and `state=all&sort=created&direction=desc`. Then it closed the issue and listed by `creator` once more.
+
+The scripts and their output, one JSON line for each request with its status, the headers that name the version and the permissions, and its body, stayed in the session's scratch directory as throwaway code. No line holds a token or a JSON Web Token: the session searched them for each.
+
+### Answer
+
+**The App may pin an issue.** The create of #168 answered `201` under `X-Accepted-GitHub-Permissions: issues=write`, with the issue's `node_id`. `pinIssue` with that id answered `200` with `{"number": 168, "isPinned": true}` and no error. The repository had no pinned issue before; afterwards `pinnedIssues` had a `totalCount` of 1, the issue #168, with `pinnedBy.login` `sf-scratch-app`. `unpinIssue` answered `200` with `isPinned` false, and the count was 0 again. The issue as REST reads it holds no key that says it is pinned: the one key on pins was `pinned_comment`.
+
+**The edit** of the body of an issue that the App created answered `200`, under `issues=write; pull_requests=write`.
+
+**The list by creator takes the bot's login**, under the installation token: `creator=sf-scratch-app[bot]` with `state=all` listed 26 issues, #126 to #167, all of them issues that the App had created, the closed among them. It did not list #168, which had been created three seconds before. In the second pass the new issue #169 was first listed after 7.7 s by `creator`, 8.6 s by `state=open`, and 5.7 s by `state=all` sorted by its creation. Once closed it was listed by `creator`, and so was #168.
+
+### What the factory makes of it
+
+15.5: the factory pins the dashboard issue itself, right after the create. 8.5: the dashboard issue is found again by the marker on the first line of its body, among the issues that the App created, of every state. Since a new issue reaches that list some seconds after its create, a create that the store records with no result makes no second create until a minute *(tunable)* has passed since it was recorded. P-55: the first of its two facts holds, with that lag.
+
+### Not observed
+
+- **A limit of pinned issues.** Whether GitHub limits the pinned issues of a repository, and what `pinIssue` answers at such a limit, was not seen. 15.5 has a refused pin logged, and the operator pins the issue.
+- **A pin under the factory's App.** The two Apps hold the same permissions (5.7).
+- **The lag under load, or on another day.** Two passes a minute apart give no bound; the minute of 8.5 is a guess with them as its only ground.
+- **A notification.** Whether the edit of an issue, its pin, or a comment that mentions someone notifies anyone was not read. PR-3 takes as the nudge a comment that mentions the approver, which is how a person is called to an issue on GitHub; that it reaches the approver was not observed.
+
+### What changed in the spec
+
+1. The row of P-56 in 23.2, and P-55's first fact.
+2. 15.5: the pin, what the body holds, the writes and when they are made.
+3. 8.5: the row of the dashboard issue, and that of the nudge of PR-3.

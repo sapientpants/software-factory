@@ -211,6 +211,7 @@ async fn the_issues_are_listed_by_state_and_by_label_the_newest_first() {
         open[0],
         json!({
             "number": both,
+            "node_id": format!("I_kwDOfake{both}"),
             "state": "open",
             "title": "Title 0",
             "body": "Body 0.",

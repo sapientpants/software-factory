@@ -675,3 +675,24 @@ async fn a_review_of_another_account_or_of_an_older_head_requests_one() {
         assert_eq!(w.fake.pull_requests(SCRATCH)[0].requested, ["sapientpants"]);
     }
 }
+
+/// PR-3: a pull request was marked ready when its events last said so, and
+/// a draft, which no mark reached, has no such time.
+#[tokio::test]
+async fn a_pull_request_was_marked_ready_when_its_last_event_says() {
+    let w = world();
+    let number = draft(&w, 1).await;
+    assert_eq!(w.app.ready_since(&scratch(), number).await.unwrap(), None);
+
+    assert!(w.app.mark_ready(SCOPE, &scratch(), number).await.unwrap());
+
+    let ready = w.app.ready_since(&scratch(), number).await.unwrap();
+    let now = w.fake.now();
+    let whole = now
+        - std::time::Duration::from_nanos(u64::from(
+            now.duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos(),
+        ));
+    assert_eq!(ready, Some(whole));
+}

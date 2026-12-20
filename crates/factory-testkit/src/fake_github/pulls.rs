@@ -18,6 +18,8 @@
 //! `PATCH` with a `state` closes it or opens it again; a test merges one,
 //! closes one, or reviews one as a human would.
 
+use std::time::SystemTime;
+
 use serde_json::{Value, json};
 
 use super::repository::{Actor, Issue, Repository};
@@ -45,6 +47,8 @@ pub struct Review {
     pub body: String,
     /// Its line comments, each with its id.
     pub comments: Vec<(u64, StoredComment)>,
+    /// When it was submitted, by the fake's clock.
+    pub submitted: SystemTime,
 }
 
 /// A line comment of a review, as the fake keeps it.
@@ -92,6 +96,8 @@ pub(super) struct Pull {
     reviews: Vec<Review>,
     /// The logins that a review is requested from.
     requested: Vec<String>,
+    /// When it was marked ready for review, each time, by the fake's clock.
+    ready: Vec<SystemTime>,
 }
 
 /// The prefix of the node id of a pull request; the number follows it.
@@ -246,6 +252,7 @@ pub(super) fn reviews(repository: &Repository, number: &str) -> (StatusCode, Val
                 "state": review.state,
                 "commit_id": review.commit,
                 "body": review.body,
+                "submitted_at": super::iso(review.submitted),
             })
         })
         .collect();
@@ -307,14 +314,14 @@ pub enum PullChange<'a> {
     Submit(Submitted<'a>),
 }
 
-/// Makes `change` to the pull request `number` of `repository`; a review
-/// takes the id `id`, and its line comments the ids `comment_ids`, in
-/// order. The issues that a merge closes are given back.
+/// Makes `change` to the pull request `number` of `repository` at `now`; a
+/// review takes the id `id`, and its line comments the ids `comment_ids`,
+/// in order. The issues that a merge closes are given back.
 pub(super) fn change(
     repository: &mut Repository,
     number: u64,
     change: PullChange<'_>,
-    (id, comment_ids): (u64, &[u64]),
+    (id, comment_ids, now): (u64, &[u64], SystemTime),
 ) -> Vec<u64> {
     let default = repository.git.default_branch().to_owned();
     let Some(head) = repository
@@ -353,6 +360,7 @@ pub(super) fn change(
                 commit: head.unwrap_or_default(),
                 body: String::new(),
                 comments: Vec::new(),
+                submitted: now,
             });
             Vec::new()
         }
@@ -381,6 +389,7 @@ pub(super) fn change(
                 commit: head.unwrap_or_default(),
                 body: submitted.body.to_owned(),
                 comments,
+                submitted: now,
             });
             Vec::new()
         }
@@ -480,6 +489,7 @@ pub(super) fn create(
         last_head: None,
         reviews: Vec::new(),
         requested: Vec::new(),
+        ready: Vec::new(),
     };
     let answer = json(name, number, &pull, repository.git.head(head).as_deref());
     repository.pulls.insert(number, pull);
@@ -634,7 +644,33 @@ pub(super) fn mark_ready(
     if !writes(state, name) {
         return Some(Err(()));
     }
+    let now = state.now;
     let pull = state.repository(name).pulls.get_mut(&number)?;
+    if pull.draft {
+        pull.ready.push(now);
+    }
     pull.draft = false;
     Some(Ok((number, pull.draft)))
+}
+
+/// `GET /repos/{o}/{r}/issues/{n}/events` of a pull request: a
+/// `ready_for_review` event for each time that it was marked ready, the
+/// oldest first, each with its `id`, `event` and `created_at`, as GitHub
+/// documents the event, which was not observed. `None` for a number that is
+/// no pull request.
+pub(super) fn events(repository: &Repository, number: u64) -> Option<Value> {
+    let pull = repository.pulls.get(&number)?;
+    Some(
+        pull.ready
+            .iter()
+            .enumerate()
+            .map(|(index, at)| {
+                json!({
+                    "id": index + 1,
+                    "event": "ready_for_review",
+                    "created_at": super::iso(*at),
+                })
+            })
+            .collect(),
+    )
 }

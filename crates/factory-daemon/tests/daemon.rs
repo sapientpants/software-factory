@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use factory_core::config::{OperatorConfig, SandboxLevel};
+use factory_core::dashboard;
 use factory_core::ecosystem::{Ecosystem as _, HostTriple, Rust};
 use factory_core::engine::{
     ActivityId, Clock, IdGen, IssueKey, RunId, RunStatus, Stage, Timestamp,
@@ -38,7 +39,9 @@ use factory_store::{
     ActivityWrite, NewActivity, NewEvent, RunRow, SqliteStore, Store as _, StoreError, Transition,
 };
 use factory_testkit::app_key::MadeUpKey;
-use factory_testkit::fake_github::{Actor, Change, Entry, FakeGitHub, Refusal};
+use factory_testkit::fake_github::{
+    Actor, Change, Entry, FakeGitHub, Recorded, Refusal, StoredIssue,
+};
 use factory_testkit::timer::FakeTimer;
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -285,8 +288,28 @@ impl World {
     }
 
     /// Every request that writes to GitHub: neither a read, nor the mint of
-    /// a token, nor a GraphQL query.
+    /// a token, nor a GraphQL query, nor a write of the dashboard issue,
+    /// which [`World::dashboard_writes`] gives.
     fn writes(&self) -> Vec<String> {
+        self.writes_where(|request, boards| !is_dashboard_write(request, boards))
+    }
+
+    /// Every request that writes to GitHub: neither a read, nor the mint of
+    /// a token, nor a GraphQL query.
+    fn all_writes(&self) -> Vec<String> {
+        self.writes_where(|_, _| true)
+    }
+
+    /// The writes of the dashboard issue (15.5): its create and each edit
+    /// of it.
+    fn dashboard_writes(&self) -> Vec<String> {
+        self.writes_where(is_dashboard_write)
+    }
+
+    /// The requests that write to GitHub, as [`World::all_writes`] gives
+    /// them, that `keep` keeps, given the numbers of the dashboard issues.
+    fn writes_where(&self, keep: impl Fn(&Recorded, &[u64]) -> bool) -> Vec<String> {
+        let boards: Vec<u64> = self.dashboards().iter().map(|issue| issue.number).collect();
         self.fake
             .requests()
             .into_iter()
@@ -294,8 +317,19 @@ impl World {
                 request.method != "GET"
                     && !request.path.ends_with("/access_tokens")
                     && request.path != "/graphql"
+                    && keep(request, &boards)
             })
             .map(|request| format!("{} {}", request.method, request.path))
+            .collect()
+    }
+
+    /// The dashboard issues of the scratch repository: the issues whose body
+    /// starts with the marker of 15.5.
+    fn dashboards(&self) -> Vec<StoredIssue> {
+        self.fake
+            .issues(SCRATCH)
+            .into_iter()
+            .filter(|issue| dashboard::is_dashboard(&issue.body))
             .collect()
     }
 
@@ -1156,4 +1190,271 @@ fn rebuild_main_fails_where_there_is_no_operator_configuration() {
     });
     let _ = std::fs::remove_dir_all(&home);
     assert_eq!(code, Some(1));
+}
+
+/// Whether `request` writes the dashboard issue, one of `boards`: its
+/// create or an edit of it.
+fn is_dashboard_write(request: &Recorded, boards: &[u64]) -> bool {
+    (request.method == "POST"
+        && request.path == format!("/repos/{SCRATCH}/issues")
+        && request
+            .body
+            .as_ref()
+            .and_then(|body| body["body"].as_str())
+            .is_some_and(dashboard::is_dashboard))
+        || boards
+            .iter()
+            .any(|board| request.path == format!("/repos/{SCRATCH}/issues/{board}"))
+}
+
+/// The `dashboards` row of the scratch repository, read from the store's
+/// file, with its repository's id: none before a daemon wrote the
+/// dashboard.
+fn dashboard_row(world: &World) -> Option<(i64, Option<i64>, String)> {
+    let db = rusqlite::Connection::open(world.data_dir().join(factory_store::STORE_FILE)).unwrap();
+    db.query_row("SELECT repo_id, issue, state FROM dashboards", [], |row| {
+        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+    })
+    .ok()
+}
+
+/// Sets the `dashboards` row of the scratch repository to a create that has
+/// no result, recorded at `at`, as a daemon killed after it sent the create
+/// leaves it (8.5).
+fn creating_since(world: &World, at: Timestamp) {
+    let db = rusqlite::Connection::open(world.data_dir().join(factory_store::STORE_FILE)).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE dashboards SET issue = NULL, state = 'pending', recorded_at = ?1",
+            [at.0],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+impl World {
+    /// The daemon until the dashboard of the scratch repository holds
+    /// `text`, and a few ticks more.
+    async fn until_dashboard(&self, log: &Log, text: &str) -> Ended {
+        let (ended, ()) = self
+            .beside(log, async |_| {
+                until("the dashboard", || {
+                    self.dashboards()
+                        .iter()
+                        .any(|issue| issue.body.contains(text))
+                })
+                .await;
+                let polls = self.polls();
+                until("more ticks", || self.polls() > polls + 2).await;
+            })
+            .await;
+        ended
+    }
+
+    /// How many issues the App created.
+    fn creates(&self) -> usize {
+        let create = format!("POST /repos/{SCRATCH}/issues");
+        self.all_writes()
+            .iter()
+            .filter(|write| **write == create)
+            .count()
+    }
+}
+
+/// 15.5, 8.5, 5.2: the daemon creates the dashboard issue of its repository
+/// with no label and pins it, writes nothing while its body reads the same,
+/// and edits it in place when what it shows changes: here the queue. A
+/// daemon started again writes no second issue, and neither does one whose
+/// store is empty, which finds the issue by its marker. A human's
+/// `state:ready` on the dashboard issue claims nothing.
+#[tokio::test]
+async fn the_dashboard_is_created_once_pinned_and_edited_in_place() {
+    within(async {
+        let world = World::new("board");
+        let first = world
+            .fake
+            .open_issue(SCRATCH, Some(&world.operator), "First", BODY);
+        world.change(first, Change::Label("state:ready"));
+        let log = Log::default();
+
+        let ended = world
+            .until_dashboard(&log, &format!("## Queue\n\n#{first}\n"))
+            .await;
+
+        assert_eq!(ended, Ended::ShutDown);
+        let boards = world.dashboards();
+        assert_eq!(boards.len(), 1, "{boards:?}");
+        let board = &boards[0];
+        assert_eq!(board.title, dashboard::TITLE);
+        assert!(board.labels.is_empty(), "{:?}", board.labels);
+        assert_eq!(board.author.as_deref(), Some("sf-scratch-app[bot]"));
+        assert_eq!(world.fake.pinned(SCRATCH), [board.number]);
+        for expected in [
+            "Sandbox level: `process`, at which the daemon dispatches nothing",
+            "## Active runs\n\nNone.",
+            "## Waiting on a human\n\nNone.",
+        ] {
+            assert!(
+                board.body.contains(expected),
+                "{expected:?} in {}",
+                board.body
+            );
+        }
+        // Several ticks, one write.
+        assert_eq!(
+            world.dashboard_writes(),
+            [format!("POST /repos/{SCRATCH}/issues")]
+        );
+        assert_eq!(
+            log.holding("the dashboard issue of").len(),
+            1,
+            "{:#?}",
+            log.lines()
+        );
+
+        // The queue changes: the issue is edited in place.
+        let second = world
+            .fake
+            .open_issue(SCRATCH, Some(&world.operator), "Second", BODY);
+        world.change(second, Change::Label("state:ready"));
+        // The operator marks the dashboard ready, which claims nothing.
+        world.change(board.number, Change::Label("state:ready"));
+        let ended = world
+            .until_dashboard(&log, &format!("## Queue\n\n#{first}, #{second}\n"))
+            .await;
+        assert_eq!(ended, Ended::ShutDown);
+        assert_eq!(world.dashboards().len(), 1);
+        let edit = format!("PATCH /repos/{SCRATCH}/issues/{}", board.number);
+        assert_eq!(
+            world.dashboard_writes(),
+            [format!("POST /repos/{SCRATCH}/issues"), edit.clone()]
+        );
+        assert!(world.store().active_runs().unwrap().is_empty());
+
+        // An empty store: the issue is found by its marker and edited.
+        std::fs::remove_dir_all(world.data_dir()).unwrap();
+        let ended = world.until_dashboard(&log, "## Queue").await;
+        assert_eq!(ended, Ended::ShutDown);
+        assert_eq!(world.dashboards().len(), 1);
+        assert_eq!(world.creates(), 1);
+        let (_, issue, state) = dashboard_row(&world).unwrap();
+        assert_eq!(
+            (issue, state.as_str()),
+            (Some(i64::try_from(board.number).unwrap()), "done")
+        );
+    })
+    .await;
+}
+
+/// 8.5, 15.5: a daemon killed after GitHub took the create of the dashboard
+/// issue, before the store had its result, leaves one issue: the daemon
+/// that starts finds it by its marker, edits it and pins it.
+#[tokio::test]
+async fn a_daemon_killed_after_the_create_leaves_one_dashboard() {
+    within(async {
+        let world = World::new("board-kill");
+        let log = Log::default();
+        let ended = world.until_dashboard(&log, dashboard::MARKER).await;
+        assert_eq!(ended, Ended::ShutDown);
+        assert_eq!(world.creates(), 1);
+        let number = world.dashboards()[0].number;
+        // The row as the kill left it: the create recorded, no result.
+        creating_since(
+            &world,
+            factory_daemon::run::timestamp_of(world.timer.wall()),
+        );
+
+        let ended = world.until_dashboard(&log, dashboard::MARKER).await;
+
+        assert_eq!(ended, Ended::ShutDown);
+        assert_eq!(world.creates(), 1, "{:#?}", world.all_writes());
+        assert_eq!(world.dashboards().len(), 1);
+        assert_eq!(world.fake.pinned(SCRATCH), [number]);
+        let (_, issue, state) = dashboard_row(&world).unwrap();
+        assert_eq!(
+            (issue, state.as_str()),
+            (Some(i64::try_from(number).unwrap()), "done")
+        );
+    })
+    .await;
+}
+
+/// 8.5, P-56: a create of the dashboard issue that has no result, and that
+/// the lookup does not find, makes no second create until the lag of the
+/// list has passed since it was recorded; then the issue is created.
+#[tokio::test]
+async fn a_create_without_a_result_waits_for_the_lag_of_the_list() {
+    within(async {
+        let world = World::new("board-lag");
+        let log = Log::default();
+        let ended = world.until_dashboard(&log, dashboard::MARKER).await;
+        assert_eq!(ended, Ended::ShutDown);
+        let first = world.dashboards()[0].number;
+        // A create that did not reach GitHub, as the lookup sees it: the
+        // issue that the first daemon made is a dashboard no longer.
+        world.change(first, Change::Body("Not a dashboard."));
+        creating_since(
+            &world,
+            factory_daemon::run::timestamp_of(world.timer.wall()),
+        );
+
+        let (ended, ()) = world
+            .beside(&log, async |_| {
+                until("the wait", || !log.holding("is not listed yet").is_empty()).await;
+                let polls = world.polls();
+                until("more ticks", || world.polls() > polls + 2).await;
+                assert_eq!(world.creates(), 1, "no second create within the lag");
+                world
+                    .timer
+                    .advance(Duration::from_millis(dashboard::CREATE_LAG));
+                until("the create", || world.dashboards().len() == 1).await;
+            })
+            .await;
+
+        assert_eq!(ended, Ended::ShutDown);
+        assert_eq!(world.creates(), 2);
+        let made = world.dashboards()[0].number;
+        assert_ne!(made, first);
+        assert_eq!(
+            log.holding("is not listed yet").len(),
+            1,
+            "{:#?}",
+            log.lines()
+        );
+    })
+    .await;
+}
+
+/// DASH-3: a write of the dashboard issue that GitHub refuses is logged
+/// once, and a later tick writes the body again.
+#[tokio::test]
+async fn a_refused_write_of_the_dashboard_is_logged_once_and_made_again() {
+    within(async {
+        let world = World::new("board-refused");
+        let log = Log::default();
+        let ended = world.until_dashboard(&log, dashboard::MARKER).await;
+        assert_eq!(ended, Ended::ShutDown);
+        let board = world.dashboards()[0].number;
+        let path = format!("/repos/{SCRATCH}/issues/{board}");
+        let refusal = Refusal::new(422, &[], "Validation Failed");
+        world.fake.refuse_once("PATCH", &path, &refusal);
+        world.fake.refuse_once("PATCH", &path, &refusal);
+        let first = world
+            .fake
+            .open_issue(SCRATCH, Some(&world.operator), "First", BODY);
+        world.change(first, Change::Label("state:ready"));
+
+        let ended = world
+            .until_dashboard(&log, &format!("## Queue\n\n#{first}\n"))
+            .await;
+
+        assert_eq!(ended, Ended::ShutDown);
+        let failed = log.holding("is not written, and the next tick writes again");
+        assert_eq!(failed.len(), 1, "{:#?}", log.lines());
+        assert!(
+            failed[0].contains(SCRATCH) && failed[0].contains("15.5"),
+            "{failed:?}"
+        );
+    })
+    .await;
 }

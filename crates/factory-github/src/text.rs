@@ -51,6 +51,8 @@ pub enum Surface {
         /// The index of its marker (8.5).
         index: usize,
     },
+    /// The body of the dashboard issue of a repository (15.5).
+    Dashboard,
 }
 
 impl fmt::Display for Surface {
@@ -71,6 +73,7 @@ impl fmt::Display for Surface {
             Self::FollowUpBody { index } => {
                 write!(formatter, "the body of follow-up issue {index}")
             }
+            Self::Dashboard => formatter.write_str("the body of the dashboard issue"),
         }
     }
 }
@@ -147,7 +150,7 @@ impl Text {
     ///
     /// [`Error::Credential`] where a part holds a value of `scan`, and
     /// [`Error::Invalid`] where the text starts with no text of the host's.
-    pub(crate) fn written(&self, scan: &Scan, surface: Surface) -> Result<String, Error> {
+    pub fn written(&self, scan: &Scan, surface: Surface) -> Result<String, Error> {
         let starts = matches!(self.parts.first(), Some(Part::Host(host)) if !host.is_empty());
         if !starts {
             return Err(Error::Invalid(format!(

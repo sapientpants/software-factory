@@ -1,0 +1,24 @@
+# Probe P-2 (factory issue 355) on the scratch repository: approve a pull request as
+# github-actions[bot]. Pushed to the default branch by probes.sh and removed by it.
+name: p2-approve
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: the number of the pull request to approve
+        required: true
+permissions:
+  pull-requests: write
+jobs:
+  approve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Approve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+        run: |
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" \
+            -f event=APPROVE -f body='P-2 (factory issue 355): an approval by github-actions[bot].' \
+            --jq '{state, user: .user.login, commit_id}'

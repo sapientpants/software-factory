@@ -993,10 +993,10 @@ fn held_to_the_host(
         ));
     }
     for stage in SessionStage::BUILT {
-        let outcome = if *stage == SessionStage::Review {
-            review_price(config, name, policy)
-        } else {
-            price(config, policy, *stage)
+        let outcome = match stage {
+            SessionStage::Plan => plan_price(config, policy),
+            SessionStage::Review => review_price(config, name, policy),
+            SessionStage::Implement => price(config, policy, *stage),
         };
         checks.push(Check::outcome(format!("{name}: price of {stage}"), outcome));
     }
@@ -1039,6 +1039,21 @@ fn check_tool(directories: Directories<'_>, tool: &CheckTool) -> Result<String, 
         })),
         Err(problems) => Err(missing(&problems)),
     }
+}
+
+/// [`price`] for `plan`, with the claim's rule (8.2, BUD-3): the stage runs
+/// for every issue of tier 2 and every issue of tier 1 with the plan gate,
+/// whatever `[stages] plan` holds (7.3, CFG-1), so a policy that names no
+/// model for it has the claim refuse each such issue.
+fn plan_price(config: &OperatorConfig, policy: &Policy) -> Result<String, String> {
+    if policy.models.plan.is_none() {
+        return Err(
+            "the policy names no model for `plan`, which runs for issues of tier 1 and 2 \
+             (7.3), so the claim refuses each issue that it runs for (BUD-3)"
+                .to_owned(),
+        );
+    }
+    price(config, policy, SessionStage::Plan)
 }
 
 /// [`price`] for `review`, with the claim's rule (8.2, BUD-3): where the

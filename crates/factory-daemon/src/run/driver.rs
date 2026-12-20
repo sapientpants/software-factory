@@ -20,7 +20,7 @@
 //! - **One advance.** [`Driver::advance`] reads the row (ORCH-2), asks the
 //!   engine where the run goes on (8.1), and starts what its stage asks
 //!   for: the writes that complete a claim (8.2), one stage execution of
-//!   `implement`, `capture`, `integrity`, `verify` or `review`, the writes of
+//!   `plan`, `implement`, `capture`, `integrity`, `verify` or `review`, the writes of
 //!   `publish`, or one wait, at `ci` or in `human_review` (ORCH-12). It
 //!   returns what happened as data, an [`Advanced`], and makes no report for
 //!   a terminal: the caller makes its report from what the advances came to.
@@ -50,7 +50,8 @@ use super::execute::{Executor, resumed_claim};
 use super::implement::{self, Context, Sessions};
 use super::{
     Flag, Halt, Outcome, SessionReport, Verified, capture, ci, complete, engine_config, engine_run,
-    integrity, observe, publish, review, reviewer, run_id_text, status, stored_run, verify,
+    integrity, observe, planner, publish, review, reviewer, run_id_text, status, stored_run,
+    verify,
 };
 
 /// What every run that a driver advances shares.
@@ -147,6 +148,9 @@ impl Going {
 /// What one advance of a run came to.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Advanced {
+    /// The planner returned a plan, which the host wrote to the handoff,
+    /// and the run stands at `implement` (7.3, 10.5).
+    Planned(SessionReport),
     /// The session of `implement` returned a result with the status
     /// `success`, and the run stands at `capture`.
     Implemented {
@@ -192,6 +196,7 @@ impl Advanced {
     #[must_use]
     pub const fn name(&self) -> &'static str {
         match self {
+            Self::Planned(_) => "planned",
             Self::Implemented { .. } => "implemented",
             Self::Captured { .. } => "captured",
             Self::Checked(_) => "checked",
@@ -700,6 +705,10 @@ async fn step(
         return Ok(waited(ci::wait(context, run, published).await?));
     }
     match started {
+        Some((id, Stage::Plan)) => Ok(match planner::run(context, row, state, id).await? {
+            planner::Ended::Planned(session) => Advanced::Planned(session),
+            planner::Ended::Stopped(outcome) => Advanced::Rests(outcome),
+        }),
         Some((id, Stage::Implement)) => Ok(match implement::run(context, row, state, id).await? {
             Outcome::Implemented {
                 stage: Stage::Capture,

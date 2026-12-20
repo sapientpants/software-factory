@@ -745,7 +745,8 @@ mod repositories {
     const MODEL: &str = "claude-opus-5-5";
 
     const POLICY: &str = "schema_version = 1\necosystem = \"rust\"\n\
-        [models]\nimplement = { id = \"claude-opus-5-5\", effort = \"medium\" }\n\
+        [models]\nplan = { id = \"claude-opus-5-5\", effort = \"high\" }\n\
+        implement = { id = \"claude-opus-5-5\", effort = \"medium\" }\n\
         [verify]\ncommands = [\"make test\"]\n\
         [tools]\nnextest = \"0.9.105\"\ntypos = \"1.40.0\"\n";
 
@@ -890,6 +891,7 @@ mod repositories {
                 "sapientpants/sf-scratch: toolchain",
                 "sapientpants/sf-scratch: check tool nextest 0.9.105",
                 "sapientpants/sf-scratch: check tool typos 1.40.0",
+                "sapientpants/sf-scratch: price of plan",
                 "sapientpants/sf-scratch: price of implement",
                 "sapientpants/sf-scratch: price of review",
                 "sapientpants/sf-scratch: enforcement mode",
@@ -899,11 +901,11 @@ mod repositories {
         // The configuration of the test turns `review` off, so it needs no
         // model and no row (VAL-13).
         assert!(
-            checks[5]
+            checks[6]
                 .text
                 .starts_with("the operator configuration turns `review` off"),
             "{}",
-            checks[5].text
+            checks[6].text
         );
         assert!(
             checks[0].text.starts_with("`.factory/policy.toml` at ")
@@ -918,6 +920,10 @@ mod repositories {
         );
         assert_eq!(
             checks[4].text,
+            format!("the price table has a row for `{MODEL}`, the model of `plan`")
+        );
+        assert_eq!(
+            checks[5].text,
             format!("the price table has a row for `{MODEL}`, the model of `implement`")
         );
         // The head is read once, and nothing is read from a work tree.
@@ -1100,10 +1106,13 @@ mod repositories {
         let (checks, _) = held("repo-no-price", &committed(), &host);
         assert_eq!(
             failed(&checks),
-            ["sapientpants/sf-scratch: price of implement"]
+            [
+                "sapientpants/sf-scratch: price of plan",
+                "sapientpants/sf-scratch: price of implement"
+            ]
         );
         assert_eq!(
-            checks[4].text,
+            checks[5].text,
             format!(
                 "the price table has no row for `{MODEL}`, the model of `implement`, so no \
                  session of it starts (BUD-3)"
@@ -1121,9 +1130,9 @@ mod repositories {
             (toolchain_file(), Entry::File(TOOLCHAIN.as_bytes())),
         ];
         let (checks, _) = held("repo-no-model", &files, &host);
-        assert!(failed(&checks).is_empty(), "{checks:#?}");
+        assert_eq!(failed(&checks), ["sapientpants/sf-scratch: price of plan"]);
         assert_eq!(
-            checks[4].text,
+            checks[5].text,
             "the policy names no model for `implement`, so no session of it starts (16.2)"
         );
     }
@@ -1143,11 +1152,11 @@ mod repositories {
             ["sapientpants/sf-scratch: price of review"]
         );
         assert!(
-            checks[5]
+            checks[6]
                 .text
                 .starts_with("the policy names no model for `review`, which runs"),
             "{}",
-            checks[5].text
+            checks[6].text
         );
 
         let policy = POLICY.replace(
@@ -1173,9 +1182,52 @@ mod repositories {
         assert_eq!(
             failed(&checks),
             [
+                "sapientpants/sf-scratch: price of plan",
                 "sapientpants/sf-scratch: price of implement",
                 "sapientpants/sf-scratch: price of review"
             ]
+        );
+    }
+
+    /// `plan` runs for issues of tier 1 and 2 whatever the policy holds
+    /// (7.3, CFG-1), so `sf doctor` answers as the claim does (BUD-3): a
+    /// policy that names no model for it fails the check, and one that
+    /// does needs its row.
+    #[test]
+    fn the_model_of_plan_and_its_row_are_checked() {
+        let policy = POLICY.replace(
+            "plan = { id = \"claude-opus-5-5\", effort = \"high\" }\n",
+            "",
+        );
+        let files = [
+            ("AGENTS.md", Entry::File(b"# Agents\n")),
+            (".factory/policy.toml", Entry::File(policy.as_bytes())),
+            (toolchain_file(), Entry::File(TOOLCHAIN.as_bytes())),
+        ];
+        let (checks, _) = held("repo-plan-no-model", &files, &EVERYTHING);
+        assert_eq!(failed(&checks), ["sapientpants/sf-scratch: price of plan"]);
+        assert!(
+            checks[4]
+                .text
+                .starts_with("the policy names no model for `plan`, which runs"),
+            "{}",
+            checks[4].text
+        );
+        let policy = POLICY.replace(
+            "plan = { id = \"claude-opus-5-5\", effort = \"high\" }\n",
+            "plan = { id = \"claude-fable-5-2\", effort = \"high\" }\n",
+        );
+        let files = [
+            ("AGENTS.md", Entry::File(b"# Agents\n")),
+            (".factory/policy.toml", Entry::File(policy.as_bytes())),
+            (toolchain_file(), Entry::File(TOOLCHAIN.as_bytes())),
+        ];
+        let (checks, _) = held("repo-plan-no-row", &files, &EVERYTHING);
+        assert_eq!(failed(&checks), ["sapientpants/sf-scratch: price of plan"]);
+        assert_eq!(
+            checks[4].text,
+            "the price table has no row for `claude-fable-5-2`, the model of `plan`, so no \
+             session of it starts (BUD-3)"
         );
     }
 

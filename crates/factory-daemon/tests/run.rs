@@ -46,7 +46,9 @@ const CLAIMED_AT: Timestamp = Timestamp(1_764_000_000_000);
 const RUN: RunId = RunId(0x0190_0000_0000_7000_8000_0000_0000_0001);
 
 const POLICY: &str = "schema_version = 1\necosystem = \"rust\"\n\
-    [models]\nimplement = { id = \"claude-opus-5-5\", effort = \"medium\" }\n\
+    [stages]\nplan = false\n\
+    [models]\nplan = { id = \"claude-opus-5-5\", effort = \"high\" }\n\
+    implement = { id = \"claude-opus-5-5\", effort = \"medium\" }\n\
     [verify]\ncommands = [\"make test\"]\n\
     [tools]\nnextest = \"0.9.105\"\n";
 
@@ -631,7 +633,7 @@ async fn a_claim_inserts_the_row_creates_the_ref_and_changes_the_labels() {
         report.outcome,
         Outcome::Claimed {
             run: RUN,
-            stage: Stage::Implement,
+            stage: Stage::Plan,
             branch: branch.clone(),
         },
         "{}",
@@ -680,7 +682,10 @@ async fn a_claim_inserts_the_row_creates_the_ref_and_changes_the_labels() {
     let store = world.store();
     let row = store.active_run(world.issue(number)).unwrap().unwrap();
     assert_eq!(row.id, RUN);
-    assert_eq!(row.stage, Stage::Implement);
+    // 7.4, CFG-1: the policy's `false` never removes the plan gate, so an
+    // issue of `risk:high` plans.
+    assert_eq!(row.stage, Stage::Plan);
+    assert!(row.engine.plans);
     assert_eq!(row.status, RunStatus::Active);
     assert_eq!(row.claimed_at, CLAIMED_AT);
     assert_eq!(row.base_sha, Sha(head.clone()));
@@ -710,7 +715,7 @@ async fn a_claim_inserts_the_row_creates_the_ref_and_changes_the_labels() {
     assert_eq!(snapshot["classes"]["labels"], json!(["risk:high"]));
     let data = json(&report);
     assert_eq!(data["outcome"], "claimed");
-    assert_eq!(data["stage"], "implement");
+    assert_eq!(data["stage"], "plan");
     assert_eq!(data["branch"], branch);
     assert_eq!(data["run"], "01900000-0000-7000-8000-000000000001");
     assert_eq!(data["ok"], false);
@@ -1215,6 +1220,55 @@ async fn an_issue_that_fails_rules_of_5_3_is_reported_with_every_rule_it_fails()
         "{items:#?}"
     );
     world.nothing_written(number);
+}
+
+/// `committed`, with a policy that names no model for `plan`.
+fn without_a_planner() -> Vec<(&'static str, Entry<'static>)> {
+    let policy = POLICY.replace(
+        "plan = { id = \"claude-opus-5-5\", effort = \"high\" }\n",
+        "",
+    );
+    assert_ne!(policy, POLICY);
+    let policy: &'static str = Box::leak(policy.into_boxed_str());
+    let mut files = committed();
+    files[1] = (".factory/policy.toml", Entry::File(policy.as_bytes()));
+    files
+}
+
+/// BUD-3, PLAN-0: an issue of `risk:high` plans whatever `[stages] plan`
+/// holds (7.4, CFG-1), so a policy that names no model for `plan` has its
+/// claim refused, with nothing written.
+#[tokio::test]
+async fn a_claim_that_plans_is_refused_where_the_policy_names_no_planner() {
+    let world = World::new("no-planner");
+    world.fake.commit(SCRATCH, &without_a_planner());
+    let number = world.approved("Title", BODY);
+    world.change(number, Change::Label("risk:high"));
+    let report = world.run(number).await;
+    assert!(matches!(ended(&report), Ended::Host { .. }), "{report:?}");
+    let items = items(&report);
+    assert_eq!(items.len(), 1, "{items:#?}");
+    assert!(
+        items[0].starts_with("the policy names no model for `plan`"),
+        "{}",
+        items[0]
+    );
+    world.nothing_written(number);
+}
+
+/// PLAN-0, BUD-3: an issue of tier 1 without the plan gate does not plan
+/// where the policy turns `plan` off, so the claim needs no model for it and
+/// leads to `implement`.
+#[tokio::test]
+async fn a_claim_that_does_not_plan_needs_no_planner() {
+    let world = World::new("no-plan");
+    world.fake.commit(SCRATCH, &without_a_planner());
+    let number = world.approved("Title", BODY);
+    let report = world.run(number).await;
+    let Outcome::Claimed { stage, .. } = &report.outcome else {
+        panic!("{report:?}\n{}", report.text());
+    };
+    assert_eq!(*stage, Stage::Implement);
 }
 
 #[tokio::test]

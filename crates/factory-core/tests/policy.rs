@@ -717,12 +717,16 @@ fn the_json_schema_refuses_an_unknown_key_and_requires_what_16_2_requires() {
 }
 
 #[test]
-fn the_stages_that_this_build_runs_a_session_of_are_implement_alone() {
+fn the_stages_that_this_build_runs_a_session_of_are_plan_implement_and_review() {
     use factory_core::policy::SessionStage;
 
     assert_eq!(
         SessionStage::BUILT,
-        &[SessionStage::Implement, SessionStage::Review]
+        &[
+            SessionStage::Plan,
+            SessionStage::Implement,
+            SessionStage::Review
+        ]
     );
     let policy = Policy::parse(
         b"schema_version = 1\necosystem = \"rust\"\n[verify]\ncommands = [\"make\"]\n\

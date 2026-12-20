@@ -83,6 +83,7 @@ impl Harness {
             issue: ISSUE,
             base_sha: sha("base"),
             at: Timestamp(1_000),
+            plans: true,
         })
     }
 
@@ -335,6 +336,7 @@ fn a_second_claim_of_an_issue_with_an_active_run_is_ignored() {
         issue: ISSUE,
         base_sha: sha("other"),
         at: Timestamp(2_000),
+        plans: true,
     });
     // The same run id, even for another issue.
     h.ignored(Event::Claim {
@@ -345,6 +347,7 @@ fn a_second_claim_of_an_issue_with_an_active_run_is_ignored() {
         },
         base_sha: sha("other"),
         at: Timestamp(2_000),
+        plans: true,
     });
 }
 
@@ -357,6 +360,7 @@ fn an_escalated_run_is_active_and_blocks_a_claim() {
         issue: ISSUE,
         base_sha: sha("other"),
         at: Timestamp(2_000),
+        plans: true,
     });
 }
 
@@ -372,6 +376,7 @@ fn a_claim_of_another_issue_or_after_a_terminal_run_creates_a_run() {
         issue: other,
         base_sha: sha("b"),
         at: Timestamp(2_000),
+        plans: true,
     });
     assert_eq!(h.state.active_run(other).map(|run| run.id), Some(RunId(8)));
     h.send(Event::CancelObserved {
@@ -384,6 +389,7 @@ fn a_claim_of_another_issue_or_after_a_terminal_run_creates_a_run() {
         issue: ISSUE,
         base_sha: sha("b"),
         at: Timestamp(3_000),
+        plans: true,
     });
     assert_eq!(h.state.active_run(ISSUE).map(|run| run.id), Some(RunId(9)));
     assert_eq!(h.state.runs.len(), 3);

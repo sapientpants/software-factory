@@ -115,7 +115,7 @@ pub(super) async fn skip(context: &Context<'_>, row: &RunRow) -> Result<Option<S
 
 /// The tier of the issue of the run of `row`, as the claim recorded it in
 /// the snapshot of the row (6.1).
-fn tier_of(snapshot: &[u8]) -> Result<Tier, String> {
+pub(super) fn tier_of(snapshot: &[u8]) -> Result<Tier, String> {
     let value: Value = serde_json::from_slice(snapshot)
         .map_err(|error| format!("the snapshot of the run row cannot be read: {error}"))?;
     match value["classes"]["tier"].as_u64() {
@@ -352,6 +352,7 @@ async fn prepare(
         sandbox_exec::session_allowlist(context.config).map_err(|error| error.to_string())?;
     Ok(Prepared {
         stage: Stage::Review,
+        tier: None,
         acceptance: section.text.to_owned(),
         standards: instructions
             .files

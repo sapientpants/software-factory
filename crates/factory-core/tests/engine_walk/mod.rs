@@ -267,6 +267,7 @@ impl Driver {
                     },
                     base_sha: Sha("base".to_owned()),
                     at: Timestamp(0),
+                    plans: issue % 2 == 0,
                 }
             }
             Action::Complete(index, written) => {
@@ -511,7 +512,8 @@ impl Driver {
                     prop_assert!(
                         matches!(
                             stage,
-                            Stage::Implement
+                            Stage::Plan
+                                | Stage::Implement
                                 | Stage::Capture
                                 | Stage::Integrity
                                 | Stage::Verify

@@ -179,6 +179,7 @@ pub mod implement;
 mod integrity;
 mod manifest;
 mod observe;
+mod planner;
 pub(crate) use observe::Settled;
 mod publish;
 mod ready;
@@ -576,6 +577,14 @@ pub enum Halt {
     /// the run stops at `review` (ORCH-11): why, and the session.
     Reviewer {
         cause: Return,
+        session: SessionReport,
+    },
+    /// The planner's session gave no plan (8.6), and the run stops at
+    /// `plan` (ORCH-11): why, what the checks refused of its result where
+    /// they refused it, and the session.
+    Planner {
+        cause: Return,
+        failure: Option<String>,
         session: SessionReport,
     },
     /// The literal-token scan found the value in the candidate (SEC-13):
@@ -1026,6 +1035,16 @@ impl Report {
                     Halt::Reviewer { cause, session } => {
                         value["reason"] = json!("reviewer");
                         value["cause"] = json!(return_name(*cause));
+                        value["session"] = session_json(session);
+                    }
+                    Halt::Planner {
+                        cause,
+                        failure,
+                        session,
+                    } => {
+                        value["reason"] = json!("planner");
+                        value["cause"] = json!(return_name(*cause));
+                        value["failure"] = json!(failure);
                         value["session"] = session_json(session);
                     }
                     Halt::Hit { places } => {
@@ -1521,6 +1540,28 @@ pub(crate) fn outcome_text(target: &str, outcome: &Outcome) -> String {
                     let _ = writeln!(
                         text,
                         "Run `sf run` again: `review` starts over on a new export (ORCH-11)."
+                    );
+                }
+                Halt::Planner {
+                    cause,
+                    failure,
+                    session,
+                } => {
+                    let _ = writeln!(
+                        text,
+                        "sf run: run {run} of {target} stops at the stage `{}`: the planner \
+                         gave no plan: {} The run keeps its stage, and no counter moves \
+                         (ORCH-11).",
+                        stage.name(),
+                        return_text(*cause),
+                    );
+                    if let Some(failure) = failure {
+                        let _ = writeln!(text, "{failure}");
+                    }
+                    session_lines(&mut text, session);
+                    let _ = writeln!(
+                        text,
+                        "Run `sf run` again: `plan` starts over with a fresh session (ORCH-11)."
                     );
                 }
                 Halt::Hit { places } => {
@@ -2377,6 +2418,8 @@ struct Claim {
     head: Sha,
     /// The enforcement mode of the repository (4.1, DEP-1).
     enforcement: Detection,
+    /// Whether `plan` runs for the issue (7.3, CFG-1).
+    plans: bool,
 }
 
 /// `sf run` on `target` with `config` (CLI-3): the report of what it did.
@@ -2582,9 +2625,9 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
             }
         } => outcome,
     };
-    // ORCH-8, step 3: a run at `implement`, `capture`, `integrity`,
-    // `verify` or `publish` goes on at the start of its stage, the one that
-    // a complete claim leaves among them; one at `ci` waits again (ORCH-12);
+    // ORCH-8, step 3: a run at `plan`, `implement`, `capture`,
+    // `integrity`, `verify` or `publish` goes on at the start of its stage,
+    // the one that a complete claim leaves among them; one at `ci` waits again (ORCH-12);
     // one at `ready` is reported as published; one whose row records a hit
     // reports it and starts nothing.
     let mut advisory_failure = None;
@@ -2595,7 +2638,8 @@ pub async fn run(config: &OperatorConfig, target: &Target, inputs: Inputs<'_>) -
                 | Outcome::Exists {
                     run,
                     stage:
-                        Stage::Implement
+                        Stage::Plan
+                        | Stage::Implement
                         | Stage::Capture
                         | Stage::Integrity
                         | Stage::Verify
@@ -2690,7 +2734,7 @@ impl Made {
                 self.waited = true;
             }
             Advanced::Concluded(outcome) => self.concluded = Some(outcome),
-            Advanced::Reviewed(_) | Advanced::Round => {}
+            Advanced::Planned(_) | Advanced::Reviewed(_) | Advanced::Round => {}
             Advanced::Rests(outcome) => {
                 let outcome = match self.concluded.take() {
                     Some(concluded) => ci::after_review(*concluded, *outcome),
@@ -2903,6 +2947,7 @@ pub(crate) async fn claim(
             issue,
             base_sha: read.head.clone(),
             at,
+            plans: read.plans,
         },
     );
     let claimed = state
@@ -2950,6 +2995,7 @@ pub(crate) async fn claim(
             "base_sha": read.head.0,
             "policy_sha": read.head.0,
             "classes": classes_json(&read.classes),
+            "plans": read.plans,
             "enforcement_mode": read.enforcement.mode.name(),
             "snapshot_sha256": read.snapshot.snapshot_sha256,
             "title_body_sha256": read.snapshot.title_body_sha256,
@@ -3022,6 +3068,7 @@ fn engine_run(row: &RunRow, next_seq: u64) -> engine::Run {
         issue: row.issue,
         claimed_at: row.claimed_at,
         base_sha: row.base_sha.clone(),
+        plans: row.engine.plans,
         attempt: row.attempt,
         stage: row.stage,
         status: row.status,
@@ -3543,7 +3590,13 @@ async fn read(
     let review =
         factory_core::reviewer::Skip::of(classes.tier, governing.policy.stages.review, operator)
             .is_none();
-    let missing = held_to_the_host(config, &governing, triple, review);
+    // 7.3, CFG-1: whether `plan` runs for this issue, by its tier, the plan
+    // gate (7.4) and the policy, whose model and price the claim then looks
+    // up (BUD-3).
+    let gated = classes.risk == Risk::High || classes.plan_gate;
+    let plans = factory_core::planner::Skip::of(classes.tier, gated, governing.policy.stages.plan)
+        .is_none();
+    let missing = held_to_the_host(config, &governing, triple, (plans, review));
     if !missing.is_empty() {
         return Ok(Err(Ended::Host {
             commit: head,
@@ -3582,18 +3635,20 @@ async fn read(
         approved_at,
         head,
         enforcement,
+        plans,
     }))
 }
 
 /// Everything that the host lacks of what `governing` names: the toolchain
 /// and the check tools (WS-7, WS-7a), then the row of the price table for
 /// the model of each stage that this build runs a session of (BUD-3). Where
-/// `review` runs for the issue (VAL-13) the policy names a model for it.
+/// `plan` runs for the issue (7.3), and where `review` does (VAL-13), the
+/// policy names a model for it.
 fn held_to_the_host(
     config: &OperatorConfig,
     governing: &factory_github::commit::Governing,
     triple: Option<HostTriple>,
-    review: bool,
+    (plans, review): (bool, bool),
 ) -> Vec<String> {
     let policy = &governing.policy;
     let mut missing: Vec<String> = match (triple, &governing.toolchain_file) {
@@ -3615,8 +3670,15 @@ fn held_to_the_host(
         .collect(),
     };
     for stage in SessionStage::BUILT {
-        if *stage == SessionStage::Review && !review {
+        if (*stage == SessionStage::Review && !review) || (*stage == SessionStage::Plan && !plans) {
             continue;
+        }
+        if *stage == SessionStage::Plan && policy.models.plan.is_none() {
+            missing.push(
+                "the policy names no model for `plan`, which runs for this issue (7.3), so no \
+                 session of it would start (16.2, BUD-3)"
+                    .to_owned(),
+            );
         }
         if *stage == SessionStage::Review && policy.models.review.is_none() {
             missing.push(

@@ -69,6 +69,7 @@
         "session": {
           "implement_usd": 20.0,
           "minutes": 90,
+          "plan_usd": 3.0,
           "review_usd": 3.0,
           "turns": 200
         },
@@ -321,6 +322,7 @@
           "default": {
             "implement_usd": 20.0,
             "minutes": 90,
+            "plan_usd": 3.0,
             "review_usd": 3.0,
             "turns": 200
           }
@@ -510,6 +512,11 @@
           "description": "Minutes of wall clock of a session.",
           "$ref": "#/$defs/Limit",
           "default": 90
+        },
+        "plan_usd": {
+          "description": "Dollars of a `plan` session.",
+          "$ref": "#/$defs/PositiveAmount",
+          "default": 3.0
         },
         "review_usd": {
           "description": "Dollars of a `review` session.",

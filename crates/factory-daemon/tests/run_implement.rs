@@ -238,6 +238,11 @@ fn writable(dir: &Path) {
     }
 }
 
+/// The table of the policy that turns `plan` off for an issue of tier 1
+/// without the plan gate, as CFG-1 allows: the policy of every test whose
+/// run does not plan, so that it goes from the claim to `implement` (7.3).
+const NO_PLAN: &str = "[stages]\nplan = false\n";
+
 /// The policy of the scratch repository, with `setup` as its setup
 /// commands.
 fn policy(setup: &[&str], (verify, timeout): (&[&str], u64)) -> String {
@@ -250,7 +255,9 @@ fn policy(setup: &[&str], (verify, timeout): (&[&str], u64)) -> String {
     };
     format!(
         "schema_version = 1\necosystem = \"rust\"\n\
-         [models]\nimplement = {{ id = \"{MODEL}\", effort = \"medium\" }}\n\
+         {NO_PLAN}\
+         [models]\nplan = {{ id = \"{MODEL}\", effort = \"high\" }}\n\
+         implement = {{ id = \"{MODEL}\", effort = \"medium\" }}\n\
          review = {{ id = \"{MODEL}\", effort = \"high\" }}\n\
          [setup]\ncommands = [{}]\ntimeout_secs = 20\n\
          [verify]\ncommands = [{}]\ntimeout_secs = {timeout}\n\
@@ -623,6 +630,23 @@ exec '{}' \"$@\"
     fn review_script(&self, lines: &[String]) {
         std::fs::create_dir_all(self.fake_dir()).unwrap();
         std::fs::write(self.fake_dir().join(REVIEW_SCRIPT), lines.join("\n")).unwrap();
+    }
+
+    /// Writes the script of the next planner's session, which the fake
+    /// agent runs for a session of that role ([`FakeAgent::start_with`]).
+    fn plan_script(&self, lines: &[String]) {
+        std::fs::create_dir_all(self.fake_dir()).unwrap();
+        std::fs::write(self.fake_dir().join(PLAN_SCRIPT), lines.join("\n")).unwrap();
+    }
+
+    /// Commits a policy at the head of the default branch that plans: the
+    /// policy of the world without [`NO_PLAN`], so that `plan` runs for an
+    /// issue of tier 1 or 2, as a policy that leaves `[stages] plan` out has
+    /// it (16.2).
+    fn planning(self) -> Self {
+        let planning = policy(&[APPEND_LINE], (VERIFY, VERIFY_TIMEOUT)).replace(NO_PLAN, "");
+        policy_head(&self, &planning, true);
+        self
     }
 
     fn run_dir(&self) -> RunDir {
@@ -1012,6 +1036,10 @@ fn nowhere(name: String) -> BoxFuture<'static, std::io::Result<tokio::net::TcpSt
 /// The file name of the reviewer's script, beside the implementer's.
 const REVIEW_SCRIPT: &str = "review-script";
 
+/// The file of the script of the planner's session, beside the
+/// implementer's.
+const PLAN_SCRIPT: &str = "plan-script";
+
 /// The fake agent, run as this binary with [`ROLE`] set.
 struct FakeAgent {
     program: PathBuf,
@@ -1042,12 +1070,12 @@ impl FakeAgent {
         sandbox: &'a dyn SandboxInstance,
     ) -> BoxFuture<'a, Result<SessionHandle<'a>, Error>> {
         Box::pin(async move {
-            // The reviewer's session reads a script of its own, beside the
-            // implementer's.
-            let script = if spec.role == Role::Reviewer {
-                self.script.with_file_name(REVIEW_SCRIPT)
-            } else {
-                self.script.clone()
+            // The reviewer's and the planner's sessions each read a script
+            // of their own, beside the implementer's.
+            let script = match spec.role {
+                Role::Reviewer => self.script.with_file_name(REVIEW_SCRIPT),
+                Role::Planner => self.script.with_file_name(PLAN_SCRIPT),
+                _ => self.script.clone(),
             };
             let mut exec = ExecSpec::new(&self.program, [&script, &pids], &spec.cwd);
             for (key, value) in &spec.env {
@@ -1332,6 +1360,21 @@ fn review_result(findings: &[Value]) -> Value {
         ],
         "findings": findings,
         "scope_creep": [],
+    })
+}
+
+/// The plan of the planner's results.
+const PLAN: &str = "# Plan\n\nAppend a line to `src/lib.rs` (AC-1).\n";
+
+/// A planner's result (10.5) with `status` and the issues that it
+/// proposes.
+fn planned(status: &str, issues: &[Value]) -> Value {
+    json!({
+        "status": status,
+        "summary": "Append a line.",
+        "plan_markdown": PLAN,
+        "questions": [],
+        "issues": issues,
     })
 }
 
@@ -11217,6 +11260,158 @@ fn the_daemon_returns_a_run_whose_verdict_holds_a_blocking_finding() {
     });
 }
 
+/// 19.4, "End to end", 7.3, 10.5, AG-23: under the daemon, a run of tier
+/// 1 whose policy leaves out `[stages] plan` enters `plan` before
+/// `implement`. The planner's session is given the instructions and no
+/// handoff, and closes out as a read-only role; the host writes its plan to
+/// `handoff/plan.md`, and the implementer's session is given it first in
+/// its handoff block. The run goes on to `human_review`.
+fn the_daemon_plans_and_the_implementer_is_given_the_plan() {
+    within(async {
+        let world = World::new("plan", &[APPEND_LINE]).planning();
+        world.plan_script(&[echo(), turn("msg_p"), result(&planned("success", &[]))]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let number = world.approved();
+        let config = at_level_none(&world);
+        claimed_for_the_daemon(&world, &config, number).await;
+        assert_eq!(run_row(&world).stage, Stage::Plan);
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| rested_in(lines, SCRATCH, number))
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let store = world.store();
+        let row = store.run(RUN).unwrap().unwrap();
+        assert_eq!(row.stage, Stage::HumanReview, "{lines:#?}");
+        assert!(row.engine.plans);
+        // `plan` and then `implement`, each of its own model.
+        let activities = store.activities(RUN).unwrap();
+        let kinds: Vec<Stage> = activities.iter().map(|activity| activity.kind).collect();
+        assert_eq!(&kinds[..2], [Stage::Plan, Stage::Implement], "{kinds:?}");
+        assert_eq!(activities[0].model.as_deref(), Some(MODEL));
+        // 10.5: the host wrote the plan from the result.
+        let dirs = world.run_dir();
+        assert_eq!(std::fs::read_to_string(dirs.plan()).unwrap(), PLAN);
+        let stage = std::fs::read_to_string(
+            dirs.stages()
+                .join(format!("{}-plan.json", activities[0].id.seq)),
+        )
+        .unwrap();
+        let stage: Value = serde_json::from_str(&stage).unwrap();
+        assert_eq!(stage["result"]["plan_markdown"], PLAN, "{stage:#}");
+        assert_eq!(stage["next"], "implement");
+        // AG-23: the planner closes out as a read-only role and is given no
+        // handoff; the implementer is given the plan first.
+        let events = std::fs::read_to_string(dirs.events()).unwrap();
+        let prompts: Vec<String> = events
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter_map(|entry| entry["line"].as_str().map(str::to_owned))
+            .filter(|line| line.contains("# The task"))
+            .collect();
+        assert_eq!(prompts.len(), 2, "{prompts:#?}");
+        assert!(prompts[0].contains("You write no file"), "{}", prompts[0]);
+        assert!(!prompts[0].contains("# The handoff"), "{}", prompts[0]);
+        let plan_at = prompts[1]
+            .find("<<<BEGIN plan handoff/plan.md")
+            .unwrap_or_else(|| panic!("no plan: {}", prompts[1]));
+        assert!(
+            prompts[1][plan_at..].contains("Append a line to"),
+            "{}",
+            prompts[1]
+        );
+    });
+}
+
+/// 19.4, "End to end", 7.3: under the daemon, an issue of tier 0 does not
+/// plan, whatever the policy holds: the claim leads to `implement`, and no
+/// plan is written.
+fn the_daemon_does_not_plan_an_issue_of_tier_zero() {
+    within(async {
+        let world = World::new("plan-tier-0", &[APPEND_LINE]).planning();
+        world.plan_script(&[echo(), result(&planned("success", &[]))]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let number = world.approved();
+        world.fake.change_issue(
+            SCRATCH,
+            number,
+            Some(&world.operator),
+            Change::Label("tier:0"),
+        );
+        let config = at_level_none(&world);
+        claimed_for_the_daemon(&world, &config, number).await;
+        assert_eq!(run_row(&world).stage, Stage::Implement);
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| rested_in(lines, SCRATCH, number))
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let store = world.store();
+        let row = store.run(RUN).unwrap().unwrap();
+        assert_eq!(row.stage, Stage::HumanReview, "{lines:#?}");
+        assert!(!row.engine.plans);
+        let activities = store.activities(RUN).unwrap();
+        assert!(
+            activities
+                .iter()
+                .all(|activity| activity.kind != Stage::Plan),
+            "{activities:#?}"
+        );
+        assert!(!world.run_dir().plan().exists());
+    });
+}
+
+/// 19.4, "End to end", 10.5, 8.6, ORCH-11: under the daemon, a planner's
+/// result that proposes issues for an issue of tier 1 is one that the
+/// schema rejects. The run stops at `plan` with an agent failure, writes no
+/// plan and starts no `implement`, and the status comment reports it.
+fn the_daemon_stops_a_run_whose_plan_the_schema_rejects() {
+    within(async {
+        let world = World::new("plan-rejected", &[APPEND_LINE]).planning();
+        let proposed = json!({
+            "key": "S1", "title": "Part", "body": "A part.", "risk": "low",
+            "blocked_by": [], "spec_delta": false,
+        });
+        world.plan_script(&[echo(), result(&planned("success", &[proposed]))]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let number = world.approved();
+        let config = at_level_none(&world);
+        claimed_for_the_daemon(&world, &config, number).await;
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                lines
+                    .iter()
+                    .any(|line| line.contains("the planner gave no plan"))
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let store = world.store();
+        let row = store.run(RUN).unwrap().unwrap();
+        assert_eq!(row.stage, Stage::Plan, "{lines:#?}");
+        assert_eq!(row.rounds, Default::default());
+        let activities = store.activities(RUN).unwrap();
+        assert!(
+            activities
+                .iter()
+                .all(|activity| activity.kind == Stage::Plan),
+            "{activities:#?}"
+        );
+        assert!(!world.run_dir().plan().exists());
+        let line = lines
+            .iter()
+            .find(|line| line.contains("the planner gave no plan"))
+            .unwrap();
+        assert!(line.contains("the issue is not of tier 2"), "{line}");
+        let (comment, marker) = status_comment(&world, number);
+        assert_eq!(marker.stage, "plan");
+        assert!(comment.contains("the planner gave no plan"), "{comment}");
+    });
+}
+
 /// 8.4, step 3: a run that the store holds at the start is compared with
 /// GitHub before anything is dispatched. Its first read fails, and the
 /// daemon says once that it waits, and claims no issue and starts no stage
@@ -14296,6 +14491,18 @@ const TESTS: &[(&str, fn())] = &[
     (
         "the_daemon_reviews_a_head_and_a_verdict_that_passes_leads_to_ready",
         the_daemon_reviews_a_head_and_a_verdict_that_passes_leads_to_ready,
+    ),
+    (
+        "the_daemon_plans_and_the_implementer_is_given_the_plan",
+        the_daemon_plans_and_the_implementer_is_given_the_plan,
+    ),
+    (
+        "the_daemon_does_not_plan_an_issue_of_tier_zero",
+        the_daemon_does_not_plan_an_issue_of_tier_zero,
+    ),
+    (
+        "the_daemon_stops_a_run_whose_plan_the_schema_rejects",
+        the_daemon_stops_a_run_whose_plan_the_schema_rejects,
     ),
     (
         "the_daemon_returns_a_run_whose_verdict_holds_a_blocking_finding",

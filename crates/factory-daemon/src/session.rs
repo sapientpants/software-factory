@@ -40,6 +40,7 @@ pub const IDLE: Duration = Duration::from_secs(300);
 #[must_use]
 pub fn limits_of(stage: Stage, session: &SessionLimits, policy: &policy::Limits) -> Option<Limits> {
     let usd = match stage {
+        Stage::Plan => session.plan_usd.get(),
         Stage::Implement => session.implement_usd.get(),
         Stage::Review => session.review_usd.get(),
         _ => return None,

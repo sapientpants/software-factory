@@ -286,7 +286,7 @@
           ]
         },
         "plan": {
-          "description": "`plan` (M2).",
+          "description": "`plan`. Without it no `plan` session starts.",
           "anyOf": [
             {
               "$ref": "#/$defs/Model"
@@ -401,7 +401,7 @@
       "additionalProperties": false
     },
     "Stages": {
-      "description": "`[stages]`. Nothing of M1 reads it: the milestone that builds a stage\nsays what a key left out means for it (BOOT-6).",
+      "description": "`[stages]`. The change that builds a stage says what a key left out\nmeans for it (BOOT-6): `plan` and `review` run where it is left out\n(16.2).",
       "type": "object",
       "properties": {
         "author_tests": {

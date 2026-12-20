@@ -54,6 +54,7 @@ const RUN: RunId = RunId(0x0190_0000_0000_7000_8000_0000_0000_0001);
 
 const POLICY: &str = "schema_version = 1\necosystem = \"rust\"\n\
     [models]\nimplement = { id = \"claude-opus-5-5\", effort = \"medium\" }\n\
+    [stages]\nplan = false\n\
     [verify]\ncommands = [\"make test\"]\n\
     [tools]\nnextest = \"0.9.105\"\n";
 

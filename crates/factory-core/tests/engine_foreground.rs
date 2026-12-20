@@ -80,7 +80,31 @@ impl Harness {
             issue: ISSUE,
             base_sha: sha("base"),
             at: Timestamp(1_000),
+            plans: false,
         })
+    }
+
+    /// Claims the issue for a run that plans (7.3).
+    fn claim_planned(&mut self) -> &[Effect] {
+        self.send(Event::Claim {
+            run: RUN,
+            issue: ISSUE,
+            base_sha: sha("base"),
+            at: Timestamp(1_000),
+            plans: true,
+        })
+    }
+
+    /// A harness whose run plans, is claimed and whose planner's session is
+    /// live.
+    fn planning() -> Self {
+        let mut h = Self::new();
+        h.claim_planned();
+        h.complete_writes();
+        assert_eq!(h.run().rest, Some(Rest::Claimed));
+        assert_eq!(h.run().stage, Stage::Plan);
+        assert_eq!(started(&h.resume(&[])), [Stage::Plan]);
+        h
     }
 
     /// Completes the awaited write with this outcome.
@@ -1703,4 +1727,55 @@ fn a_push_ends_the_verdict_of_the_head_before() {
     h.complete_writes();
     assert_eq!(h.run().stage, Stage::Ci);
     assert!(!h.run().reviewed);
+}
+
+/// 7.3: a run that plans enters `plan` once its claim is complete, and a
+/// plan leads to `implement`, whose session starts within the same start of
+/// `sf run`, with no write of the claim again.
+#[test]
+fn a_run_that_plans_goes_from_the_claim_to_plan_and_then_to_implement() {
+    let mut h = Harness::planning();
+    assert!(h.run().plans);
+    let effects = h.end(ActivityOutcome::Succeeded);
+    assert_eq!(h.run().stage, Stage::Implement);
+    assert_eq!(h.run().rest, None);
+    assert_eq!(started(&effects), [Stage::Implement]);
+    assert_eq!(writes(&effects), [Write::UpdateStatusComment]);
+}
+
+/// 7.3: a run that does not plan, of tier 0 or of a policy that turns the
+/// stage off, goes from the claim to `implement`.
+#[test]
+fn a_run_that_does_not_plan_goes_from_the_claim_to_implement() {
+    let h = Harness::implementing();
+    assert!(!h.run().plans);
+    assert_eq!(h.run().rounds.plan, 0);
+}
+
+/// ORCH-11: a planner's session that gives no plan stops the run at `plan`,
+/// since the full pipeline restarts a stage other than `implement` (8.6);
+/// no counter moves, and the next start runs the stage again.
+#[test]
+fn a_planner_session_without_a_plan_stops_the_run_at_plan() {
+    for (outcome, cause) in [
+        (ActivityOutcome::Failed, Return::AgentFailed),
+        (ActivityOutcome::Stalled, Return::Stalled),
+        (ActivityOutcome::Looped, Return::Looped),
+        (ActivityOutcome::LimitReached, Return::LimitReached),
+    ] {
+        let mut h = Harness::planning();
+        h.end(outcome);
+        h.assert_stopped(Stop::Planner(cause), Stage::Plan);
+        assert_eq!(h.run().rounds, Default::default());
+        assert_eq!(started(&h.resume(&[])), [Stage::Plan]);
+    }
+}
+
+/// 7.5, ORCH-11: a plan with the status `needs_human` stops the run at
+/// `plan`.
+#[test]
+fn a_plan_that_needs_a_human_stops_the_run_at_plan() {
+    let mut h = Harness::planning();
+    h.end(ActivityOutcome::NeedsHuman);
+    h.assert_stopped(Stop::NeedsHuman, Stage::Plan);
 }

@@ -225,6 +225,7 @@ async fn life(dir: &Path, github: &RefCell<GitHub>, fault: Option<Fault>) -> Res
                 issue: ISSUE,
                 base_sha: Sha("1".repeat(40)),
                 at: Timestamp(1_000),
+                plans: false,
             },
         );
         if fault == Some(Fault::BeforeCommit(Step::Claim)) {

@@ -44,6 +44,8 @@ use factory_core::implementer::{
 };
 use factory_core::input::Input;
 use factory_core::issue::{self, Criterion, SectionName};
+use factory_core::planner::{self, PlannerResult};
+use factory_core::readiness::Tier;
 use factory_core::reviewer::{self, Gate, ReviewerResult};
 use factory_core::usage::{SpendKind, UsageBatch};
 use factory_git::{Branch, Git as _, GitCli, Oid, Remote};
@@ -441,11 +443,14 @@ pub(super) async fn run_session(
 }
 
 /// What a stage execution of a session is started with: of `implement`,
-/// and of `review`, whose module makes it with what the reviewer is given
-/// (10.2).
+/// and of `plan` and `review`, whose modules make it with what the planner
+/// and the reviewer are given (10.2).
 pub(super) struct Prepared {
-    /// The stage of the session: `implement` or `review`.
+    /// The stage of the session: `plan`, `implement` or `review`.
     pub(super) stage: Stage,
+    /// The tier that the claim recorded (6.1), which a planner's result is
+    /// held to (10.5), for a session of `plan`.
+    pub(super) tier: Option<Tier>,
     pub(super) spec: SessionSpec,
     pub(super) policy: factory_sandbox::SandboxPolicy,
     pub(super) layout: Layout,
@@ -512,13 +517,16 @@ async fn prepare(
         .ok_or("the snapshot's body has no Acceptance criteria section (WI-4)")?;
     let criteria: Vec<Criterion<'_>> = issue::criteria(section.text)
         .map_err(|_| "the Acceptance criteria of the snapshot fail WI-3".to_owned())?;
+    // AG-23: the plan that the host wrote from the planner's result, where
+    // the run planned (10.5), first in the handoff block.
+    let plan = read_if_there(&dirs.plan());
     let progress = read_if_there(&dirs.progress());
     let feedback = match &row.feedback {
         None => None,
         Some(name) => Some((name.clone(), read_text(&dirs.feedback().join(name))?)),
     };
     let handoff = Handoff {
-        plan: None,
+        plan: plan.as_deref(),
         progress: progress.as_deref(),
         feedback: feedback
             .as_ref()
@@ -625,6 +633,7 @@ async fn prepare(
         sandbox_exec::allowlist(ecosystem, context.config).map_err(|error| error.to_string())?;
     Ok(Prepared {
         stage: Stage::Implement,
+        tier: None,
         acceptance: section.text.to_owned(),
         standards: Vec::new(),
         spec,
@@ -749,7 +758,11 @@ pub(super) fn instructions_json(set: &factory_core::instructions::InstructionSet
 /// lacks them (WS-1, WS-10). Each is made under another name and renamed
 /// once it is whole, so that one which a killed `sf run` left half made is
 /// made again.
-async fn repositories(context: &Context<'_>, row: &RunRow, dirs: &RunDir) -> Result<(), String> {
+pub(super) async fn repositories(
+    context: &Context<'_>,
+    row: &RunRow,
+    dirs: &RunDir,
+) -> Result<(), String> {
     let git = context.sessions.git;
     let host_git = dirs.host_git();
     let workspace = dirs.workspace();
@@ -890,6 +903,8 @@ pub(super) struct Ran {
     /// The reviewer's result where the checks admit it, with the gate that
     /// the host computed from it (VAL-11).
     pub(super) review: Option<(ReviewerResult, Gate)>,
+    /// The planner's result where the checks admit it (10.5).
+    pub(super) plan: Option<PlannerResult>,
     /// The structured result as the session returned it.
     pub(super) output: Option<Value>,
     pub(super) usage: factory_store::Usage,
@@ -1094,6 +1109,7 @@ async fn steps(
         feedback: None,
         result: None,
         review: None,
+        plan: None,
         output: None,
         usage: factory_store::Usage::default(),
         chain_digest: None,
@@ -1180,8 +1196,28 @@ async fn session(
     let criteria = issue::criteria(&prepared.acceptance).unwrap_or_default();
     let mut checked = None;
     let mut reviewed = None;
+    let mut planned = None;
     let reviewer = prepared.stage == Stage::Review;
     let judge = |value: &Value| {
+        // 10.5: the planner's result is held to the rule on `issues` for
+        // the tier that the claim recorded.
+        if let (Stage::Plan, Some(tier)) = (prepared.stage, prepared.tier) {
+            return match planner::check_result(value, tier) {
+                Ok(result) => {
+                    let outcome = match result.status {
+                        planner::Status::Success => ActivityOutcome::Succeeded,
+                        planner::Status::NeedsHuman => ActivityOutcome::NeedsHuman,
+                        planner::Status::Failed => ActivityOutcome::Failed,
+                    };
+                    planned = Some(Ok(result));
+                    outcome
+                }
+                Err(error) => {
+                    planned = Some(Err(error));
+                    ActivityOutcome::Failed
+                }
+            };
+        }
         // 11.5, VAL-11: the reviewer's result is held to the ids of the
         // issue, and the host computes the gate from it.
         if reviewer {
@@ -1245,6 +1281,32 @@ async fn session(
         factory_agent::driver::Outcome::Completed(output) => Some(output.clone()),
         _ => None,
     };
+    // A plan is no gate: what a session that gave none is told is said in
+    // the report of the stop (ORCH-11).
+    if let Some(planned) = planned {
+        let (plan, feedback) = match (supervised.feedback, planned) {
+            (feedback, Ok(result)) => (Some(result), feedback),
+            (Some(feedback), Err(_)) => (None, Some(feedback)),
+            (None, Err(error)) => (
+                None,
+                Some(Feedback::AgentFailure {
+                    summary: error.to_string(),
+                }),
+            ),
+        };
+        return Ok(Ran {
+            outcome: supervised.outcome,
+            feedback,
+            result: None,
+            review: None,
+            plan,
+            output,
+            usage: supervised.usage,
+            chain_digest: Some(supervised.session.chain_digest),
+            setup_failed: None,
+            denied: 0,
+        });
+    }
     // A verdict that failed the gate is the feedback of its return (10.4).
     if let Some(reviewed) = reviewed {
         let (review, feedback) = match (supervised.feedback, reviewed) {
@@ -1265,6 +1327,7 @@ async fn session(
             feedback,
             result: None,
             review,
+            plan: None,
             output,
             usage: supervised.usage,
             chain_digest: Some(supervised.session.chain_digest),
@@ -1289,6 +1352,7 @@ async fn session(
         feedback,
         result,
         review: None,
+        plan: None,
         output,
         usage: supervised.usage,
         chain_digest: Some(supervised.session.chain_digest),

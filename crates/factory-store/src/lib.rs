@@ -68,6 +68,10 @@ pub const STATE_VERSION: u32 = 2;
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EngineRun {
+    /// Whether the run plans (7.3). A value of a row that holds `false`
+    /// leaves it out, as a build before it wrote it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plans: bool,
     pub escalation: Option<EscalationCategory>,
     pub rest: Option<Rest>,
     pub restarts: u32,
@@ -106,6 +110,7 @@ impl EngineRun {
     #[must_use]
     pub fn of(run: &engine::Run) -> Self {
         Self {
+            plans: run.plans,
             escalation: run.escalation,
             rest: run.rest,
             restarts: run.restarts,
@@ -252,6 +257,7 @@ impl RunRow {
             issue: self.issue,
             claimed_at: self.claimed_at,
             base_sha: self.base_sha.clone(),
+            plans: engine.plans,
             attempt: self.attempt,
             stage: self.stage,
             status: self.status,

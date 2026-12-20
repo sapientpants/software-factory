@@ -540,6 +540,8 @@ pub(super) struct Repository {
     pub checks: Vec<super::checks::StoredCheckRun>,
     /// The jobs of GitHub Actions, by the ids of their check runs.
     pub jobs: BTreeMap<u64, super::checks::StoredJob>,
+    /// The numbers of the issues that an App pinned (P-56).
+    pub pinned: std::collections::BTreeSet<u64>,
 }
 
 impl Repository {

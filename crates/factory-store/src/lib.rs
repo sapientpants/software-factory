@@ -646,6 +646,22 @@ pub struct EtagRow {
     pub body: Vec<u8>,
 }
 
+/// The dashboard issue of a repository, and the last write of its body
+/// that was recorded (15.5, 8.5, 18.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DashboardRow {
+    /// The number of the issue, once the create had its result or the
+    /// lookup of 8.5 found it.
+    pub issue: Option<u64>,
+    /// The body of the write.
+    pub body: String,
+    /// Whether the write has no result yet: it may or may not have reached
+    /// GitHub.
+    pub pending: bool,
+    /// When the write was recorded.
+    pub recorded_at: Timestamp,
+}
+
 /// The store of the journal (19.1).
 pub trait Store {
     /// Commits one transition in one transaction (ORCH-3).
@@ -869,4 +885,20 @@ pub trait Store {
     /// As [`Store::activity`], and [`StoreError::Corrupt`] for a mode that
     /// this build does not know or rulesets that do not read.
     fn mode(&self, repo: RepoId) -> Result<Option<Record>, StoreError>;
+
+    /// Records `row` as the dashboard issue of `repo` and the last write of
+    /// its body, in place of the one recorded (15.5, 18.1).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::activity`].
+    fn record_dashboard(&self, repo: RepoId, row: &DashboardRow) -> Result<(), StoreError>;
+
+    /// The dashboard issue of `repo` and the last write of its body that
+    /// was recorded, or `None` where the store records none (15.5, 18.1).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::activity`].
+    fn dashboard(&self, repo: RepoId) -> Result<Option<DashboardRow>, StoreError>;
 }

@@ -6,6 +6,7 @@ pub mod check_tool;
 pub mod ci;
 pub mod codeowners;
 pub mod config;
+pub mod dashboard;
 pub mod ecosystem;
 pub mod enforcement;
 pub mod engine;

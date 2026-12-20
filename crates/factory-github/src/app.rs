@@ -222,7 +222,7 @@ impl App {
     }
 
     /// The search that every text written takes (SEC-13).
-    pub(crate) fn scan(&self) -> &Scan {
+    pub fn scan(&self) -> &Scan {
         &self.scan
     }
 

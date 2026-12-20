@@ -4286,9 +4286,11 @@ fn prompts(dirs: &RunDir) -> Vec<String> {
 }
 
 /// The requests that wrote to `fake-github`: none of its reads, no token of
-/// an installation, and no edit of the status comment, which
-/// [`status_edits`] counts.
+/// an installation, no edit of the status comment, which [`status_edits`]
+/// counts, and no write of the dashboard issue, which
+/// [`dashboard_writes`] gives.
 fn writes(world: &World) -> Vec<String> {
+    let boards = dashboard_numbers(world);
     world
         .fake
         .requests()
@@ -4296,8 +4298,54 @@ fn writes(world: &World) -> Vec<String> {
         .filter(|request| request.method != "GET" && !is_query(request))
         .filter(|request| !request.path.ends_with("/access_tokens"))
         .filter(|request| !is_status_edit(request))
+        .filter(|request| !is_dashboard_write(request, &boards))
         .map(|request| format!("{} {}", request.method, request.path))
         .collect()
+}
+
+/// The writes of the dashboard issue (15.5): its create, its pin, each
+/// edit of it and each nudge on it (PR-3).
+fn dashboard_writes(world: &World) -> Vec<String> {
+    let boards = dashboard_numbers(world);
+    world
+        .fake
+        .requests()
+        .into_iter()
+        .filter(|request| is_dashboard_write(request, &boards))
+        .map(|request| format!("{} {}", request.method, request.path))
+        .collect()
+}
+
+/// The numbers of the dashboard issues of the scratch repository: those
+/// whose body starts with the marker of 15.5.
+fn dashboard_numbers(world: &World) -> Vec<u64> {
+    world
+        .fake
+        .issues(SCRATCH)
+        .into_iter()
+        .filter(|issue| factory_core::dashboard::is_dashboard(&issue.body))
+        .map(|issue| issue.number)
+        .collect()
+}
+
+/// Whether `request` writes the dashboard issue, one of `boards`: its
+/// create, its pin, an edit or a comment on it.
+fn is_dashboard_write(request: &factory_testkit::fake_github::Recorded, boards: &[u64]) -> bool {
+    let body = request.body.as_ref();
+    let on_board = boards.iter().any(|board| {
+        let path = format!("/repos/{SCRATCH}/issues/{board}");
+        request.path == path || request.path == format!("{path}/comments")
+    });
+    (request.method == "POST"
+        && request.path == format!("/repos/{SCRATCH}/issues")
+        && body
+            .and_then(|body| body["body"].as_str())
+            .is_some_and(factory_core::dashboard::is_dashboard))
+        || (request.path == "/graphql"
+            && body
+                .and_then(|body| body["query"].as_str())
+                .is_some_and(|query| query.contains("pinIssue")))
+        || (request.method != "GET" && on_board)
 }
 
 /// Whether `request` is a GraphQL query, which reads, and no mutation.
@@ -7048,6 +7096,295 @@ fn the_daemon_finishes_a_run_whose_pull_request_is_merged() {
     });
 }
 
+/// The body of the one dashboard issue of the scratch repository, where
+/// there is one (15.5).
+fn dashboard_body(world: &World) -> Option<String> {
+    let boards: Vec<_> = world
+        .fake
+        .issues(SCRATCH)
+        .into_iter()
+        .filter(|issue| factory_core::dashboard::is_dashboard(&issue.body))
+        .collect();
+    assert!(boards.len() <= 1, "{boards:?}");
+    boards.into_iter().next().map(|issue| issue.body)
+}
+
+/// The comments on the dashboard issue that nudge the pull request `pull`
+/// (PR-3).
+fn nudges(world: &World, pull: u64) -> Vec<String> {
+    let board = dashboard_numbers(world)[0];
+    world
+        .fake
+        .comments(SCRATCH, board)
+        .into_iter()
+        .filter(|comment| factory_core::dashboard::is_nudge(&comment.body, pull))
+        .map(|comment| comment.body)
+        .collect()
+}
+
+/// 15.5, the row "End to end" of 19.4: the dashboard issue follows a run of
+/// the fake agent from its claim to its end. It shows the run active while
+/// it works, waiting on a review once its pull request is ready, and no run
+/// once the operator merged it and the daemon finished it. It is one issue,
+/// with no label, edited in place.
+fn the_dashboard_follows_a_run_from_claim_to_end() {
+    within(async {
+        let world = World::new("dashboard-run", &[APPEND_LINE]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let number = world.approved();
+        let config = at_level_none(&world);
+        let bodies = std::sync::Mutex::new(Vec::<String>::new());
+        let merged = std::sync::atomic::AtomicBool::new(false);
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                // One read, kept and tested alike: a second read could see
+                // a body that the list never holds.
+                let body = dashboard_body(&world);
+                if let Some(body) = &body {
+                    let mut bodies = bodies.lock().unwrap();
+                    if bodies.last() != Some(body) {
+                        bodies.push(body.clone());
+                    }
+                }
+                let reviewing = bodies.lock().unwrap().iter().any(|body| {
+                    body.contains("a review (12.2)") && body.contains("`human_review`")
+                });
+                if reviewing && !merged.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let pull = world.fake.pull_requests(SCRATCH)[0].number;
+                    world.fake.change_pull_request(
+                        SCRATCH,
+                        pull,
+                        PullChange::Review(&world.operator, "APPROVED"),
+                    );
+                    world
+                        .fake
+                        .change_pull_request(SCRATCH, pull, PullChange::Merge);
+                }
+                !holding(lines, "the run is done").is_empty()
+                    && body.is_some_and(|body| body.contains("## Active runs\n\nNone."))
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let bodies = bodies.into_inner().unwrap();
+        let claimed = format!("| #{number} | `implement` |");
+        let reviewing = format!("| #{number} | `human_review` |");
+        let at = |text: &str| bodies.iter().position(|body| body.contains(text));
+        let (Some(working), Some(waiting), Some(ended)) = (
+            at(&claimed),
+            at(&reviewing),
+            bodies
+                .iter()
+                .rposition(|body| body.contains("## Active runs\n\nNone.")),
+        ) else {
+            panic!("{bodies:#?}\n{lines:#?}");
+        };
+        assert!(working < waiting && waiting < ended, "{bodies:#?}");
+        assert!(
+            bodies[waiting].contains("a review (12.2) | 0 hours |"),
+            "{}",
+            bodies[waiting]
+        );
+        assert!(
+            bodies[ended].contains("## Waiting on a human\n\nNone."),
+            "{}",
+            bodies[ended]
+        );
+        // The titles, as the text of an issue (GH-5a).
+        assert!(
+            bodies[working].contains(&format!("{number}: Do the thing")),
+            "{}",
+            bodies[working]
+        );
+        let board = dashboard_numbers(&world)[0];
+        assert!(world.fake.issue_labels(SCRATCH, board).is_empty());
+        assert_eq!(world.fake.pinned(SCRATCH), [board]);
+        let creates = dashboard_writes(&world)
+            .iter()
+            .filter(|write| **write == format!("POST /repos/{SCRATCH}/issues"))
+            .count();
+        assert_eq!(creates, 1, "{:#?}", dashboard_writes(&world));
+    });
+}
+
+/// 8.5, 15.5, the row "Process crash" of 19.4: `sf daemon` killed with
+/// SIGKILL after GitHub took the create of the dashboard issue, before the
+/// store had its result and before the pin, leaves one dashboard issue: the
+/// daemon started again finds it by its marker, edits it and pins it.
+fn the_daemon_killed_after_the_create_of_the_dashboard_leaves_one() {
+    within(async {
+        let world = World::new("crash-board", &[APPEND_LINE]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let number = world.approved();
+        world.for_sf_run(number);
+
+        let status = world
+            .process(SF_DAEMON, "`sf daemon`", Some("dashboard-created"))
+            .await;
+
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(9),
+            "{status:?}"
+        );
+        let boards = dashboard_numbers(&world);
+        assert_eq!(boards.len(), 1);
+        assert!(
+            world.fake.pinned(SCRATCH).is_empty(),
+            "killed before the pin"
+        );
+
+        let (ended, lines) = world
+            .daemon(&at_level_none(&world), standing(&world, Stage::HumanReview))
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        assert_eq!(dashboard_numbers(&world), boards, "{lines:#?}");
+        assert_eq!(world.fake.pinned(SCRATCH), boards);
+        let body = dashboard_body(&world).unwrap();
+        assert!(body.contains(&format!("| #{number} |")), "{body}");
+    });
+}
+
+/// 5.2, DASH-1: a daemon on an empty store, at a level that dispatches,
+/// claims no dashboard issue that a human marked ready, on its first tick
+/// as on every other: it looks the issue up before it claims, and claims
+/// the issue beside it.
+fn a_daemon_on_an_empty_store_claims_no_dashboard_issue() {
+    within(async {
+        let world = World::new("dashboard-claim", &[APPEND_LINE]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        let config = at_level_none(&world);
+        let (ended, _) = world
+            .daemon(&config, |_| dashboard_body(&world).is_some())
+            .await;
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let board = dashboard_numbers(&world)[0];
+        std::fs::remove_dir_all(world.data_dir()).unwrap();
+        world.fake.change_issue(
+            SCRATCH,
+            board,
+            Some(&world.operator),
+            Change::Label("state:ready"),
+        );
+        let number = world.approved();
+
+        let (ended, lines) = world
+            .daemon(&config, standing(&world, Stage::HumanReview))
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        assert_eq!(world.fake.issue_labels(SCRATCH, board), ["state:ready"]);
+        assert_eq!(
+            world.fake.issue_labels(SCRATCH, number),
+            ["state:in-review"],
+            "{lines:#?}"
+        );
+        assert!(
+            !holding(&lines, "is the dashboard issue of its repository").is_empty(),
+            "{lines:#?}"
+        );
+        assert_eq!(dashboard_numbers(&world), [board]);
+    });
+}
+
+/// PR-3, PR-2: a pull request that the approver reviewed after it was
+/// marked ready is not nudged once the time of PR-3 has passed, while a
+/// review of a bot, which is none of a human's, would not have stopped it.
+fn a_pull_request_reviewed_in_time_is_not_nudged() {
+    within(async {
+        let world = World::new("dashboard-reviewed", &[APPEND_LINE]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.approved();
+        let config = at_level_none(&world);
+        let nudge_after = Duration::from_millis(factory_core::dashboard::NUDGE_AFTER);
+        // The polls of the issues once the time had passed, when it did.
+        let after = std::sync::Mutex::new(None::<usize>);
+        let polls = || requests_to(&world, "GET", "/issues");
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                let mut after = after.lock().unwrap();
+                let reviewing = !holding(lines, "The run stands at the stage `human_review`")
+                    .is_empty()
+                    && dashboard_body(&world).is_some_and(|body| body.contains("a review (12.2)"));
+                if reviewing && after.is_none() {
+                    let pull = world.fake.pull_requests(SCRATCH)[0].number;
+                    world.fake.advance(Duration::from_secs(1));
+                    world.timer.advance(Duration::from_secs(1));
+                    world.fake.change_pull_request(
+                        SCRATCH,
+                        pull,
+                        PullChange::Review(&world.operator, "COMMENTED"),
+                    );
+                    world.timer.advance(nudge_after);
+                    world.sync_clocks();
+                    *after = Some(polls());
+                }
+                after.is_some_and(|at| polls() > at + 5)
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let pull = world.fake.pull_requests(SCRATCH)[0].number;
+        assert!(nudges(&world, pull).is_empty(), "{lines:#?}");
+        assert!(holding(&lines, "is nudged once").is_empty(), "{lines:#?}");
+    });
+}
+
+/// PR-3, 15.5, the row "End to end" of 19.4: a pull request left without a
+/// review past the time of PR-3 is nudged once, by a comment on the
+/// dashboard issue that mentions its approver; the ticks after it, and a
+/// daemon started again on an empty store, nudge it no further.
+fn a_pull_request_left_without_review_is_nudged_once() {
+    within(async {
+        let world = World::new("dashboard-nudge", &[APPEND_LINE]);
+        world.script(&[echo(), result(&implemented("success", &[]))]);
+        world.approved();
+        let config = at_level_none(&world);
+        let later = std::sync::atomic::AtomicBool::new(false);
+        let nudge_after = Duration::from_millis(factory_core::dashboard::NUDGE_AFTER);
+
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                let reviewing = !holding(lines, "The run stands at the stage `human_review`")
+                    .is_empty()
+                    && dashboard_body(&world).is_some_and(|body| body.contains("a review (12.2)"));
+                if reviewing && !later.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    world.timer.advance(nudge_after);
+                    world.sync_clocks();
+                }
+                !holding(lines, "is nudged once").is_empty()
+            })
+            .await;
+
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        let pull = run_row(&world).pull_request.unwrap();
+        let made = nudges(&world, pull);
+        assert_eq!(made.len(), 1, "{lines:#?}");
+        assert!(made[0].contains("@sapientpants"), "{}", made[0]);
+        assert!(made[0].contains(&format!("#{pull}")), "{}", made[0]);
+        assert_eq!(holding(&lines, "is nudged once").len(), 1, "{lines:#?}");
+
+        // Another while, and a daemon on an empty store: no second nudge.
+        world.timer.advance(nudge_after);
+        world.sync_clocks();
+        std::fs::remove_dir_all(world.data_dir()).unwrap();
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let (ended, lines) = world
+            .daemon(&config, |lines| {
+                !holding(lines, "resynced").is_empty()
+                    && polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 200
+            })
+            .await;
+        assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
+        assert_eq!(nudges(&world, pull).len(), 1, "{lines:#?}");
+        assert!(holding(&lines, "is nudged once").is_empty(), "{lines:#?}");
+        assert_eq!(dashboard_numbers(&world).len(), 1);
+    });
+}
+
 /// The operator configuration of `world` at the level `none`, which SEC-7
 /// admits for the fake agent alone and which only a test sets (16.4).
 fn at_level_none(world: &World) -> OperatorConfig {
@@ -9428,11 +9765,19 @@ fn an_invalid_policy_at_the_head_pauses_its_repository_until_a_valid_one() {
         // The heads, the issue that waits, the issue of the second
         // repository, and how far the test has come.
         let step = std::sync::Mutex::new((Vec::<String>::new(), None::<u64>, None::<u64>, 0_u8));
+        // DASH-2: the reason of the pause as the dashboard issue showed it.
+        let shown = std::sync::Mutex::new(None::<String>);
 
         let (ended, lines) = world
             .daemon(&config, |lines| {
                 world.sync_clocks();
                 let mut step = step.lock().unwrap();
+                if let Some(head) = step.0.first()
+                    && let Some(body) = dashboard_body(&world)
+                    && body.contains(&format!("the policy at {head} is invalid"))
+                {
+                    shown.lock().unwrap().get_or_insert(body);
+                }
                 let claimed = format!("{SCRATCH}#{first} is claimed as run");
                 match step.3 {
                     0 if lines.iter().any(|line| line.contains(&claimed)) => {
@@ -9467,6 +9812,15 @@ fn an_invalid_policy_at_the_head_pauses_its_repository_until_a_valid_one() {
         assert_eq!(ended, factory_daemon::daemon::Ended::ShutDown);
         let (heads, waiting, other, _) = step.into_inner().unwrap();
         let (waiting, other) = (waiting.unwrap(), other.unwrap());
+        let shown = shown
+            .into_inner()
+            .unwrap()
+            .unwrap_or_else(|| panic!("the dashboard never showed the pause"));
+        assert!(shown.contains("## Why dispatch pauses"), "{shown}");
+        assert!(
+            shown.contains("the path pattern `a/` cannot be read"),
+            "{shown}"
+        );
         let at = |text: &str| {
             lines
                 .iter()
@@ -12062,7 +12416,9 @@ fn a_read_that_fails_twice_at_one_stage_backs_off_longer_the_second_time() {
         // Six that fail the wait's read; one that the reconcile's read after
         // the backoff gets; six that fail the wait's read again, after the
         // drive committed the edit of the status comment at `ci`.
-        let reviews = format!("/repos/{SCRATCH}/pulls/2/reviews");
+        // The pull request is #3: the dashboard issue of the first tick
+        // took #2 (15.5).
+        let reviews = format!("/repos/{SCRATCH}/pulls/3/reviews");
         let refusal = Refusal::new(503, &[], "Service Unavailable");
         for passed in [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0] {
             world.fake.refuse_after("GET", &reviews, passed, &refusal);
@@ -13772,6 +14128,26 @@ const TESTS: &[(&str, fn())] = &[
     (
         "the_daemon_finishes_a_run_whose_pull_request_is_merged",
         the_daemon_finishes_a_run_whose_pull_request_is_merged,
+    ),
+    (
+        "the_dashboard_follows_a_run_from_claim_to_end",
+        the_dashboard_follows_a_run_from_claim_to_end,
+    ),
+    (
+        "the_daemon_killed_after_the_create_of_the_dashboard_leaves_one",
+        the_daemon_killed_after_the_create_of_the_dashboard_leaves_one,
+    ),
+    (
+        "a_daemon_on_an_empty_store_claims_no_dashboard_issue",
+        a_daemon_on_an_empty_store_claims_no_dashboard_issue,
+    ),
+    (
+        "a_pull_request_reviewed_in_time_is_not_nudged",
+        a_pull_request_reviewed_in_time_is_not_nudged,
+    ),
+    (
+        "a_pull_request_left_without_review_is_nudged_once",
+        a_pull_request_left_without_review_is_nudged_once,
     ),
     (
         "the_daemon_claims_ready_issues_in_dispatch_order_and_runs_each_to_human_review",

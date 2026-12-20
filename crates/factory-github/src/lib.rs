@@ -17,7 +17,9 @@
 //! the read of the check runs of a head that the `ci` wait makes (VAL-8),
 //! and the factory's own checks that `publish` reports (5.5). The writes of
 //! `done` close the issue and delete the work branch (12.3), and `publish`
-//! files the follow-up issues of a run (6.5, 8.5). `sf rebuild`
+//! files the follow-up issues of a run (6.5, 8.5). The daemon keeps the
+//! dashboard issue of each repository and nudges a pull request there
+//! (15.5, PR-3). `sf rebuild`
 //! reads the work branches, the ancestry of a commit and the factory checks
 //! of a run (8.4).
 
@@ -26,6 +28,7 @@ pub mod blockers;
 pub mod checks;
 pub mod comment;
 pub mod commit;
+pub mod dashboard;
 pub mod done;
 pub mod filed;
 pub mod gateway;

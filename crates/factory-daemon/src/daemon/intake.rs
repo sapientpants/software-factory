@@ -196,6 +196,24 @@ impl Intake {
             .collect()
     }
 
+    /// Each repository of `[[repository]]` whose name parses, with its id
+    /// once a list has read it, and the issues of it that the dispatch may
+    /// claim, in the order of 5.3: the queue of its dashboard (15.5).
+    pub(super) fn repositories(&self) -> Vec<(Repository, Option<RepoId>, Vec<u64>)> {
+        self.watches
+            .iter()
+            .map(|watch| {
+                let mut ready: Vec<_> = watch.ready.iter().collect();
+                ready.sort_by(|a, b| (a.1, a.0).cmp(&(b.1, b.0)));
+                (
+                    watch.repository.clone(),
+                    watch.id,
+                    ready.into_iter().map(|(number, _)| *number).collect(),
+                )
+            })
+            .collect()
+    }
+
     /// Takes `target` off the issues that the dispatch may claim, until a
     /// poll lists it as changed or a resync finds it.
     pub(super) fn take(&mut self, target: &Target) {

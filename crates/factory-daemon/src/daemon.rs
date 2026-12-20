@@ -217,6 +217,7 @@
 mod asked;
 mod backoff;
 mod daily;
+mod dashboard;
 mod flights;
 mod intake;
 mod pause;
@@ -468,6 +469,7 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
         stops: &stops,
     };
     let mut ticks = Ticks::new(config);
+    ticks.refused.clone_from(&refused);
     // 8.4, step 3: every run that the store holds now, before anything is
     // dispatched.
     match store.active_runs() {
@@ -536,11 +538,14 @@ pub async fn daemon(config: &OperatorConfig, inputs: Inputs<'_>) -> Ended {
                     ticks.tick(&dispatch, now, &flying).await;
                     // No activity is live during the claim, so a shutdown
                     // drops it. 13.7: nor while the kill switch stops it.
-                    if sessions.is_some() && ticks.dispatches(&switch, log) {
+                    let started = if sessions.is_some() && ticks.dispatches(&switch, log) {
                         ticks.dispatch(&dispatch, &mut *ids, &flying, now).await
                     } else {
                         Vec::new()
-                    }
+                    };
+                    // 15.5: what the tick found, and the nudges of PR-3.
+                    ticks.dashboards(&dispatch, now).await;
+                    started
                 };
                 // On the heap: the claim and the reads make a large future.
                 let mut tick = Box::pin(tick);
@@ -768,6 +773,12 @@ struct Ticks {
     /// The runs of a stopped repository whose read would write, which wait
     /// to be read until the stop ends, logged as waiting (13.7).
     deferred: HashSet<RunId>,
+    /// The dashboard issue of each repository and the nudges of PR-3
+    /// (15.5).
+    boards: dashboard::Boards,
+    /// Why the daemon claims no issue and starts no stage, where it does
+    /// not (SEC-7), as the dashboard shows it.
+    refused: Option<String>,
 }
 
 impl Ticks {
@@ -800,7 +811,40 @@ impl Ticks {
             probed: HashSet::new(),
             stopped: HashSet::new(),
             deferred: HashSet::new(),
+            boards: dashboard::Boards::default(),
+            refused: None,
         }
+    }
+
+    /// Writes the dashboard issue of each repository whose id a list has
+    /// read, and makes each nudge that is due, at `now` (15.5, PR-3). It
+    /// runs on every tick, during a stop of 13.7 and while the kill switch
+    /// holds the dispatch, since it starts no work.
+    async fn dashboards(&mut self, dispatch: &Dispatch<'_, '_>, now: std::time::SystemTime) {
+        let repos = self
+            .intake
+            .repositories()
+            .into_iter()
+            .filter_map(|(repository, id, queue)| {
+                let id = id?;
+                let mut paused = self.heads.reasons(&repository.to_string());
+                if self.daily.holds(id) {
+                    paused.push("a daily limit of the spend holds it (BUD-2)".to_owned());
+                }
+                if self.plan.holds(dispatch.plan) {
+                    paused.push("the plan's limit holds every repository (8.3)".to_owned());
+                }
+                Some(dashboard::Repo {
+                    repository,
+                    id,
+                    queue,
+                    paused,
+                })
+            })
+            .collect();
+        self.boards
+            .update(dispatch, repos, self.refused.as_deref(), now)
+            .await;
     }
 
     /// Whether the dispatch of this tick goes on: no stop of the kill switch
@@ -1458,6 +1502,20 @@ impl Ticks {
                     }
                 },
             };
+            // 5.2, 15.5: the dashboard issue is no work item, whatever
+            // labels a human gives it.
+            if let Err(error) = self.boards.know(dispatch, repo, &target.repository).await {
+                log(&format!(
+                    "sf daemon: the claim of {issue} failed, and the next tick tries again: the \
+                     dashboard issue of {} cannot be looked up: {error} (5.2, 15.5)",
+                    target.repository,
+                ));
+                return;
+            }
+            if self.boards.is_dashboard(repo, target.number) {
+                self.pass_over(log, &target, dashboard_line(&issue));
+                continue;
+            }
             let key = (target.repository.to_string(), target.number);
             // BUD-2: kept among the issues to claim, with nothing read or
             // written, until the next UTC day.
@@ -2055,6 +2113,15 @@ fn plan_line(target: &str, until: Timestamp) -> String {
          It keeps `state:ready`, nothing is written to it, and the first dispatch after the \
          pause claims it (8.3)",
         plan::when(until),
+    )
+}
+
+/// The line that says that the issue `target`, the dashboard issue of its
+/// repository, is passed over (5.2, 15.5).
+fn dashboard_line(target: &str) -> String {
+    format!(
+        "sf daemon: {target} is the dashboard issue of its repository, which is no work item, \
+         so it is not claimed (5.2, 15.5)"
     )
 }
 

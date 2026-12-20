@@ -21,7 +21,7 @@ use factory_github::key::AppKey;
 use factory_testkit::app_key::MadeUpKey;
 use factory_testkit::fake_github::{
     Actor, Change, Entry, FakeGitHub, LabelChange, LineComment, PullChange, PullState, Refusal,
-    Submitted,
+    Submitted, iso,
 };
 use factory_testkit::timer::FakeTimer;
 use http::StatusCode;
@@ -1432,4 +1432,95 @@ async fn an_issue_is_created_by_the_app_with_its_labels_and_listed_by_its_creato
             ),
         ]
     );
+}
+
+/// P-56, 15.5: the mutation `pinIssue` pins the issue of the node id that
+/// the create answered, for a token that may write issues; a token that may
+/// only read is refused, and a node id that names no issue is not found.
+#[tokio::test]
+async fn an_issue_is_pinned_by_the_node_id_of_its_create() {
+    let world = world().await;
+    let writer = world.token(&[("issues", "write")]).await;
+    let reader = world.token(&[("issues", "read")]).await;
+    let created = world
+        .send(Request::post(
+            format!("/repos/{SCRATCH}/issues"),
+            writer.clone(),
+            json!({ "title": "Factory dashboard", "body": "Body." }),
+            CLASS,
+        ))
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let created = body(&created);
+    let number = created["number"].as_u64().unwrap();
+    let node = created["node_id"].as_str().unwrap().to_owned();
+    let document = "mutation($input: PinIssueInput!) {
+      pinIssue(input: $input) { issue { number isPinned } }
+    }";
+    let pin = |id: &str, auth: Auth| {
+        Request::mutation(document, json!({ "input": { "issueId": id } }), auth, CLASS)
+    };
+
+    let refused = body(&world.send(pin(&node, reader)).await);
+    assert_eq!(refused["errors"][0]["type"], "FORBIDDEN");
+    assert!(world.fake.pinned(SCRATCH).is_empty());
+    let unknown = body(&world.send(pin("I_kwDOfake999", writer.clone())).await);
+    assert_eq!(unknown["errors"][0]["type"], "NOT_FOUND");
+
+    let pinned = body(&world.send(pin(&node, writer)).await);
+    assert_eq!(
+        pinned,
+        json!({ "data": { "pinIssue": { "issue": { "number": number, "isPinned": true } } } })
+    );
+    assert_eq!(world.fake.pinned(SCRATCH), [number]);
+}
+
+/// PR-3: the events of a pull request hold a `ready_for_review` for each
+/// time it was marked ready, with its time; an issue has none of them, and
+/// a number that is neither is not found.
+#[tokio::test]
+async fn the_events_of_a_pull_request_name_each_mark_of_ready() {
+    let world = world().await;
+    let number = draft(&world, "The body.").await;
+    let reader = world.token(&[("issues", "read")]).await;
+    let events = |number: u64| {
+        Request::get(
+            format!("/repos/{SCRATCH}/issues/{number}/events"),
+            reader.clone(),
+        )
+    };
+    assert_eq!(body(&world.send(events(number)).await), json!([]));
+
+    let writer = world.token(&[("pull_requests", "write")]).await;
+    let read = body(
+        &world
+            .send(Request::get(
+                format!("/repos/{SCRATCH}/pulls/{number}"),
+                writer.clone(),
+            ))
+            .await,
+    );
+    let document = "mutation($input: MarkPullRequestReadyForReviewInput!) {
+      markPullRequestReadyForReview(input: $input) { pullRequest { number } }
+    }";
+    let marked = world
+        .send(Request::mutation(
+            document,
+            json!({ "input": { "pullRequestId": read["node_id"] } }),
+            writer,
+            CLASS,
+        ))
+        .await;
+    assert!(body(&marked)["errors"].is_null());
+    let now = iso(world.fake.now());
+
+    assert_eq!(
+        body(&world.send(events(number)).await),
+        json!([{ "id": 1, "event": "ready_for_review", "created_at": now }])
+    );
+    let issue = world
+        .fake
+        .open_issue(SCRATCH, None, "An issue", "Its body.");
+    assert_eq!(body(&world.send(events(issue)).await), json!([]));
+    assert_eq!(world.send(events(999)).await.status, StatusCode::NOT_FOUND);
 }

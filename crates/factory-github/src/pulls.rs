@@ -37,7 +37,7 @@ use serde_json::json;
 use factory_core::engine::Sha;
 use factory_core::readiness::{Account, AccountKind};
 
-use crate::app::{App, Repository};
+use crate::app::{App, Repository, timestamp};
 use crate::gateway::{Content, Error, Request, Scope};
 use crate::text::{Surface, Text};
 
@@ -88,6 +88,8 @@ pub struct Review {
     pub author_id: Option<u64>,
     /// Its body, empty where it has none.
     pub body: String,
+    /// When it was submitted, where GitHub gives a time that reads as one.
+    pub submitted_at: Option<std::time::SystemTime>,
 }
 
 impl Review {
@@ -157,6 +159,8 @@ struct RestReview {
     commit_id: Option<String>,
     #[serde(default)]
     body: Option<String>,
+    #[serde(default)]
+    submitted_at: Option<String>,
 }
 
 /// A line comment of a review as REST gives it.
@@ -327,6 +331,7 @@ impl App {
                 state: review.state,
                 commit: review.commit_id.map(Sha),
                 body: review.body.unwrap_or_default(),
+                submitted_at: review.submitted_at.as_deref().and_then(timestamp),
             })
             .collect())
     }

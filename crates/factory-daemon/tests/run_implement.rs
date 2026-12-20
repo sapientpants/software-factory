@@ -7138,9 +7138,12 @@ fn the_dashboard_follows_a_run_from_claim_to_end() {
 
         let (ended, lines) = world
             .daemon(&config, |lines| {
-                if let Some(body) = dashboard_body(&world) {
+                // One read, kept and tested alike: a second read could see
+                // a body that the list never holds.
+                let body = dashboard_body(&world);
+                if let Some(body) = &body {
                     let mut bodies = bodies.lock().unwrap();
-                    if bodies.last() != Some(&body) {
+                    if bodies.last() != Some(body) {
                         bodies.push(body.clone());
                     }
                 }
@@ -7159,8 +7162,7 @@ fn the_dashboard_follows_a_run_from_claim_to_end() {
                         .change_pull_request(SCRATCH, pull, PullChange::Merge);
                 }
                 !holding(lines, "the run is done").is_empty()
-                    && dashboard_body(&world)
-                        .is_some_and(|body| body.contains("## Active runs\n\nNone."))
+                    && body.is_some_and(|body| body.contains("## Active runs\n\nNone."))
             })
             .await;
 

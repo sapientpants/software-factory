@@ -6229,3 +6229,68 @@ The script deleted the ruleset (204), closed #173 (200), deleted the eight branc
 - A 200, a 409, a 400 or a 422 from `merge-async`, and the call with `merge_action` other than `direct_merge`, were not seen.
 - What `require_extra_approval_for_unattributed_changes`, which GitHub set to `true` unasked, does was not tried.
 - Whether a review that requests changes moves to the new head as an approval does was not tried.
+
+## P-20: the App's push after a workflow change on the default branch
+
+Answered on 2026-12-20 for #356, from 15:13:20 to 15:15:57 UTC, the first and the last time the output holds, on `sapientpants/sf-scratch`, a repository of the personal account `sapientpants` whose default branch is `main`. GitHub's documentation was not read. The App's requests went out under `X-GitHub-Api-Version: 2026-03-10`, the version GH-17 pins, which each of its REST answers named as the version selected. The operator's went through `gh api`, which the script gives the same header; the output keeps no header of theirs.
+
+The steps below are those of the scripts, which the output follows.
+
+- **The operator**, with their own `gh` login on the Mac, ran `probe.sh`, which the session wrote. With that login the script added a workflow to `main`, moved `main` on past it, deleted the branches of the first round and removed it all at the end. The App may not add the workflow: it holds no Workflows permission (GH-11). Before it wrote anything the script read an empty list of rules for `main`, and for `probe/p356-a-update` (GH-22).
+- **The scratch App** made its steps through `app.py`, which `probe.sh` sent on standard input to `python3 -I` in the development VM `sf-dev` through `limactl shell`, once for each step. The VM mounts nothing of the Mac, and the operator's token did not enter it. Each step minted an installation token of App 5926866 from the key at `/etc/sf/app-key.pem` (GH-11a, DEV-4), restricted to the scratch repository, and revoked it at its end. The answer of each mint named that repository alone and the seven permissions of 5.7, with no `workflows`. The pushes went with `git push --porcelain` over HTTPS, from a bare repository in a temporary directory of the VM, with the App's bot as author and committer.
+- **Whether GitHub took a step** was read from the ref afterwards, with `GET /git/ref/heads/…`: taken where the branch was at the commit that was sent.
+
+The scripts and the responses are on the branch `prototype/workflow-push-probe`, in `crates/factory-github/prototype/workflow-push/`, as throwaway code. Each response is one JSON line. The script checked that no token, nor the basic credential that git sends, is in them.
+
+### The commits
+
+| Commit | What it is |
+|---|---|
+| M0, 26e8b0f | The head of `main` before the run |
+| W, 8ade574 | The operator's, on M0: adds `.github/workflows/p356-probe.yml`, a workflow that runs on `workflow_dispatch` alone |
+| X, 65f6fcf | The operator's, on W: adds `p356/main-b.txt` |
+
+The App created eight work branches `probe/p356-<round>-<way>` at M0 with `POST /git/refs` (201 each), and pushed to each one commit of its own that adds `p356/<round>-<way>.txt` (each push exit 0). None of them holds W. The create carried `X-Accepted-GitHub-Permissions: contents=write; contents=write,workflows=write`.
+
+Each round made its steps in the order of the table below, each on a branch of its own; the create made the fifth branch of the round, `probe/p356-<round>-create`. Round A was made with `main` at W, which was at its start the head of `main` and of no other branch; from its second step on, the reset by a push with a lease had put `probe/p356-a-lease` at W too. The script then deleted the five branches of round A (204 each) and committed X. Its read of the branches of the repository, with `gh api --paginate`, found none whose head was W; the output keeps the names that the read found and not the pages. Round B was made with `main` at X, on the branches of round B.
+
+### Answer
+
+**GitHub took every step, in both rounds.**
+
+| Step | Round A: to W, the head of `main` | Round B: to X, W the head of no branch |
+|---|---|---|
+| The update commit of 12.4, pushed as a fast-forward: parents (the branch's head, the default-branch head), the tree of `git merge-tree --write-tree` | Taken: 00b7585 | Taken: 70ea95e |
+| The reset of 7.6 as a push with `--force-with-lease` on the branch's head | Taken, `(forced update)` | Taken, `(forced update)` |
+| The reset of 7.6 as `PATCH /git/refs/heads/…` with `force: true` | 200 | 200 |
+| A new ref at the default-branch head with `POST /git/refs` (8.2) | 201 | 201 |
+| `POST /merges` of the default-branch head into the branch, for comparison with P-5 | 201: c3a4286, parents (the branch's head, W) | 201: 95f5d55, parents (the branch's head, X) |
+
+Each update commit adds `.github/workflows/p356-probe.yml` to the tree of its first parent, as `git diff-tree` read it before the push: the change of the workflow came with the merge, in both rounds, and X's file in round B. Git printed no line from the remote for either push; each porcelain line was the ref with its old and new head, and `Done`. The `PATCH` carried `X-Accepted-GitHub-Permissions: contents=write; contents=write,workflows=write`, as the create did, and `POST /merges` `contents=write`.
+
+P-5 saw the App refused a ref at a commit of its own that added a workflow and that no branch held at its head. Round B was made so that W was in that place, and it changed nothing: the ref that a step set was never at W, and no step of either round was refused. P-5 left one reading of its cases: that GitHub lets the App set a ref to a commit when each file under `.github/workflows/` of the commit's tree is, at that path and with that content, in the tree at the head of an existing branch, or at the ref's own old head. Every step here fits it: the tree of each update commit, of each merge and of each reset holds the workflows of the head of `main`, and nothing else under that directory. That this is why GitHub took them is an **(inference)**: nothing was run to tell the reading from another.
+
+### What the factory makes of it
+
+- **A base update after a workflow was added on the default branch goes through.** The update commit's tree holds the default branch's workflows wherever the work branch changed none, which the integrity check holds a candidate to (11.3). Step 5 of 12.4 handled a refusal that was not seen. It keeps that handling, for a refusal in a case that was not tried, and no longer says that the refusal is expected.
+- **A reset after a workflow was added goes through,** in each of the two ways that GH-22 names for a force-update, and the create of 8.2 at that head too.
+
+### What changed in the spec
+
+1. The row of P-20 in 23.2 carries this answer.
+2. GH-11 adds the three steps to what GitHub accepted from the App, and says that a workflow changed or removed on the default branch was not tried.
+3. Step 5 of 12.4 says, citing GH-11, that a workflow the default branch added does not make GitHub refuse the push, and keeps its handling of a refusal, with the line that git prints for one (P-5).
+4. 7.6 says, citing GH-11, that it does not make GitHub refuse the force-update of a reset either.
+
+No rule's outcome changed.
+
+### After
+
+The script deleted the five branches of round B, the four of step 0 and `probe/p356-b-create` (204 each), and removed the workflow and `p356/main-b.txt` from `main` (200 each). Its reads after were the same as those before on the rules of `main` (an empty list), the list of workflows, `.github/workflows` of `main` (`ci.yml` alone) and the root of `main`. No branch `probe/p356-*` was left. The commits of the run stay in the history of `main`.
+
+### Open
+
+- The default branch changing a workflow again between the fetch of its head and the push of the update commit, so that the update's tree holds workflows that no branch has at its head. The reading above would have GitHub refuse that push. The conflict case of 12.4, whose candidate an implementer round makes, was not tried either: every update here merged clean.
+- A changed or removed workflow on the default branch: W added one.
+- A work branch that changed a workflow of its own, which the integrity check fails, also in a `type:ci` issue (11.3).
+- The factory's App. Every answer here is the scratch App's, which holds the same permissions (5.7).

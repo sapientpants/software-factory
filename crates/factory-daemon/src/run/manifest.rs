@@ -10,16 +10,24 @@
 //!    flags with their listings stand at the top of the body (VAL-3).
 //! 3. The criteria as VAL-14b lays them out: a table of cells that the host
 //!    wrote, and under it a heading for each criterion with its statement
-//!    and the implementer's evidence, each in a fenced block of its own.
-//! 4. The results of integrity and verify, with the counts of the verify
-//!    and the CI rounds. CI has not run on the head that `publish` pushes,
-//!    so the body that `publish` writes says nothing of its result; the
-//!    body that `ready` writes says that every required check is satisfied
-//!    on the head, which is how the run came to `ready` (ORCH-12). The
-//!    `review` stage arrives in M2.
-//! 5. The three groups of VAL-14c: the paths of the attribute rule and of
-//!    the binary rule, and the large files. Where to look first is not
-//!    written yet.
+//!    and the implementer's evidence, each in a fenced block of its own,
+//!    and where a reviewer read the head, the reviewer's evidence as a third
+//!    block, with its `satisfied` and its `confidence` in the caption. The
+//!    result in the table is the criterion evaluation of 11.6, which takes
+//!    the reviewer's `satisfied` where `review` ran for the head.
+//! 4. The results of integrity, verify and review, with the counts of the
+//!    verify, the CI and the review rounds. CI has not run on the head that
+//!    `publish` pushes, so the body that `publish` writes says nothing of
+//!    its result; the body that `ready` writes says that every required
+//!    check is satisfied on the head, which is how the run came to `ready`
+//!    (ORCH-12). `review` has a result where a reviewer read the head, is
+//!    skipped with the reason of VAL-13, or has not run on the head yet.
+//! 5. Where to look first: the reviewer's findings that fail no gate, for
+//!    the human (VAL-11), the gravest first, each path in the form of GH-5c
+//!    and each text in a fenced block, and what the reviewer found that the
+//!    issue does not ask for. Then the three groups of VAL-14c: the paths of
+//!    the attribute rule and of the binary rule, and the large files. The
+//!    largest hunks are not named yet.
 //! 6. The follow-up issues that the run filed, each by its number, and how
 //!    many follow-ups of the latest result the cap of a run left out (WI-5).
 //! 7. Cost, models, factory version and run id. The audit log arrives with
@@ -40,13 +48,15 @@ use factory_core::integrity::{
 use factory_core::issue::{Criterion, SectionName, criteria, parse};
 use factory_core::manifest::{evaluate, passes};
 use factory_core::outbound::fence;
+use factory_core::path_form;
+use factory_core::reviewer::{CriterionVerdict, Finding, ReviewerResult, Severity, Skip};
 use factory_core::snapshot::Snapshot;
 use factory_core::status::dollars;
 use factory_github::text::Text;
 use factory_store::{ActivityRow, ActivityState, RunRow};
 use serde_json::{Value, json};
 
-use super::publish::{FlagListing, latest};
+use super::publish::{FlagListing, latest, latest_if_any};
 use super::{decode, run_id_text};
 
 /// The cap of the block of the outcome, with its fence: 32 KiB and 64
@@ -61,6 +71,16 @@ pub(super) const LISTING_CAP: usize = 8 * 1024;
 /// The cap of the block of a criterion's statement, and of its evidence,
 /// each with its fence *(tunable)*.
 const CRITERION_CAP: usize = 2 * 1024;
+
+/// The most findings of the reviewer that item 5 names *(tunable)*; the
+/// rest are counted, and the result in the journal holds them all
+/// (VAL-14d).
+const FINDINGS: usize = 10;
+
+/// The cap of the block of one text of a finding, with its fence
+/// *(tunable)* (VAL-14d), so that [`FINDINGS`] of them stay well within the 65,536
+/// characters of a body.
+const FINDING_CAP: usize = 1024;
 
 /// What the body reads of the results of the candidate that it publishes.
 pub(super) struct Manifest {
@@ -81,10 +101,72 @@ pub(super) struct Manifest {
     verify_outcome: String,
     /// The criteria of the implementer's result for the candidate (10.5).
     criteria: Vec<CriterionResult>,
+    /// The result of `review` on the candidate, where a reviewer read it
+    /// (11.5).
+    review: Option<Reviewed>,
+    /// Why `review` does not run for the run, where it does not (VAL-13).
+    review_skip: Option<Skip>,
     /// The follow-up issues that the run filed (6.5).
     follow_ups: Filed,
     /// The models of the run's sessions, each once, in the order first used.
     models: Vec<String>,
+}
+
+/// The result of `review` on a candidate, as `stages/<seq>-review.json`
+/// holds it with its gate (11.5, VAL-11).
+struct Reviewed {
+    seq: u64,
+    result: ReviewerResult,
+    /// Whether the gate passed.
+    passed: bool,
+    /// The places of the `blocking` findings that count, which fail the
+    /// gate and are not listed for the human.
+    counted: Vec<usize>,
+}
+
+impl Reviewed {
+    /// The latest result of `review` in `stages` for `candidate` that holds
+    /// a result that the gate read, or none where no reviewer read it. A
+    /// stage execution whose session gave no such result (ORCH-11) hides no
+    /// earlier one on the same head.
+    fn read(stages: &Path, candidate: &Sha) -> Result<Option<Self>, String> {
+        let Some((seq, value)) = latest_if_any(stages, "review", candidate, |value| {
+            value.get("result").is_some()
+        })?
+        else {
+            return Ok(None);
+        };
+        let result: ReviewerResult = serde_json::from_value(value["result"].clone())
+            .map_err(|error| format!("the result of `review` {seq} cannot be read: {error}"))?;
+        let counted = value["gate"]["blocking"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_u64)
+            .filter_map(|at| usize::try_from(at).ok())
+            .collect();
+        Ok(Some(Self {
+            seq,
+            result,
+            passed: value["gate"]["passed"].as_bool().unwrap_or_default(),
+            counted,
+        }))
+    }
+
+    /// The findings that fail no gate, which are listed for the human
+    /// (VAL-11): the `blocking` ones that do not count, then the `major`,
+    /// then the `minor`, each in the order of the result.
+    fn for_the_human(&self) -> Vec<&Finding> {
+        let mut listed: Vec<(usize, &Finding)> = self
+            .result
+            .findings
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| !self.counted.contains(at))
+            .collect();
+        listed.sort_by_key(|(at, finding)| (finding.severity, *at));
+        listed.into_iter().map(|(_, finding)| finding).collect()
+    }
 }
 
 /// A group of paths of item 5, each line in the form of GH-5c, at most
@@ -290,6 +372,8 @@ pub(super) struct Sources<'a> {
     pub(super) candidate: &'a Sha,
     /// The run's activities, as the store holds them.
     pub(super) activities: &'a [ActivityRow],
+    /// Why `review` does not run for the run, where it does not (VAL-13).
+    pub(super) review_skip: Option<Skip>,
 }
 
 impl Manifest {
@@ -304,6 +388,7 @@ impl Manifest {
         let criteria: Vec<CriterionResult> = serde_json::from_value(result["criteria"].clone())
             .map_err(|error| format!("{} holds no criteria: {error}", file.display()))?;
         let follow_ups = Filed::read(sources.run_dir)?;
+        let review = Reviewed::read(sources.stages, sources.candidate)?;
         let mut models = Vec::new();
         for model in sources
             .activities
@@ -326,19 +411,31 @@ impl Manifest {
             verify_seq,
             verify_outcome: verify["outcome"].as_str().unwrap_or_default().to_owned(),
             criteria,
+            review,
+            review_skip: sources.review_skip,
             follow_ups,
             models,
         })
     }
 
     /// Whether every criterion of the snapshot of `row` that is not
-    /// `manual` passes in the evaluation of 11.6 (VAL-14).
+    /// `manual` passes in the evaluation of 11.6, with the reviewer's part
+    /// where `review` ran for the head (VAL-14).
     pub(super) fn criteria_pass(&self, row: &RunRow) -> Result<bool, String> {
         let acceptance = section(&decode(&row.snapshot)?, SectionName::AcceptanceCriteria);
         Ok(passes(&evaluate(
             &criteria_of(&acceptance)?,
             &self.criteria,
+            self.reviewer_criteria(),
         )))
+    }
+
+    /// The criteria of the reviewer's result, where a reviewer read the
+    /// head (11.5).
+    fn reviewer_criteria(&self) -> Option<&[CriterionVerdict]> {
+        self.review
+            .as_ref()
+            .map(|review| review.result.criteria.as_slice())
     }
 
     /// The body of the pull request for the run of `row`, from the
@@ -400,22 +497,27 @@ impl Manifest {
         } else {
             ""
         };
+        let review = review_cell(self.review.as_ref(), self.review_skip);
         text = text.host(format!(
             "\n## Gates\n\n| | |\n|---|---|\n\
              | Integrity | {}, stage execution {} |\n\
              | Verify | {}, stage execution {} |\n\
              {ci}\
+             | Review | {review} |\n\
              | Verify rounds | {} |\n\
-             | CI rounds | {} |\n",
+             | CI rounds | {} |\n\
+             | Review rounds | {} |\n",
             result_word(&self.integrity_outcome),
             self.integrity_seq,
             result_word(&self.verify_outcome),
             self.verify_seq,
             row.rounds.verify,
             row.rounds.ci,
+            row.rounds.review,
         ));
 
         // Item 5.
+        text = look_first(self.review.as_ref(), text);
         text = self.files_text(text);
 
         // Item 6.
@@ -451,7 +553,7 @@ impl Manifest {
     /// evidence each in a fenced block under a caption of the host's.
     fn criteria_text(&self, text: Text, acceptance: &str) -> Result<Text, String> {
         let criteria = criteria_of(acceptance)?;
-        let evaluated = evaluate(&criteria, &self.criteria);
+        let evaluated = evaluate(&criteria, &self.criteria, self.reviewer_criteria());
         let mut table = String::from(
             "\n## Acceptance criteria\n\n| Criterion | Result | Method |\n|---|---|---|\n",
         );
@@ -476,6 +578,25 @@ impl Manifest {
                     .host("\nThe evidence, from the implementer:\n\n")
                     .fenced(evidence, CRITERION_CAP),
                 None => text.host("\nThe implementer gave no evidence.\n"),
+            };
+            // A head that no reviewer read holds no block of a reviewer.
+            if self.review.is_none() {
+                continue;
+            }
+            text = match one.reviewer {
+                Some(entry) => text
+                    .host(format!(
+                        "\nThe evidence, from the reviewer, which found it {}, with {} \
+                         confidence:\n\n",
+                        if entry.satisfied {
+                            "satisfied"
+                        } else {
+                            "not satisfied"
+                        },
+                        entry.confidence.word(),
+                    ))
+                    .fenced(entry.evidence.as_str(), CRITERION_CAP),
+                None => text.host("\nThe reviewer gave no evidence.\n"),
             };
         }
         Ok(text)
@@ -504,6 +625,88 @@ impl Manifest {
         }
         text
     }
+}
+
+/// The cell of `review` in the gates of item 4: the gate of the reviewer
+/// that read the head, or why `review` does not run for the run (VAL-13),
+/// or that it has not run on the head yet, as at `publish`.
+fn review_cell(review: Option<&Reviewed>, skip: Option<Skip>) -> String {
+    match (review, skip) {
+        (Some(review), _) => format!(
+            "{}, stage execution {}",
+            if review.passed { "passed" } else { "failed" },
+            review.seq
+        ),
+        (None, Some(skip)) => format!("skipped: {}", skip.reason()),
+        (None, None) => "not run on this head yet".to_owned(),
+    }
+}
+
+/// `text` with the first part of item 5 after it (VAL-14d): the findings of
+/// `review` that fail no gate, for the human (VAL-11), the gravest first,
+/// and what the reviewer found that the issue does not ask for. Each
+/// finding has a heading of the host's, and its path, in the form of GH-5c,
+/// and its texts each in a fenced block under a caption of the host's
+/// (GH-5a).
+fn look_first(review: Option<&Reviewed>, text: Text) -> Text {
+    let mut text = text.host("\n## Where to look first\n");
+    let Some(review) = review else {
+        return text.host("\nNo reviewer has read this head.\n");
+    };
+    let findings = review.for_the_human();
+    text = text.host(if findings.is_empty() {
+        "\nThe reviewer listed no finding for the human.\n"
+    } else {
+        "\nThe reviewer's findings that fail no gate, for the human (VAL-11), the gravest \
+         first:\n"
+    });
+    for (at, finding) in findings.iter().take(FINDINGS).enumerate() {
+        let counts_for_nothing = if finding.severity == Severity::Blocking {
+            ", which cites no file of the instructions that the reviewer was given and fails \
+             nothing"
+        } else {
+            ""
+        };
+        let place = if finding.line == 0 {
+            "The path:".to_owned()
+        } else {
+            format!("The path, at line {}:", finding.line)
+        };
+        text = text
+            .host(format!(
+                "\n### Finding {}: {}, on the axis {}{counts_for_nothing}\n\n{place}\n\n",
+                at + 1,
+                finding.severity.word(),
+                finding.axis.word(),
+            ))
+            .fenced(
+                path_form::listing_line(finding.path.as_bytes(), None, None),
+                FINDING_CAP,
+            )
+            .host("\nThe problem:\n\n")
+            .fenced(finding.problem.as_str(), FINDING_CAP)
+            .host("\nThe suggestion:\n\n")
+            .fenced(finding.suggestion.as_str(), FINDING_CAP)
+            .host("\nWhat it cites:\n\n")
+            .fenced(finding.cites.as_str(), FINDING_CAP);
+    }
+    let more = findings.len().saturating_sub(FINDINGS);
+    if more > 0 {
+        text = text.host(format!(
+            "\nand {more} more findings, which the journal holds.\n"
+        ));
+    }
+    let creep = &review.result.scope_creep;
+    if !creep.is_empty() {
+        let items: Vec<String> = creep.iter().map(|item| format!("- {item}")).collect();
+        text = text
+            .host(
+                "\nWhat the reviewer found that the issue does not ask for, which fails nothing \
+                 (VAL-11):\n\n",
+            )
+            .fenced(items.join("\n"), FINDING_CAP);
+    }
+    text
 }
 
 /// The text of the section `name` of the body of `snapshot`, empty where
@@ -543,7 +746,156 @@ mod tests {
     use factory_github::text::Text;
     use serde_json::json;
 
-    use super::{CRITERION_CAP, Filed, FiledIssue, GROUP_PATHS, Group, LISTING_CAP};
+    use factory_core::literal_scan::Scan;
+    use factory_core::reviewer::{Axis, Finding, ReviewerResult, Severity, Skip, Verdict};
+    use factory_github::text::Surface;
+
+    use super::{
+        CRITERION_CAP, FINDINGS, Filed, FiledIssue, GROUP_PATHS, Group, LISTING_CAP, Reviewed,
+        look_first, review_cell,
+    };
+
+    fn finding(severity: Severity, line: u64, problem: &str) -> Finding {
+        Finding {
+            axis: Axis::Standards,
+            cites: "AGENTS.md".to_owned(),
+            severity,
+            path: "src/a b.rs".to_owned(),
+            line,
+            problem: problem.to_owned(),
+            suggestion: "Mend it.".to_owned(),
+        }
+    }
+
+    fn reviewed(findings: Vec<Finding>, counted: Vec<usize>, creep: &[&str]) -> Reviewed {
+        Reviewed {
+            seq: 6,
+            result: ReviewerResult {
+                verdict: Verdict::Approve,
+                criteria: Vec::new(),
+                findings,
+                scope_creep: creep.iter().map(|item| (*item).to_owned()).collect(),
+            },
+            passed: true,
+            counted,
+        }
+    }
+
+    fn written(review: Option<&Reviewed>) -> String {
+        look_first(review, factory_github::text::Text::new("x"))
+            .written(&Scan::default(), Surface::PullRequestBody)
+            .unwrap()
+    }
+
+    /// VAL-14d: the findings that fail no gate are listed for the human,
+    /// the blocking that do not count first, then the major, then the
+    /// minor; one that counts is not; each heading is numbered from 1, its
+    /// path in the form of GH-5c, and a line of 0 names no line.
+    #[test]
+    fn the_findings_for_the_human_are_listed_the_gravest_first() {
+        let review = reviewed(
+            vec![
+                finding(Severity::Minor, 0, "fourth"),
+                finding(Severity::Blocking, 3, "counted"),
+                finding(Severity::Major, 2, "third"),
+                finding(Severity::Blocking, 1, "second"),
+            ],
+            vec![1],
+            &[],
+        );
+        let body = written(Some(&review));
+        assert!(!body.contains("counted"), "{body}");
+        let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("{text}\n{body}"));
+        assert!(
+            at("second") < at("third") && at("third") < at("fourth"),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "\n### Finding 1: blocking, on the axis standards, which cites no file of the \
+                 instructions that the reviewer was given and fails nothing\n\n\
+                 The path, at line 1:\n\n```agent-output\n\"src/a b.rs\"\n```\n"
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "\n### Finding 2: major, on the axis standards\n\nThe path, at line 2:\n"
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains("\n### Finding 3: minor, on the axis standards\n\nThe path:\n"),
+            "{body}"
+        );
+        assert!(!body.contains("more findings"), "{body}");
+        assert!(!body.contains("does not ask for"), "{body}");
+    }
+
+    /// VAL-14d: past the cap the findings are counted and not named, and
+    /// the scope creep follows in one block.
+    #[test]
+    fn findings_past_the_cap_are_counted_and_the_scope_creep_listed() {
+        let findings = (0..FINDINGS + 2)
+            .map(|at| finding(Severity::Minor, 1, &format!("problem {at:02}")))
+            .collect();
+        let body = written(Some(&reviewed(
+            findings,
+            Vec::new(),
+            &["a rename", "a refactor"],
+        )));
+        assert!(
+            body.contains(&format!("problem {:02}", FINDINGS - 1)),
+            "{body}"
+        );
+        assert!(!body.contains(&format!("problem {FINDINGS:02}")), "{body}");
+        assert!(
+            body.contains("\nand 2 more findings, which the journal holds.\n"),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "\nWhat the reviewer found that the issue does not ask for, which fails nothing \
+                 (VAL-11):\n\n```agent-output\n- a rename\n- a refactor\n```\n"
+            ),
+            "{body}"
+        );
+    }
+
+    /// 11.6: a head that no reviewer read holds no finding, and one whose
+    /// reviewer listed none says so.
+    #[test]
+    fn a_head_without_a_reviewer_or_findings_says_so() {
+        assert_eq!(
+            written(None),
+            "x\n## Where to look first\n\nNo reviewer has read this head.\n"
+        );
+        assert_eq!(
+            written(Some(&reviewed(Vec::new(), Vec::new(), &[]))),
+            "x\n## Where to look first\n\nThe reviewer listed no finding for the human.\n"
+        );
+    }
+
+    /// Item 4: the cell of `review` is the reviewer's gate, the reason of a
+    /// skip, or that it has not run on the head yet.
+    #[test]
+    fn the_cell_of_review_names_its_gate_its_skip_or_neither() {
+        let mut review = reviewed(Vec::new(), Vec::new(), &[]);
+        assert_eq!(
+            review_cell(Some(&review), Some(Skip::Operator)),
+            "passed, stage execution 6"
+        );
+        review.passed = false;
+        assert_eq!(
+            review_cell(Some(&review), None),
+            "failed, stage execution 6"
+        );
+        assert_eq!(
+            review_cell(None, Some(Skip::NoModel)),
+            format!("skipped: {}", Skip::NoModel.reason())
+        );
+        assert_eq!(review_cell(None, None), "not run on this head yet");
+    }
 
     #[test]
     fn the_follow_ups_are_none_without_their_file_and_read_back_as_written() {

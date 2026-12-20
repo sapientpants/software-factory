@@ -303,11 +303,13 @@ pub(super) async fn pull_request(
         .store
         .activities(row.id)
         .map_err(|error| error.to_string())?;
+    let review_skip = super::reviewer::skip(context, row).await?;
     let manifest = Manifest::read(&Sources {
         run_dir: &dirs.root,
         stages: &dirs.stages(),
         candidate: &candidate.sha,
         activities: &activities,
+        review_skip,
     })?;
     let flagged = !manifest.flags.is_empty();
     let text = manifest.text(row)?;
@@ -535,6 +537,25 @@ fn caption(reason: &str) -> String {
 /// The result `stages/<seq>-<stage>.json` of the highest `<seq>` that ran on
 /// `candidate`, with its `<seq>`.
 pub(super) fn latest(stages: &Path, stage: &str, candidate: &Sha) -> Result<(u64, Value), String> {
+    latest_if_any(stages, stage, candidate, |_| true)?.ok_or_else(|| {
+        format!(
+            "{} holds no result of `{stage}` for the candidate {}, which the body of the pull \
+             request and the check runs read (11.6, 5.5)",
+            stages.display(),
+            candidate.0
+        )
+    })
+}
+
+/// The result `stages/<seq>-<stage>.json` of the highest `<seq>` that ran on
+/// `candidate` and that `holds` accepts, with its `<seq>`, or none where no
+/// stage execution of `stage` ran on it and left such a result.
+pub(super) fn latest_if_any(
+    stages: &Path,
+    stage: &str,
+    candidate: &Sha,
+    holds: impl Fn(&Value) -> bool,
+) -> Result<Option<(u64, Value)>, String> {
     let suffix = format!("-{stage}.json");
     let entries = std::fs::read_dir(stages)
         .map_err(|error| format!("cannot read {}: {error}", stages.display()))?;
@@ -557,18 +578,11 @@ pub(super) fn latest(stages: &Path, stage: &str, candidate: &Sha) -> Result<(u64
             .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
         let value: Value = serde_json::from_str(&text)
             .map_err(|error| format!("{} holds no result: {error}", path.display()))?;
-        if value["candidate"] == candidate.0 {
+        if value["candidate"] == candidate.0 && holds(&value) {
             found = Some((seq, value));
         }
     }
-    found.ok_or_else(|| {
-        format!(
-            "{} holds no result of `{stage}` for the candidate {}, which the body of the pull \
-             request and the check runs read (11.6, 5.5)",
-            stages.display(),
-            candidate.0
-        )
-    })
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -578,7 +592,7 @@ mod tests {
 
     use factory_github::text::Text;
 
-    use super::{FlagListing, LISTING_CAP, caption, latest};
+    use super::{FlagListing, LISTING_CAP, caption, latest, latest_if_any};
 
     #[test]
     fn the_lines_that_the_cap_leaves_out_are_counted_with_those_the_listing_left_out() {
@@ -701,6 +715,15 @@ mod tests {
         assert_eq!((seq, value["seq"].as_u64()), (3, Some(3)));
         assert_eq!(latest(&dir, "verify", &Sha("b".to_owned())).unwrap().0, 5);
         assert!(latest(&dir, "verify", &Sha("c".to_owned())).is_err());
+        // A later result that the filter refuses hides no earlier one, as
+        // a review whose session gave no result hides none (11.6).
+        let held = latest_if_any(&dir, "verify", &Sha("a".to_owned()), |value| {
+            value["seq"] != 3
+        })
+        .unwrap();
+        assert_eq!(held.map(|(seq, _)| seq), Some(2));
+        let none = latest_if_any(&dir, "verify", &Sha("c".to_owned()), |_| true).unwrap();
+        assert!(none.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7,8 +7,8 @@ use factory_core::implementer::Feedback;
 use factory_core::issue::{Criterion, Method};
 use factory_core::readiness::Tier;
 use factory_core::reviewer::{
-    BUILT_IN_ROLE_PROMPT, Gate, ResultError, Skip, Verdict, check_result, result_schema,
-    role_prompt,
+    Axis, BUILT_IN_ROLE_PROMPT, Confidence, Gate, ResultError, Severity, Skip, Verdict,
+    check_result, result_schema, role_prompt,
 };
 use serde_json::{Value, json};
 
@@ -334,4 +334,30 @@ fn a_diff_over_the_cap_is_sent_to_its_file() {
         note.contains(&(PROMPT_DIFF_BYTES + 1).to_string()),
         "{note}"
     );
+}
+
+/// 11.6, VAL-14b: the words that the host writes of a result are those
+/// that the schema reads, so the body names what the reviewer returned.
+#[test]
+fn each_word_of_the_host_is_the_one_the_schema_reads() {
+    for (confidence, word) in [
+        (Confidence::High, "high"),
+        (Confidence::Medium, "medium"),
+        (Confidence::Low, "low"),
+    ] {
+        assert_eq!(confidence.word(), word);
+        assert_eq!(serde_json::to_value(confidence).unwrap(), json!(word));
+    }
+    for (severity, word) in [
+        (Severity::Blocking, "blocking"),
+        (Severity::Major, "major"),
+        (Severity::Minor, "minor"),
+    ] {
+        assert_eq!(severity.word(), word);
+        assert_eq!(serde_json::to_value(severity).unwrap(), json!(word));
+    }
+    for (axis, word) in [(Axis::Standards, "standards"), (Axis::Spec, "spec")] {
+        assert_eq!(axis.word(), word);
+        assert_eq!(serde_json::to_value(axis).unwrap(), json!(word));
+    }
 }

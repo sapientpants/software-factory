@@ -1,0 +1,42 @@
+approve	Set up job	﻿2026-12-20T07:37:18.8964478Z Current runner version: '2.338.2'
+approve	Set up job	2026-12-20T07:37:18.8994268Z ##[group]Runner Image Provisioner
+approve	Set up job	2026-12-20T07:37:18.8995299Z Hosted Compute Agent
+approve	Set up job	2026-12-20T07:37:18.8996027Z Version: 20261207.648
+approve	Set up job	2026-12-20T07:37:18.8996872Z Commit: 28fb6ac5947595b6550f32bd231881ac121b6eb5
+approve	Set up job	2026-12-20T07:37:18.8997789Z Build Date: 2026-12-07T12:11:09Z
+approve	Set up job	2026-12-20T07:37:18.8998738Z Worker ID: {98ae1918-8f99-49e9-b07a-cc712224f95c}
+approve	Set up job	2026-12-20T07:37:18.8999644Z Region: eastus2
+approve	Set up job	2026-12-20T07:37:18.9000521Z Cloud: Azure
+approve	Set up job	2026-12-20T07:37:18.9001259Z ##[endgroup]
+approve	Set up job	2026-12-20T07:37:18.9002915Z ##[group]Operating System
+approve	Set up job	2026-12-20T07:37:18.9003714Z Ubuntu
+approve	Set up job	2026-12-20T07:37:18.9004458Z 26.04.1
+approve	Set up job	2026-12-20T07:37:18.9005075Z LTS
+approve	Set up job	2026-12-20T07:37:18.9005742Z ##[endgroup]
+approve	Set up job	2026-12-20T07:37:18.9006461Z ##[group]Runner Image
+approve	Set up job	2026-12-20T07:37:18.9007225Z Image: ubuntu-26.04
+approve	Set up job	2026-12-20T07:37:18.9008044Z Version: 20261214.36.1
+approve	Set up job	2026-12-20T07:37:18.9009403Z Included Software: https://github.com/actions/runner-images/blob/ubuntu26/20261214.36/images/ubuntu/Ubuntu2604-Readme.md
+approve	Set up job	2026-12-20T07:37:18.9011938Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261214.36
+approve	Set up job	2026-12-20T07:37:18.9013163Z ##[endgroup]
+approve	Set up job	2026-12-20T07:37:18.9014620Z ##[group]GITHUB_TOKEN Permissions
+approve	Set up job	2026-12-20T07:37:18.9017009Z Metadata: read
+approve	Set up job	2026-12-20T07:37:18.9017873Z PullRequests: write
+approve	Set up job	2026-12-20T07:37:18.9018564Z ##[endgroup]
+approve	Set up job	2026-12-20T07:37:18.9021302Z Secret source: Actions
+approve	Set up job	2026-12-20T07:37:18.9022470Z Cache mode: write
+approve	Set up job	2026-12-20T07:37:18.9023678Z Prepare workflow directory
+approve	Set up job	2026-12-20T07:37:18.9406168Z Prepare all required actions
+approve	Set up job	2026-12-20T07:37:18.9542436Z Complete job name: approve
+approve	Approve	﻿2026-12-20T07:37:19.0484994Z ##[group]Run gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" \
+approve	Approve	2026-12-20T07:37:19.0486052Z ^[[36;1mgh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" \^[[0m
+approve	Approve	2026-12-20T07:37:19.0486988Z ^[[36;1m  -f event=APPROVE -f body='P-2 (factory issue 355): an approval by github-actions[bot].' \^[[0m
+approve	Approve	2026-12-20T07:37:19.0488025Z ^[[36;1m  --jq '{state, user: .user.login, commit_id}'^[[0m
+approve	Approve	2026-12-20T07:37:19.2371401Z shell: /usr/bin/bash -e {0}
+approve	Approve	2026-12-20T07:37:19.2372284Z env:
+approve	Approve	2026-12-20T07:37:19.2376076Z   GH_TOKEN: ***
+approve	Approve	2026-12-20T07:37:19.2376564Z   PR: 171
+approve	Approve	2026-12-20T07:37:19.2377129Z ##[endgroup]
+approve	Approve	2026-12-20T07:37:20.7480792Z {"commit_id":"448b4a00e80eb69b02d63f0da8682afee5e6cd6d","state":"APPROVED","user":"github-actions[bot]"}
+approve	Complete job	﻿2026-12-20T07:37:20.7661445Z Cleaning up orphan processes
+approve	Complete job	2026-12-20T07:37:20.8169628Z Terminate orphan process: pid (2009) (gh)

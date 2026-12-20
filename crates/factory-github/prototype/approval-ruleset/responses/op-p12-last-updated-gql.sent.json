@@ -1,0 +1,6 @@
+{
+  "query": "query($n: Int!) { repository(owner: \"sapientpants\", name: \"sf-scratch\") { pullRequest(number: $n) { number state merged headRefOid reviewDecision mergeStateStatus mergeable reviews(first: 50) { nodes { author { login __typename } state commit { oid } submittedAt } } latestOpinionatedReviews(first: 50) { nodes { author { login __typename } state commit { oid } } } } } }",
+  "variables": {
+    "n": 176
+  }
+}

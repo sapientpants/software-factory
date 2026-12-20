@@ -62,3 +62,16 @@ operator brings back, in the pull request that closes #355.
   `app.jsonl`, one JSON line per request, `op-<label>.json` and
   `app-<label>.json`, the run and the log of the workflow, and `terminal.txt`.
   The script checks that no token is in them.
+- The operator ran `probes.sh` twice on 2026-12-20. The first run, at 07:29:58
+  UTC, stopped at the check of the branches `probe/*`: the scratch repository
+  held 74 of earlier probes, and it changed nothing. The branches of this run
+  were then given the prefix `probe/p355-`. The second ran from 07:36:28 to
+  07:44:13 UTC and went to its end. `responses/` is its output directory without
+  the files that it left empty, and `printed.txt` is what it printed.
+- In the second run `app.py merge-async` on #172 stopped with
+  `KeyError: 'merge_commit_sha'` after the request read `merged`: the pull
+  request read under `2026-03-10` has no such key. Its last poll and its read of
+  the request are in `app-p11-approved-async.jsonl`. The commit on `main`,
+  c59f5d2, was read afterwards by the session with the operator's token, which
+  reads `merge_commit_sha: null` on the same pull request. The script is kept
+  as it ran.

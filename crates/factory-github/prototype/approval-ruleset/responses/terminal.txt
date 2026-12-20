@@ -1,0 +1,186 @@
+date: 2026-12-20T07:36:28Z  operator: sapientpants  out: /Users/marc/probe-355/20261220T073627Z
+[before] rules of main: []  rulesets: []  actions: {"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}  workflows: [[".github/workflows/ci.yml","active"],[".github/workflows/other.yml","active"],[".github/workflows/p5-control.yml","active"],[".github/workflows/p5-control2.yml","active"],[".github/workflows/p5-link-file.yml","active"],[".github/workflows/p5-pr-control.yml","active"],[".github/workflows/p5app-base.yml","active"],[".github/workflows/p5app-op-two.yml","active"],[".github/workflows/p5app-op.yml","active"],[".github/workflows/probe-p15.yml","active"],[".github/workflows/probe-p16-offline.yml","active"],[".github/workflows/probe-p16.yml","active"],[".github/workflows/probe-p36.yml","active"],[".github/workflows/probe-p8.yml","active"],[".github/workflows/release.yml","active"]]
+=== setup
+setup: push .github/workflows/p2-approve.yml to main: 201 d886f4fe1d189db39949cfedab27d4b4c16331dc
+setup: Actions may approve pull requests: 204
+setup: ruleset 30031596: 201 [{"type":"pull_request","parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":false,"required_reviewers":[],"require_code_owner_review":false,"require_last_push_approval":false,"required_review_thread_resolution":false,"require_extra_approval_for_unattributed_changes":true,"allowed_merge_methods":["merge","squash","rebase"]}}]
+setup: rules of main: [{"type":"pull_request","parameters":{"required_approving_review_count":1,"dismiss_stale_reviews_on_push":false,"required_reviewers":[],"require_code_owner_review":false,"require_last_push_approval":false,"required_review_thread_resolution":false,"require_extra_approval_for_unattributed_changes":true,"allowed_merge_methods":["merge","squash","rebase"]},"ruleset_source_type":"Repository","ruleset_source":"sapientpants/sf-scratch","ruleset_id":30031596}]
+=== P-2, the scratch App's approval
+[p2-app] op: opened #170 at 7ac6aa677cd04bf191113f2b90eeb4190fd3cfa5 (201)
+[p2-app-approve] app: approve #170: 200 APPROVED 
+[p2-app] op: #170 mergeable_state=unstable reviewDecision=APPROVED mergeStateStatus=UNSTABLE reviews=[["sf-scratch-app[bot]","Bot","APPROVED","7ac6aa677cd0"]]
+[p2-app-read] app: read #170: mergeable_state=unstable reviewDecision=APPROVED mergeStateStatus=UNSTABLE reviews=[["sf-scratch-app[bot]", "Bot", "APPROVED", "7ac6aa677cd04bf191113f2b90eeb4190fd3cfa5"]]
+[p2-app-app-merge] app: merge #170: 200 {"sha": "e95089aed20bc3e10df063feab852cae1841c011", "merged": true, "message": "Pull Request successfully merged"}
+[p2-app] the App's merge of #170 went through: the operator's is not tried
+=== P-2, github-actions[bot]'s approval
+[p2-actions] op: opened #171 at 448b4a00e80eb69b02d63f0da8682afee5e6cd6d (201)
+[p2-actions] run 50597327443: {"status":"completed","conclusion":"success"}
+approve	Set up job	﻿2026-12-20T07:37:18.8964478Z Current runner version: '2.338.2'
+approve	Set up job	2026-12-20T07:37:18.8994268Z ##[group]Runner Image Provisioner
+approve	Set up job	2026-12-20T07:37:18.8995299Z Hosted Compute Agent
+approve	Set up job	2026-12-20T07:37:18.8996027Z Version: 20261207.648
+approve	Set up job	2026-12-20T07:37:18.8996872Z Commit: 28fb6ac5947595b6550f32bd231881ac121b6eb5
+approve	Set up job	2026-12-20T07:37:18.8997789Z Build Date: 2026-12-07T12:11:09Z
+approve	Set up job	2026-12-20T07:37:18.8998738Z Worker ID: {98ae1918-8f99-49e9-b07a-cc712224f95c}
+approve	Set up job	2026-12-20T07:37:18.8999644Z Region: eastus2
+approve	Set up job	2026-12-20T07:37:18.9000521Z Cloud: Azure
+approve	Set up job	2026-12-20T07:37:18.9001259Z ##[endgroup]
+approve	Set up job	2026-12-20T07:37:18.9002915Z ##[group]Operating System
+approve	Set up job	2026-12-20T07:37:18.9003714Z Ubuntu
+approve	Set up job	2026-12-20T07:37:18.9004458Z 26.04.1
+approve	Set up job	2026-12-20T07:37:18.9005075Z LTS
+approve	Set up job	2026-12-20T07:37:18.9005742Z ##[endgroup]
+approve	Set up job	2026-12-20T07:37:18.9006461Z ##[group]Runner Image
+approve	Set up job	2026-12-20T07:37:18.9007225Z Image: ubuntu-26.04
+approve	Set up job	2026-12-20T07:37:18.9008044Z Version: 20261214.36.1
+approve	Set up job	2026-12-20T07:37:18.9009403Z Included Software: https://github.com/actions/runner-images/blob/ubuntu26/20261214.36/images/ubuntu/Ubuntu2604-Readme.md
+approve	Set up job	2026-12-20T07:37:18.9011938Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261214.36
+approve	Set up job	2026-12-20T07:37:18.9013163Z ##[endgroup]
+approve	Set up job	2026-12-20T07:37:18.9014620Z ##[group]GITHUB_TOKEN Permissions
+approve	Set up job	2026-12-20T07:37:18.9017009Z Metadata: read
+approve	Set up job	2026-12-20T07:37:18.9017873Z PullRequests: write
+approve	Set up job	2026-12-20T07:37:18.9018564Z ##[endgroup]
+approve	Set up job	2026-12-20T07:37:18.9021302Z Secret source: Actions
+approve	Set up job	2026-12-20T07:37:18.9022470Z Cache mode: write
+approve	Set up job	2026-12-20T07:37:18.9023678Z Prepare workflow directory
+approve	Set up job	2026-12-20T07:37:18.9406168Z Prepare all required actions
+approve	Set up job	2026-12-20T07:37:18.9542436Z Complete job name: approve
+approve	Approve	﻿2026-12-20T07:37:19.0484994Z ##[group]Run gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" \
+approve	Approve	2026-12-20T07:37:19.0486052Z ^[[36;1mgh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" \^[[0m
+approve	Approve	2026-12-20T07:37:19.0486988Z ^[[36;1m  -f event=APPROVE -f body='P-2 (factory issue 355): an approval by github-actions[bot].' \^[[0m
+approve	Approve	2026-12-20T07:37:19.0488025Z ^[[36;1m  --jq '{state, user: .user.login, commit_id}'^[[0m
+approve	Approve	2026-12-20T07:37:19.2371401Z shell: /usr/bin/bash -e {0}
+approve	Approve	2026-12-20T07:37:19.2372284Z env:
+approve	Approve	2026-12-20T07:37:19.2376076Z   GH_TOKEN: ***
+approve	Approve	2026-12-20T07:37:19.2376564Z   PR: 171
+approve	Approve	2026-12-20T07:37:19.2377129Z ##[endgroup]
+approve	Approve	2026-12-20T07:37:20.7480792Z {"commit_id":"448b4a00e80eb69b02d63f0da8682afee5e6cd6d","state":"APPROVED","user":"github-actions[bot]"}
+approve	Complete job	﻿2026-12-20T07:37:20.7661445Z Cleaning up orphan processes
+approve	Complete job	2026-12-20T07:37:20.8169628Z Terminate orphan process: pid (2009) (gh)
+[p2-actions] op: #171 mergeable_state=clean reviewDecision=APPROVED mergeStateStatus=CLEAN reviews=[["github-actions[bot]","Bot","APPROVED","448b4a00e80e"]]
+[p2-actions-read] app: read #171: mergeable_state=clean reviewDecision=APPROVED mergeStateStatus=CLEAN reviews=[["github-actions[bot]", "Bot", "APPROVED", "448b4a00e80eb69b02d63f0da8682afee5e6cd6d"]]
+[p2-actions-app-merge] app: merge #171: 200 {"sha": "cd829db8e811e386450b884b0c957f2a10c67ca3", "merged": true, "message": "Pull Request successfully merged"}
+[p2-actions] the App's merge of #171 went through: the operator's is not tried
+=== P-11, merge-async with the operator's approval
+[p11-approved-open] app: opened #172 probe/p355-p11-approved at 0c54ae15bcd1f55a742587ec6a6b98dc83420426
+[p11-approved] op: approve #172: 200 APPROVED
+[p11-approved] op: #172 mergeable_state=clean reviewDecision=APPROVED mergeStateStatus=UNSTABLE reviews=[["sapientpants","User","APPROVED","0c54ae15bcd1"]]
+[p11-approved-read] app: read #172: mergeable_state=unstable reviewDecision=APPROVED mergeStateStatus=UNSTABLE reviews=[["sapientpants", "User", "APPROVED", "0c54ae15bcd1f55a742587ec6a6b98dc83420426"]]
+[p11-approved-async] app: merge-async #172: 202 {"status": "pending", "details": {"message": "Merge request enqueued.", "uuid": "14b64114-4de0-4488-a209-424518c4fd27", "merge_method": "squash", "merge_action": "direct_merge", "expected_head_sha": "0c54ae15bcd1f55a742587ec6a6b98dc83420426", "bypass_rules": false}}
+[p11-approved-async] app:   t+1s request [200, 'pending'] merged=False state=open mergeable_state=unstable
+[p11-approved-async] app:   t+5s request [200, 'merged'] merged=True state=closed mergeable_state=unknown
+[p11-approved-async] app:   request at the end: 200 {"status": "merged", "details": {"message": "Pull request was merged.", "sha": "c59f5d2efcdc9297eccd66939ab49ff6165ee442"}}
+[p11-approved-async] app: merge-async failed: KeyError: 'merge_commit_sha'
+[p11-approved] main: cd829db8e811e386450b884b0c957f2a10c67ca3 -> c59f5d2efcdc9297eccd66939ab49ff6165ee442
+=== P-11, merge-async that the ruleset refuses
+[p11-refused-open] app: opened #173 probe/p355-p11-refused at 5843eeeb8b482d6a192cdb3320d3475d2af8b340
+[p11-refused] op: #173 mergeable_state=blocked reviewDecision=REVIEW_REQUIRED mergeStateStatus=BLOCKED reviews=[]
+[p11-refused-read] app: read #173: mergeable_state=blocked reviewDecision=REVIEW_REQUIRED mergeStateStatus=BLOCKED reviews=[]
+[p11-refused-async] app: merge-async #173: 202 {"status": "pending", "details": {"message": "Merge request enqueued.", "uuid": "7617cc3a-3a67-4423-88f3-4e040f0ec332", "merge_method": "squash", "merge_action": "direct_merge", "expected_head_sha": "5843eeeb8b482d6a192cdb3320d3475d2af8b340", "bypass_rules": false}}
+[p11-refused-async] app:   t+1s request [200, 'pending'] merged=False state=open mergeable_state=blocked
+[p11-refused-async] app:   t+7s request [200, 'failed'] merged=False state=open mergeable_state=blocked
+[p11-refused-async] app:   request at the end: 200 {"status": "failed", "details": {"message": "Repository rule violations found\n\nAt least 1 approving review is required by reviewers with write access.\n\n"}}
+[p11-refused-after] op: #173 mergeable_state=blocked reviewDecision=REVIEW_REQUIRED mergeStateStatus=BLOCKED reviews=[]
+[p11-refused-after-read] app: read #173: mergeable_state=blocked reviewDecision=REVIEW_REQUIRED mergeStateStatus=BLOCKED reviews=[]
+=== P-12, none: dismiss_stale_reviews_on_push=false require_last_push_approval=false
+[p12-none] ruleset: 200 {"required_approving_review_count":1,"dismiss_stale_reviews_on_push":false,"required_reviewers":[],"require_code_owner_review":false,"require_last_push_approval":false,"required_review_thread_resolution":false,"require_extra_approval_for_unattributed_changes":true,"allowed_merge_methods":["merge","squash","rebase"]}
+[p12-none-open] app: opened #174 probe/p355-p12-none at 3d4312520f708ef46ebe43e9a63997d7357dc750
+[p12-none] op: approve #174: 200 APPROVED
+[p12-none-approved] op: #174 mergeable_state=clean reviewDecision=APPROVED mergeStateStatus=UNSTABLE reviews=[["sapientpants","User","APPROVED","3d4312520f70"]]
+[p12-none-approved-read] app: read #174: mergeable_state=unstable reviewDecision=APPROVED mergeStateStatus=UNSTABLE reviews=[["sapientpants", "User", "APPROVED", "3d4312520f708ef46ebe43e9a63997d7357dc750"]]
+[p12-none] main moves on: 201 f9a58cd8efe0ad2889f4dd594ea618eaae42e76b
+[p12-none] ruleset disabled for that commit and active again: active
+[p12-none-update] app: update #174: pushed 671cff8690fe9dbade10728044f2625abf8cc738 (parents 3d4312520f70 f9a58cd8efe0); files of the pull request unchanged: True
+[p12-none-updated] op: #174 mergeable_state=unstable reviewDecision=APPROVED mergeStateStatus=UNSTABLE reviews=[["sapientpants","User","APPROVED","671cff8690fe"]]
+[p12-none-updated-read] app: read #174: mergeable_state=clean reviewDecision=APPROVED mergeStateStatus=CLEAN reviews=[["sapientpants", "User", "APPROVED", "671cff8690fe9dbade10728044f2625abf8cc738"]]
+[p12-none-app-merge] app: merge #174: 200 {"sha": "0a37f76b21dbd3bb12571b7fb749ddebda34a150", "merged": true, "message": "Pull Request successfully merged"}
+=== P-12, stale: dismiss_stale_reviews_on_push=true require_last_push_approval=false
+[p12-stale] ruleset: 200 {"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true,"required_reviewers":[],"require_code_owner_review":false,"require_last_push_approval":false,"required_review_thread_resolution":false,"require_extra_approval_for_unattributed_changes":true,"allowed_merge_methods":["merge","squash","rebase"]}
+[p12-stale-open] app: opened #175 probe/p355-p12-stale at f496f1e3bd1a6533a3427bb79f96731e8a02f180
+[p12-stale] op: approve #175: 200 APPROVED
+[p12-stale-approved] op: #175 mergeable_state=clean reviewDecision=APPROVED mergeStateStatus=UNSTABLE reviews=[["sapientpants","User","APPROVED","f496f1e3bd1a"]]
+[p12-stale-approved-read] app: read #175: mergeable_state=unstable reviewDecision=APPROVED mergeStateStatus=UNSTABLE reviews=[["sapientpants", "User", "APPROVED", "f496f1e3bd1a6533a3427bb79f96731e8a02f180"]]
+[p12-stale] main moves on: 201 ceca901b8a2d002d2c7cd580c8a8cdba57aecdd4
+[p12-stale] ruleset disabled for that commit and active again: active
+[p12-stale-update] app: update #175: pushed 0cdc71ee425495ffdb9feea7ae63ce393b41a586 (parents f496f1e3bd1a ceca901b8a2d); files of the pull request unchanged: True
+[p12-stale-updated] op: #175 mergeable_state=unstable reviewDecision=APPROVED mergeStateStatus=UNSTABLE reviews=[["sapientpants","User","APPROVED","0cdc71ee4254"]]
+[p12-stale-updated-read] app: read #175: mergeable_state=clean reviewDecision=APPROVED mergeStateStatus=CLEAN reviews=[["sapientpants", "User", "APPROVED", "0cdc71ee425495ffdb9feea7ae63ce393b41a586"]]
+[p12-stale-app-merge] app: merge #175: 200 {"sha": "ae56d5b13a76963db39b3e48f95d52ecf5c5ab1c", "merged": true, "message": "Pull Request successfully merged"}
+=== P-12, last: dismiss_stale_reviews_on_push=false require_last_push_approval=true
+[p12-last] ruleset: 200 {"required_approving_review_count":1,"dismiss_stale_reviews_on_push":false,"required_reviewers":[],"require_code_owner_review":false,"require_last_push_approval":true,"required_review_thread_resolution":false,"require_extra_approval_for_unattributed_changes":true,"allowed_merge_methods":["merge","squash","rebase"]}
+[p12-last-open] app: opened #176 probe/p355-p12-last at 57142e3682426c19810a934f52491137fdc1df62
+[p12-last] op: approve #176: 200 APPROVED
+[p12-last-approved] op: #176 mergeable_state=clean reviewDecision=APPROVED mergeStateStatus=UNSTABLE reviews=[["sapientpants","User","APPROVED","57142e368242"]]
+[p12-last-approved-read] app: read #176: mergeable_state=unstable reviewDecision=APPROVED mergeStateStatus=UNSTABLE reviews=[["sapientpants", "User", "APPROVED", "57142e3682426c19810a934f52491137fdc1df62"]]
+[p12-last] main moves on: 201 80491b734a1abfe01901fa370f4e7ece0d1c942d
+[p12-last] ruleset disabled for that commit and active again: active
+[p12-last-update] app: update #176: pushed 632991a59a6234099020475f10b49e7be4575374 (parents 57142e368242 80491b734a1a); files of the pull request unchanged: True
+[p12-last-updated] op: #176 mergeable_state=unstable reviewDecision=APPROVED mergeStateStatus=UNSTABLE reviews=[["sapientpants","User","APPROVED","632991a59a62"]]
+[p12-last-updated-read] app: read #176: mergeable_state=unstable reviewDecision=APPROVED mergeStateStatus=UNSTABLE reviews=[["sapientpants", "User", "APPROVED", "632991a59a6234099020475f10b49e7be4575374"]]
+[p12-last-app-merge] app: merge #176: 200 {"sha": "04ada1de69e25795e12f6eb05afe253525d49170", "merged": true, "message": "Pull Request successfully merged"}
+=== P-12, both: dismiss_stale_reviews_on_push=true require_last_push_approval=true
+[p12-both] ruleset: 200 {"required_approving_review_count":1,"dismiss_stale_reviews_on_push":true,"required_reviewers":[],"require_code_owner_review":false,"require_last_push_approval":true,"required_review_thread_resolution":false,"require_extra_approval_for_unattributed_changes":true,"allowed_merge_methods":["merge","squash","rebase"]}
+[p12-both-open] app: opened #177 probe/p355-p12-both at 0ef10bf092d2f7afac5c1cceaa763234b03093f2
+[p12-both] op: approve #177: 200 APPROVED
+[p12-both-approved] op: #177 mergeable_state=clean reviewDecision=APPROVED mergeStateStatus=UNSTABLE reviews=[["sapientpants","User","APPROVED","0ef10bf092d2"]]
+[p12-both-approved-read] app: read #177: mergeable_state=unstable reviewDecision=APPROVED mergeStateStatus=UNSTABLE reviews=[["sapientpants", "User", "APPROVED", "0ef10bf092d2f7afac5c1cceaa763234b03093f2"]]
+[p12-both] main moves on: 201 a612a31bc50e79c384c24fc67d2a9b896032cb11
+[p12-both] ruleset disabled for that commit and active again: active
+[p12-both-update] app: update #177: pushed 79563e6240489c0aed14a98d60ce3b71f2debed9 (parents 0ef10bf092d2 a612a31bc50e); files of the pull request unchanged: True
+[p12-both-updated] op: #177 mergeable_state=unstable reviewDecision=APPROVED mergeStateStatus=UNSTABLE reviews=[["sapientpants","User","APPROVED","79563e624048"]]
+[p12-both-updated-read] app: read #177: mergeable_state=clean reviewDecision=APPROVED mergeStateStatus=CLEAN reviews=[["sapientpants", "User", "APPROVED", "79563e6240489c0aed14a98d60ce3b71f2debed9"]]
+[p12-both-app-merge] app: merge #177: 200 {"sha": "66ba043edf39eb44146317a3cd6d453ba0055d32", "merged": true, "message": "Pull Request successfully merged"}
+=== cleanup
+cleanup: delete ruleset 30031596: 204
+cleanup: close #173: 200
+cleanup: delete refs/heads/probe/p355-p11-approved: 204
+cleanup: delete refs/heads/probe/p355-p11-refused: 204
+cleanup: delete refs/heads/probe/p355-p12-both: 204
+cleanup: delete refs/heads/probe/p355-p12-last: 204
+cleanup: delete refs/heads/probe/p355-p12-none: 204
+cleanup: delete refs/heads/probe/p355-p12-stale: 204
+cleanup: delete refs/heads/probe/p355-p2-actions: 204
+cleanup: delete refs/heads/probe/p355-p2-app: 204
+cleanup: remove p2-11-12/main-both.txt from main: 200
+cleanup: remove p2-11-12/main-last.txt from main: 200
+cleanup: remove p2-11-12/main-none.txt from main: 200
+cleanup: remove p2-11-12/main-stale.txt from main: 200
+cleanup: remove p2-11-12/p11-approved.txt from main: 200
+cleanup: remove p2-11-12/p12-both.txt from main: 200
+cleanup: remove p2-11-12/p12-last.txt from main: 200
+cleanup: remove p2-11-12/p12-none.txt from main: 200
+cleanup: remove p2-11-12/p12-stale.txt from main: 200
+cleanup: remove p2-11-12/p2-actions.txt from main: 200
+cleanup: remove p2-11-12/p2-app.txt from main: 200
+cleanup: remove .github/workflows/p2-approve.yml: 200
+cleanup: Actions setting put back: 204
+=== after
+[after] rules of main: []  rulesets: []  actions: {"default_workflow_permissions":"read","can_approve_pull_request_reviews":false}  workflows: [[".github/workflows/ci.yml","active"],[".github/workflows/other.yml","active"],[".github/workflows/p5-control.yml","active"],[".github/workflows/p5-control2.yml","active"],[".github/workflows/p5-link-file.yml","active"],[".github/workflows/p5-pr-control.yml","active"],[".github/workflows/p5app-base.yml","active"],[".github/workflows/p5app-op-two.yml","active"],[".github/workflows/p5app-op.yml","active"],[".github/workflows/probe-p15.yml","active"],[".github/workflows/probe-p16-offline.yml","active"],[".github/workflows/probe-p16.yml","active"],[".github/workflows/probe-p36.yml","active"],[".github/workflows/probe-p8.yml","active"],[".github/workflows/release.yml","active"]]
+after = before: rules of main, rulesets, Actions setting, workflows and the root of main are as they were
+=== summary
+app-p11-approved-read: {"number":172,"state":"open","merged":false,"head":"0c54ae15bcd1f55a742587ec6a6b98dc83420426","mergeable":true,"mergeable_state":"unstable","reviews":[["sapientpants","User","APPROVED","0c54ae15bcd1f55a742587ec6a6b98dc83420426"]],"files":["p2-11-12/p11-approved.txt"],"reviewDecision":"APPROVED","mergeStateStatus":"UNSTABLE","graphql_errors":null}
+app-p11-refused-after-read: {"number":173,"state":"open","merged":false,"head":"5843eeeb8b482d6a192cdb3320d3475d2af8b340","mergeable":true,"mergeable_state":"blocked","reviews":[],"files":["p2-11-12/p11-refused.txt"],"reviewDecision":"REVIEW_REQUIRED","mergeStateStatus":"BLOCKED","graphql_errors":null}
+app-p11-refused-read: {"number":173,"state":"open","merged":false,"head":"5843eeeb8b482d6a192cdb3320d3475d2af8b340","mergeable":true,"mergeable_state":"blocked","reviews":[],"files":["p2-11-12/p11-refused.txt"],"reviewDecision":"REVIEW_REQUIRED","mergeStateStatus":"BLOCKED","graphql_errors":null}
+app-p12-both-approved-read: {"number":177,"state":"open","merged":false,"head":"0ef10bf092d2f7afac5c1cceaa763234b03093f2","mergeable":true,"mergeable_state":"unstable","reviews":[["sapientpants","User","APPROVED","0ef10bf092d2f7afac5c1cceaa763234b03093f2"]],"files":["p2-11-12/p12-both.txt"],"reviewDecision":"APPROVED","mergeStateStatus":"UNSTABLE","graphql_errors":null}
+app-p12-both-updated-read: {"number":177,"state":"open","merged":false,"head":"79563e6240489c0aed14a98d60ce3b71f2debed9","mergeable":true,"mergeable_state":"clean","reviews":[["sapientpants","User","APPROVED","79563e6240489c0aed14a98d60ce3b71f2debed9"]],"files":["p2-11-12/p12-both.txt"],"reviewDecision":"APPROVED","mergeStateStatus":"CLEAN","graphql_errors":null}
+app-p12-last-approved-read: {"number":176,"state":"open","merged":false,"head":"57142e3682426c19810a934f52491137fdc1df62","mergeable":true,"mergeable_state":"unstable","reviews":[["sapientpants","User","APPROVED","57142e3682426c19810a934f52491137fdc1df62"]],"files":["p2-11-12/p12-last.txt"],"reviewDecision":"APPROVED","mergeStateStatus":"UNSTABLE","graphql_errors":null}
+app-p12-last-updated-read: {"number":176,"state":"open","merged":false,"head":"632991a59a6234099020475f10b49e7be4575374","mergeable":true,"mergeable_state":"unstable","reviews":[["sapientpants","User","APPROVED","632991a59a6234099020475f10b49e7be4575374"]],"files":["p2-11-12/p12-last.txt"],"reviewDecision":"APPROVED","mergeStateStatus":"UNSTABLE","graphql_errors":null}
+app-p12-none-approved-read: {"number":174,"state":"open","merged":false,"head":"3d4312520f708ef46ebe43e9a63997d7357dc750","mergeable":true,"mergeable_state":"unstable","reviews":[["sapientpants","User","APPROVED","3d4312520f708ef46ebe43e9a63997d7357dc750"]],"files":["p2-11-12/p12-none.txt"],"reviewDecision":"APPROVED","mergeStateStatus":"UNSTABLE","graphql_errors":null}
+app-p12-none-updated-read: {"number":174,"state":"open","merged":false,"head":"671cff8690fe9dbade10728044f2625abf8cc738","mergeable":true,"mergeable_state":"clean","reviews":[["sapientpants","User","APPROVED","671cff8690fe9dbade10728044f2625abf8cc738"]],"files":["p2-11-12/p12-none.txt"],"reviewDecision":"APPROVED","mergeStateStatus":"CLEAN","graphql_errors":null}
+app-p12-stale-approved-read: {"number":175,"state":"open","merged":false,"head":"f496f1e3bd1a6533a3427bb79f96731e8a02f180","mergeable":true,"mergeable_state":"unstable","reviews":[["sapientpants","User","APPROVED","f496f1e3bd1a6533a3427bb79f96731e8a02f180"]],"files":["p2-11-12/p12-stale.txt"],"reviewDecision":"APPROVED","mergeStateStatus":"UNSTABLE","graphql_errors":null}
+app-p12-stale-updated-read: {"number":175,"state":"open","merged":false,"head":"0cdc71ee425495ffdb9feea7ae63ce393b41a586","mergeable":true,"mergeable_state":"clean","reviews":[["sapientpants","User","APPROVED","0cdc71ee425495ffdb9feea7ae63ce393b41a586"]],"files":["p2-11-12/p12-stale.txt"],"reviewDecision":"APPROVED","mergeStateStatus":"CLEAN","graphql_errors":null}
+app-p2-actions-read: {"number":171,"state":"open","merged":false,"head":"448b4a00e80eb69b02d63f0da8682afee5e6cd6d","mergeable":true,"mergeable_state":"clean","reviews":[["github-actions[bot]","Bot","APPROVED","448b4a00e80eb69b02d63f0da8682afee5e6cd6d"]],"files":["p2-11-12/p2-actions.txt"],"reviewDecision":"APPROVED","mergeStateStatus":"CLEAN","graphql_errors":null}
+app-p2-app-read: {"number":170,"state":"open","merged":false,"head":"7ac6aa677cd04bf191113f2b90eeb4190fd3cfa5","mergeable":true,"mergeable_state":"unstable","reviews":[["sf-scratch-app[bot]","Bot","APPROVED","7ac6aa677cd04bf191113f2b90eeb4190fd3cfa5"]],"files":["p2-11-12/p2-app.txt"],"reviewDecision":"APPROVED","mergeStateStatus":"UNSTABLE","graphql_errors":null}
+app-p12-both-app-merge: {"status":200,"body":{"sha":"66ba043edf39eb44146317a3cd6d453ba0055d32","merged":true,"message":"Pull Request successfully merged"}}
+app-p12-last-app-merge: {"status":200,"body":{"sha":"04ada1de69e25795e12f6eb05afe253525d49170","merged":true,"message":"Pull Request successfully merged"}}
+app-p12-none-app-merge: {"status":200,"body":{"sha":"0a37f76b21dbd3bb12571b7fb749ddebda34a150","merged":true,"message":"Pull Request successfully merged"}}
+app-p12-stale-app-merge: {"status":200,"body":{"sha":"ae56d5b13a76963db39b3e48f95d52ecf5c5ab1c","merged":true,"message":"Pull Request successfully merged"}}
+app-p2-actions-app-merge: {"status":200,"body":{"sha":"cd829db8e811e386450b884b0c957f2a10c67ca3","merged":true,"message":"Pull Request successfully merged"}}
+app-p2-app-app-merge: {"status":200,"body":{"sha":"e95089aed20bc3e10df063feab852cae1841c011","merged":true,"message":"Pull Request successfully merged"}}
+app-p12-both-update: {"pushed":"79563e6240489c0aed14a98d60ce3b71f2debed9","parents":["0ef10bf092d2f7afac5c1cceaa763234b03093f2","a612a31bc50e79c384c24fc67d2a9b896032cb11"],"files_unchanged":true}
+app-p12-last-update: {"pushed":"632991a59a6234099020475f10b49e7be4575374","parents":["57142e3682426c19810a934f52491137fdc1df62","80491b734a1abfe01901fa370f4e7ece0d1c942d"],"files_unchanged":true}
+app-p12-none-update: {"pushed":"671cff8690fe9dbade10728044f2625abf8cc738","parents":["3d4312520f708ef46ebe43e9a63997d7357dc750","f9a58cd8efe0ad2889f4dd594ea618eaae42e76b"],"files_unchanged":true}
+app-p12-stale-update: {"pushed":"0cdc71ee425495ffdb9feea7ae63ce393b41a586","parents":["f496f1e3bd1a6533a3427bb79f96731e8a02f180","ceca901b8a2d002d2c7cd580c8a8cdba57aecdd4"],"files_unchanged":true}
+app-p11-approved-async: {"error":"KeyError: 'merge_commit_sha'"}
+app-p11-refused-async: {"status":202,"answer":{"status":"pending","details":{"message":"Merge request enqueued.","uuid":"7617cc3a-3a67-4423-88f3-4e040f0ec332","merge_method":"squash","merge_action":"direct_merge","expected_head_sha":"5843eeeb8b482d6a192cdb3320d3475d2af8b340","bypass_rules":false}},"sent_title":"Probe P-11: merge-async by the scratch App (#173)","sent_message":"Factory-Issue: 355\nFactory-Run: p11-probe\nFactory-Agent: probe/0 none\nCo-authored-by: sapientpants <305936+sapientpants@users.noreply.github.com>","polls":[{"at":"07:38:35Z","request":[200,"pending"],"merged":false,"state":"open","mergeable_state":"blocked"},{"at":"07:38:41Z","request":[200,"failed"],"merged":false,"state":"open","mergeable_state":"blocked"}],"request_id":"7617cc3a-3a67-4423-88f3-4e040f0ec332","final_request":[200,{"status":"failed","details":{"message":"Repository rule violations found\n\nAt least 1 approving review 
+no token in /Users/marc/probe-355/20261220T073627Z

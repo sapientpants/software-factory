@@ -16,8 +16,9 @@
 //! one, leaves the state as it is.
 //!
 //! **[`Mode::Foreground`]** is the engine that `sf run` drives through M1
-//! (8.8). The pipeline is `claim → implement → capture → integrity → verify →
-//! publish → ci → ready → human_review`. The run waits at `ci` for
+//! (8.8). The pipeline is `claim → [plan] → implement → capture → integrity →
+//! verify → publish → ci → [review] → ready → human_review`, `plan` where
+//! the claim says that the run plans (7.3). The run waits at `ci` for
 //! [`Event::ChecksConcluded`], which `sf run` sends from its polls (ORCH-12):
 //! every required check satisfied moves it to `ready`, whose writes are the
 //! manifest, the mark of ready, `state:in-review` and the review request
@@ -131,7 +132,7 @@ pub struct ReviewId(pub u64);
 pub enum Stage {
     /// `claim` (8.2).
     Claim,
-    /// `plan`. Not entered in [`Mode::Foreground`].
+    /// `plan`, where the run plans (7.3).
     Plan,
     /// The plan gate (7.4). Not entered.
     PlanGate,
@@ -619,6 +620,9 @@ pub enum Event {
         base_sha: Sha,
         /// The time of the claim.
         at: Timestamp,
+        /// Whether the run plans: `plan` runs for the issue (7.3, CFG-1),
+        /// which the caller decided from its tier and its policy.
+        plans: bool,
     },
     /// The result of an external write, with its effect id (ORCH-3).
     WriteCompleted {
@@ -1033,6 +1037,11 @@ pub enum Stop {
     /// restarts the stage or escalates, and a restart of a stage other than
     /// `implement` is the operator's (ORCH-11).
     Reviewer(Return),
+    /// The planner's session ended with no plan: an agent failure, a stall,
+    /// a loop or a limit (8.6). The full pipeline restarts the stage or
+    /// escalates, and a restart of a stage other than `implement` is the
+    /// operator's (ORCH-11).
+    Planner(Return),
 }
 
 /// Why a run of [`Mode::Foreground`] is at rest, which `sf run` reports
@@ -1040,8 +1049,8 @@ pub enum Stop {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Rest {
-    /// The claim is complete, and the run waits at `implement` for the
-    /// [`Event::Resume`] of `sf run`.
+    /// The claim is complete, and the run waits at `plan` or at
+    /// `implement` for the [`Event::Resume`] of `sf run` (7.3).
     Claimed,
     /// The run returned to `implement` (ORCH-10).
     Returned,
@@ -1137,6 +1146,9 @@ pub struct Run {
     pub claimed_at: Timestamp,
     /// `base_sha` and `policy_sha` (8.2).
     pub base_sha: Sha,
+    /// Whether the run plans: the claim leads to `plan` and not to
+    /// `implement` (7.3).
+    pub plans: bool,
     /// The attempt (7.6).
     pub attempt: u32,
     /// The recorded stage.
@@ -1279,10 +1291,11 @@ pub fn step(mut state: State, event: Event) -> (State, Vec<Effect>) {
         issue,
         base_sha,
         at,
+        plans,
     } = event
     {
         if !state.runs.contains_key(&run) && state.active_run(issue).is_none() {
-            let run = claim(run, issue, base_sha, at, config, &mut effects);
+            let run = claim(run, issue, (base_sha, plans), at, config, &mut effects);
             state.runs.insert(run.id, run);
         }
         return (state, effects);
@@ -1348,7 +1361,7 @@ pub fn step(mut state: State, event: Event) -> (State, Vec<Effect>) {
 fn claim(
     id: RunId,
     issue: IssueKey,
-    base_sha: Sha,
+    (base_sha, plans): (Sha, bool),
     at: Timestamp,
     config: EngineConfig,
     effects: &mut Vec<Effect>,
@@ -1358,6 +1371,7 @@ fn claim(
         issue,
         claimed_at: at,
         base_sha,
+        plans,
         attempt: 1,
         stage: Stage::Claim,
         status: RunStatus::Active,
@@ -1615,12 +1629,15 @@ impl Step<'_> {
         }
         match self.run.stage {
             Stage::Claim if self.foreground() => {
-                // M1 has no plan stage (22), and the session starts at the
-                // next step of `sf run` (ORCH-8).
-                self.run.stage = Stage::Implement;
+                // 7.3: `plan` where the run plans, and the session starts at
+                // the next step of `sf run` (ORCH-8).
+                self.run.stage = self.first_stage();
                 self.run.rest = Some(Rest::Claimed);
             }
-            Stage::Claim => self.enter(Stage::Plan),
+            Stage::Claim => {
+                let first = self.first_stage();
+                self.enter(first);
+            }
             Stage::Publish => {
                 if let Some(candidate) = self.run.candidate.clone() {
                     self.run.pushed.insert(candidate.clone());
@@ -1643,6 +1660,16 @@ impl Step<'_> {
             | Stage::Verify
             | Stage::Review => self.start_activity(),
             _ => {}
+        }
+    }
+
+    /// The stage that a complete claim leads to: `plan` where the run plans,
+    /// and `implement` where it does not (7.3).
+    const fn first_stage(&self) -> Stage {
+        if self.run.plans {
+            Stage::Plan
+        } else {
+            Stage::Implement
         }
     }
 
@@ -1861,6 +1888,15 @@ impl Step<'_> {
             && let Some(cause) = session_return(&outcome)
         {
             self.end_and_return(activity, cause);
+            return;
+        }
+        // In the foreground a planner's session that gave no plan stops the
+        // run, since the full pipeline restarts the stage (8.6, ORCH-11).
+        if stage == Stage::Plan
+            && self.foreground()
+            && let Some(cause) = session_return(&outcome)
+        {
+            self.end_and_stop(Stop::Planner(cause), EscalationCategory::Verification);
             return;
         }
         // In the foreground a verdict that passed the gate leads to `ready`,

@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc f87c6302dd02be652f921684c62a877fcceca56544ca4fb5cd5f4a28ab85f87a # shrinks to merge_strategy = Human, mode = Foreground, actions = [Claim(0), Complete(Index(0), Succeeded), Complete(Index(0), Succeeded), Complete(Index(0), Succeeded), Resume(Index(0), []), Complete(Index(0), Succeeded)], picks = [Index(0)]
+cc 9ed5af16aa1ea1aafc0d6767d2fdb308a4b6dd27a0db463e811d5fc200b456d8 # shrinks to merge_strategy = Human, mode = Foreground, actions = [Claim(2), Complete(Index(0), Succeeded), Complete(Index(0), Succeeded), Complete(Index(0), Succeeded), Resume(Index(0), []), Complete(Index(0), Succeeded)]

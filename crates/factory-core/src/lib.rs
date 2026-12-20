@@ -25,6 +25,7 @@ pub mod manifest;
 pub mod outbound;
 pub mod path_form;
 pub mod path_pattern;
+pub mod planner;
 pub mod policy;
 pub mod probe;
 pub mod readiness;

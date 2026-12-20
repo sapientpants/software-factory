@@ -53,6 +53,7 @@ const CLAIMED_AT: Timestamp = Timestamp(1_764_000_000_000);
 
 const POLICY: &str = "schema_version = 1\necosystem = \"rust\"\n\
     [models]\nimplement = { id = \"claude-opus-5-5\", effort = \"medium\" }\n\
+    [stages]\nplan = false\n\
     [verify]\ncommands = [\"make test\"]\n\
     [tools]\nnextest = \"0.9.105\"\n";
 

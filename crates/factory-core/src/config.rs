@@ -221,6 +221,8 @@ pub struct SessionLimits {
     pub implement_usd: PositiveAmount,
     /// Dollars of a `review` session.
     pub review_usd: PositiveAmount,
+    /// Dollars of a `plan` session.
+    pub plan_usd: PositiveAmount,
 }
 
 impl Default for SessionLimits {
@@ -230,6 +232,7 @@ impl Default for SessionLimits {
             minutes: Limit::new(90),
             implement_usd: PositiveAmount(20.0),
             review_usd: PositiveAmount(3.0),
+            plan_usd: PositiveAmount(3.0),
         }
     }
 }

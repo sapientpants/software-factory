@@ -93,8 +93,9 @@ impl EcosystemName {
     }
 }
 
-/// `[stages]`. Nothing of M1 reads it: the milestone that builds a stage
-/// says what a key left out means for it (BOOT-6).
+/// `[stages]`. The change that builds a stage says what a key left out
+/// means for it (BOOT-6): `plan` and `review` run where it is left out
+/// (16.2).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Stages {
@@ -174,7 +175,7 @@ impl JsonSchema for PlanStage {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Models {
-    /// `plan` (M2).
+    /// `plan`. Without it no `plan` session starts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub plan: Option<Model>,
     /// `implement`. Without it no `implement` session starts.
@@ -200,7 +201,7 @@ impl Models {
 /// A stage that runs an agent session, by its key of `[models]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SessionStage {
-    /// `plan` (M2).
+    /// `plan`.
     Plan,
     /// `implement`.
     Implement,
@@ -210,9 +211,9 @@ pub enum SessionStage {
 
 impl SessionStage {
     /// The stages that this build runs a session of, for which the host
-    /// needs a row of the price table (BUD-3): `implement`, and `review`
-    /// where it runs for the issue (VAL-13).
-    pub const BUILT: &[Self] = &[Self::Implement, Self::Review];
+    /// needs a row of the price table (BUD-3): `implement`, and `plan` and
+    /// `review` where each runs for the issue (7.3, VAL-13).
+    pub const BUILT: &[Self] = &[Self::Plan, Self::Implement, Self::Review];
 
     /// The stage's key of `[models]`.
     #[must_use]

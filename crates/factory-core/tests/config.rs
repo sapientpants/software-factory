@@ -65,6 +65,8 @@ fn the_example_of_16_4_parses_with_its_values() {
     assert_eq!(config.limits.session.turns.get(), 200);
     assert_eq!(config.limits.session.minutes.get(), 90);
     assert_eq!(config.limits.session.implement_usd.get(), 20.0);
+    assert_eq!(config.limits.session.review_usd.get(), 3.0);
+    assert_eq!(config.limits.session.plan_usd.get(), 3.0);
     assert_eq!(config.limits.capture.file_bytes.get(), 5_242_880);
     assert_eq!(config.limits.capture.candidate_bytes.get(), 52_428_800);
     assert_eq!(config.limits.capture.timeout_secs.get(), 300);
@@ -497,6 +499,13 @@ fn invalid_cases() -> Vec<(&'static str, String, &'static str, &'static str)> {
             "a negative global daily limit",
             with("[limits.daily]\nglobal_usd = -150.0\n"),
             "limits.daily.global_usd",
+            POSITIVE,
+        ),
+        // CFG-6: plan_usd is a number greater than zero.
+        (
+            "zero plan_usd",
+            with("[limits.session]\nplan_usd = 0\n"),
+            "limits.session.plan_usd",
             POSITIVE,
         ),
         // CFG-6: implement_usd is a number greater than zero.

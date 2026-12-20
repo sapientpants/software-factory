@@ -899,7 +899,8 @@ fn a_batch_holds_what_came_since_the_last_and_waits_for_its_interval() {
 
 fn the_limits_of_a_session_are_those_of_the_two_configurations() {
     let config = b"schema_version = 1\ndata_dir = \"/d\"\n[sandbox]\nlevel = \"process\"\n\
-        [limits.session]\nturns = 7\nminutes = 2\nimplement_usd = 1.5\nreview_usd = 0.5\n";
+        [limits.session]\nturns = 7\nminutes = 2\nimplement_usd = 1.5\nreview_usd = 0.5\n\
+        plan_usd = 0.25\n";
     let session = OperatorConfig::parse(config).unwrap().limits.session;
     let limits = limits_of(Stage::Implement, &session, &PolicyLimits::default()).unwrap();
     assert_eq!(
@@ -917,15 +918,24 @@ fn the_limits_of_a_session_are_those_of_the_two_configurations() {
     // The reviewer's session has its own spend limit, and the rest (14).
     let review = limits_of(Stage::Review, &session, &PolicyLimits::default()).unwrap();
     assert_eq!(review, Limits { usd: 0.5, ..limits });
+    // And so has the planner's (14, BUD-11).
+    let plan = limits_of(Stage::Plan, &session, &PolicyLimits::default()).unwrap();
+    assert_eq!(
+        plan,
+        Limits {
+            usd: 0.25,
+            ..limits
+        }
+    );
 }
 
 /// The limits of a session are taken by its stage (section 14): no stage but
-/// `implement` and `review` has a spend limit of the operator configuration
-/// yet, so this build starts the session of none.
+/// `plan`, `implement` and `review` has a spend limit of the operator
+/// configuration yet, so this build starts the session of none.
 fn a_stage_without_a_spend_limit_has_no_session_limits() {
     let config = b"schema_version = 1\ndata_dir = \"/d\"\n[sandbox]\nlevel = \"process\"\n";
     let session = OperatorConfig::parse(config).unwrap().limits.session;
-    for stage in [Stage::Plan, Stage::AuthorTests, Stage::Verify] {
+    for stage in [Stage::AuthorTests, Stage::Verify] {
         assert_eq!(
             limits_of(stage, &session, &PolicyLimits::default()),
             None,

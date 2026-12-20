@@ -52,9 +52,15 @@ fn the_policy_parses_and_holds_what_the_pipeline_of_m1b_reads() {
         (review.id.as_str(), review.effort.as_str()),
         ("claude-sonnet-5-5", "high")
     );
+    // The planner's model, whose row the implementer's needs already
+    // (BUD-3), and `[stages]` left out, so that `plan` runs (7.3, 16.2).
+    let plan = policy.models.plan.as_ref().expect("a planner");
+    assert_eq!(
+        (plan.id.as_str(), plan.effort.as_str()),
+        ("claude-opus-5-5", "high")
+    );
     // Nothing for a stage that does not exist yet, and no `generated`.
     assert_eq!(policy.stages, Default::default());
-    assert!(policy.models.plan.is_none());
     assert!(policy.paths.generated.is_empty());
 }
 

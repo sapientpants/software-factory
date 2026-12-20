@@ -10,6 +10,7 @@ schema_version = 1
 ecosystem = "rust"
 
 [models]
+plan = { id = "claude-opus-5-5", effort = "high" }
 implement = { id = "claude-opus-5-5", effort = "medium" }
 review = { id = "claude-sonnet-5-5", effort = "high" }
 

@@ -1,7 +1,7 @@
 # The factory repository's policy, written at its onboarding (SPEC BOOT-6).
-# It holds every setting that the pipeline of M1b reads, and nothing for a
-# stage that does not exist yet: each later key is added in the change that
-# turns its stage on (CFG-3). The round caps and the size budget keep their
+# It holds every setting that the pipeline reads, and nothing for a stage that
+# does not exist yet: each later key is added in the change that turns its
+# stage on (CFG-3). The round caps and the size budget keep their
 # defaults, and the required checks are operator configuration (VAL-8).
 #
 # The structural test holds `[paths] protected_extra` to the table of BOOT-4,
@@ -12,6 +12,10 @@ schema_version = 1
 ecosystem = "rust"
 
 [models]
+# The implementer's model, whose row the price table holds already (BUD-3).
+# `[stages] plan` is left out, so the stage runs for issues of tier 1 and 2
+# (7.3, 16.2).
+plan = { id = "claude-opus-5-5", effort = "high" }
 # The model that the $20 of D-22 is priced for (BUD-6).
 implement = { id = "claude-opus-5-5", effort = "medium" }
 # A model other than the implementer's (10.2, D-6). `[stages] review` is

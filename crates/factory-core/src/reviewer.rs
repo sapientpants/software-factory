@@ -79,6 +79,19 @@ pub enum Confidence {
     Low,
 }
 
+impl Confidence {
+    /// The word of the result, which the host writes beside a caption of
+    /// the pull request body (VAL-14b).
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+}
+
 /// What the reviewer says of one acceptance criterion of the issue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -94,13 +107,29 @@ pub struct CriterionVerdict {
 
 /// How grave a finding is: `blocking` where the change must not be merged
 /// with it, `major` where a human should look before the merge, `minor`
-/// otherwise.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// otherwise. The order of the variants is that of gravity, the gravest
+/// first, which the listing of 11.6 sorts by (VAL-14d).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
     Blocking,
     Major,
     Minor,
+}
+
+impl Severity {
+    /// The word of the result, which the host writes in the pull request
+    /// body (11.6).
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Blocking => "blocking",
+            Self::Major => "major",
+            Self::Minor => "minor",
+        }
+    }
 }
 
 /// The axis of a finding (11.5). The two are kept apart, so that a change
@@ -111,6 +140,18 @@ pub enum Severity {
 pub enum Axis {
     Standards,
     Spec,
+}
+
+impl Axis {
+    /// The word of the result, which the host writes in the pull request
+    /// body (11.6).
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Standards => "standards",
+            Self::Spec => "spec",
+        }
+    }
 }
 
 /// A defect of the change.

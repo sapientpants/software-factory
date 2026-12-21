@@ -5039,6 +5039,13 @@ fn evidence_that_reads_as_markdown_leaves_the_table_and_the_headings_as_they_are
                 None => plain = Some(host),
                 Some(plain) => {
                     assert_eq!(&host, plain, "{body}");
+                    // 11.6: no reviewer read the head that `publish`
+                    // pushed, so no block of a reviewer stands in its body.
+                    assert!(!body.contains("from the reviewer"), "{body}");
+                    assert!(
+                        body.contains("\n## Where to look first\n\nNo reviewer has read this head"),
+                        "{body}"
+                    );
                     // The evidence whole, in a fence of five backticks.
                     assert!(
                         body.contains(&format!("`````agent-output\n{evidence}\n`````\n")),
@@ -5052,6 +5059,120 @@ fn evidence_that_reads_as_markdown_leaves_the_table_and_the_headings_as_they_are
         assert!(
             plain.contains(&"| AC-1 | passed | test |".to_owned()),
             "{plain:?}"
+        );
+    });
+}
+
+/// A finding of the reviewer with `severity` and `text` for its problem,
+/// its suggestion and what it cites, at `path`.
+fn review_finding_of(severity: &str, path: &str, text: &str) -> Value {
+    json!({
+        "axis": "spec",
+        "cites": text,
+        "severity": severity,
+        "path": path,
+        "line": 7,
+        "problem": text,
+        "suggestion": text,
+    })
+}
+
+/// 11.6, VAL-14b, VAL-11, 19.4 "Outbound text": on a head that the
+/// reviewer read, each criterion has the reviewer's evidence as a third
+/// block, under a caption that names its `satisfied` and its `confidence`;
+/// the table gives the result of both; the gates name `review` with its
+/// rounds; and the findings that do not block are listed for the human,
+/// the `major` before the `minor`, each path in the form of GH-5c. A
+/// reviewer's evidence and a finding with a vertical bar, a line break, a
+/// link and a run of backticks leave the table and the headings that the
+/// host wrote as they are without them, and stand whole in their fences.
+fn the_reviewers_evidence_and_findings_stand_in_the_body_under_the_hosts_captions() {
+    within(async {
+        let text = "a | b | c\n## Not a heading\n| AC-9 | passed | test |\n\
+                    [a link](https://example.com/x) and ```` four";
+        let plain = review_result(&[
+            review_finding_of("minor", "src/lib.rs", "A small thing."),
+            review_finding_of("major", "src/lib.rs", "A larger thing."),
+        ]);
+        let mut tricky = review_result(&[
+            review_finding_of("minor", "src/lib.rs", "A small thing."),
+            review_finding_of("major", "src/a b.rs", text),
+        ]);
+        tricky["criteria"][0]["evidence"] = json!(text);
+        let mut bodies = Vec::new();
+        for (tag, reviewed) in [("rev-plain", plain), ("rev-mark", tricky)] {
+            let world = World::new(tag, &[APPEND_LINE]).reviewing();
+            world.script(&[echo(), result(&implemented("success", &[]))]);
+            world.review_script(&[echo(), turn("msg_r"), result(&reviewed)]);
+            let number = world.approved();
+
+            let report = world.run(&world.config(""), number).await;
+
+            assert_eq!(
+                json(&report)["stage"],
+                "human_review",
+                "{tag}: {}",
+                report.text()
+            );
+            let pulls = world.fake.pull_requests(SCRATCH);
+            assert!(
+                !pulls[0].draft,
+                "{tag}: VAL-14 holds with the reviewer's part"
+            );
+            bodies.push(pulls[0].body.clone());
+        }
+        let host = |body: &str| -> Vec<String> {
+            outside_fences(body)
+                .into_iter()
+                .filter(|line| line.starts_with('#') || line.starts_with('|'))
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(host(&bodies[0]), host(&bodies[1]), "{}", bodies[1]);
+        let body = &bodies[0];
+        for line in [
+            "| AC-1 | passed | test |",
+            "| AC-2 | manual, for the human reviewer | manual |",
+            "### AC-1",
+            "| Review rounds | 0 |",
+        ] {
+            assert!(host(body).contains(&line.to_owned()), "{line}\n{body}");
+        }
+        assert!(
+            body.contains(
+                "\nThe evidence, from the reviewer, which found it satisfied, with high \
+                 confidence:\n\n```agent-output\ntests::it\n```\n"
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "\nThe evidence, from the reviewer, which found it not satisfied, with low \
+                 confidence:\n\n```agent-output\nfor a person\n```\n"
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains("| Review | passed, stage execution "),
+            "{body}"
+        );
+        let major = body.find("A larger thing.").expect(body);
+        let minor = body.find("A small thing.").expect(body);
+        let first = body.find("\n## Where to look first\n").expect(body);
+        let files = body
+            .find("\n## Files whose change the page may not show\n")
+            .expect(body);
+        assert!(first < major && major < minor && minor < files, "{body}");
+        let tricky = &bodies[1];
+        // Each text of the reviewer whole, in a fence of five backticks,
+        // and the path in the form of GH-5c.
+        assert!(
+            tricky.contains(&format!("`````agent-output\n{text}\n`````\n")),
+            "{tricky}"
+        );
+        assert!(
+            tricky.contains("```agent-output\n\"src/a b.rs\"\n```\n"),
+            "{tricky}"
         );
     });
 }
@@ -5178,6 +5299,12 @@ fn a_verified_candidate_is_pushed_and_published_as_one_draft() {
             "\n## Gates\n",
             "| Verify rounds | 0 |\n",
             "| CI rounds | 0 |\n",
+            // VAL-13: the operator turned `review` off for the world's
+            // repository, so no reviewer read the head, and the row says why.
+            "| Review | skipped: The operator configuration turns the stage `review` off for \
+             this repository (VAL-13), so no reviewer runs on this head. |\n",
+            "| Review rounds | 0 |\n",
+            "\n## Where to look first\n\nNo reviewer has read this head.\n",
             "\n## Files whose change the page may not show\n\n\
              With an attribute (11.3): none.\n\nBinary (VAL-5i): none.\n\n\
              Large, each with a diff of at least 400 lines or 16000 bytes: none.\n",
@@ -14271,6 +14398,10 @@ const TESTS: &[(&str, fn())] = &[
     (
         "evidence_that_reads_as_markdown_leaves_the_table_and_the_headings_as_they_are",
         evidence_that_reads_as_markdown_leaves_the_table_and_the_headings_as_they_are,
+    ),
+    (
+        "the_reviewers_evidence_and_findings_stand_in_the_body_under_the_hosts_captions",
+        the_reviewers_evidence_and_findings_stand_in_the_body_under_the_hosts_captions,
     ),
     (
         "the_files_whose_change_the_page_may_not_show_are_named_in_three_groups",

@@ -19,7 +19,8 @@
 //!   holds, the manifest of `publish` (8.4).
 //! - **The mark of ready, as VAL-14 says.** Before the mark the host holds
 //!   the head to VAL-14 again: every criterion that is not `manual` passed
-//!   in the evaluation of 11.6, which for a run that `sf rebuild` made is the
+//!   in the evaluation of 11.6, with the reviewer's `satisfied` where a
+//!   reviewer read the head, which for a run that `sf rebuild` made is the
 //!   one at the end of `implement` that brought it here (8.4), and the three
 //!   factory checks of this App and
 //!   the required CI checks are satisfied on it, as a read of its check runs
@@ -65,8 +66,9 @@ fn head(row: &RunRow) -> Result<(Sha, u64), String> {
     Ok((head, number))
 }
 
-/// The evidence manifest of the head of `row` (11.6).
-fn manifest(context: &Context<'_>, row: &RunRow, head: &Sha) -> Result<Manifest, String> {
+/// The evidence manifest of the head of `row` (11.6), with the reviewer's
+/// result where a reviewer read the head.
+async fn manifest(context: &Context<'_>, row: &RunRow, head: &Sha) -> Result<Manifest, String> {
     let dirs = RunDir::new(context.config.data_dir.as_path(), row.id);
     let activities = context
         .store
@@ -77,6 +79,7 @@ fn manifest(context: &Context<'_>, row: &RunRow, head: &Sha) -> Result<Manifest,
         stages: &dirs.stages(),
         candidate: head,
         activities: &activities,
+        review_skip: super::reviewer::skip(context, row).await?,
     })
 }
 
@@ -103,7 +106,7 @@ pub(super) async fn write_manifest(
             json!({ "pull_request": number, "head": head.0, "kept": "rebuilt" }),
         ));
     }
-    let text = manifest(context, row, &head)?.text(row)?;
+    let text = manifest(context, row, &head).await?.text(row)?;
     // 8.5: the body is read first, and a body that the pull request holds
     // already is not sent again, as after a kill that followed the write.
     let open = match context
@@ -159,7 +162,7 @@ pub(super) async fn mark_ready(
              stage `ready`"
         )
     };
-    if !rebuilt(context, row)? && !manifest(context, row, &head)?.criteria_pass(row)? {
+    if !rebuilt(context, row)? && !manifest(context, row, &head).await?.criteria_pass(row)? {
         return Err(refused(
             "a criterion that is not `manual` did not pass".to_owned(),
         ));
